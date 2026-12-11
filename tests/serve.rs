@@ -391,3 +391,156 @@ fn revoke_ends_an_open_stream() {
     }
     assert!(s.with_token(&token).events().is_err());
 }
+
+fn ask_with_pick(root: &Path, home: &Path) {
+    ok(
+        root,
+        home,
+        &[
+            "ask",
+            "Keep old saves?",
+            "--pick",
+            "yes",
+            "--sure",
+            "70",
+            "--option",
+            "yes",
+            "--option",
+            "no",
+        ],
+    );
+}
+
+#[test]
+fn reply_writes_recalled_once() {
+    let (_d, root, home) = project();
+    ask_with_pick(&root, &home);
+    let s = Server::start(&home);
+    let path = format!("/v1/projects/{}/questions/Q1/reply", id(&root));
+    for _ in 0..2 {
+        let (code, body) = s
+            .local()
+            .post(&path, &serde_json::json!({"how": "accept"}))
+            .unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["result"], "Q1 RECALLED");
+    }
+    let n = log(&root)
+        .iter()
+        .filter(|l| l.contains("QUESTION_RECALLED"))
+        .count();
+    assert_eq!(n, 1, "{:#?}", log(&root));
+    let (code, body) = s
+        .local()
+        .post(&path, &serde_json::json!({"how": "option", "n": 2}))
+        .unwrap();
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        log(&root).last().unwrap().contains("2. no"),
+        "{:?}",
+        log(&root).last()
+    );
+}
+
+#[test]
+fn reply_to_answered_question_is_409() {
+    let (_d, root, home) = project();
+    ask_with_pick(&root, &home);
+    ok(&root, &home, &["answer", "Q1", "yes"]);
+    let s = Server::start(&home);
+    let path = format!("/v1/projects/{}/questions/Q1/reply", id(&root));
+    let (code, body) = s
+        .local()
+        .post(&path, &serde_json::json!({"how": "ask"}))
+        .unwrap();
+    assert_eq!(code, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("Q1"), "{body}");
+}
+
+#[test]
+fn bad_replies_are_400_and_unknown_questions_404() {
+    let (_d, root, home) = project();
+    ask_with_pick(&root, &home);
+    let s = Server::start(&home);
+    let path = format!("/v1/projects/{}/questions/Q1/reply", id(&root));
+    for body in [
+        serde_json::json!({"how": "maybe"}),
+        serde_json::json!({}),
+        serde_json::json!({"how": "option"}),
+        serde_json::json!({"how": "accept", "n": 1}),
+        serde_json::json!({"how": "option", "n": 300}),
+        serde_json::json!("accept"),
+    ] {
+        let (code, r) = s.local().post(&path, &body).unwrap();
+        assert_eq!(code, 400, "{body} → {r}");
+    }
+    let q9 = format!("/v1/projects/{}/questions/Q9/reply", id(&root));
+    assert_eq!(
+        s.local()
+            .post(&q9, &serde_json::json!({"how": "ask"}))
+            .unwrap()
+            .0,
+        404
+    );
+    let bad = format!("/v1/projects/{}/questions/zz/reply", id(&root));
+    assert_eq!(
+        s.local()
+            .post(&bad, &serde_json::json!({"how": "ask"}))
+            .unwrap()
+            .0,
+        404
+    );
+    assert!(!log(&root).iter().any(|l| l.contains("RECALLED")));
+}
+
+#[test]
+fn messages_record_the_paired_device_name() {
+    let (_d, root, home) = project();
+    let s = Server::start(&home);
+    serve(&home, &["pair", "pixel", "--addr", "10.0.0.2"]).success();
+    let token = estado::server::creds::clients(&home)[0].token.clone();
+    let path = format!("/v1/projects/{}/messages", id(&root));
+    let (code, body) = s
+        .with_token(&token)
+        .post(&path, &serde_json::json!({"text": "hi \"there\"\nbye"}))
+        .unwrap();
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["m"], "M1");
+    assert_eq!(
+        log(&root).last().unwrap(),
+        &format!("{T} MESSAGE M1 \"hi \\\"there\\\"\\nbye\" \"pixel\"")
+    );
+    let (code, body) = s
+        .local()
+        .post(
+            &path,
+            &serde_json::json!({"text": "from here", "kind": "idea"}),
+        )
+        .unwrap();
+    assert_eq!(
+        (code, &body["m"]),
+        (200, &serde_json::json!("M2")),
+        "{body}"
+    );
+    assert_eq!(
+        log(&root).last().unwrap(),
+        &format!("{T} MESSAGE M2 \"from here\"")
+    );
+}
+
+#[test]
+fn bad_messages_are_400() {
+    let (_d, root, home) = project();
+    let s = Server::start(&home);
+    let path = format!("/v1/projects/{}/messages", id(&root));
+    for body in [
+        serde_json::json!({"text": "  "}),
+        serde_json::json!({}),
+        serde_json::json!({"text": 5}),
+        serde_json::json!({"text": "x".repeat(16 * 1024 + 1)}),
+    ] {
+        let (code, r) = s.local().post(&path, &body).unwrap();
+        assert_eq!(code, 400, "{r}");
+    }
+    assert!(!log(&root).iter().any(|l| l.contains("MESSAGE")));
+}

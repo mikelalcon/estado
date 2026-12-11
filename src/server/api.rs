@@ -53,7 +53,6 @@ fn method_for(parts: &[&str]) -> Option<&'static str> {
 
 /// Answer a request from `who` (already authenticated).
 pub fn route(home: &Path, req: &Request, who: &Who) -> Reply {
-    let _ = who;
     let parts: Vec<&str> = req.path.split('/').filter(|p| !p.is_empty()).collect();
     match method_for(&parts) {
         None => return error(404, format!("no such endpoint: {}", req.path)),
@@ -79,7 +78,6 @@ fn missing(root: &Path, e: std::io::Error) -> Reply {
 }
 
 fn project_route(root: &Path, id: &str, rest: &[&str], req: &Request, who: &Who) -> Reply {
-    let _ = who;
     let log = || std::fs::read(root.join(crate::project::DIR).join("log"));
     match rest {
         ["log"] => {
@@ -97,7 +95,92 @@ fn project_route(root: &Path, id: &str, rest: &[&str], req: &Request, who: &Who)
             Ok(v) => Reply::Json(200, v),
             Err(e) => missing(root, e),
         },
+        ["questions", q, "reply"] => reply(root, q, &req.body),
+        ["messages"] => message(root, &req.body, who),
         _ => error(404, format!("no such endpoint: {}", req.path)),
+    }
+}
+
+/// Run one of the two commands a client may run, under the log lock like any other write.
+fn write(root: &Path, cmd: &crate::cli::Cmd, refused: u16) -> Result<String, Reply> {
+    use crate::store::{CmdError, Store};
+    match crate::commands::run_write(&Store::new(root.to_path_buf()), cmd, root) {
+        Ok(out) => Ok(out.stdout),
+        Err(CmdError::Usage(m)) => Err(error(refused, m)),
+        Err(CmdError::Io(m)) => Err(error(500, m)),
+    }
+}
+
+fn body_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Reply> {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(o)) => Ok(o),
+        _ => Err(error(400, "the body must be a JSON object")),
+    }
+}
+
+/// `POST /v1/projects/{id}/questions/{q}/reply` `{how: ask|accept|reject|option, n}`:
+/// `estado recall`. The same reply twice writes once; 409 when the question moved on.
+fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
+    use crate::cli::{Cmd, RecallHow};
+    let Ok(q) = q.parse::<crate::ids::QId>() else {
+        return error(404, format!("no such question: {q}"));
+    };
+    let o = match body_object(body) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let how = match o.get("how").and_then(Value::as_str) {
+        Some("ask") => None,
+        Some("accept") => Some(RecallHow::Accept),
+        Some("reject") => Some(RecallHow::Reject),
+        Some("option") => Some(RecallHow::Option),
+        _ => return error(400, "how must be ask, accept, reject or option"),
+    };
+    let n = match (how, o.get("n")) {
+        (Some(RecallHow::Option), Some(n)) => match n.as_u64().and_then(|n| u8::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => return error(400, "n must be an option number"),
+        },
+        (Some(RecallHow::Option), None) => return error(400, "option needs n, the option number"),
+        (_, Some(_)) => return error(400, "n goes only with how: option"),
+        (_, None) => None,
+    };
+    let known = crate::store::Store::new(root.to_path_buf())
+        .board()
+        .is_ok_and(|b| b.current().questions.contains_key(&q));
+    if !known {
+        return error(404, format!("no such question: {q}"));
+    }
+    match write(root, &Cmd::Recall { q, how, n }, 409) {
+        Ok(out) => Reply::Json(200, json!({ "ok": true, "result": out })),
+        Err(r) => r,
+    }
+}
+
+/// `POST /v1/projects/{id}/messages` `{text}`: `estado message`, from the paired device's
+/// name (none for the local token). A `kind` field from older clients is ignored.
+fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
+    let o = match body_object(body) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let Some(text) = o.get("text").and_then(Value::as_str) else {
+        return error(400, "text must be a string");
+    };
+    let from = match who {
+        Who::Local => None,
+        Who::Client(name) => Some(name.clone()),
+    };
+    let cmd = crate::cli::Cmd::Message {
+        text: text.to_string(),
+        from,
+    };
+    match write(root, &cmd, 400) {
+        Ok(out) => {
+            let m = out.split_whitespace().next().unwrap_or("");
+            Reply::Json(200, json!({ "ok": true, "m": m }))
+        }
+        Err(r) => r,
     }
 }
 
