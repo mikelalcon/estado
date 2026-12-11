@@ -211,3 +211,105 @@ fn the_local_file_has_the_address() {
             .unwrap();
     assert_eq!(local["addr"], format!("127.0.0.1:{}", s.port));
 }
+
+fn id(root: &Path) -> String {
+    estado::server::api::project_id(root)
+}
+
+#[test]
+fn log_from_n_returns_the_rest() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "One"]);
+    ok(&root, &home, &["add", "Two"]);
+    let s = Server::start(&home);
+    let all = log(&root);
+    let (code, body) = s
+        .local()
+        .get(&format!("/v1/projects/{}/log", id(&root)))
+        .unwrap();
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["from"], 0);
+    assert_eq!(body["next"], all.len());
+    assert_eq!(body["lines"].as_array().unwrap().len(), all.len());
+    let size = std::fs::metadata(root.join(".estado/log")).unwrap().len();
+    assert_eq!(body["size"], size);
+    let (_, body) = s
+        .local()
+        .get(&format!(
+            "/v1/projects/{}/log?from={}",
+            id(&root),
+            all.len() - 1
+        ))
+        .unwrap();
+    assert_eq!(body["lines"], serde_json::json!([all.last().unwrap()]));
+    let (code, _) = s
+        .local()
+        .get(&format!("/v1/projects/{}/log?from=x", id(&root)))
+        .unwrap();
+    assert_eq!(code, 400);
+}
+
+#[test]
+fn view_of_a_project() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "World saving"]);
+    ok(&root, &home, &["start", "1"]);
+    ok(&root, &home, &["add", "1", "Chunk format"]);
+    ok(
+        &root,
+        &home,
+        &[
+            "ask",
+            "1",
+            "Keep old saves?",
+            "--pick",
+            "yes",
+            "--sure",
+            "70",
+            "--option",
+            "yes",
+            "--option",
+            "no",
+            "--priority",
+            "P1",
+        ],
+    );
+    ok(
+        &root,
+        &home,
+        &["decide", "Use zstd", "--alt", "lz4: bigger files"],
+    );
+    ok(&root, &home, &["message", "Add a dark theme"]);
+    let s = Server::start(&home);
+    let (code, v) = s
+        .local()
+        .get(&format!("/v1/projects/{}/view", id(&root)))
+        .unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["name"], "proj");
+    assert_eq!(v["presence"], "none");
+    assert_eq!(v["tasks"][0]["id"], "1");
+    assert_eq!(v["tasks"][0]["status"], "in_progress");
+    assert_eq!(v["tasks"][1]["id"], "1.1");
+    assert_eq!(v["tasks"][1]["parent"], "1");
+    let q = &v["questions"][0];
+    assert_eq!(q["q"], "Q1");
+    assert_eq!(q["task"], "1");
+    assert_eq!(q["pick"], "yes");
+    assert_eq!(q["sure"], 70);
+    assert_eq!(q["options"], serde_json::json!(["yes", "no"]));
+    assert_eq!(q["priority"], 1);
+    assert_eq!(v["decisions"][0]["text"], "Use zstd");
+    assert_eq!(v["decisions"][0]["alts"][0], "lz4: bigger files");
+    assert_eq!(v["messages"][0]["m"], "M1");
+    assert_eq!(v["messages"][0]["delivered"], false);
+    let recent = v["recent"].as_array().unwrap();
+    assert!(
+        recent[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Add a dark theme"),
+        "{recent:?}"
+    );
+    assert_eq!(v["log_lines"], log(&root).len());
+}

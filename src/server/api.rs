@@ -63,9 +63,39 @@ pub fn route(home: &Path, req: &Request, who: &Who) -> Reply {
     match parts.as_slice() {
         ["v1", "projects"] => Reply::Json(200, projects(home)),
         ["v1", "events"] => Reply::Events,
-        ["v1", "projects", id, ..] => match find(home, id) {
+        ["v1", "projects", id, rest @ ..] => match find(home, id) {
             None => error(404, format!("no such project: {id}")),
-            Some(_root) => error(404, format!("no such endpoint: {}", req.path)),
+            Some(root) => project_route(&root, id, rest, req, who),
+        },
+        _ => error(404, format!("no such endpoint: {}", req.path)),
+    }
+}
+
+fn missing(root: &Path, e: std::io::Error) -> Reply {
+    error(
+        404,
+        format!("cannot read {}'s log: {e}", crate::project::name(root)),
+    )
+}
+
+fn project_route(root: &Path, id: &str, rest: &[&str], req: &Request, who: &Who) -> Reply {
+    let _ = who;
+    let log = || std::fs::read(root.join(crate::project::DIR).join("log"));
+    match rest {
+        ["log"] => {
+            let from = match req.param("from").map(str::parse::<usize>) {
+                None => 0,
+                Some(Ok(n)) => n,
+                Some(Err(_)) => return error(400, "from must be a line number"),
+            };
+            match log() {
+                Ok(b) => Reply::Json(200, super::view::log_from(&b, from, super::view::MAX_LINES)),
+                Err(e) => missing(root, e),
+            }
+        }
+        ["view"] => match super::view::view_of(root, id) {
+            Ok(v) => Reply::Json(200, v),
+            Err(e) => missing(root, e),
         },
         _ => error(404, format!("no such endpoint: {}", req.path)),
     }

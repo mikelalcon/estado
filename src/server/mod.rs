@@ -6,6 +6,7 @@ pub mod creds;
 pub mod http;
 pub mod net;
 pub mod run;
+pub mod view;
 
 use crate::store::CmdError;
 use std::path::Path;
