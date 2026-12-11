@@ -313,3 +313,81 @@ fn view_of_a_project() {
     );
     assert_eq!(v["log_lines"], log(&root).len());
 }
+
+/// The stream's events on a channel, so a test can wait with a deadline.
+fn events(
+    c: estado::server::client::Client,
+) -> std::sync::mpsc::Receiver<(String, serde_json::Value)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ev = c.events().unwrap();
+    std::thread::spawn(move || {
+        for e in ev {
+            if tx.send(e).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn next_named(
+    rx: &std::sync::mpsc::Receiver<(String, serde_json::Value)>,
+    name: &str,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((n, v)) if n == name => return v,
+            Ok(_) => {}
+            Err(e) => panic!("no {name} event: {e}"),
+        }
+    }
+}
+
+#[test]
+fn events_stream_changes() {
+    let (_d, root, home) = project();
+    let s = Server::start(&home);
+    let rx = events(s.local());
+    let hello = next_named(&rx, "hello");
+    assert_eq!(hello["projects"][0]["id"], id(&root));
+    assert_eq!(hello["projects"][0]["presence"], "none");
+    ok(&root, &home, &["add", "Something"]);
+    let ch = next_named(&rx, "changed");
+    assert_eq!(ch["id"], id(&root));
+    let size = std::fs::metadata(root.join(".estado/log")).unwrap().len();
+    assert_eq!(ch["size"], size);
+    // A newly registered project.
+    let other = root.parent().unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    ok(&other, &home, &["init"]);
+    let p = next_named(&rx, "projects");
+    assert!(
+        p["ids"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(id(&other))),
+        "{p}"
+    );
+}
+
+#[test]
+fn revoke_ends_an_open_stream() {
+    let (_d, _root, home) = project();
+    let s = Server::start(&home);
+    serve(&home, &["pair", "pixel", "--addr", "10.0.0.2"]).success();
+    let token = estado::server::creds::clients(&home)[0].token.clone();
+    let rx = events(s.with_token(&token));
+    next_named(&rx, "hello");
+    serve(&home, &["revoke", "pixel"]).success();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(e) => panic!("the stream is still open: {e}"),
+        }
+    }
+    assert!(s.with_token(&token).events().is_err());
+}

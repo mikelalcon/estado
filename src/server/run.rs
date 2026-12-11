@@ -1,7 +1,7 @@
 //! `estado serve`: bind the addresses, then one thread per listener and per connection.
 
 use super::creds::{self, Creds};
-use super::{api, http, net};
+use super::{api, http, net, watch};
 use crate::store::CmdError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -22,6 +22,7 @@ pub struct Ctx {
     pub home: PathBuf,
     tls: Arc<ServerConfig>,
     conns: AtomicUsize,
+    hub: watch::Hub,
 }
 
 fn tls_config(c: &Creds) -> Result<Arc<ServerConfig>, CmdError> {
@@ -63,7 +64,13 @@ fn connection(ctx: &Ctx, tcp: TcpStream) {
             let _ = http::write_json(&mut s, status, &body);
         }
         (_, api::Reply::Events) => {
-            let _ = http::write_error(&mut s, 404, "no events yet");
+            // No timeout while the stream waits for changes; writes still time out.
+            let _ = s.sock.set_read_timeout(None);
+            let token = req.token.clone().unwrap_or_default();
+            let home = &ctx.home;
+            let _ = http::write_stream_head(&mut s).and_then(|_| {
+                watch::stream(&ctx.hub, &mut s, || creds::who(home, &token).is_some())
+            });
         }
     }
     close(s)
@@ -106,7 +113,18 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
         home: home.to_path_buf(),
         tls: tls_config(&creds)?,
         conns: AtomicUsize::new(0),
+        hub: watch::Hub::default(),
     });
+    ctx.hub.poll(home);
+    {
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(watch::POLL);
+                c.hub.poll(&c.home);
+            }
+        });
+    }
     let fixed = !listen_on.is_empty();
     let wanted: Vec<SocketAddr> = if fixed {
         listen_on
