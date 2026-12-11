@@ -4,6 +4,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod ops;
+pub mod server;
 
 use crate::store::CmdError;
 use serde_json::Value;
@@ -16,6 +17,8 @@ pub enum Target {
     Claude,
     Codex,
     Antigravity,
+    /// `estado serve` as a user service (never detected: asked for with `--server`).
+    Server,
 }
 
 impl Target {
@@ -24,6 +27,7 @@ impl Target {
             Target::Claude => "claude",
             Target::Codex => "codex",
             Target::Antigravity => "antigravity",
+            Target::Server => "server",
         }
     }
 }
@@ -122,6 +126,7 @@ pub fn notes(t: Target, installing: bool, home: &Path) -> Vec<String> {
         Target::Codex if installing => codex::notes(home),
         Target::Codex => Vec::new(),
         Target::Antigravity => antigravity::notes(installing),
+        Target::Server => server::notes(installing, home),
     }
 }
 
@@ -131,6 +136,7 @@ pub fn install_ops(t: Target, home: &Path, exe: &Path) -> Vec<Op> {
         Target::Claude => claude::install_ops(home, exe),
         Target::Codex => codex::install_ops(home, exe),
         Target::Antigravity => antigravity::install_ops(home, exe),
+        Target::Server => server::install_ops(home, exe),
     }
 }
 
@@ -139,6 +145,7 @@ pub fn uninstall_ops(t: Target, home: &Path) -> Vec<Op> {
         Target::Claude => claude::uninstall_ops(home),
         Target::Codex => codex::uninstall_ops(home),
         Target::Antigravity => antigravity::uninstall_ops(home),
+        Target::Server => server::uninstall_ops(home),
     }
 }
 

@@ -29,6 +29,9 @@ pub struct InstallArgs {
     pub codex: bool,
     #[arg(long)]
     pub antigravity: bool,
+    /// `estado serve` as a user service (launchd on macOS, systemd on Linux)
+    #[arg(long)]
+    pub server: bool,
     #[arg(long)]
     pub dry_run: bool,
 }

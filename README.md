@@ -227,6 +227,36 @@ estado all                                viewer on all projects
 To work on a project from another folder, put `-C PATH` before the command. The full log
 format is in [skill/estado/references/format.md](skill/estado/references/format.md).
 
+## Server
+
+`estado serve` shares every project on this machine with your own devices, on your
+network or over Tailscale: they can read everything the viewer shows, reply to questions
+and send messages, and nothing else. Agents never need it: they keep writing their logs
+whether it runs or not.
+
+```
+estado serve                  # listens on 127.0.0.1 and this machine's private addresses
+estado serve pair pixel       # QR code and pair URL for a device named "pixel"
+estado serve clients          # paired devices
+estado serve revoke pixel     # that device's token stops working at once
+estado install --server       # run it at login (launchd on macOS, systemd on Linux)
+```
+
+It listens on port 37823 of 127.0.0.1 and of the machine's LAN (10/8, 172.16/12,
+192.168/16) and Tailscale (100.64/10) addresses, never a public one; `--listen ADDR`
+(repeatable) chooses instead. It always uses HTTPS with a self-signed certificate made on
+first run: the pair code carries its fingerprint, and devices trust only that certificate.
+Each paired device gets its own token. Clients on this machine need no pairing: they read
+the address, fingerprint and a local token from `~/.estado/server/`, which only your user
+can read. `estado install --server` writes the service file and prints the command that
+starts it.
+
+The API (`/v1`, a bearer token on every request): `GET /v1/projects`,
+`GET /v1/projects/{id}/log?from=N` (raw log lines), `GET /v1/projects/{id}/view` (the
+board as JSON), `GET /v1/events` (server-sent events when a project changes),
+`POST /v1/projects/{id}/questions/{q}/reply` (`{"how": "ask|accept|reject|option", "n": 2}`)
+and `POST /v1/projects/{id}/messages` (`{"text": "…"}`).
+
 ## Uninstall
 
 ```
@@ -234,8 +264,8 @@ estado uninstall --dry-run
 estado uninstall
 ```
 
-This removes only what `estado install` added, and takes the same `--claude`, `--codex` and
-`--antigravity` flags. Your project logs are not touched. The hooks call the binary by its
+This removes only what `estado install` added, and takes the same `--claude`, `--codex`,
+`--antigravity` and `--server` flags. Your project logs are not touched. The hooks call the binary by its
 absolute path, so run `estado uninstall` before you remove the binary, and run
 `estado install` again if the binary moves.
 

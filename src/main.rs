@@ -240,6 +240,9 @@ fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdE
     if a.antigravity {
         targets.push(Target::Antigravity);
     }
+    if a.server {
+        targets.push(Target::Server);
+    }
     if targets.is_empty() {
         targets = install::detect(&home);
     }
