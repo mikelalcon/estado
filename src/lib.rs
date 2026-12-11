@@ -16,6 +16,7 @@ pub mod project;
 pub mod recall;
 pub mod registry;
 pub mod replay;
+pub mod server;
 pub mod status;
 pub mod store;
 pub mod tui;

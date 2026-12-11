@@ -33,6 +33,34 @@ pub struct InstallArgs {
     pub dry_run: bool,
 }
 
+#[derive(Args, Debug, Clone, Default)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ServeArgs {
+    /// Listen on ADDR (IP or IP:PORT) instead of 127.0.0.1 and the private addresses
+    /// (repeat for several)
+    #[arg(long, value_name = "ADDR")]
+    pub listen: Vec<String>,
+    #[command(subcommand)]
+    pub action: Option<ServeCmd>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ServeCmd {
+    /// Pair a device: print a QR code and a pair URL carrying its token
+    Pair {
+        /// The device's name, one word (e.g. pixel)
+        name: String,
+        /// An address the device reaches this machine at, HOST or HOST:PORT (repeat);
+        /// default: this machine's LAN and Tailscale addresses
+        #[arg(long, value_name = "HOST")]
+        addr: Vec<String>,
+    },
+    /// List paired devices
+    Clients,
+    /// Revoke a paired device's token
+    Revoke { name: String },
+}
+
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecallHow {
     Accept,
@@ -245,6 +273,8 @@ pub enum Cmd {
     },
     Install(InstallArgs),
     Uninstall(InstallArgs),
+    /// Serve every project on this machine to your own devices over HTTPS
+    Serve(ServeArgs),
 }
 
 /// `--sure`: a whole number from 0 to 100, with or without a trailing `%`.

@@ -19,7 +19,11 @@ clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
 jiff = "1.1.1"
 libc = "0.2.191"
+qrcode = { version = "0.14", default-features = false }
 ratatui = "0.30.2"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 similar = "3.2.1"
 unicode-width = "0.2.3"

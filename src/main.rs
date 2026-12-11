@@ -49,6 +49,7 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         Some(Cmd::All) => return all(cli.recent),
         Some(Cmd::Install(a)) => return install_cmd(*a, true),
         Some(Cmd::Uninstall(a)) => return install_cmd(*a, false),
+        Some(Cmd::Serve(a)) => return serve_cmd(a),
         None => return viewer(cli, &cwd),
         Some(c) => c,
     };
@@ -276,4 +277,30 @@ fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdE
         return Err(CmdError::Io("some targets were skipped".into()));
     }
     Ok(())
+}
+
+/// `estado serve` and its pair, clients and revoke.
+fn serve_cmd(a: &estado::cli::ServeArgs) -> Result<(), CmdError> {
+    use estado::cli::ServeCmd;
+    use estado::server;
+    let home = registry::home().ok_or_else(|| CmdError::Usage("HOME is not set".into()))?;
+    match &a.action {
+        Some(ServeCmd::Pair { name, addr }) => {
+            let now = clock::stamp(&clock::now());
+            sayn!("{}", server::pair_cmd(&home, name, addr, &now)?);
+            Ok(())
+        }
+        Some(ServeCmd::Clients) => {
+            sayn!("{}", server::clients_cmd(&home));
+            Ok(())
+        }
+        Some(ServeCmd::Revoke { name }) => {
+            if !server::creds::revoke(&home, name)? {
+                return Err(CmdError::Usage(format!("no paired device named {name:?}")));
+            }
+            say!("{name} REVOKED");
+            Ok(())
+        }
+        None => Err(CmdError::Usage("estado serve is not built yet".into())),
+    }
 }
