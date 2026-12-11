@@ -15,6 +15,8 @@ use std::time::Duration;
 /// Open connections at most; more are closed at once.
 pub const MAX_CONNS: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole request (TLS handshake, head and body) must arrive within this.
+const REQUEST_IN: Duration = Duration::from_secs(15);
 /// How often new private addresses (a Wi-Fi that came up) are looked for.
 const RESCAN: Duration = Duration::from_secs(5);
 
@@ -47,7 +49,8 @@ fn connection(ctx: &Ctx, tcp: TcpStream) {
         return;
     };
     let mut s = StreamOwned::new(conn, tcp);
-    let req = match http::read_request(&mut s) {
+    let until = std::time::Instant::now() + REQUEST_IN;
+    let req = match http::read_request(&mut http::Deadline::new(&mut s, until)) {
         Ok(r) => r,
         Err(http::HttpError::Bad(m)) => {
             let _ = http::write_error(&mut s, 400, &m);
@@ -174,7 +177,8 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
     let urls: Vec<String> = bound.iter().map(|a| format!("https://{a}")).collect();
     {
         let mut out = std::io::stdout();
-        let _ = writeln!(out, "estado: serving {n} projects on {}", urls.join(", "));
+        let projects = if n == 1 { "project" } else { "projects" };
+        let _ = writeln!(out, "estado: serving {n} {projects} on {}", urls.join(", "));
         let _ = writeln!(out, "estado: pair a device with `estado serve pair NAME`");
         let _ = out.flush();
     }

@@ -45,6 +45,29 @@ impl From<io::Error> for HttpError {
     }
 }
 
+/// A reader that fails once `until` has passed: the whole request must arrive in time,
+/// not just each piece of it (a client sending a byte every few seconds would otherwise
+/// hold a connection for hours).
+pub struct Deadline<R> {
+    inner: R,
+    until: std::time::Instant,
+}
+
+impl<R> Deadline<R> {
+    pub fn new(inner: R, until: std::time::Instant) -> Self {
+        Deadline { inner, until }
+    }
+}
+
+impl<R: Read> Read for Deadline<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if std::time::Instant::now() >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.inner.read(buf)
+    }
+}
+
 fn unhex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
@@ -240,6 +263,16 @@ mod tests {
         // A body shorter than its length: the connection ended.
         let short = "POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nab";
         assert!(matches!(req(short), Err(HttpError::Io(_))));
+    }
+
+    #[test]
+    fn a_request_must_arrive_before_its_deadline() {
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let mut r = Deadline::new("GET / HTTP/1.1\r\n\r\n".as_bytes(), past);
+        assert!(matches!(read_request(&mut r), Err(HttpError::Io(_))));
+        let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut r = Deadline::new("GET / HTTP/1.1\r\n\r\n".as_bytes(), soon);
+        assert!(read_request(&mut r).is_ok());
     }
 
     #[test]
