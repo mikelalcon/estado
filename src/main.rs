@@ -301,6 +301,6 @@ fn serve_cmd(a: &estado::cli::ServeArgs) -> Result<(), CmdError> {
             say!("{name} REVOKED");
             Ok(())
         }
-        None => Err(CmdError::Usage("estado serve is not built yet".into())),
+        None => server::run::serve(&home, &a.listen, a.stop_on_eof),
     }
 }

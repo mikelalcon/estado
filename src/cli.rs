@@ -40,6 +40,9 @@ pub struct ServeArgs {
     /// (repeat for several)
     #[arg(long, value_name = "ADDR")]
     pub listen: Vec<String>,
+    /// Stop when stdin closes (tests)
+    #[arg(long, hide = true)]
+    pub stop_on_eof: bool,
     #[command(subcommand)]
     pub action: Option<ServeCmd>,
 }

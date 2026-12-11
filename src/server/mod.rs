@@ -1,7 +1,11 @@
 //! `estado serve`: every registered project over HTTPS for the user's own devices.
 
+pub mod api;
+pub mod client;
 pub mod creds;
+pub mod http;
 pub mod net;
+pub mod run;
 
 use crate::store::CmdError;
 use std::path::Path;
