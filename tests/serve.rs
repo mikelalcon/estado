@@ -808,3 +808,17 @@ fn parallel_pairing_loses_nothing() {
     let s = Server::start(&home);
     assert_eq!(s.local().get("/v1/projects").unwrap().0, 200);
 }
+
+#[test]
+fn pair_says_plainly_what_the_code_allows() {
+    let (_d, _root, home) = project();
+    let out = stdout(serve(&home, &["pair", "pixel", "--addr", "10.0.0.2"]).success());
+    for words in [
+        "steer the agents on this machine",
+        "they run commands",
+        "share it only with your own devices",
+        "estado serve revoke pixel",
+    ] {
+        assert!(out.contains(words), "{words:?} missing from:\n{out}");
+    }
+}

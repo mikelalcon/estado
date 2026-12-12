@@ -248,7 +248,8 @@ It listens on port 37823 of 127.0.0.1 and of the machine's LAN (10/8, 172.16/12,
 192.168/16) and Tailscale (100.64/10) addresses, never a public one; `--listen ADDR`
 (repeatable) chooses instead. It always uses HTTPS with a self-signed certificate made on
 first run: the pair code carries its fingerprint, and devices trust only that certificate.
-Each paired device gets its own token. Clients on this machine need no pairing: they read
+Each paired device gets its own token. A pair code lets a device steer the agents on this
+machine, and they run commands, so share it only with your own devices. Clients on this machine need no pairing: they read
 the address, fingerprint and a local token from `~/.estado/server/`, which only your user
 can read; the server accepts that token only from 127.0.0.1. `estado install --server` writes the service file; `estado serve start` and `stop` drive
 launchd or systemd for you. `estado uninstall` stops the service and removes its file.

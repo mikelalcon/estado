@@ -85,7 +85,9 @@ pub fn pair_cmd(home: &Path, name: &str, addr: &[String], now: &str) -> Result<S
         ));
     }
     out.push_str(&format!(
-        "Anyone with this code can read your projects and send messages: revoke it with `estado serve revoke {name}`.\n"
+        "Anyone with this code can read your projects and steer the agents on this machine \
+         (they run commands), so share it only with your own devices. \
+         Revoke it with `estado serve revoke {name}`.\n"
     ));
     Ok(out)
 }
