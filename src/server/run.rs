@@ -26,6 +26,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_IN: Duration = Duration::from_secs(15);
 /// How often new private addresses (a Wi-Fi that came up) are looked for.
 const RESCAN: Duration = Duration::from_secs(5);
+/// How often the program file is checked for an update.
+const EXE_CHECK: Duration = Duration::from_secs(1);
 
 pub struct Ctx {
     pub home: PathBuf,
@@ -236,16 +238,32 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
         });
     }
     let port = port.unwrap_or(net::DEFAULT_PORT);
+    let exe = crate::recall::exe_stamp();
+    let mut last_scan = Instant::now();
     loop {
-        std::thread::sleep(RESCAN);
-        if fixed {
+        std::thread::sleep(EXE_CHECK);
+        // Like `estado wait`: a reinstalled estado stops this one, and the service
+        // manager (launchd KeepAlive, systemd Restart=always) starts the new one.
+        if exe.is_some() && crate::recall::exe_stamp() != exe {
+            let mut out = std::io::stdout();
+            let _ = writeln!(
+                out,
+                "estado: estado was updated; stopping so the new version can start"
+            );
+            let _ = out.flush();
+            std::process::exit(0);
+        }
+        if fixed || last_scan.elapsed() < RESCAN {
             continue;
         }
+        last_scan = Instant::now();
         for ip in net::local_addrs() {
             let a = SocketAddr::new(ip.into(), port);
             if !bound.contains(&a) && listen(&ctx, a).is_ok() {
                 bound.push(a);
-                println!("estado: also serving on https://{a}");
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "estado: also serving on https://{a}");
+                let _ = out.flush();
             }
         }
     }

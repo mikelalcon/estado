@@ -72,7 +72,7 @@ fn plist(home: &Path, exe: &Path) -> String {
 fn systemd(exe: &Path) -> String {
     format!(
         "# {MANAGED}\n[Unit]\nDescription=estado server (estado serve)\nAfter=network-online.target\n\n\
-         [Service]\nExecStart={} serve\nRestart=on-failure\nRestartSec=10\n\n\
+         [Service]\nExecStart={} serve\nRestart=always\nRestartSec=10\n\n\
          [Install]\nWantedBy=default.target\n",
         systemd_quote(&exe.display().to_string())
     )

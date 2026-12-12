@@ -750,3 +750,33 @@ fn a_reset_log_gets_a_new_identity() {
         );
     }
 }
+
+#[test]
+fn the_server_stops_when_estado_is_updated() {
+    let (d, _root, home) = project();
+    let bin = d.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("estado");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("estado"), &exe).unwrap();
+    let mut s = Server::start_exe(&home, &exe, &[]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(s.child.try_wait().unwrap().is_none(), "the server runs");
+    // A reinstall: a new file renamed over the old one.
+    let mut bytes = std::fs::read(&exe).unwrap();
+    bytes.push(0);
+    let tmp = bin.join("estado.new");
+    std::fs::write(&tmp, bytes).unwrap();
+    std::fs::rename(&tmp, &exe).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = s.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still running after the update"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.success(), "{status:?}");
+}

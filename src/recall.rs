@@ -104,7 +104,7 @@ pub fn deliver_at(store: &Store, now: &ZonedDateTime) -> Result<Vec<String>, Cmd
     store.transact_many(|board| Ok(plan_delivery(board, &stamp)))
 }
 
-type Stamp = Option<(u64, SystemTime)>;
+pub type Stamp = Option<(u64, SystemTime)>;
 
 fn look(store: &Store) -> Stamp {
     std::fs::metadata(store.log_path())
@@ -262,7 +262,7 @@ pub fn wait(store: &Store, poll: Duration) -> Result<Waited, CmdError> {
 }
 
 /// The running program file's size and modification time; a reinstall changes it.
-fn exe_stamp() -> Stamp {
+pub fn exe_stamp() -> Stamp {
     let path = std::env::current_exe().ok()?;
     let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
