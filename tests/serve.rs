@@ -780,3 +780,31 @@ fn the_server_stops_when_estado_is_updated() {
     };
     assert!(status.success(), "{status:?}");
 }
+
+#[test]
+fn parallel_pairing_loses_nothing() {
+    let (_d, _root, home) = project();
+    let children: Vec<_> = (0..10)
+        .map(|i| {
+            std::process::Command::new(assert_cmd::cargo::cargo_bin("estado"))
+                .args(["serve", "pair", &format!("device{i}"), "--addr", "10.0.0.2"])
+                .env("HOME", &home)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut c in children {
+        assert!(c.wait().unwrap().success());
+    }
+    let mut names: Vec<_> = estado::server::creds::clients(&home)
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    names.sort();
+    let want: Vec<_> = (0..10).map(|i| format!("device{i}")).collect();
+    assert_eq!(names, want);
+    // One certificate, its own key, and the fingerprint clients pin.
+    let s = Server::start(&home);
+    assert_eq!(s.local().get("/v1/projects").unwrap().0, 200);
+}

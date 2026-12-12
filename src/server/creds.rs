@@ -59,18 +59,41 @@ fn io_err(what: &Path) -> impl Fn(io::Error) -> CmdError + '_ {
     move |e| CmdError::Io(format!("{}: {e}", what.display()))
 }
 
-/// The folder, made or fixed to 0700, and every file in it to 0600.
-fn secure_dir(home: &Path) -> Result<PathBuf, CmdError> {
+/// The folder, made or fixed to 0700.
+fn open_dir(home: &Path) -> Result<PathBuf, CmdError> {
     let d = dir(home);
     fs::create_dir_all(&d).map_err(io_err(&d))?;
     fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).map_err(io_err(&d))?;
-    for e in fs::read_dir(&d).map_err(io_err(&d))?.flatten() {
+    Ok(d)
+}
+
+/// Every file in the folder to 0600 (call under the lock).
+fn fix_modes(d: &Path) -> Result<(), CmdError> {
+    for e in fs::read_dir(d).map_err(io_err(d))?.flatten() {
         let p = e.path();
         if p.is_file() {
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).map_err(io_err(&p))?;
+            match fs::set_permissions(&p, fs::Permissions::from_mode(0o600)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_err(&p)(e)),
+                _ => {}
+            }
         }
     }
-    Ok(d)
+    Ok(())
+}
+
+/// An exclusive lock on `~/.estado/server/lock`, held until the file is dropped, so two
+/// `pair` runs (or a `pair` and a starting server) cannot lose each other's writes.
+fn lock(home: &Path) -> Result<fs::File, CmdError> {
+    let p = open_dir(home)?.join("lock");
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&p)
+        .map_err(io_err(&p))?;
+    f.lock().map_err(io_err(&p))?;
+    Ok(f)
 }
 
 /// Write a whole file, 0600 from the start, through a temporary file and a rename so
@@ -121,7 +144,9 @@ fn read_local(d: &Path) -> serde_json::Value {
 
 /// The certificate and local token, made on first use; fixes the files' modes.
 pub fn ensure(home: &Path) -> Result<Creds, CmdError> {
-    let d = secure_dir(home)?;
+    let _lock = lock(home)?;
+    let d = dir(home);
+    fix_modes(&d)?;
     let (cert_p, key_p) = (d.join("cert.pem"), d.join("key.pem"));
     let loaded = match (fs::read(&cert_p), fs::read(&key_p)) {
         (Ok(c), Ok(k)) => {
@@ -170,6 +195,7 @@ pub fn ensure(home: &Path) -> Result<Creds, CmdError> {
 
 /// Record the address the running server answers on in `local`.
 pub fn set_local_addr(home: &Path, addr: &str) -> Result<(), CmdError> {
+    let _lock = lock(home)?;
     let d = dir(home);
     let mut local = read_local(&d);
     if !local.is_object() {
@@ -204,8 +230,9 @@ pub fn clients(home: &Path) -> Vec<Client> {
         .collect()
 }
 
+/// Call under the lock.
 fn save_clients(home: &Path, all: &[Client]) -> Result<(), CmdError> {
-    let d = secure_dir(home)?;
+    let d = dir(home);
     let text: String = all
         .iter()
         .map(|c| format!("{} {} {}\n", c.name, c.token, c.created))
@@ -236,6 +263,7 @@ pub fn check_name(name: &str) -> Result<(), CmdError> {
 /// Returns the client and whether it is new.
 pub fn pair(home: &Path, name: &str, now: &str) -> Result<(Client, bool), CmdError> {
     check_name(name)?;
+    let _lock = lock(home)?;
     let mut all = clients(home);
     if let Some(c) = all.iter().find(|c| c.name == name) {
         return Ok((c.clone(), false));
@@ -252,6 +280,7 @@ pub fn pair(home: &Path, name: &str, now: &str) -> Result<(Client, bool), CmdErr
 
 /// Forget a device's token. False if there was no such device.
 pub fn revoke(home: &Path, name: &str) -> Result<bool, CmdError> {
+    let _lock = lock(home)?;
     let mut all = clients(home);
     let n = all.len();
     all.retain(|c| c.name != name);
