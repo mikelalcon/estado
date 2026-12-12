@@ -4,6 +4,7 @@ pub mod api;
 pub mod client;
 pub mod creds;
 pub mod http;
+pub mod limits;
 pub mod net;
 pub mod run;
 pub mod view;

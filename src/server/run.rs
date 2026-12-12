@@ -1,6 +1,7 @@
 //! `estado serve`: bind the addresses, then one thread per listener and per connection.
 
 use super::creds::{self, Creds};
+use super::limits::{DeadlineSock, Pending, PerIp, Slot, Streams};
 use super::{api, http, net, watch};
 use crate::store::CmdError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -9,13 +10,19 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
 
 /// Open connections at most; more are closed at once.
 pub const MAX_CONNS: usize = 64;
+/// Connections per address that have not shown a token yet; more are closed at once.
+pub const MAX_PENDING_PER_IP: usize = 8;
+/// Event streams per client; a newer one ends the oldest.
+pub const MAX_STREAMS: usize = 4;
+/// Writes that make no progress for this long fail.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The whole request (TLS handshake, head and body) must arrive within this.
+/// `ESTADO_SERVE_DEADLINE_MS` changes it (tests).
 const REQUEST_IN: Duration = Duration::from_secs(15);
 /// How often new private addresses (a Wi-Fi that came up) are looked for.
 const RESCAN: Duration = Duration::from_secs(5);
@@ -23,8 +30,19 @@ const RESCAN: Duration = Duration::from_secs(5);
 pub struct Ctx {
     pub home: PathBuf,
     tls: Arc<ServerConfig>,
-    conns: AtomicUsize,
+    conns: Arc<AtomicUsize>,
+    pending: Arc<PerIp>,
+    streams: Arc<Streams>,
     hub: watch::Hub,
+    deadline: Duration,
+}
+
+fn deadline_from_env() -> Duration {
+    std::env::var("ESTADO_SERVE_DEADLINE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(REQUEST_IN, Duration::from_millis)
 }
 
 fn tls_config(c: &Creds) -> Result<Arc<ServerConfig>, CmdError> {
@@ -40,64 +58,89 @@ fn tls_config(c: &Creds) -> Result<Arc<ServerConfig>, CmdError> {
     Ok(Arc::new(cfg))
 }
 
-/// Serve one connection: one request, one answer (or an event stream).
-fn connection(ctx: &Ctx, tcp: TcpStream) {
-    let _ = tcp.set_read_timeout(Some(TIMEOUT));
+type Tls = StreamOwned<ServerConnection, DeadlineSock>;
+
+/// Serve one connection: one request, one answer (or an event stream). `pending` counts
+/// it against its address until the token checks out.
+fn connection(ctx: &Ctx, tcp: TcpStream, pending: Pending) {
     let _ = tcp.set_write_timeout(Some(TIMEOUT));
     let _ = tcp.set_nodelay(true);
     let Ok(conn) = ServerConnection::new(ctx.tls.clone()) else {
         return;
     };
-    let mut s = StreamOwned::new(conn, tcp);
-    let until = std::time::Instant::now() + REQUEST_IN;
-    let req = match http::read_request(&mut http::Deadline::new(&mut s, until)) {
-        Ok(r) => r,
-        Err(http::HttpError::Bad(m)) => {
-            let _ = http::write_error(&mut s, 400, &m);
-            return close(s);
-        }
-        Err(http::HttpError::TooLarge) => {
-            let _ = http::write_error(&mut s, 413, "request too large");
-            return close(s);
-        }
-        Err(http::HttpError::Io(_)) => return,
+    let sock = DeadlineSock {
+        tcp,
+        until: Some(Instant::now() + ctx.deadline),
     };
-    match api::handle(&ctx.home, &req) {
-        (_, api::Reply::Json(status, body)) => {
+    let mut s = StreamOwned::new(conn, sock);
+    let mut req = match http::read_head(&mut s) {
+        Ok(r) => r,
+        Err(e) => return refuse(s, e),
+    };
+    let Some(who) = api::authorize(&ctx.home, req.token.as_deref()) else {
+        let _ = http::write_error(&mut s, 401, api::UNAUTHORIZED);
+        return close(s);
+    };
+    drop(pending);
+    if let Err(e) = http::read_body(&mut s, &mut req) {
+        return refuse(s, e);
+    }
+    s.sock.until = None;
+    match api::route(&ctx.home, &req, &who) {
+        api::Reply::Json(status, body) => {
             let _ = http::write_json(&mut s, status, &body);
         }
-        (_, api::Reply::Events) => {
-            // No timeout while the stream waits for changes; writes still time out.
-            let _ = s.sock.set_read_timeout(None);
+        api::Reply::Events => {
+            let ticket = ctx.streams.open(who.key(), MAX_STREAMS);
             let token = req.token.clone().unwrap_or_default();
             let home = &ctx.home;
             let _ = http::write_stream_head(&mut s).and_then(|_| {
-                watch::stream(&ctx.hub, &mut s, || creds::who(home, &token).is_some())
+                watch::stream(&ctx.hub, &mut s, || {
+                    !ticket.ended() && api::authorize(home, Some(&token)).is_some()
+                })
             });
         }
     }
     close(s)
 }
 
-fn close(mut s: StreamOwned<ServerConnection, TcpStream>) {
+/// Answer a request that could not be read (or close, when there is no one to answer).
+fn refuse(mut s: Tls, e: http::HttpError) {
+    match e {
+        http::HttpError::Bad(m) => {
+            let _ = http::write_error(&mut s, 400, &m);
+        }
+        http::HttpError::TooLarge => {
+            let _ = http::write_error(&mut s, 413, "request too large");
+        }
+        http::HttpError::Io(_) => return,
+    }
+    close(s)
+}
+
+fn close(mut s: Tls) {
     s.conn.send_close_notify();
     let _ = s.flush();
 }
 
 fn accept_loop(ctx: Arc<Ctx>, l: TcpListener) {
     for tcp in l.incoming().flatten() {
-        if ctx.conns.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
-            ctx.conns.fetch_sub(1, Ordering::SeqCst);
-            continue; // dropped: closed at once
-        }
+        // Over a cap: dropped, so closed at once.
+        let Some(slot) = Slot::take(&ctx.conns, MAX_CONNS) else {
+            continue;
+        };
+        let Some(pending) = tcp
+            .peer_addr()
+            .ok()
+            .and_then(|a| ctx.pending.take(a.ip(), MAX_PENDING_PER_IP))
+        else {
+            continue;
+        };
         let c = ctx.clone();
-        let spawned = std::thread::Builder::new().spawn(move || {
-            connection(&c, tcp);
-            c.conns.fetch_sub(1, Ordering::SeqCst);
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            connection(&c, tcp, pending);
         });
-        if spawned.is_err() {
-            ctx.conns.fetch_sub(1, Ordering::SeqCst);
-        }
     }
 }
 
@@ -115,8 +158,11 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
     let ctx = Arc::new(Ctx {
         home: home.to_path_buf(),
         tls: tls_config(&creds)?,
-        conns: AtomicUsize::new(0),
+        conns: Arc::new(AtomicUsize::new(0)),
+        pending: Arc::new(PerIp::default()),
+        streams: Arc::new(Streams::default()),
         hub: watch::Hub::default(),
+        deadline: deadline_from_env(),
     });
     ctx.hub.poll(home);
     {

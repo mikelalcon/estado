@@ -196,6 +196,21 @@ impl Client {
         Ok((code, v))
     }
 
+    /// Send `request` as is (after the handshake) and return whatever comes back before
+    /// the server closes or `timeout` passes without data. For tests of odd requests.
+    pub fn raw(&self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        let mut tls = self.connect(timeout)?;
+        tls.write_all(request)
+            .and_then(|_| tls.flush())
+            .map_err(|e| format!("{}: {e}", self.addr))?;
+        let mut raw = Vec::new();
+        match tls.read_to_end(&mut raw) {
+            Ok(_) => Ok(raw),
+            Err(_) if !raw.is_empty() => Ok(raw),
+            Err(e) => Err(format!("{}: {e}", self.addr)),
+        }
+    }
+
     pub fn get(&self, path: &str) -> Result<(u16, Value), String> {
         self.request("GET", path, None)
     }

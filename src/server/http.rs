@@ -17,7 +17,10 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     /// From `Authorization: Bearer TOKEN`.
     pub token: Option<String>,
+    /// The body; after `read_head` only what came with the head.
     pub body: Vec<u8>,
+    /// The body's length from `Content-Length`.
+    pub len: usize,
 }
 
 impl Request {
@@ -42,29 +45,6 @@ pub enum HttpError {
 impl From<io::Error> for HttpError {
     fn from(e: io::Error) -> Self {
         HttpError::Io(e)
-    }
-}
-
-/// A reader that fails once `until` has passed: the whole request must arrive in time,
-/// not just each piece of it (a client sending a byte every few seconds would otherwise
-/// hold a connection for hours).
-pub struct Deadline<R> {
-    inner: R,
-    until: std::time::Instant,
-}
-
-impl<R> Deadline<R> {
-    pub fn new(inner: R, until: std::time::Instant) -> Self {
-        Deadline { inner, until }
-    }
-}
-
-impl<R: Read> Read for Deadline<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if std::time::Instant::now() >= self.until {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        self.inner.read(buf)
     }
 }
 
@@ -107,9 +87,16 @@ fn split_target(target: &str) -> (String, Vec<(String, String)>) {
     (path.to_string(), query)
 }
 
-/// Read one request: the head (up to `MAX_HEAD`) and a `Content-Length` body (up to
-/// `MAX_BODY`). Chunked bodies are refused.
+/// Read one request: the head, then the body.
 pub fn read_request(r: &mut impl Read) -> Result<Request, HttpError> {
+    let mut req = read_head(r)?;
+    read_body(r, &mut req)?;
+    Ok(req)
+}
+
+/// Read a request head (up to `MAX_HEAD`); its body (`Content-Length`, up to `MAX_BODY`)
+/// is left for `read_body`, so the token can be checked first. Chunked bodies are refused.
+pub fn read_head(r: &mut impl Read) -> Result<Request, HttpError> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     let (n, method, target, token, len) = loop {
@@ -155,11 +142,6 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, HttpError> {
     }
     let mut body = buf.split_off(n);
     body.truncate(len);
-    if body.len() < len {
-        let have = body.len();
-        body.resize(len, 0);
-        r.read_exact(&mut body[have..])?;
-    }
     let (path, query) = split_target(&target);
     Ok(Request {
         method,
@@ -167,7 +149,18 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, HttpError> {
         query,
         token,
         body,
+        len,
     })
+}
+
+/// Read the rest of the body the head announced.
+pub fn read_body(r: &mut impl Read, req: &mut Request) -> Result<(), HttpError> {
+    if req.body.len() < req.len {
+        let have = req.body.len();
+        req.body.resize(req.len, 0);
+        r.read_exact(&mut req.body[have..])?;
+    }
+    Ok(())
 }
 
 fn reason(status: u16) -> &'static str {
@@ -263,16 +256,6 @@ mod tests {
         // A body shorter than its length: the connection ended.
         let short = "POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nab";
         assert!(matches!(req(short), Err(HttpError::Io(_))));
-    }
-
-    #[test]
-    fn a_request_must_arrive_before_its_deadline() {
-        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        let mut r = Deadline::new("GET / HTTP/1.1\r\n\r\n".as_bytes(), past);
-        assert!(matches!(read_request(&mut r), Err(HttpError::Io(_))));
-        let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut r = Deadline::new("GET / HTTP/1.1\r\n\r\n".as_bytes(), soon);
-        assert!(read_request(&mut r).is_ok());
     }
 
     #[test]

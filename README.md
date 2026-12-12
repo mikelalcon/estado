@@ -251,6 +251,11 @@ the address, fingerprint and a local token from `~/.estado/server/`, which only 
 can read. `estado install --server` writes the service file and prints the command that
 starts it.
 
+Limits: a request must arrive whole within 15 s; at most 64 connections are open, at most 8
+per address before they show a token, and at most 4 event streams per device (a fifth ends
+the oldest). A connection over a limit is closed without an answer: an HTTP answer would
+need a TLS handshake first.
+
 The API (`/v1`, a bearer token on every request): `GET /v1/projects`,
 `GET /v1/projects/{id}/log?from=N` (raw log lines), `GET /v1/projects/{id}/view` (the
 board as JSON), `GET /v1/events` (server-sent events when a project changes),

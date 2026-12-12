@@ -38,6 +38,16 @@ pub enum Who {
     Client(String),
 }
 
+impl Who {
+    /// The name limits are kept under: the device's name, or `local`.
+    pub fn key(&self) -> &str {
+        match self {
+            Who::Local => "local",
+            Who::Client(n) => n,
+        }
+    }
+}
+
 /// Names a device cannot take.
 const RESERVED: &[&str] = &["local"];
 

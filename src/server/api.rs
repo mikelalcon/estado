@@ -184,19 +184,13 @@ fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
     }
 }
 
-/// Check the token, then route. Tokens are read from disk each time: a revoke counts at once.
-pub fn handle(home: &Path, req: &Request) -> (Option<Who>, Reply) {
-    let Some(who) = req.token.as_deref().and_then(|t| creds::who(home, t)) else {
-        return (
-            None,
-            error(
-                401,
-                "no or unknown token: pair this device with `estado serve pair NAME`",
-            ),
-        );
-    };
-    let r = route(home, req, &who);
-    (Some(who), r)
+/// What a request with no or a wrong token is told.
+pub const UNAUTHORIZED: &str =
+    "no or unknown token: pair this device with `estado serve pair NAME`";
+
+/// Who holds `token`. Tokens are read from disk each time: a revoke counts at once.
+pub fn authorize(home: &Path, token: Option<&str>) -> Option<Who> {
+    token.and_then(|t| creds::who(home, t))
 }
 
 /// `GET /v1/projects`: every registered project, open questions first (as the all-projects

@@ -83,10 +83,20 @@ struct Server {
 
 impl Server {
     fn start(home: &Path) -> Server {
+        Server::start_env(home, &[])
+    }
+
+    /// With extra environment, e.g. a short request deadline.
+    fn start_env(home: &Path, env: &[(&str, &str)]) -> Server {
+        Server::start_exe(home, &assert_cmd::cargo::cargo_bin("estado"), env)
+    }
+
+    fn start_exe(home: &Path, exe: &Path, env: &[(&str, &str)]) -> Server {
         use std::io::BufRead;
         use std::process::Stdio;
-        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("estado"))
+        let mut child = std::process::Command::new(exe)
             .args(["serve", "--listen", "127.0.0.1:0", "--stop-on-eof"])
+            .envs(env.iter().copied())
             .env("HOME", home)
             .env("TZ", "UTC")
             .env("ESTADO_NOW", "2026-12-10T15:12:03Z")
@@ -543,4 +553,123 @@ fn bad_messages_are_400() {
         assert_eq!(code, 400, "{r}");
     }
     assert!(!log(&root).iter().any(|l| l.contains("MESSAGE")));
+}
+
+/// A request deadline of 2 s instead of 15, so the slow-client tests run quickly.
+const QUICK: &[(&str, &str)] = &[("ESTADO_SERVE_DEADLINE_MS", "2000")];
+
+fn tcp(s: &Server) -> std::net::TcpStream {
+    std::net::TcpStream::connect(("127.0.0.1", s.port)).unwrap()
+}
+
+/// True if the server closes `t` within `within`.
+fn closed_within(t: &mut std::net::TcpStream, within: std::time::Duration, drip: bool) -> bool {
+    use std::io::{Read, Write};
+    let start = std::time::Instant::now();
+    t.set_read_timeout(Some(std::time::Duration::from_millis(100)))
+        .unwrap();
+    while start.elapsed() < within {
+        if drip {
+            let _ = t.write_all(&[0]);
+        }
+        let mut b = [0u8; 256];
+        match t.read(&mut b) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return true,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+    false
+}
+
+#[test]
+fn a_dripping_client_is_closed_by_the_deadline() {
+    use std::io::Write;
+    let (_d, _root, home) = project();
+    let s = Server::start_env(&home, QUICK);
+    let mut t = tcp(&s);
+    // A TLS handshake record header announcing 512 bytes, then one byte at a time.
+    t.write_all(&[0x16, 0x03, 0x01, 0x02, 0x00]).unwrap();
+    let start = std::time::Instant::now();
+    assert!(closed_within(
+        &mut t,
+        std::time::Duration::from_secs(8),
+        true
+    ));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn idle_connections_from_one_address_are_capped() {
+    let (_d, _root, home) = project();
+    let s = Server::start_env(&home, QUICK);
+    let idle: Vec<_> = (0..8).map(|_| tcp(&s)).collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut ninth = tcp(&s);
+    assert!(
+        closed_within(&mut ninth, std::time::Duration::from_millis(900), false),
+        "the 9th idle connection stayed open"
+    );
+    // Once the idle ones expire, a real request gets through.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(s.local().get("/v1/projects").unwrap().0, 200);
+    drop(idle);
+}
+
+#[test]
+fn an_unauthenticated_body_is_not_waited_for() {
+    let (_d, root, home) = project();
+    let s = Server::start(&home);
+    let head = format!(
+        "POST /v1/projects/{}/messages HTTP/1.1\r\nHost: e\r\nAuthorization: Bearer nope\r\n\
+         Content-Length: 100000\r\n\r\n",
+        id(&root)
+    );
+    let start = std::time::Instant::now();
+    let raw = s
+        .with_token("nope")
+        .raw(head.as_bytes(), std::time::Duration::from_secs(5))
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn a_fifth_stream_closes_the_oldest() {
+    let (_d, root, home) = project();
+    let s = Server::start(&home);
+    let rxs: Vec<_> = (0..5)
+        .map(|_| {
+            let rx = events(s.local());
+            next_named(&rx, "hello");
+            rx
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        match rxs[0].recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(e) => panic!("the oldest stream is still open: {e}"),
+        }
+    }
+    ok(&root, &home, &["add", "Something"]);
+    for rx in &rxs[1..] {
+        assert_eq!(next_named(rx, "changed")["id"], id(&root));
+    }
 }
