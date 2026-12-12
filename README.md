@@ -239,7 +239,9 @@ estado serve                  # listens on 127.0.0.1 and this machine's private 
 estado serve pair pixel       # QR code and pair URL for a device named "pixel"
 estado serve clients          # paired devices
 estado serve revoke pixel     # that device's token stops working at once
-estado install --server       # run it at login (launchd on macOS, systemd on Linux)
+estado install --server       # set it up as a service (launchd on macOS, systemd on Linux)
+estado serve start            # start the service now and at every login
+estado serve stop             # stop it (it starts again at the next login)
 ```
 
 It listens on port 37823 of 127.0.0.1 and of the machine's LAN (10/8, 172.16/12,
@@ -248,8 +250,8 @@ It listens on port 37823 of 127.0.0.1 and of the machine's LAN (10/8, 172.16/12,
 first run: the pair code carries its fingerprint, and devices trust only that certificate.
 Each paired device gets its own token. Clients on this machine need no pairing: they read
 the address, fingerprint and a local token from `~/.estado/server/`, which only your user
-can read; the server accepts that token only from 127.0.0.1. `estado install --server` writes the service file and prints the command that
-starts it.
+can read; the server accepts that token only from 127.0.0.1. `estado install --server` writes the service file; `estado serve start` and `stop` drive
+launchd or systemd for you. `estado uninstall` stops the service and removes its file.
 
 Limits: a request must arrive whole within 15 s; at most 64 connections are open, at most 8
 per address before they show a token, and at most 4 event streams per device (a fifth ends
@@ -274,7 +276,8 @@ estado uninstall
 ```
 
 This removes only what `estado install` added, and takes the same `--claude`, `--codex`,
-`--antigravity` and `--server` flags. Your project logs are not touched. The hooks call the binary by its
+`--antigravity` and `--server` flags; with no flag it also stops and removes the server
+service if you set one up. Your project logs are not touched. The hooks call the binary by its
 absolute path, so run `estado uninstall` before you remove the binary, and run
 `estado install` again if the binary moves.
 

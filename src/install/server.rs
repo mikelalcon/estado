@@ -96,33 +96,84 @@ pub fn uninstall_ops(home: &Path) -> Vec<Op> {
     }]
 }
 
-/// The command that loads (or unloads) the service: the install never runs it.
-pub fn notes(installing: bool, home: &Path) -> Vec<String> {
-    let p = unit_path(home);
-    match (mac(), installing) {
-        (true, true) => vec![
-            "To start it now and at every login, run:".into(),
-            format!("  launchctl bootstrap gui/$(id -u) {}", p.display()),
-        ],
-        (true, false) => vec![
-            "If it is running, stop it with:".into(),
-            format!("  launchctl bootout gui/$(id -u)/{LABEL}"),
-        ],
-        (false, true) => vec![
-            "To start it now and at every login, run:".into(),
-            format!("  systemctl --user daemon-reload && systemctl --user enable --now {UNIT}"),
-        ],
-        (false, false) => vec![
-            "If it was enabled, stop it and drop its start-at-login link:".into(),
-            format!("  systemctl --user stop {UNIT}"),
-            format!(
-                "  rm -f {} && systemctl --user daemon-reload",
-                home.join(".config/systemd/user/default.target.wants")
-                    .join(UNIT)
-                    .display()
-            ),
-        ],
+/// What to do after the install; the uninstall stops the service itself.
+pub fn notes(installing: bool) -> Vec<String> {
+    if installing {
+        vec!["Start it with: estado serve start (it then also starts at login)".into()]
+    } else {
+        Vec::new()
     }
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid cannot fail.
+    unsafe { libc::getuid() }
+}
+
+fn cmd(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+/// `estado serve start`: load the service (it then also starts at every login).
+pub fn start_cmds(home: &Path) -> Vec<Vec<String>> {
+    if mac() {
+        let plist = unit_path(home).display().to_string();
+        vec![cmd(&[
+            "launchctl",
+            "bootstrap",
+            &format!("gui/{}", uid()),
+            &plist,
+        ])]
+    } else {
+        vec![
+            cmd(&["systemctl", "--user", "daemon-reload"]),
+            cmd(&["systemctl", "--user", "enable", "--now", UNIT]),
+        ]
+    }
+}
+
+/// `estado serve stop`: stop it now (it starts again at the next login).
+pub fn stop_cmds() -> Vec<Vec<String>> {
+    if mac() {
+        vec![cmd(&[
+            "launchctl",
+            "bootout",
+            &format!("gui/{}/{LABEL}", uid()),
+        ])]
+    } else {
+        vec![cmd(&["systemctl", "--user", "stop", UNIT])]
+    }
+}
+
+/// Before the uninstall deletes the file: stop it, and on Linux also drop its
+/// start-at-login link (launchd has none: the file is the link).
+pub fn remove_cmds() -> Vec<Vec<String>> {
+    let mut c = stop_cmds();
+    if !mac() {
+        c.push(cmd(&["systemctl", "--user", "disable", UNIT]));
+    }
+    c
+}
+
+/// Run the service manager (found on PATH); the first failure stops the rest.
+pub fn run_cmds(cmds: &[Vec<String>]) -> Result<(), crate::store::CmdError> {
+    use crate::store::CmdError;
+    for c in cmds {
+        let out = std::process::Command::new(&c[0])
+            .args(&c[1..])
+            .output()
+            .map_err(|e| CmdError::Io(format!("cannot run {}: {e}", c[0])))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let err = err.trim();
+            return Err(CmdError::Io(format!(
+                "`{}` failed{}{err}",
+                c.join(" "),
+                if err.is_empty() { "" } else { ": " }
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

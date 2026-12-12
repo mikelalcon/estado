@@ -243,8 +243,13 @@ fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdE
     if a.server {
         targets.push(Target::Server);
     }
-    if targets.is_empty() {
+    let named = !targets.is_empty();
+    if !named {
         targets = install::detect(&home);
+    }
+    // A plain uninstall also removes the server service, when it was set up.
+    if !named && !installing && install::server::unit_path(&home).exists() {
+        targets.push(Target::Server);
     }
     if targets.is_empty() {
         return Err(CmdError::Usage(
@@ -262,6 +267,19 @@ fn install_cmd(a: estado::cli::InstallArgs, installing: bool) -> Result<(), CmdE
             install::uninstall_ops(t, &home)
         };
         say!("{}:", t.name());
+        if t == Target::Server && !a.dry_run {
+            if installing {
+                // The service's log goes to ~/.estado/serve.log.
+                let d = home.join(".estado");
+                std::fs::create_dir_all(&d)
+                    .map_err(|e| CmdError::Io(format!("cannot create {}: {e}", d.display())))?;
+            } else if install::server::unit_path(&home).exists() {
+                match install::server::run_cmds(&install::server::remove_cmds()) {
+                    Ok(()) => say!("stopped the server"),
+                    Err(e) => say!("the server was not running ({e})"),
+                }
+            }
+        }
         let report = install::apply(&ops, &home, &stamp, a.dry_run)?;
         for m in &report.messages {
             say!("{m}");
@@ -291,6 +309,24 @@ fn serve_cmd(a: &estado::cli::ServeArgs) -> Result<(), CmdError> {
         Some(ServeCmd::Pair { name, addr }) => {
             let now = clock::stamp(&clock::now());
             sayn!("{}", server::pair_cmd(&home, name, addr, &now)?);
+            Ok(())
+        }
+        Some(cmd @ (ServeCmd::Start | ServeCmd::Stop)) => {
+            use estado::install::server as service;
+            let unit = service::unit_path(&home);
+            if !unit.exists() {
+                return Err(CmdError::Usage(format!(
+                    "no server service ({} is missing): run `estado install --server` first",
+                    unit.display()
+                )));
+            }
+            if matches!(cmd, ServeCmd::Start) {
+                service::run_cmds(&service::start_cmds(&home))?;
+                say!("estado serve: started (it also starts at every login)");
+            } else {
+                service::run_cmds(&service::stop_cmds())?;
+                say!("estado serve: stopped (it starts again at the next login)");
+            }
             Ok(())
         }
         Some(ServeCmd::Clients) => {

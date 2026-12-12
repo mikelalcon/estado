@@ -63,6 +63,10 @@ pub enum ServeCmd {
     },
     /// List paired devices
     Clients,
+    /// Start the server service set up by `estado install --server` (also at every login)
+    Start,
+    /// Stop the server service (it starts again at the next login)
+    Stop,
     /// Revoke a paired device's token
     Revoke { name: String },
 }

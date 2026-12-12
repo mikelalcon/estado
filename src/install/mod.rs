@@ -126,7 +126,7 @@ pub fn notes(t: Target, installing: bool, home: &Path) -> Vec<String> {
         Target::Codex if installing => codex::notes(home),
         Target::Codex => Vec::new(),
         Target::Antigravity => antigravity::notes(installing),
-        Target::Server => server::notes(installing, home),
+        Target::Server => server::notes(installing),
     }
 }
 
