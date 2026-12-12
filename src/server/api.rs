@@ -236,9 +236,14 @@ fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
 pub const UNAUTHORIZED: &str =
     "no or unknown token: pair this device with `estado serve pair NAME`";
 
-/// Who holds `token`. Tokens are read from disk each time: a revoke counts at once.
-pub fn authorize(home: &Path, token: Option<&str>) -> Option<Who> {
-    token.and_then(|t| creds::who(home, t))
+/// Who holds `token`, asking from `peer`. Tokens are read from disk each time: a revoke
+/// counts at once. The local token is for this machine only: from any other address it is
+/// refused like an unknown one.
+pub fn authorize(home: &Path, token: Option<&str>, peer: std::net::IpAddr) -> Option<Who> {
+    match token.and_then(|t| creds::who(home, t))? {
+        Who::Local if !peer.to_canonical().is_loopback() => None,
+        who => Some(who),
+    }
 }
 
 /// `GET /v1/projects`: every registered project, open questions first (as the all-projects
@@ -269,4 +274,35 @@ pub fn projects(home: &Path) -> Value {
         })
         .collect();
     json!({ "projects": list })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_local_token_works_only_from_this_machine() {
+        let h = tempfile::tempdir().unwrap();
+        let c = creds::ensure(h.path()).unwrap();
+        let (pixel, _) = creds::pair(h.path(), "pixel", "t").unwrap();
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let local = Some(c.local_token.as_str());
+        assert_eq!(
+            authorize(h.path(), local, ip("127.0.0.1")),
+            Some(Who::Local)
+        );
+        assert_eq!(authorize(h.path(), local, ip("::1")), Some(Who::Local));
+        assert_eq!(
+            authorize(h.path(), local, ip("::ffff:127.0.0.1")),
+            Some(Who::Local)
+        );
+        assert_eq!(authorize(h.path(), local, ip("192.168.1.20")), None);
+        assert_eq!(authorize(h.path(), local, ip("100.64.0.9")), None);
+        let paired = Some(pixel.token.as_str());
+        assert_eq!(
+            authorize(h.path(), paired, ip("192.168.1.20")),
+            Some(Who::Client("pixel".into()))
+        );
+        assert_eq!(authorize(h.path(), None, ip("127.0.0.1")), None);
+    }
 }

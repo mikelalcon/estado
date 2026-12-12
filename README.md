@@ -248,7 +248,7 @@ It listens on port 37823 of 127.0.0.1 and of the machine's LAN (10/8, 172.16/12,
 first run: the pair code carries its fingerprint, and devices trust only that certificate.
 Each paired device gets its own token. Clients on this machine need no pairing: they read
 the address, fingerprint and a local token from `~/.estado/server/`, which only your user
-can read. `estado install --server` writes the service file and prints the command that
+can read; the server accepts that token only from 127.0.0.1. `estado install --server` writes the service file and prints the command that
 starts it.
 
 Limits: a request must arrive whole within 15 s; at most 64 connections are open, at most 8

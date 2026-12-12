@@ -7,7 +7,7 @@ use crate::store::CmdError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -63,7 +63,7 @@ type Tls = StreamOwned<ServerConnection, DeadlineSock>;
 
 /// Serve one connection: one request, one answer (or an event stream). `pending` counts
 /// it against its address until the token checks out.
-fn connection(ctx: &Ctx, tcp: TcpStream, pending: Pending) {
+fn connection(ctx: &Ctx, tcp: TcpStream, peer: IpAddr, pending: Pending) {
     let _ = tcp.set_write_timeout(Some(TIMEOUT));
     let _ = tcp.set_nodelay(true);
     let Ok(conn) = ServerConnection::new(ctx.tls.clone()) else {
@@ -78,7 +78,7 @@ fn connection(ctx: &Ctx, tcp: TcpStream, pending: Pending) {
         Ok(r) => r,
         Err(e) => return refuse(s, e),
     };
-    let Some(who) = api::authorize(&ctx.home, req.token.as_deref()) else {
+    let Some(who) = api::authorize(&ctx.home, req.token.as_deref(), peer) else {
         let _ = http::write_error(&mut s, 401, api::UNAUTHORIZED);
         return close(s);
     };
@@ -97,7 +97,7 @@ fn connection(ctx: &Ctx, tcp: TcpStream, pending: Pending) {
             let home = &ctx.home;
             let _ = http::write_stream_head(&mut s).and_then(|_| {
                 watch::stream(&ctx.hub, &mut s, || {
-                    !ticket.ended() && api::authorize(home, Some(&token)).is_some()
+                    !ticket.ended() && api::authorize(home, Some(&token), peer).is_some()
                 })
             });
         }
@@ -130,17 +130,16 @@ fn accept_loop(ctx: Arc<Ctx>, l: TcpListener) {
         let Some(slot) = Slot::take(&ctx.conns, MAX_CONNS) else {
             continue;
         };
-        let Some(pending) = tcp
-            .peer_addr()
-            .ok()
-            .and_then(|a| ctx.pending.take(a.ip(), MAX_PENDING_PER_IP))
-        else {
+        let Ok(peer) = tcp.peer_addr().map(|a| a.ip()) else {
+            continue;
+        };
+        let Some(pending) = ctx.pending.take(peer, MAX_PENDING_PER_IP) else {
             continue;
         };
         let c = ctx.clone();
         let _ = std::thread::Builder::new().spawn(move || {
             let _slot = slot;
-            connection(&c, tcp, pending);
+            connection(&c, tcp, peer, pending);
         });
     }
 }
