@@ -257,8 +257,10 @@ the oldest). A connection over a limit is closed without an answer: an HTTP answ
 need a TLS handshake first.
 
 The API (`/v1`, a bearer token on every request): `GET /v1/projects`,
-`GET /v1/projects/{id}/log?from=N` (raw log lines), `GET /v1/projects/{id}/view` (the
-board as JSON), `GET /v1/events` (server-sent events when a project changes),
+`GET /v1/projects/{id}/log?from=N` (raw log lines from line N, with the log's `size` and
+`log_id`: a short hash of its first event, so a client that sees a new `log_id` knows the
+log was replaced and starts again from 0), `GET /v1/projects/{id}/view` (the
+board as JSON), `GET /v1/events` (server-sent events when a project changes, with its size and `log_id`),
 `POST /v1/projects/{id}/questions/{q}/reply` (`{"how": "ask|accept|reject|option", "n": 2}`)
 and `POST /v1/projects/{id}/messages` (`{"text": "…"}`). Either POST may carry an
 `Idempotency-Key` header: a repeat with the same key within 10 minutes gets the first answer

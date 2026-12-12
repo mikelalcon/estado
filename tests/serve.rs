@@ -712,3 +712,41 @@ fn a_repeated_idempotency_key_writes_once() {
     assert_eq!(post_reply(), first);
     assert_eq!(send(&"x".repeat(201)).0, 400);
 }
+
+#[test]
+fn a_reset_log_gets_a_new_identity() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "One"]);
+    ok(&root, &home, &["add", "Two"]);
+    let s = Server::start(&home);
+    let path = format!("/v1/projects/{}/log", id(&root));
+    let first = s.local().get(&path).unwrap().1;
+    let old_id = first["log_id"].as_str().unwrap().to_string();
+    assert_eq!(old_id.len(), 12, "{first}");
+    let rx = events(s.local());
+    assert_eq!(
+        next_named(&rx, "hello")["projects"][0]["log_id"],
+        old_id.as_str()
+    );
+    // The log is replaced by hand and grows past its old size.
+    let old_size = first["size"].as_u64().unwrap();
+    std::fs::remove_dir_all(root.join(".estado")).unwrap();
+    ok(&root, &home, &["init"]);
+    while std::fs::metadata(root.join(".estado/log")).map_or(0, |m| m.len()) <= old_size {
+        ok(&root, &home, &["add", "A fresh start with a longer title"]);
+    }
+    let now = s.local().get(&path).unwrap().1;
+    assert!(now["size"].as_u64().unwrap() > old_size);
+    assert_ne!(now["log_id"], old_id.as_str(), "{now}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let ch = next_named(&rx, "changed");
+        if ch["log_id"] == now["log_id"] {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no changed event with the new id"
+        );
+    }
+}

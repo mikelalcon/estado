@@ -23,7 +23,50 @@ fn complete_lines(bytes: &[u8]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `/log?from=N`: lines `from..next` of the log, its size in bytes, and whether more follow.
+/// The log's identity when it has no event yet.
+pub const EMPTY_ID: &str = "empty";
+
+/// The first complete line that is not the header (or a comment): the log's first event.
+fn first_event(r: impl std::io::BufRead) -> Option<Vec<u8>> {
+    let mut r = r;
+    for _ in 0..16 {
+        let mut line = Vec::new();
+        r.read_until(b'\n', &mut line).ok()?;
+        if line.last() != Some(&b'\n') {
+            return None;
+        }
+        if !line.starts_with(b"#") && !line.trim_ascii().is_empty() {
+            return Some(line);
+        }
+    }
+    None
+}
+
+fn id_of(first: Option<Vec<u8>>) -> String {
+    first.map_or_else(
+        || EMPTY_ID.to_string(),
+        |l| super::creds::fingerprint(&l)[..12].to_string(),
+    )
+}
+
+/// Which log this is: a short hash of its first event (the first line after the header,
+/// which carries its time), or `empty`. A log replaced by hand gets a new one, even when
+/// it grew past the old size; a log that only grew keeps it.
+pub fn log_id(bytes: &[u8]) -> String {
+    id_of(first_event(bytes))
+}
+
+/// `log_id` of the file at `path`, reading only its first lines.
+pub fn log_id_of(path: &std::path::Path) -> String {
+    id_of(
+        std::fs::File::open(path)
+            .ok()
+            .and_then(|f| first_event(std::io::BufReader::new(f))),
+    )
+}
+
+/// `/log?from=N`: lines `from..next` of the log, its size in bytes, its identity, and
+/// whether more follow.
 pub fn log_from(bytes: &[u8], from: usize, max: usize) -> Value {
     let all = complete_lines(bytes);
     let start = from.min(all.len());
@@ -33,6 +76,7 @@ pub fn log_from(bytes: &[u8], from: usize, max: usize) -> Value {
         "next": end,
         "lines": &all[start..end],
         "size": bytes.len(),
+        "log_id": log_id(bytes),
         "more": end < all.len(),
     })
 }
@@ -178,14 +222,16 @@ pub fn view_of(root: &std::path::Path, id: &str) -> std::io::Result<Value> {
     let lines = complete_lines(&bytes).len();
     let board = crate::replay::replay(&crate::format::parse_all(&String::from_utf8_lossy(&bytes)));
     let presence = crate::presence::of(root, std::time::SystemTime::now());
-    Ok(view(
+    let mut v = view(
         id,
         &crate::project::name(root),
         &board,
         presence,
         lines,
         bytes.len(),
-    ))
+    );
+    v["log_id"] = log_id(&bytes).into();
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -193,6 +239,33 @@ mod tests {
     use super::*;
     use crate::format::parse_all;
     use crate::replay::replay;
+
+    #[test]
+    fn log_id_follows_the_first_event() {
+        let h = "# estado log v1\n";
+        assert_eq!(log_id(b""), "empty");
+        assert_eq!(log_id(h.as_bytes()), "empty");
+        assert_eq!(
+            log_id(format!("{h}T NEW_TASK 1").as_bytes()),
+            "empty",
+            "torn line"
+        );
+        let a = format!("{h}T NEW_TASK 1 \"a\"\n");
+        let grown = format!("{a}T NEW_TASK 2 \"b\"\n");
+        let other = format!("{h}T NEW_TASK 1 \"z\"\n");
+        assert_eq!(log_id(a.as_bytes()).len(), 12);
+        assert_eq!(log_id(a.as_bytes()), log_id(grown.as_bytes()));
+        assert_ne!(log_id(a.as_bytes()), log_id(other.as_bytes()));
+        assert_eq!(
+            log_from(grown.as_bytes(), 0, 9)["log_id"],
+            log_id(a.as_bytes())
+        );
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("log");
+        std::fs::write(&p, &grown).unwrap();
+        assert_eq!(log_id_of(&p), log_id(a.as_bytes()));
+        assert_eq!(log_id_of(&d.path().join("none")), "empty");
+    }
 
     #[test]
     fn log_from_skips_and_holds_a_torn_line() {

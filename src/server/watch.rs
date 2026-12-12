@@ -21,6 +21,8 @@ pub struct ProjState {
     pub mtime: Option<SystemTime>,
     pub presence: Presence,
     pub missing: bool,
+    /// `view::log_id`: changes when the log is replaced, not when it grows.
+    pub log_id: String,
 }
 
 impl ProjState {
@@ -30,6 +32,7 @@ impl ProjState {
             "size": self.size,
             "presence": super::api::presence_word(self.presence),
             "missing": self.missing,
+            "log_id": self.log_id,
         })
     }
 }
@@ -53,8 +56,10 @@ pub fn look(home: &Path) -> BTreeMap<String, ProjState> {
     crate::registry::list(home)
         .into_iter()
         .map(|root| {
-            let meta = std::fs::metadata(root.join(crate::project::DIR).join("log"));
+            let log = root.join(crate::project::DIR).join("log");
+            let meta = std::fs::metadata(&log);
             let st = ProjState {
+                log_id: super::view::log_id_of(&log),
                 size: meta.as_ref().map_or(0, |m| m.len()),
                 mtime: meta.as_ref().ok().and_then(|m| m.modified().ok()),
                 missing: meta.is_err(),
@@ -152,6 +157,7 @@ mod tests {
             mtime: None,
             presence: Presence::Absent,
             missing: false,
+            log_id: "empty".into(),
         }
     }
 
