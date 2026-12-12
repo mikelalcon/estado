@@ -155,11 +155,16 @@ impl Client {
         method: &str,
         path: &str,
         body: Option<&Value>,
+        headers: &[(&str, &str)],
     ) -> Result<(), String> {
         let body = body.map(|b| b.to_string()).unwrap_or_default();
+        let extra: String = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: estado\r\nAuthorization: Bearer {}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+             Content-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
             self.token,
             body.len()
         );
@@ -176,8 +181,19 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Value), String> {
+        self.request_with(method, path, body, &[])
+    }
+
+    /// `request` with extra headers, such as `Idempotency-Key`.
+    pub fn request_with(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> Result<(u16, Value), String> {
         let mut tls = self.connect(READ)?;
-        self.send(&mut tls, method, path, body)?;
+        self.send(&mut tls, method, path, body, headers)?;
         let mut raw = Vec::new();
         match tls.read_to_end(&mut raw) {
             Ok(_) => {}
@@ -223,7 +239,7 @@ impl Client {
     /// error when the server refuses.
     pub fn events(&self) -> Result<Events, String> {
         let mut tls = self.connect(EVENTS_READ)?;
-        self.send(&mut tls, "GET", "/v1/events", None)?;
+        self.send(&mut tls, "GET", "/v1/events", None, &[])?;
         let mut r = BufReader::new(tls);
         let mut status = String::new();
         r.read_line(&mut status).map_err(|e| e.to_string())?;

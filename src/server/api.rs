@@ -4,8 +4,11 @@ use super::creds::{self, Who};
 use super::http::Request;
 use crate::presence::Presence;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// What to send back.
 #[derive(Debug)]
@@ -51,8 +54,44 @@ fn method_for(parts: &[&str]) -> Option<&'static str> {
     }
 }
 
+/// How long a POST's answer is kept for a repeat with the same `Idempotency-Key`.
+pub const REPLAY_FOR: Duration = Duration::from_secs(600);
+/// Answers kept at most; past that, new ones are not kept.
+const REPLAYS_MAX: usize = 10_000;
+
+/// A kept answer: when, its status and its body.
+type Kept = (Instant, u16, Value);
+
+/// Answers to POSTs that carried an `Idempotency-Key`, by (client, key), in memory.
+#[derive(Default)]
+pub struct Replays {
+    m: Mutex<HashMap<(String, String), Kept>>,
+}
+
+impl Replays {
+    /// The answer kept for (client, key), or `f`'s, kept unless it is a server error (a
+    /// retry should run again then). Runs under the lock, so two repeats cannot both write.
+    pub fn run(&self, client: &str, key: &str, f: impl FnOnce() -> Reply) -> Reply {
+        let mut m = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        m.retain(|_, (at, ..)| now.duration_since(*at) < REPLAY_FOR);
+        let k = (client.to_string(), key.to_string());
+        if let Some((_, status, body)) = m.get(&k) {
+            return Reply::Json(*status, body.clone());
+        }
+        let r = f();
+        if let Reply::Json(status, body) = &r
+            && *status < 500
+            && m.len() < REPLAYS_MAX
+        {
+            m.insert(k, (now, *status, body.clone()));
+        }
+        r
+    }
+}
+
 /// Answer a request from `who` (already authenticated).
-pub fn route(home: &Path, req: &Request, who: &Who) -> Reply {
+pub fn route(home: &Path, req: &Request, who: &Who, replays: &Replays) -> Reply {
     let parts: Vec<&str> = req.path.split('/').filter(|p| !p.is_empty()).collect();
     match method_for(&parts) {
         None => return error(404, format!("no such endpoint: {}", req.path)),
@@ -62,10 +101,19 @@ pub fn route(home: &Path, req: &Request, who: &Who) -> Reply {
     match parts.as_slice() {
         ["v1", "projects"] => Reply::Json(200, projects(home)),
         ["v1", "events"] => Reply::Events,
-        ["v1", "projects", id, rest @ ..] => match find(home, id) {
-            None => error(404, format!("no such project: {id}")),
-            Some(root) => project_route(&root, id, rest, req, who),
-        },
+        ["v1", "projects", id, rest @ ..] => {
+            let go = || match find(home, id) {
+                None => error(404, format!("no such project: {id}")),
+                Some(root) => project_route(&root, id, rest, req, who),
+            };
+            match (req.method.as_str(), req.idempotency_key.as_deref()) {
+                ("POST", Some(k)) if !(1..=200).contains(&k.len()) => {
+                    error(400, "Idempotency-Key must be 1 to 200 characters")
+                }
+                ("POST", Some(k)) => replays.run(who.key(), k, go),
+                _ => go(),
+            }
+        }
         _ => error(404, format!("no such endpoint: {}", req.path)),
     }
 }

@@ -33,6 +33,7 @@ pub struct Ctx {
     conns: Arc<AtomicUsize>,
     pending: Arc<PerIp>,
     streams: Arc<Streams>,
+    replays: api::Replays,
     hub: watch::Hub,
     deadline: Duration,
 }
@@ -86,7 +87,7 @@ fn connection(ctx: &Ctx, tcp: TcpStream, pending: Pending) {
         return refuse(s, e);
     }
     s.sock.until = None;
-    match api::route(&ctx.home, &req, &who) {
+    match api::route(&ctx.home, &req, &who, &ctx.replays) {
         api::Reply::Json(status, body) => {
             let _ = http::write_json(&mut s, status, &body);
         }
@@ -161,6 +162,7 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
         conns: Arc::new(AtomicUsize::new(0)),
         pending: Arc::new(PerIp::default()),
         streams: Arc::new(Streams::default()),
+        replays: api::Replays::default(),
         hub: watch::Hub::default(),
         deadline: deadline_from_env(),
     });

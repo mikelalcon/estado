@@ -673,3 +673,42 @@ fn a_fifth_stream_closes_the_oldest() {
         assert_eq!(next_named(rx, "changed")["id"], id(&root));
     }
 }
+
+#[test]
+fn a_repeated_idempotency_key_writes_once() {
+    let (_d, root, home) = project();
+    ask_with_pick(&root, &home);
+    let s = Server::start(&home);
+    let path = format!("/v1/projects/{}/messages", id(&root));
+    let body = serde_json::json!({"text": "hi"});
+    let send = |key: &str| {
+        s.local()
+            .request_with("POST", &path, Some(&body), &[("Idempotency-Key", key)])
+            .unwrap()
+    };
+    let a = send("k-1");
+    let b = send("k-1");
+    assert_eq!(a, b);
+    assert_eq!((a.0, &a.1["m"]), (200, &serde_json::json!("M1")), "{a:?}");
+    let n = log(&root)
+        .iter()
+        .filter(|l| l.contains(" MESSAGE "))
+        .count();
+    assert_eq!(n, 1, "{:#?}", log(&root));
+    assert_eq!(send("k-2").1["m"], "M2");
+    // Without the header nothing changes: each post is a new message.
+    assert_eq!(s.local().post(&path, &body).unwrap().1["m"], "M3");
+    // A reply retried after the question moved on gets the first answer again.
+    let reply = format!("/v1/projects/{}/questions/Q1/reply", id(&root));
+    let ask = serde_json::json!({"how": "ask"});
+    let post_reply = || {
+        s.local()
+            .request_with("POST", &reply, Some(&ask), &[("Idempotency-Key", "r-1")])
+            .unwrap()
+    };
+    let first = post_reply();
+    assert_eq!(first.0, 200, "{first:?}");
+    ok(&root, &home, &["answer", "Q1", "yes"]);
+    assert_eq!(post_reply(), first);
+    assert_eq!(send(&"x".repeat(201)).0, 400);
+}

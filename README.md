@@ -260,7 +260,9 @@ The API (`/v1`, a bearer token on every request): `GET /v1/projects`,
 `GET /v1/projects/{id}/log?from=N` (raw log lines), `GET /v1/projects/{id}/view` (the
 board as JSON), `GET /v1/events` (server-sent events when a project changes),
 `POST /v1/projects/{id}/questions/{q}/reply` (`{"how": "ask|accept|reject|option", "n": 2}`)
-and `POST /v1/projects/{id}/messages` (`{"text": "…"}`).
+and `POST /v1/projects/{id}/messages` (`{"text": "…"}`). Either POST may carry an
+`Idempotency-Key` header: a repeat with the same key within 10 minutes gets the first answer
+again and writes nothing, so a client can retry safely after a dropped connection.
 
 ## Uninstall
 

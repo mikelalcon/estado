@@ -21,6 +21,8 @@ pub struct Request {
     pub body: Vec<u8>,
     /// The body's length from `Content-Length`.
     pub len: usize,
+    /// From `Idempotency-Key`: a repeat with the same key gets the first answer again.
+    pub idempotency_key: Option<String>,
 }
 
 impl Request {
@@ -99,12 +101,13 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, HttpError> {
 pub fn read_head(r: &mut impl Read) -> Result<Request, HttpError> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
-    let (n, method, target, token, len) = loop {
+    let (n, method, target, token, len, key) = loop {
         let mut headers = [httparse::EMPTY_HEADER; 48];
         let mut req = httparse::Request::new(&mut headers);
         match req.parse(&buf) {
             Ok(httparse::Status::Complete(n)) => {
                 let mut token = None;
+                let mut key = None;
                 let mut len = 0usize;
                 for h in req.headers.iter() {
                     let v = String::from_utf8_lossy(h.value).trim().to_string();
@@ -117,13 +120,15 @@ pub fn read_head(r: &mut impl Read) -> Result<Request, HttpError> {
                         len = v
                             .parse()
                             .map_err(|_| HttpError::Bad("bad Content-Length".into()))?;
+                    } else if h.name.eq_ignore_ascii_case("idempotency-key") {
+                        key = Some(v);
                     } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
                         return Err(HttpError::Bad("send a Content-Length body".into()));
                     }
                 }
                 let method = req.method.unwrap_or("").to_string();
                 let target = req.path.unwrap_or("").to_string();
-                break (n, method, target, token, len);
+                break (n, method, target, token, len, key);
             }
             Ok(httparse::Status::Partial) => {}
             Err(e) => return Err(HttpError::Bad(format!("bad request: {e}"))),
@@ -150,6 +155,7 @@ pub fn read_head(r: &mut impl Read) -> Result<Request, HttpError> {
         token,
         body,
         len,
+        idempotency_key: key,
     })
 }
 
