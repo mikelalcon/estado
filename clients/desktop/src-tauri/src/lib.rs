@@ -1,0 +1,460 @@
+use estado_client::Client;
+use estado_client::servers::{
+    SavedServer, check_server_name, load_servers, parse_pair_url, remove_server, save_server,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ServerSnapshot {
+    pub name: String,
+    pub is_local: bool,
+    pub online: bool,
+    pub addr: Option<String>,
+    pub error: Option<String>,
+    pub projects: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ProjectChangedEvent {
+    server: String,
+    project_id: String,
+}
+
+struct WatcherHandle {
+    stop: Arc<AtomicBool>,
+}
+
+struct AppState {
+    home: PathBuf,
+    /// Active clients by server name ("local" or saved remote server name).
+    clients: Mutex<HashMap<String, Client>>,
+    /// Latest server snapshots by name.
+    snapshots: Mutex<HashMap<String, ServerSnapshot>>,
+    /// Background SSE watcher cancellation flags by server name.
+    watchers: Mutex<HashMap<String, WatcherHandle>>,
+}
+
+impl AppState {
+    fn new() -> Self {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            home,
+            clients: Mutex::new(HashMap::new()),
+            snapshots: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn client_for(&self, server: &str) -> Result<Client, String> {
+        if let Some(c) = self.clients.lock().unwrap().get(server).cloned() {
+            return Ok(c);
+        }
+        if server == "local" {
+            let c = Client::local(&self.home)?;
+            self.clients
+                .lock()
+                .unwrap()
+                .insert("local".to_string(), c.clone());
+            return Ok(c);
+        }
+        let saved = load_servers(&self.home)
+            .into_iter()
+            .find(|s| s.name == server)
+            .ok_or_else(|| format!("unknown server: {server}"))?;
+        let (c, _) = Client::connect_any(&saved.addrs, &saved.fingerprint, &saved.token)?;
+        self.clients
+            .lock()
+            .unwrap()
+            .insert(server.to_string(), c.clone());
+        Ok(c)
+    }
+
+    fn ordered_snapshots(&self) -> Vec<ServerSnapshot> {
+        let map = self.snapshots.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(local) = map.get("local") {
+            out.push(local.clone());
+        } else {
+            out.push(ServerSnapshot {
+                name: "local".into(),
+                is_local: true,
+                online: false,
+                addr: None,
+                error: Some("connecting to local estado serve...".into()),
+                projects: Vec::new(),
+            });
+        }
+        for s in load_servers(&self.home) {
+            if let Some(snap) = map.get(&s.name) {
+                out.push(snap.clone());
+            } else {
+                out.push(ServerSnapshot {
+                    name: s.name,
+                    is_local: false,
+                    online: false,
+                    addr: s.addrs.first().cloned(),
+                    error: Some("connecting...".into()),
+                    projects: Vec::new(),
+                });
+            }
+        }
+        out
+    }
+}
+
+fn extract_projects(v: &Value) -> Vec<Value> {
+    v["projects"].as_array().cloned().unwrap_or_default()
+}
+
+fn fetch_snapshot(
+    home: &std::path::Path,
+    name: &str,
+    saved: Option<&SavedServer>,
+) -> (Option<Client>, ServerSnapshot) {
+    if name == "local" {
+        match Client::local(home) {
+            Ok(client) => match client.projects() {
+                Ok(v) => {
+                    let addr = Some(client.addr.clone());
+                    let snap = ServerSnapshot {
+                        name: "local".into(),
+                        is_local: true,
+                        online: true,
+                        addr,
+                        error: None,
+                        projects: extract_projects(&v),
+                    };
+                    (Some(client), snap)
+                }
+                Err(e) => (
+                    None,
+                    ServerSnapshot {
+                        name: "local".into(),
+                        is_local: true,
+                        online: false,
+                        addr: Some(client.addr),
+                        error: Some(e),
+                        projects: Vec::new(),
+                    },
+                ),
+            },
+            Err(e) => (
+                None,
+                ServerSnapshot {
+                    name: "local".into(),
+                    is_local: true,
+                    online: false,
+                    addr: None,
+                    error: Some(e),
+                    projects: Vec::new(),
+                },
+            ),
+        }
+    } else if let Some(s) = saved {
+        match Client::connect_any(&s.addrs, &s.fingerprint, &s.token) {
+            Ok((client, v)) => {
+                let addr = Some(client.addr.clone());
+                let snap = ServerSnapshot {
+                    name: s.name.clone(),
+                    is_local: false,
+                    online: true,
+                    addr,
+                    error: None,
+                    projects: extract_projects(&v),
+                };
+                (Some(client), snap)
+            }
+            Err(e) => (
+                None,
+                ServerSnapshot {
+                    name: s.name.clone(),
+                    is_local: false,
+                    online: false,
+                    addr: s.addrs.first().cloned(),
+                    error: Some(e),
+                    projects: Vec::new(),
+                },
+            ),
+        }
+    } else {
+        (
+            None,
+            ServerSnapshot {
+                name: name.to_string(),
+                is_local: false,
+                online: false,
+                addr: None,
+                error: Some("server not found".into()),
+                projects: Vec::new(),
+            },
+        )
+    }
+}
+
+fn spawn_watcher(app: AppHandle, name: String, saved: Option<SavedServer>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let state = app.state::<AppState>();
+        let mut watchers = state.watchers.lock().unwrap();
+        if let Some(prev) = watchers.insert(
+            name.clone(),
+            WatcherHandle {
+                stop: Arc::clone(&stop),
+            },
+        ) {
+            prev.stop.store(true, Ordering::Relaxed);
+        }
+    }
+    std::thread::spawn(move || {
+        let mut backoff = Duration::from_secs(1);
+        while !stop.load(Ordering::Relaxed) {
+            let state = app.state::<AppState>();
+            let (client_opt, snap) = fetch_snapshot(&state.home, &name, saved.as_ref());
+            {
+                let mut clients = state.clients.lock().unwrap();
+                match &client_opt {
+                    Some(c) => {
+                        clients.insert(name.clone(), c.clone());
+                    }
+                    None => {
+                        clients.remove(&name);
+                    }
+                }
+            }
+            state
+                .snapshots
+                .lock()
+                .unwrap()
+                .insert(name.clone(), snap.clone());
+            let _ = app.emit("estado://server-update", &snap);
+
+            let Some(client) = client_opt else {
+                sleep_interruptible(&stop, backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+                continue;
+            };
+
+            backoff = Duration::from_secs(1);
+            if let Ok(stream) = client.events() {
+                for (ev_name, data) in stream {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if matches!(ev_name.as_str(), "changed" | "projects")
+                        && let Ok(v) = client.projects()
+                    {
+                        let updated = ServerSnapshot {
+                            name: name.clone(),
+                            is_local: name == "local",
+                            online: true,
+                            addr: Some(client.addr.clone()),
+                            error: None,
+                            projects: extract_projects(&v),
+                        };
+                        state
+                            .snapshots
+                            .lock()
+                            .unwrap()
+                            .insert(name.clone(), updated.clone());
+                        let _ = app.emit("estado://server-update", &updated);
+                    }
+                    if ev_name == "changed"
+                        && let Some(pid) = data["project"].as_str()
+                    {
+                        let _ = app.emit(
+                            "estado://project-changed",
+                            ProjectChangedEvent {
+                                server: name.clone(),
+                                project_id: pid.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            sleep_interruptible(&stop, Duration::from_secs(1));
+        }
+    });
+}
+
+fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
+    let step = Duration::from_millis(200);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < dur && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(step.min(dur - elapsed));
+        elapsed += step;
+    }
+}
+
+#[tauri::command]
+fn list_servers(state: State<'_, AppState>) -> Vec<ServerSnapshot> {
+    state.ordered_snapshots()
+}
+
+#[tauri::command]
+fn refresh_all(app: AppHandle, state: State<'_, AppState>) -> Vec<ServerSnapshot> {
+    let (local_client, local_snap) = fetch_snapshot(&state.home, "local", None);
+    {
+        let mut clients = state.clients.lock().unwrap();
+        if let Some(c) = local_client {
+            clients.insert("local".into(), c);
+        } else {
+            clients.remove("local");
+        }
+    }
+    state
+        .snapshots
+        .lock()
+        .unwrap()
+        .insert("local".into(), local_snap.clone());
+    let _ = app.emit("estado://server-update", &local_snap);
+
+    for saved in load_servers(&state.home) {
+        let (c_opt, snap) = fetch_snapshot(&state.home, &saved.name, Some(&saved));
+        {
+            let mut clients = state.clients.lock().unwrap();
+            if let Some(c) = c_opt {
+                clients.insert(saved.name.clone(), c);
+            } else {
+                clients.remove(&saved.name);
+            }
+        }
+        state
+            .snapshots
+            .lock()
+            .unwrap()
+            .insert(saved.name.clone(), snap.clone());
+        let _ = app.emit("estado://server-update", &snap);
+    }
+    state.ordered_snapshots()
+}
+
+#[tauri::command]
+fn get_project_view(
+    state: State<'_, AppState>,
+    server: String,
+    project_id: String,
+) -> Result<Value, String> {
+    let client = state.client_for(&server)?;
+    client.project_view(&project_id)
+}
+
+#[tauri::command]
+fn reply_question(
+    state: State<'_, AppState>,
+    server: String,
+    project_id: String,
+    q: String,
+    how: String,
+    n: Option<u8>,
+    idempotency_key: Option<String>,
+) -> Result<Value, String> {
+    let client = state.client_for(&server)?;
+    client.reply_question(&project_id, &q, &how, n, idempotency_key.as_deref())
+}
+
+#[tauri::command]
+fn send_message(
+    state: State<'_, AppState>,
+    server: String,
+    project_id: String,
+    text: String,
+    idempotency_key: Option<String>,
+) -> Result<Value, String> {
+    let client = state.client_for(&server)?;
+    client.send_message(&project_id, &text, idempotency_key.as_deref())
+}
+
+#[tauri::command]
+fn add_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pair_url: String,
+    custom_name: Option<String>,
+) -> Result<ServerSnapshot, String> {
+    let parsed = parse_pair_url(&pair_url)?;
+    let raw_name = custom_name
+        .filter(|s| !s.trim().is_empty())
+        .or(parsed.name)
+        .unwrap_or_else(|| "remote".to_string());
+    let name = check_server_name(&raw_name)?;
+    let (client, v) = Client::connect_any(&parsed.addrs, &parsed.fingerprint, &parsed.token)?;
+    let saved = SavedServer {
+        name: name.clone(),
+        addrs: parsed.addrs,
+        fingerprint: parsed.fingerprint,
+        token: parsed.token,
+    };
+    save_server(&state.home, saved.clone())?;
+    let snap = ServerSnapshot {
+        name: name.clone(),
+        is_local: false,
+        online: true,
+        addr: Some(client.addr.clone()),
+        error: None,
+        projects: extract_projects(&v),
+    };
+    state.clients.lock().unwrap().insert(name.clone(), client);
+    state
+        .snapshots
+        .lock()
+        .unwrap()
+        .insert(name.clone(), snap.clone());
+    let _ = app.emit("estado://server-update", &snap);
+    spawn_watcher(app, name, Some(saved));
+    Ok(snap)
+}
+
+#[tauri::command]
+fn remove_remote_server(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<ServerSnapshot>, String> {
+    if name == "local" {
+        return Err("cannot remove the local server".into());
+    }
+    remove_server(&state.home, &name)?;
+    if let Some(w) = state.watchers.lock().unwrap().remove(&name) {
+        w.stop.store(true, Ordering::Relaxed);
+    }
+    state.clients.lock().unwrap().remove(&name);
+    state.snapshots.lock().unwrap().remove(&name);
+    Ok(state.ordered_snapshots())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_state = AppState::new();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .manage(app_state)
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let home = app.state::<AppState>().home.clone();
+            spawn_watcher(handle.clone(), "local".into(), None);
+            for saved in load_servers(&home) {
+                spawn_watcher(handle.clone(), saved.name.clone(), Some(saved));
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_servers,
+            refresh_all,
+            get_project_view,
+            reply_question,
+            send_message,
+            add_server,
+            remove_remote_server,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running estado desktop");
+}

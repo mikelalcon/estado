@@ -607,7 +607,9 @@ dependencies = [
  "aws-lc-rs",
  "httparse",
  "rustls",
+ "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -270,6 +270,21 @@ and `POST /v1/projects/{id}/messages` (`{"text": "…"}`). Either POST may carry
 `Idempotency-Key` header: a repeat with the same key within 10 minutes gets the first answer
 again and writes nothing, so a client can retry safely after a dropped connection.
 
+## Desktop client
+
+A Tauri 2 desktop app lives in `clients/desktop` (React + TypeScript + Tailwind UI over the
+shared `estado-client` pinned-TLS + SSE backend). It connects automatically to the local
+`estado serve` via `~/.estado/server/local`, supports pairing remote servers over LAN or
+Tailscale (`~/.estado/servers`), renders live project boards and detail cards, sends
+question replies and messages, and raises OS notifications for new P0/P1 questions.
+
+```
+cd clients/desktop
+npm install
+npm run tauri dev       # live desktop window during development
+npm run tauri build     # release desktop bundle
+```
+
 ## Uninstall
 
 ```

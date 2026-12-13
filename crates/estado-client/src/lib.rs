@@ -1,6 +1,8 @@
 //! A small HTTPS client for `estado serve` that trusts exactly one certificate: the one
 //! whose SHA-256 fingerprint it was paired with (or read from `~/.estado/server/local`).
 
+pub mod servers;
+
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -253,6 +255,98 @@ impl Client {
         self.request("POST", path, Some(body))
     }
 
+    /// Try each address in order until one responds to `GET /v1/projects`.
+    pub fn connect_any(
+        addrs: &[String],
+        fingerprint: &str,
+        token: &str,
+    ) -> Result<(Client, Value), String> {
+        let mut last_err = "no server address configured".to_string();
+        for addr in addrs {
+            let client = Client::new(addr, fingerprint, token);
+            match client.projects() {
+                Ok(v) => return Ok((client, v)),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    /// `GET /v1/projects`: returns the JSON response on HTTP 200.
+    pub fn projects(&self) -> Result<Value, String> {
+        let (code, v) = self.get("/v1/projects")?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
+    /// `GET /v1/projects/{id}/view`: returns the computed board JSON on HTTP 200.
+    pub fn project_view(&self, id: &str) -> Result<Value, String> {
+        let (code, v) = self.get(&format!("/v1/projects/{id}/view"))?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
+    /// `POST /v1/projects/{id}/questions/{q}/reply`.
+    pub fn reply_question(
+        &self,
+        id: &str,
+        q: &str,
+        how: &str,
+        n: Option<u8>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = match n {
+            Some(n) => serde_json::json!({ "how": how, "n": n }),
+            None => serde_json::json!({ "how": how }),
+        };
+        let mut headers = Vec::new();
+        if let Some(k) = idempotency_key {
+            headers.push(("Idempotency-Key", k));
+        }
+        let (code, v) = self.request_with(
+            "POST",
+            &format!("/v1/projects/{id}/questions/{q}/reply"),
+            Some(&body),
+            &headers,
+        )?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
+    /// `POST /v1/projects/{id}/messages`.
+    pub fn send_message(
+        &self,
+        id: &str,
+        text: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = serde_json::json!({ "text": text });
+        let mut headers = Vec::new();
+        if let Some(k) = idempotency_key {
+            headers.push(("Idempotency-Key", k));
+        }
+        let (code, v) = self.request_with(
+            "POST",
+            &format!("/v1/projects/{id}/messages"),
+            Some(&body),
+            &headers,
+        )?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
     /// Open `/v1/events`: an iterator of `(event name, data)`. Fails with the status and
     /// error when the server refuses.
     pub fn events(&self) -> Result<Events, String> {
@@ -274,6 +368,13 @@ impl Client {
         }
         Ok(Events { r })
     }
+}
+
+fn api_error(code: u16, v: &Value) -> String {
+    v["error"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| format!("server returned HTTP {code}"))
 }
 
 /// Server-sent events, one `(name, data)` per item; ends when the stream closes.

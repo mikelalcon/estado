@@ -5,6 +5,7 @@ members = [
     "crates/estado-client",
     "crates/estado-server",
 ]
+exclude = ["clients/desktop/src-tauri"]
 resolver = "3"
 
 [package]

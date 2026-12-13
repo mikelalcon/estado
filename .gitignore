@@ -1,3 +1,6 @@
 target/
 .claude/settings.local.json
 skill/estado-workspace/
+clients/desktop/node_modules/
+clients/desktop/dist/
+clients/desktop/src-tauri/target/

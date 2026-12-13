@@ -1,0 +1,528 @@
+import { useEffect, useState } from "react";
+import {
+  Check,
+  GitCommitHorizontal,
+  GitPullRequest,
+  Globe,
+  HelpCircle,
+  MessageCircleReply,
+  RotateCcw,
+  Scale,
+  Turtle,
+  X,
+  XCircle,
+} from "lucide-react";
+import type { DrawerSelection, ProjectView } from "../types";
+import {
+  formatClock,
+  priorityStyle,
+  statusMeta,
+  surenessStyle,
+} from "../utils";
+
+interface DetailDrawerProps {
+  view: ProjectView;
+  selection: DrawerSelection;
+  onClose: () => void;
+  onSelect: (sel: DrawerSelection) => void;
+  onReplyQuestion: (
+    q: string,
+    how: "ask" | "accept" | "reject" | "option",
+    n?: number
+  ) => Promise<void>;
+}
+
+export function DetailDrawer({
+  view,
+  selection,
+  onClose,
+  onSelect,
+  onReplyQuestion,
+}: DetailDrawerProps) {
+  const [busy, setBusy] = useState(false);
+
+  const question =
+    selection?.kind === "question"
+      ? view.questions.find((q) => q.q === selection.q) ?? null
+      : null;
+  const task =
+    selection?.kind === "task"
+      ? view.tasks.find((t) => t.id === selection.id) ?? null
+      : null;
+  const decision =
+    selection?.kind === "decision"
+      ? view.decisions.find((d) => d.d === selection.d) ?? null
+      : null;
+
+  const sendReply = async (
+    qId: string,
+    how: "ask" | "accept" | "reject" | "option",
+    n?: number
+  ) => {
+    setBusy(true);
+    try {
+      await onReplyQuestion(qId, how, n);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Keyboard shortcuts while a Question Card is open (1-9, y, n, a)
+  useEffect(() => {
+    if (!question) return;
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA")
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "y" && question.pick) {
+        e.preventDefault();
+        void sendReply(question.q, "accept");
+      } else if (e.key === "n" && question.pick) {
+        e.preventDefault();
+        void sendReply(question.q, "reject");
+      } else if (e.key === "a") {
+        e.preventDefault();
+        void sendReply(question.q, "ask");
+      } else if (e.key >= "1" && e.key <= "9") {
+        const idx = Number(e.key);
+        if (idx <= question.options.length) {
+          e.preventDefault();
+          void sendReply(question.q, "option", idx);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [question]);
+
+  if (!selection) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-[1px]"
+      onClick={onClose}
+    >
+      <aside
+        className="flex h-full w-full max-w-lg flex-col border-l border-zinc-800 bg-zinc-900 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Question Card */}
+        {selection.kind === "question" && question && (
+          <>
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+              <div className="flex items-center gap-2">
+                <HelpCircle className="h-4 w-4 text-amber-400" />
+                <span className="font-mono text-sm font-semibold text-amber-200">
+                  {question.q}
+                </span>
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${priorityStyle(question.priority).cls}`}
+                >
+                  {priorityStyle(question.priority).label}
+                </span>
+                {question.task && (
+                  <button
+                    onClick={() =>
+                      onSelect({ kind: "task", id: question.task! })
+                    }
+                    className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300 hover:bg-zinc-700"
+                  >
+                    task {question.task}
+                  </button>
+                )}
+              </div>
+              <button
+                onClick={onClose}
+                className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-5 overflow-y-auto p-5">
+              <div>
+                <p className="text-base font-medium leading-snug text-zinc-100">
+                  {question.text}
+                </p>
+                <p className="mt-1 text-xs text-zinc-500">
+                  Asked {formatClock(question.asked)}
+                </p>
+              </div>
+
+              {question.why && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+                  <div className="mb-1 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Why it matters
+                  </div>
+                  <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
+                    {question.why}
+                  </p>
+                </div>
+              )}
+
+              {question.pick && (
+                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-emerald-300">
+                      Agent recommendation
+                    </span>
+                    {question.sure !== null && (
+                      <span
+                        className={`font-mono font-semibold ${surenessStyle(question.sure)}`}
+                      >
+                        {question.sure}% sure
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1.5 text-sm font-medium text-zinc-100">
+                    {question.pick}
+                  </p>
+                </div>
+              )}
+
+              {question.recall_pending && (
+                <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-200">
+                  {question.reply
+                    ? `Reply queued (${question.reply.how}: ${question.reply.text}) — the agent will confirm in chat.`
+                    : "Recall sent — the agent will ask this again in chat."}
+                </div>
+              )}
+
+              {question.options.length > 0 && (
+                <div>
+                  <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                    Choose an option (keys 1–{question.options.length})
+                  </div>
+                  <div className="space-y-2">
+                    {question.options.map((opt, idx) => (
+                      <button
+                        key={idx}
+                        disabled={busy}
+                        onClick={() =>
+                          void sendReply(question.q, "option", idx + 1)
+                        }
+                        className="flex w-full items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3.5 py-2.5 text-left text-xs text-zinc-200 transition hover:border-sky-500/50 hover:bg-sky-500/10 disabled:opacity-50"
+                      >
+                        <kbd className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-800 font-mono text-[11px] text-zinc-300">
+                          {idx + 1}
+                        </kbd>
+                        <span className="leading-snug">{opt}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Action buttons */}
+              <div className="space-y-2 border-t border-zinc-800 pt-4">
+                {question.pick && (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      disabled={busy}
+                      onClick={() => void sendReply(question.q, "accept")}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      <span>Accept pick (y)</span>
+                    </button>
+                    <button
+                      disabled={busy}
+                      onClick={() => void sendReply(question.q, "reject")}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      <span>Reject pick (n)</span>
+                    </button>
+                  </div>
+                )}
+                <button
+                  disabled={busy}
+                  onClick={() => void sendReply(question.q, "ask")}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-700/80 bg-zinc-800/80 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>Ask again in agent chat (a)</span>
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* Task Card */}
+        {selection.kind === "task" && task && (
+          <>
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-sm font-semibold text-zinc-300">
+                  {task.id}
+                </span>
+                <span
+                  className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${statusMeta(task.status).pill}`}
+                >
+                  {statusMeta(task.status).label}
+                </span>
+              </div>
+              <button
+                onClick={onClose}
+                className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-5 overflow-y-auto p-5">
+              <div>
+                <h3 className="text-base font-semibold leading-snug text-zinc-100">
+                  {task.title}
+                </h3>
+                <div className="mt-1.5 flex flex-wrap gap-3 text-[11px] text-zinc-500">
+                  <span>Created {formatClock(task.created)}</span>
+                  <span>Updated {formatClock(task.updated)}</span>
+                </div>
+              </div>
+
+              {task.pct !== null && (
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-xs">
+                    <span className="text-zinc-400">Progress</span>
+                    <span className="font-mono font-semibold text-zinc-200">
+                      {task.pct}%
+                    </span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-zinc-800">
+                    <div
+                      className="h-full rounded-full bg-sky-400"
+                      style={{ width: `${task.pct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {task.msg && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 text-xs text-zinc-200">
+                  {task.msg}
+                </div>
+              )}
+
+              {task.slow && (
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  <Turtle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <span>{task.slow}</span>
+                </div>
+              )}
+
+              {task.stall && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  {task.stall.question ? (
+                    <button
+                      onClick={() =>
+                        onSelect({ kind: "question", q: task.stall!.question! })
+                      }
+                      className="font-medium underline underline-offset-2"
+                    >
+                      Waiting on {task.stall.question}
+                    </button>
+                  ) : (
+                    <span>Stalled: {task.stall.reason}</span>
+                  )}
+                </div>
+              )}
+
+              {task.description && (
+                <div>
+                  <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Description
+                  </div>
+                  <p className="whitespace-pre-wrap rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 text-xs leading-relaxed text-zinc-300">
+                    {task.description}
+                  </p>
+                </div>
+              )}
+
+              {/* Git delivery */}
+              {(task.commits.length > 0 ||
+                task.no_commit ||
+                task.pushed ||
+                task.pr) && (
+                <div>
+                  <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Delivery
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {task.commits.map((sha) => (
+                      <span
+                        key={sha}
+                        className="inline-flex items-center gap-1 rounded-lg bg-zinc-800 px-2.5 py-1 font-mono text-xs text-zinc-200"
+                      >
+                        <GitCommitHorizontal className="h-3.5 w-3.5 text-emerald-400" />
+                        {sha}
+                      </span>
+                    ))}
+                    {task.no_commit && (
+                      <span className="rounded-lg bg-zinc-800 px-2.5 py-1 text-xs text-zinc-400">
+                        no commit needed
+                      </span>
+                    )}
+                    {task.pushed && (
+                      <span className="inline-flex items-center gap-1 rounded-lg bg-sky-500/15 px-2.5 py-1 font-mono text-xs text-sky-300">
+                        <Globe className="h-3.5 w-3.5" />
+                        {task.pushed}
+                      </span>
+                    )}
+                    {task.pr && (
+                      <span className="inline-flex items-center gap-1 rounded-lg bg-violet-500/15 px-2.5 py-1 font-mono text-xs text-violet-300">
+                        <GitPullRequest className="h-3.5 w-3.5" />#
+                        {task.pr.replace(/^#/, "")}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Linked open questions & decisions */}
+              {view.questions.filter((q) => q.task === task.id).length > 0 && (
+                <div>
+                  <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Open Questions
+                  </div>
+                  <div className="space-y-1.5">
+                    {view.questions
+                      .filter((q) => q.task === task.id)
+                      .map((q) => (
+                        <button
+                          key={q.q}
+                          onClick={() =>
+                            onSelect({ kind: "question", q: q.q })
+                          }
+                          className="flex w-full items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-left text-xs text-zinc-200 hover:border-amber-400/50"
+                        >
+                          <MessageCircleReply className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                          <span className="font-mono font-semibold text-amber-200">
+                            {q.q}
+                          </span>
+                          <span className="truncate">{q.text}</span>
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              {view.decisions.filter((d) => d.task === task.id).length > 0 && (
+                <div>
+                  <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Decisions
+                  </div>
+                  <div className="space-y-1.5">
+                    {view.decisions
+                      .filter((d) => d.task === task.id)
+                      .map((d) => (
+                        <button
+                          key={d.d}
+                          onClick={() =>
+                            onSelect({ kind: "decision", d: d.d })
+                          }
+                          className="flex w-full items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-left text-xs text-zinc-200 hover:border-zinc-700"
+                        >
+                          <span className="font-mono font-semibold text-violet-300">
+                            {d.d}
+                          </span>
+                          <span className="truncate">{d.text}</span>
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* Decision Card */}
+        {selection.kind === "decision" && decision && (
+          <>
+            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+              <div className="flex items-center gap-2">
+                <Scale className="h-4 w-4 text-violet-400" />
+                <span className="font-mono text-sm font-semibold text-violet-300">
+                  {decision.d}
+                </span>
+                {decision.task && (
+                  <button
+                    onClick={() =>
+                      onSelect({ kind: "task", id: decision.task! })
+                    }
+                    className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300 hover:bg-zinc-700"
+                  >
+                    task {decision.task}
+                  </button>
+                )}
+                {decision.q && (
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">
+                    {decision.q}
+                  </span>
+                )}
+              </div>
+              <button
+                onClick={onClose}
+                className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-5 overflow-y-auto p-5">
+              <div>
+                <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                  Decision
+                </div>
+                <p className="text-sm leading-relaxed text-zinc-100">
+                  {decision.text}
+                </p>
+                <p className="mt-1.5 text-xs text-zinc-500">
+                  Recorded {formatClock(decision.at)}
+                </p>
+              </div>
+
+              {decision.alts.length > 0 && (
+                <div>
+                  <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Alternatives not taken
+                  </div>
+                  <div className="space-y-2">
+                    {decision.alts.map((alt, i) => (
+                      <div
+                        key={i}
+                        className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs leading-relaxed text-zinc-300"
+                      >
+                        {alt}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* Fallback when selected item vanished after a live update */}
+        {((selection.kind === "question" && !question) ||
+          (selection.kind === "task" && !task) ||
+          (selection.kind === "decision" && !decision)) && (
+          <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-xs text-zinc-500">
+            <p>This item is no longer active on the current board.</p>
+            <button
+              onClick={onClose}
+              className="mt-3 rounded-lg bg-zinc-800 px-3 py-1.5 text-zinc-200 hover:bg-zinc-700"
+            >
+              Close
+            </button>
+          </div>
+        )}
+      </aside>
+    </div>
+  );
+}
