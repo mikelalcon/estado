@@ -1,56 +1,90 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowUpRight,
   Check,
+  Clock,
+  FileText,
   GitCommitHorizontal,
   GitPullRequest,
   Globe,
   HelpCircle,
+  History,
   MessageCircleReply,
   RotateCcw,
   Scale,
+  Timer,
   Turtle,
   X,
   XCircle,
 } from "lucide-react";
-import type { DrawerSelection, ProjectView } from "../types";
+import type {
+  DrawerSelection,
+  ProjectView,
+  QuestionView,
+} from "../types";
 import {
+  expectBadge,
   formatClock,
+  formatDurationSecs,
+  liveWorkingSecs,
   priorityStyle,
   statusMeta,
   surenessStyle,
 } from "../utils";
 
 interface DetailDrawerProps {
-  view: ProjectView;
+  view: ProjectView | null;
+  inboxQuestion: {
+    projectId: string;
+    projectName: string;
+    question: QuestionView;
+  } | null;
+  fetchedAtMs: number;
+  nowMs: number;
   selection: DrawerSelection;
   onClose: () => void;
   onSelect: (sel: DrawerSelection) => void;
+  onJumpToProject?: (projectId: string) => void;
   onReplyQuestion: (
     q: string,
     how: "ask" | "accept" | "reject" | "option",
-    n?: number
+    n?: number,
+    projectIdOverride?: string
   ) => Promise<void>;
 }
 
 export function DetailDrawer({
   view,
+  inboxQuestion,
+  fetchedAtMs,
+  nowMs,
   selection,
   onClose,
   onSelect,
+  onJumpToProject,
   onReplyQuestion,
 }: DetailDrawerProps) {
   const [busy, setBusy] = useState(false);
 
-  const question =
-    selection?.kind === "question"
+  const isInboxQuestion = selection?.kind === "inbox_question";
+  const question: QuestionView | null = isInboxQuestion
+    ? inboxQuestion?.question ?? null
+    : selection?.kind === "question" && view
       ? view.questions.find((q) => q.q === selection.q) ?? null
       : null;
+  const questionProjectId = isInboxQuestion
+    ? inboxQuestion?.projectId
+    : undefined;
+  const questionProjectName = isInboxQuestion
+    ? inboxQuestion?.projectName
+    : undefined;
+
   const task =
-    selection?.kind === "task"
+    selection?.kind === "task" && view
       ? view.tasks.find((t) => t.id === selection.id) ?? null
       : null;
   const decision =
-    selection?.kind === "decision"
+    selection?.kind === "decision" && view
       ? view.decisions.find((d) => d.d === selection.d) ?? null
       : null;
 
@@ -61,7 +95,7 @@ export function DetailDrawer({
   ) => {
     setBusy(true);
     try {
-      await onReplyQuestion(qId, how, n);
+      await onReplyQuestion(qId, how, n, questionProjectId);
     } finally {
       setBusy(false);
     }
@@ -98,9 +132,16 @@ export function DetailDrawer({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [question]);
+  }, [question, questionProjectId]);
 
   if (!selection) return null;
+
+  const liveWork = task ? liveWorkingSecs(task, fetchedAtMs, nowMs) : 0;
+  const waitSecs = task?.waiting_secs ?? 0;
+  const totalTimeSecs = liveWork + waitSecs;
+  const workShare =
+    totalTimeSecs > 0 ? Math.round((liveWork / totalTimeSecs) * 100) : 0;
+  const exp = task ? expectBadge(task, liveWork) : null;
 
   return (
     <div
@@ -111,150 +152,169 @@ export function DetailDrawer({
         className="flex h-full w-full max-w-lg flex-col border-l border-zinc-800 bg-zinc-900 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Question Card */}
-        {selection.kind === "question" && question && (
-          <>
-            <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
-              <div className="flex items-center gap-2">
-                <HelpCircle className="h-4 w-4 text-amber-400" />
-                <span className="font-mono text-sm font-semibold text-amber-200">
-                  {question.q}
-                </span>
-                <span
-                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${priorityStyle(question.priority).cls}`}
-                >
-                  {priorityStyle(question.priority).label}
-                </span>
-                {question.task && (
-                  <button
-                    onClick={() =>
-                      onSelect({ kind: "task", id: question.task! })
-                    }
-                    className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300 hover:bg-zinc-700"
+        {/* Question Card (Project or Server Inbox) */}
+        {(selection.kind === "question" ||
+          selection.kind === "inbox_question") &&
+          question && (
+            <>
+              <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <HelpCircle className="h-4 w-4 text-amber-400" />
+                  <span className="font-mono text-sm font-semibold text-amber-200">
+                    {question.q}
+                  </span>
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${priorityStyle(question.priority).cls}`}
                   >
-                    task {question.task}
-                  </button>
-                )}
-              </div>
-              <button
-                onClick={onClose}
-                className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="flex-1 space-y-5 overflow-y-auto p-5">
-              <div>
-                <p className="text-base font-medium leading-snug text-zinc-100">
-                  {question.text}
-                </p>
-                <p className="mt-1 text-xs text-zinc-500">
-                  Asked {formatClock(question.asked)}
-                </p>
-              </div>
-
-              {question.why && (
-                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
-                  <div className="mb-1 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
-                    Why it matters
-                  </div>
-                  <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
-                    {question.why}
-                  </p>
-                </div>
-              )}
-
-              {question.pick && (
-                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-emerald-300">
-                      Agent recommendation
+                    {priorityStyle(question.priority).label}
+                  </span>
+                  {questionProjectName && questionProjectId && onJumpToProject && (
+                    <button
+                      onClick={() => {
+                        onJumpToProject(questionProjectId);
+                        onClose();
+                      }}
+                      className="inline-flex items-center gap-1 rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700"
+                    >
+                      <span>{questionProjectName}</span>
+                      <ArrowUpRight className="h-3 w-3 text-zinc-400" />
+                    </button>
+                  )}
+                  {question.task && !isInboxQuestion && (
+                    <button
+                      onClick={() =>
+                        onSelect({ kind: "task", id: question.task! })
+                      }
+                      className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300 hover:bg-zinc-700"
+                    >
+                      task {question.task}
+                    </button>
+                  )}
+                  {question.task && isInboxQuestion && (
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">
+                      task {question.task}
                     </span>
-                    {question.sure !== null && (
-                      <span
-                        className={`font-mono font-semibold ${surenessStyle(question.sure)}`}
-                      >
-                        {question.sure}% sure
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-1.5 text-sm font-medium text-zinc-100">
-                    {question.pick}
-                  </p>
+                  )}
                 </div>
-              )}
-
-              {question.recall_pending && (
-                <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-200">
-                  {question.reply
-                    ? `Reply queued (${question.reply.how}: ${question.reply.text}) — the agent will confirm in chat.`
-                    : "Recall sent — the agent will ask this again in chat."}
-                </div>
-              )}
-
-              {question.options.length > 0 && (
-                <div>
-                  <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
-                    Choose an option (keys 1–{question.options.length})
-                  </div>
-                  <div className="space-y-2">
-                    {question.options.map((opt, idx) => (
-                      <button
-                        key={idx}
-                        disabled={busy}
-                        onClick={() =>
-                          void sendReply(question.q, "option", idx + 1)
-                        }
-                        className="flex w-full items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3.5 py-2.5 text-left text-xs text-zinc-200 transition hover:border-sky-500/50 hover:bg-sky-500/10 disabled:opacity-50"
-                      >
-                        <kbd className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-800 font-mono text-[11px] text-zinc-300">
-                          {idx + 1}
-                        </kbd>
-                        <span className="leading-snug">{opt}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Action buttons */}
-              <div className="space-y-2 border-t border-zinc-800 pt-4">
-                {question.pick && (
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      disabled={busy}
-                      onClick={() => void sendReply(question.q, "accept")}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                      <span>Accept pick (y)</span>
-                    </button>
-                    <button
-                      disabled={busy}
-                      onClick={() => void sendReply(question.q, "reject")}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
-                    >
-                      <XCircle className="h-3.5 w-3.5" />
-                      <span>Reject pick (n)</span>
-                    </button>
-                  </div>
-                )}
                 <button
-                  disabled={busy}
-                  onClick={() => void sendReply(question.q, "ask")}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-700/80 bg-zinc-800/80 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
+                  onClick={onClose}
+                  className="rounded-md p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  <span>Ask again in agent chat (a)</span>
+                  <X className="h-4 w-4" />
                 </button>
               </div>
-            </div>
-          </>
-        )}
+
+              <div className="flex-1 space-y-5 overflow-y-auto p-5">
+                <div>
+                  <p className="text-base font-medium leading-snug text-zinc-100">
+                    {question.text}
+                  </p>
+                  <p className="mt-1 text-xs text-zinc-500">
+                    Asked {formatClock(question.asked)}
+                  </p>
+                </div>
+
+                {question.why && (
+                  <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+                    <div className="mb-1 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                      Why it matters
+                    </div>
+                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
+                      {question.why}
+                    </p>
+                  </div>
+                )}
+
+                {question.pick && (
+                  <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-emerald-300">
+                        Agent recommendation
+                      </span>
+                      {question.sure !== null && (
+                        <span
+                          className={`font-mono font-semibold ${surenessStyle(question.sure)}`}
+                        >
+                          {question.sure}% sure
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1.5 text-sm font-medium text-zinc-100">
+                      {question.pick}
+                    </p>
+                  </div>
+                )}
+
+                {question.recall_pending && (
+                  <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-200">
+                    {question.reply
+                      ? `Reply queued (${question.reply.how}: ${question.reply.text}) — the agent will confirm in chat.`
+                      : "Recall sent — the agent will ask this again in chat."}
+                  </div>
+                )}
+
+                {question.options.length > 0 && (
+                  <div>
+                    <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                      Choose an option (keys 1–{question.options.length})
+                    </div>
+                    <div className="space-y-2">
+                      {question.options.map((opt, idx) => (
+                        <button
+                          key={idx}
+                          disabled={busy}
+                          onClick={() =>
+                            void sendReply(question.q, "option", idx + 1)
+                          }
+                          className="flex w-full items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3.5 py-2.5 text-left text-xs text-zinc-200 transition hover:border-sky-500/50 hover:bg-sky-500/10 disabled:opacity-50"
+                        >
+                          <kbd className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-zinc-800 font-mono text-[11px] text-zinc-300">
+                            {idx + 1}
+                          </kbd>
+                          <span className="leading-snug">{opt}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Action buttons */}
+                <div className="space-y-2 border-t border-zinc-800 pt-4">
+                  {question.pick && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        disabled={busy}
+                        onClick={() => void sendReply(question.q, "accept")}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        <span>Accept pick (y)</span>
+                      </button>
+                      <button
+                        disabled={busy}
+                        onClick={() => void sendReply(question.q, "reject")}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                      >
+                        <XCircle className="h-3.5 w-3.5" />
+                        <span>Reject pick (n)</span>
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    disabled={busy}
+                    onClick={() => void sendReply(question.q, "ask")}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-700/80 bg-zinc-800/80 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Ask again in agent chat (a)</span>
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
 
         {/* Task Card */}
-        {selection.kind === "task" && task && (
+        {selection.kind === "task" && task && view && (
           <>
             <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
               <div className="flex items-center gap-2">
@@ -266,6 +326,15 @@ export function DetailDrawer({
                 >
                   {statusMeta(task.status).label}
                 </span>
+                {exp && (
+                  <span
+                    title={exp.title}
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium ${exp.cls}`}
+                  >
+                    <Timer className="h-3 w-3" />
+                    {exp.label}
+                  </span>
+                )}
               </div>
               <button
                 onClick={onClose}
@@ -299,6 +368,47 @@ export function DetailDrawer({
                       className="h-full rounded-full bg-sky-400"
                       style={{ width: `${task.pct}%` }}
                     />
+                  </div>
+                </div>
+              )}
+
+              {/* Working vs Waiting time bar */}
+              {totalTimeSecs > 0 && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
+                  <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                    <span className="inline-flex items-center gap-1 font-medium text-zinc-400">
+                      <Clock className="h-3 w-3 text-zinc-500" />
+                      Time spent
+                    </span>
+                    <span className="font-mono text-zinc-300">
+                      {formatDurationSecs(totalTimeSecs)}
+                    </span>
+                  </div>
+                  <div className="flex h-2 overflow-hidden rounded-full bg-zinc-800">
+                    {liveWork > 0 && (
+                      <div
+                        className="h-full bg-sky-400"
+                        style={{ width: `${workShare}%` }}
+                        title={`Working: ${formatDurationSecs(liveWork)}`}
+                      />
+                    )}
+                    {waitSecs > 0 && (
+                      <div
+                        className="h-full bg-amber-400"
+                        style={{ width: `${100 - workShare}%` }}
+                        title={`Waiting / Stalled: ${formatDurationSecs(waitSecs)}`}
+                      />
+                    )}
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[10px] text-zinc-500">
+                    <span className="flex items-center gap-1">
+                      <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                      working {formatDurationSecs(liveWork)}
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                      waiting {formatDurationSecs(waitSecs)}
+                    </span>
                   </div>
                 </div>
               )}
@@ -341,6 +451,31 @@ export function DetailDrawer({
                   <p className="whitespace-pre-wrap rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 text-xs leading-relaxed text-zinc-300">
                     {task.description}
                   </p>
+                </div>
+              )}
+
+              {/* Context notes (detail mode, newest first) */}
+              {task.context && task.context.length > 0 && (
+                <div>
+                  <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    <FileText className="h-3 w-3" />
+                    <span>Context ({task.context.length})</span>
+                  </div>
+                  <div className="space-y-2">
+                    {task.context.map((note, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3"
+                      >
+                        <div className="mb-1 font-mono text-[10px] text-zinc-500">
+                          {formatClock(note.at)}
+                        </div>
+                        <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
+                          {note.text}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -437,6 +572,35 @@ export function DetailDrawer({
                   </div>
                 </div>
               )}
+
+              {/* Task history timeline */}
+              {task.history && task.history.length > 0 && (
+                <div>
+                  <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    <History className="h-3 w-3" />
+                    <span>History ({task.history.length})</span>
+                  </div>
+                  <div className="divide-y divide-zinc-800/50 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950/60">
+                    {task.history.map((h, idx) => (
+                      <div key={idx} className="px-3 py-2 text-[11px]">
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-500">
+                          <span className="font-mono">
+                            {formatClock(h.at)}
+                          </span>
+                          {h.reconstructed && (
+                            <span className="rounded bg-zinc-800 px-1 py-0.2 text-[9px] text-zinc-400">
+                              backfilled
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 leading-snug text-zinc-300">
+                          {h.text}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </>
         )}
@@ -509,7 +673,9 @@ export function DetailDrawer({
         )}
 
         {/* Fallback when selected item vanished after a live update */}
-        {((selection.kind === "question" && !question) ||
+        {(((selection.kind === "question" ||
+          selection.kind === "inbox_question") &&
+          !question) ||
           (selection.kind === "task" && !task) ||
           (selection.kind === "decision" && !decision)) && (
           <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-xs text-zinc-500">

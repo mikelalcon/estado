@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Terminal } from "lucide-react";
 import {
   addServer,
@@ -12,11 +12,14 @@ import {
   replyQuestion,
   sendMessage,
 } from "./api";
+import { CommandPalette } from "./components/CommandPalette";
 import { ConnectServerModal } from "./components/ConnectServerModal";
 import { DetailDrawer } from "./components/DetailDrawer";
 import { ProjectBoard } from "./components/ProjectBoard";
+import { ServerInbox } from "./components/ServerInbox";
 import { Sidebar } from "./components/Sidebar";
 import type { DrawerSelection, ProjectView, ServerSnapshot } from "./types";
+import { INBOX_PROJECT_ID } from "./types";
 
 interface Toast {
   id: number;
@@ -33,21 +36,31 @@ export default function App() {
     () => localStorage.getItem("estado.lastProject")
   );
   const [view, setView] = useState<ProjectView | null>(null);
+  const [fetchedAtMs, setFetchedAtMs] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [loadingView, setLoadingView] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [hideDone, setHideDone] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawer, setDrawer] = useState<DrawerSelection>(null);
   const [toast, setToast] = useState<Toast | null>(null);
 
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const seenUrgentQuestions = useRef<Set<string>>(new Set());
   const initializedUrgent = useRef(false);
+  const pendingDrawerRef = useRef<DrawerSelection>(null);
   const selectedRef = useRef<{ server: string | null; project: string | null }>(
     { server: null, project: null }
   );
 
   selectedRef.current = { server: selectedServer, project: selectedProjectId };
+
+  // Tick every 30s for live task expected-duration & relative-age display
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
 
   const pushToast = useCallback((text: string, tone: "ok" | "err" = "ok") => {
     const id = Date.now();
@@ -57,12 +70,30 @@ export default function App() {
     }, 3200);
   }, []);
 
+  const checkUrgentInSnapshot = useCallback((snap: ServerSnapshot) => {
+    for (const p of snap.projects) {
+      if (!p.questions) continue;
+      for (const q of p.questions) {
+        if (q.priority !== null && q.priority <= 1) {
+          const key = `${snap.name}:${p.id}:${q.q}`;
+          if (!seenUrgentQuestions.current.has(key)) {
+            seenUrgentQuestions.current.add(key);
+            if (initializedUrgent.current) {
+              void notifyUrgentQuestion(p.name, q.q, q.priority, q.text);
+            }
+          }
+        }
+      }
+    }
+    initializedUrgent.current = true;
+  }, []);
+
   const loadView = useCallback(
     async (server: string, projectId: string, silent = false) => {
+      if (projectId === INBOX_PROJECT_ID) return;
       if (!silent) setLoadingView(true);
       try {
         const next = await getProjectView(server, projectId);
-        // Check for newly opened P0/P1 questions for OS notifications
         for (const q of next.questions) {
           if (q.priority !== null && q.priority <= 1) {
             const key = `${server}:${projectId}:${q.q}`;
@@ -80,6 +111,11 @@ export default function App() {
           selectedRef.current.project === projectId
         ) {
           setView(next);
+          setFetchedAtMs(Date.now());
+          if (pendingDrawerRef.current) {
+            setDrawer(pendingDrawerRef.current);
+            pendingDrawerRef.current = null;
+          }
         }
       } catch (err) {
         if (!silent) {
@@ -98,8 +134,12 @@ export default function App() {
     const curProj = selectedRef.current.project;
     if (curSrv && curProj) {
       const srv = list.find((s) => s.name === curSrv);
-      // Keep current selection while its server is still connecting or still has the project.
-      if (!srv || !srv.online || srv.projects.some((p) => p.id === curProj)) {
+      if (
+        !srv ||
+        !srv.online ||
+        curProj === INBOX_PROJECT_ID ||
+        srv.projects.some((p) => p.id === curProj)
+      ) {
         return;
       }
     }
@@ -121,6 +161,7 @@ export default function App() {
     listServers()
       .then((list) => {
         if (!active) return;
+        for (const snap of list) checkUrgentInSnapshot(snap);
         setServers(list);
         pickDefaultProject(list);
       })
@@ -128,6 +169,7 @@ export default function App() {
 
     onServerUpdate((snap) => {
       if (!active) return;
+      checkUrgentInSnapshot(snap);
       setServers((prev) => {
         const idx = prev.findIndex((s) => s.name === snap.name);
         const next =
@@ -148,23 +190,6 @@ export default function App() {
         selectedRef.current.project === ev.project_id
       ) {
         void loadView(ev.server, ev.project_id, true);
-      } else {
-        // Still inspect background projects for urgent P0/P1 notifications
-        getProjectView(ev.server, ev.project_id)
-          .then((pv) => {
-            for (const q of pv.questions) {
-              if (q.priority !== null && q.priority <= 1) {
-                const key = `${ev.server}:${ev.project_id}:${q.q}`;
-                if (!seenUrgentQuestions.current.has(key)) {
-                  seenUrgentQuestions.current.add(key);
-                  if (initializedUrgent.current) {
-                    void notifyUrgentQuestion(pv.name, q.q, q.priority, q.text);
-                  }
-                }
-              }
-            }
-          })
-          .catch(() => {});
       }
     })
       .then((fn) => unlisteners.push(fn))
@@ -174,14 +199,20 @@ export default function App() {
       active = false;
       for (const fn of unlisteners) fn();
     };
-  }, [loadView, pickDefaultProject]);
+  }, [checkUrgentInSnapshot, loadView, pickDefaultProject]);
 
   // Fetch view and persist selection whenever selected project changes
   useEffect(() => {
     if (!selectedServer || !selectedProjectId) return;
     localStorage.setItem("estado.lastServer", selectedServer);
     localStorage.setItem("estado.lastProject", selectedProjectId);
-    setDrawer(null);
+    if (!pendingDrawerRef.current) {
+      setDrawer(null);
+    }
+    if (selectedProjectId === INBOX_PROJECT_ID) {
+      setView(null);
+      return;
+    }
     void loadView(selectedServer, selectedProjectId);
   }, [selectedServer, selectedProjectId, loadView]);
 
@@ -189,9 +220,14 @@ export default function App() {
     setRefreshing(true);
     try {
       const list = await refreshAll();
+      for (const snap of list) checkUrgentInSnapshot(snap);
       setServers(list);
       pickDefaultProject(list);
-      if (selectedRef.current.server && selectedRef.current.project) {
+      if (
+        selectedRef.current.server &&
+        selectedRef.current.project &&
+        selectedRef.current.project !== INBOX_PROJECT_ID
+      ) {
         await loadView(
           selectedRef.current.server,
           selectedRef.current.project,
@@ -203,13 +239,19 @@ export default function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [loadView, pickDefaultProject, pushToast]);
+  }, [checkUrgentInSnapshot, loadView, pickDefaultProject, pushToast]);
 
-  // Global keyboard shortcuts (m, h, r, Esc)
+  // Global keyboard shortcuts (⌘K / Ctrl+K, m, h, r, Esc)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
       if (e.key === "Escape") {
-        if (connectOpen) setConnectOpen(false);
+        if (paletteOpen) setPaletteOpen(false);
+        else if (connectOpen) setConnectOpen(false);
         else if (drawer) setDrawer(null);
         return;
       }
@@ -220,7 +262,16 @@ export default function App() {
       ) {
         return;
       }
-      if (e.metaKey || e.ctrlKey || e.altKey || drawer || connectOpen) return;
+      if (
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        drawer ||
+        connectOpen ||
+        paletteOpen
+      ) {
+        return;
+      }
       if (e.key === "m") {
         e.preventDefault();
         composerRef.current?.focus();
@@ -234,29 +285,42 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [connectOpen, drawer, handleRefresh]);
+  }, [connectOpen, drawer, paletteOpen, handleRefresh]);
 
   const handleReplyQuestion = async (
     q: string,
     how: "ask" | "accept" | "reject" | "option",
-    n?: number
+    n?: number,
+    projectIdOverride?: string
   ) => {
-    if (!selectedServer || !selectedProjectId) return;
+    const targetProject = projectIdOverride ?? selectedProjectId;
+    if (!selectedServer || !targetProject || targetProject === INBOX_PROJECT_ID)
+      return;
     try {
-      await replyQuestion(selectedServer, selectedProjectId, q, how, n);
+      await replyQuestion(selectedServer, targetProject, q, how, n);
       pushToast(
         how === "ask"
           ? `Sent ${q} back to agent chat`
           : `Sent reply (${how}) for ${q}`
       );
-      await loadView(selectedServer, selectedProjectId, true);
+      if (selectedProjectId === INBOX_PROJECT_ID) {
+        const list = await refreshAll();
+        setServers(list);
+      } else {
+        await loadView(selectedServer, targetProject, true);
+      }
     } catch (err) {
       pushToast(String(err), "err");
     }
   };
 
   const handleSendMessage = async (text: string) => {
-    if (!selectedServer || !selectedProjectId) return;
+    if (
+      !selectedServer ||
+      !selectedProjectId ||
+      selectedProjectId === INBOX_PROJECT_ID
+    )
+      return;
     try {
       const res = await sendMessage(selectedServer, selectedProjectId, text);
       pushToast(res.m ? `Message ${res.m} sent` : "Message sent");
@@ -266,6 +330,16 @@ export default function App() {
       throw err;
     }
   };
+
+  const handleCopyResume = useCallback(
+    (cmd: string, agent: string) => {
+      navigator.clipboard
+        .writeText(cmd)
+        .then(() => pushToast(`Copied ${agent} resume command`))
+        .catch(() => pushToast("Failed to copy to clipboard", "err"));
+    },
+    [pushToast]
+  );
 
   const handleAddServer = async (pairUrl: string, customName?: string) => {
     const snap = await addServer(pairUrl, customName);
@@ -298,6 +372,38 @@ export default function App() {
     }
   };
 
+  const handlePaletteSelect = useCallback(
+    (srv: string, pid: string, nextDrawer?: DrawerSelection) => {
+      if (srv === selectedServer && pid === selectedProjectId) {
+        setDrawer(nextDrawer ?? null);
+        return;
+      }
+      pendingDrawerRef.current = nextDrawer ?? null;
+      setSelectedServer(srv);
+      setSelectedProjectId(pid);
+    },
+    [selectedServer, selectedProjectId]
+  );
+
+  const activeServerSnap = useMemo(
+    () => servers.find((s) => s.name === selectedServer) ?? null,
+    [servers, selectedServer]
+  );
+
+  const inboxDrawerQuestion = useMemo(() => {
+    if (drawer?.kind !== "inbox_question" || !activeServerSnap) return null;
+    const proj = activeServerSnap.projects.find(
+      (p) => p.id === drawer.projectId
+    );
+    const q = proj?.questions?.find((item) => item.q === drawer.q);
+    if (!proj || !q) return null;
+    return {
+      projectId: proj.id,
+      projectName: proj.name,
+      question: q,
+    };
+  }, [drawer, activeServerSnap]);
+
   return (
     <div className="flex h-full w-full overflow-hidden bg-zinc-950 text-zinc-100">
       <Sidebar
@@ -309,22 +415,38 @@ export default function App() {
           setSelectedServer(srv);
           setSelectedProjectId(pid);
         }}
+        onOpenPalette={() => setPaletteOpen(true)}
         onOpenConnect={() => setConnectOpen(true)}
         onRemoveServer={(name) => void handleRemoveServer(name)}
         onRefresh={() => void handleRefresh()}
       />
 
-      {view && selectedServer ? (
+      {selectedProjectId === INBOX_PROJECT_ID && activeServerSnap ? (
+        <ServerInbox
+          server={activeServerSnap}
+          refreshing={refreshing}
+          onRefresh={() => void handleRefresh()}
+          onJumpToProject={(pid) => setSelectedProjectId(pid)}
+          onOpenDrawer={setDrawer}
+          onReplyInboxQuestion={(pid, q, how, n) =>
+            handleReplyQuestion(q, how, n, pid)
+          }
+        />
+      ) : view && selectedServer ? (
         <ProjectBoard
           serverName={selectedServer}
           view={view}
+          fetchedAtMs={fetchedAtMs}
+          nowMs={nowMs}
           hideDone={hideDone}
           loading={loadingView}
+          keyboardDisabled={!!drawer || connectOpen || paletteOpen}
           composerInputRef={composerRef}
           onToggleHideDone={() => setHideDone((v) => !v)}
           onRefresh={() => void handleRefresh()}
+          onCopyResume={handleCopyResume}
           onOpenDrawer={setDrawer}
-          onQuickReply={handleReplyQuestion}
+          onQuickReply={(q, how, n) => handleReplyQuestion(q, how, n)}
           onSendMessage={handleSendMessage}
         />
       ) : (
@@ -361,15 +483,28 @@ export default function App() {
         </main>
       )}
 
-      {view && (
+      {(view || inboxDrawerQuestion) && (
         <DetailDrawer
           view={view}
+          inboxQuestion={inboxDrawerQuestion}
+          fetchedAtMs={fetchedAtMs}
+          nowMs={nowMs}
           selection={drawer}
           onClose={() => setDrawer(null)}
           onSelect={setDrawer}
+          onJumpToProject={(pid) => setSelectedProjectId(pid)}
           onReplyQuestion={handleReplyQuestion}
         />
       )}
+
+      <CommandPalette
+        open={paletteOpen}
+        servers={servers}
+        selectedServer={selectedServer}
+        view={view}
+        onClose={() => setPaletteOpen(false)}
+        onSelectTarget={handlePaletteSelect}
+      />
 
       <ConnectServerModal
         open={connectOpen}

@@ -14,6 +14,79 @@ export function formatAgo(iso: string | null, nowMs = Date.now()): string {
   return `${days}d ago`;
 }
 
+export function formatDurationSecs(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m === 0 ? `${h}h` : `${h}h ${m}m`;
+  }
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  return h === 0 ? `${d}d` : `${d}d ${h}h`;
+}
+
+export function liveWorkingSecs(
+  task: TaskView,
+  fetchedAtMs: number,
+  nowMs: number
+): number {
+  const base = task.working_secs ?? 0;
+  if (task.status !== "in_progress") return base;
+  const delta = Math.max(0, Math.floor((nowMs - fetchedAtMs) / 1000));
+  return base + delta;
+}
+
+export function expectBadge(
+  task: TaskView,
+  liveWorkSecs: number
+): {
+  level: "overdue" | "long" | "ok" | "idle";
+  label: string;
+  title: string;
+  cls: string;
+} | null {
+  const expect = task.expect_secs ?? null;
+  if (!expect || expect <= 0) return null;
+  const expStr = formatDurationSecs(expect);
+
+  if (task.status !== "in_progress") {
+    return {
+      level: "idle",
+      label: `~${expStr}`,
+      title: `Expected duration: ${expStr}`,
+      cls: "border-zinc-800 bg-zinc-900/90 text-zinc-500",
+    };
+  }
+
+  const ratio = liveWorkSecs / expect;
+  const workStr = formatDurationSecs(liveWorkSecs);
+  if (ratio >= 2.0) {
+    return {
+      level: "overdue",
+      label: `${workStr} / ~${expStr} overdue`,
+      title: `Running ${ratio.toFixed(1)}× expected (${expStr})`,
+      cls: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+    };
+  }
+  if (ratio >= 1.5) {
+    return {
+      level: "long",
+      label: `${workStr} / ~${expStr} long`,
+      title: `Running ${ratio.toFixed(1)}× expected (${expStr})`,
+      cls: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+    };
+  }
+  return {
+    level: "ok",
+    label: `${workStr} / ~${expStr}`,
+    title: `Working ${workStr} of ~${expStr} expected`,
+    cls: "border-zinc-700/80 bg-zinc-800/80 text-zinc-300",
+  };
+}
+
 export function formatClock(iso: string | null): string {
   if (!iso) return "";
   const d = new Date(iso);

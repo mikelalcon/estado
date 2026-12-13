@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import {
   AlertCircle,
+  Command,
   HelpCircle,
+  Inbox,
   Laptop,
   Plus,
   RefreshCw,
@@ -11,6 +13,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { ProjectSummary, ServerSnapshot } from "../types";
+import { INBOX_PROJECT_ID } from "../types";
 import { formatAgo, presenceMeta } from "../utils";
 
 interface SidebarProps {
@@ -19,6 +22,7 @@ interface SidebarProps {
   selectedProjectId: string | null;
   refreshing: boolean;
   onSelect: (server: string, projectId: string) => void;
+  onOpenPalette: () => void;
   onOpenConnect: () => void;
   onRemoveServer: (name: string) => void;
   onRefresh: () => void;
@@ -30,6 +34,7 @@ export function Sidebar({
   selectedProjectId,
   refreshing,
   onSelect,
+  onOpenPalette,
   onOpenConnect,
   onRemoveServer,
   onRefresh,
@@ -80,6 +85,14 @@ export function Sidebar({
           )}
         </div>
         <div className="flex items-center gap-1">
+          <button
+            onClick={onOpenPalette}
+            title="Quick switch (⌘K)"
+            className="inline-flex items-center gap-0.5 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-100"
+          >
+            <Command className="h-2.5 w-2.5" />
+            <span>K</span>
+          </button>
           <button
             onClick={onRefresh}
             title="Refresh all servers (r)"
@@ -140,6 +153,19 @@ export function Sidebar({
       <div className="flex-1 overflow-y-auto px-1.5 py-2">
         {servers.map((srv) => {
           const visible = srv.projects.filter(filterProject);
+          const serverOpenQ = srv.projects.reduce(
+            (n, p) => n + p.open_questions,
+            0
+          );
+          const hasUrgent = srv.projects.some((p) =>
+            (p.questions ?? []).some(
+              (q) => q.priority !== null && q.priority <= 1
+            )
+          );
+          const inboxSelected =
+            selectedServer === srv.name &&
+            selectedProjectId === INBOX_PROJECT_ID;
+
           return (
             <div key={srv.name} className="mb-3 last:mb-0">
               <div className="mb-1 flex items-center justify-between px-1.5">
@@ -174,7 +200,9 @@ export function Sidebar({
                 <div className="mx-1 rounded-md border border-zinc-800/80 bg-zinc-900/50 p-2 text-[10px] text-zinc-400">
                   <div className="flex items-center gap-1.5 font-medium text-zinc-300">
                     <WifiOff className="h-3 w-3 text-zinc-500" />
-                    <span>{srv.is_local ? "Local server offline" : "Unreachable"}</span>
+                    <span>
+                      {srv.is_local ? "Local server offline" : "Unreachable"}
+                    </span>
                   </div>
                   {srv.is_local ? (
                     <p className="mt-1 leading-relaxed text-zinc-500">
@@ -188,89 +216,133 @@ export function Sidebar({
                       </code>
                     </p>
                   ) : (
-                    <p className="mt-1 truncate text-zinc-500" title={srv.error ?? ""}>
+                    <p
+                      className="mt-1 truncate text-zinc-500"
+                      title={srv.error ?? ""}
+                    >
                       {srv.error ?? "Waiting to reconnect..."}
                     </p>
                   )}
                 </div>
-              ) : visible.length === 0 ? (
-                <div className="px-2 py-1.5 text-[11px] text-zinc-500">
-                  {srv.projects.length === 0
-                    ? "No projects registered"
-                    : "No matches"}
-                </div>
               ) : (
                 <div className="space-y-0.5">
-                  {visible.map((p) => {
-                    const selected =
-                      selectedServer === srv.name && selectedProjectId === p.id;
-                    const pct =
-                      p.total > 0 ? Math.round((p.done / p.total) * 100) : 0;
-                    const pres = presenceMeta(p.presence);
-                    return (
-                      <button
-                        key={p.id}
-                        onClick={() => onSelect(srv.name, p.id)}
-                        className={`group w-full rounded-md border px-2 py-1.5 text-left transition ${
-                          selected
-                            ? "border-sky-500/40 bg-sky-500/10 text-zinc-100"
-                            : "border-transparent bg-transparent text-zinc-300 hover:border-zinc-800/80 hover:bg-zinc-900/80"
+                  {/* Per-server Inbox row */}
+                  <button
+                    onClick={() => onSelect(srv.name, INBOX_PROJECT_ID)}
+                    className={`flex w-full items-center justify-between gap-1.5 rounded-md border px-2 py-1 text-left text-[11px] font-medium transition ${
+                      inboxSelected
+                        ? "border-amber-500/45 bg-amber-500/15 text-amber-100"
+                        : "border-transparent text-zinc-400 hover:border-zinc-800/80 hover:bg-zinc-900/80 hover:text-zinc-200"
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Inbox
+                        className={`h-3 w-3 ${
+                          hasUrgent
+                            ? "text-rose-400"
+                            : serverOpenQ > 0
+                              ? "text-amber-400"
+                              : "text-zinc-500"
+                        }`}
+                      />
+                      <span>Inbox</span>
+                    </span>
+                    {serverOpenQ > 0 ? (
+                      <span
+                        className={`rounded px-1.5 py-0.2 font-mono text-[10px] font-semibold ${
+                          hasUrgent
+                            ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/35"
+                            : "bg-amber-500/20 text-amber-300"
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span
-                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${pres.dot}`}
-                              title={pres.label}
-                            />
-                            <span className="truncate text-xs font-medium">
-                              {p.name}
-                            </span>
+                        {serverOpenQ}
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[10px] text-zinc-600">
+                        0
+                      </span>
+                    )}
+                  </button>
+
+                  {visible.length === 0 ? (
+                    <div className="px-2 py-1.5 text-[11px] text-zinc-500">
+                      {srv.projects.length === 0
+                        ? "No projects registered"
+                        : "No matches"}
+                    </div>
+                  ) : (
+                    visible.map((p) => {
+                      const selected =
+                        selectedServer === srv.name &&
+                        selectedProjectId === p.id;
+                      const pct =
+                        p.total > 0 ? Math.round((p.done / p.total) * 100) : 0;
+                      const pres = presenceMeta(p.presence);
+                      return (
+                        <button
+                          key={p.id}
+                          onClick={() => onSelect(srv.name, p.id)}
+                          className={`group w-full rounded-md border px-2 py-1.5 text-left transition ${
+                            selected
+                              ? "border-sky-500/40 bg-sky-500/10 text-zinc-100"
+                              : "border-transparent bg-transparent text-zinc-300 hover:border-zinc-800/80 hover:bg-zinc-900/80"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${pres.dot}`}
+                                title={pres.label}
+                              />
+                              <span className="truncate text-xs font-medium">
+                                {p.name}
+                              </span>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {p.open_questions > 0 && (
+                                <span className="flex items-center gap-0.5 rounded bg-amber-500/20 px-1 py-0.2 font-mono text-[10px] font-semibold text-amber-300">
+                                  <HelpCircle className="h-2.5 w-2.5" />
+                                  {p.open_questions}
+                                </span>
+                              )}
+                              {p.missing && (
+                                <AlertCircle className="h-3 w-3 text-rose-400" />
+                              )}
+                            </div>
                           </div>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {p.open_questions > 0 && (
-                              <span className="flex items-center gap-0.5 rounded bg-amber-500/20 px-1 py-0.2 font-mono text-[10px] font-semibold text-amber-300">
-                                <HelpCircle className="h-2.5 w-2.5" />
-                                {p.open_questions}
+
+                          {p.about && (
+                            <p className="mt-0.5 truncate text-[10px] leading-tight text-zinc-500">
+                              {p.about}
+                            </p>
+                          )}
+
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <div className="h-1 flex-1 overflow-hidden rounded-full bg-zinc-800">
+                              <div
+                                className={`h-full rounded-full transition-all ${
+                                  pct === 100
+                                    ? "bg-emerald-400"
+                                    : p.stalled > 0
+                                      ? "bg-amber-400"
+                                      : "bg-sky-400"
+                                }`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="font-mono text-[10px] text-zinc-500">
+                              {p.done}/{p.total}
+                            </span>
+                            {p.last && (
+                              <span className="text-[10px] text-zinc-600">
+                                {formatAgo(p.last)}
                               </span>
                             )}
-                            {p.missing && (
-                              <AlertCircle className="h-3 w-3 text-rose-400" />
-                            )}
                           </div>
-                        </div>
-
-                        {p.about && (
-                          <p className="mt-0.5 truncate text-[10px] leading-tight text-zinc-500">
-                            {p.about}
-                          </p>
-                        )}
-
-                        <div className="mt-1 flex items-center gap-1.5">
-                          <div className="h-1 flex-1 overflow-hidden rounded-full bg-zinc-800">
-                            <div
-                              className={`h-full rounded-full transition-all ${
-                                pct === 100
-                                  ? "bg-emerald-400"
-                                  : p.stalled > 0
-                                    ? "bg-amber-400"
-                                    : "bg-sky-400"
-                              }`}
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                          <span className="font-mono text-[10px] text-zinc-500">
-                            {p.done}/{p.total}
-                          </span>
-                          {p.last && (
-                            <span className="text-[10px] text-zinc-600">
-                              {formatAgo(p.last)}
-                            </span>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
               )}
             </div>
@@ -282,6 +354,12 @@ export function Sidebar({
       <div className="flex items-center justify-between border-t border-zinc-800/80 px-2.5 py-1.5 text-[10px] text-zinc-500">
         <span>
           <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
+            j/k
+          </kbd>{" "}
+          nav
+        </span>
+        <span>
+          <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
             m
           </kbd>{" "}
           msg
@@ -290,7 +368,7 @@ export function Sidebar({
           <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
             h
           </kbd>{" "}
-          pending
+          hide
         </span>
         <span>
           <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">

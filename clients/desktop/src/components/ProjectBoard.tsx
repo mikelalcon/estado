@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   Eye,
   EyeOff,
   GitCommitHorizontal,
@@ -18,13 +19,17 @@ import {
   Scale,
   Send,
   Sparkles,
+  Terminal,
+  Timer,
   Turtle,
 } from "lucide-react";
 import type { DrawerSelection, ProjectView, TaskView } from "../types";
 import {
   buildTaskTree,
+  expectBadge,
   formatAgo,
   formatClock,
+  liveWorkingSecs,
   presenceMeta,
   priorityStyle,
   sortQuestions,
@@ -35,11 +40,15 @@ import {
 interface ProjectBoardProps {
   serverName: string;
   view: ProjectView;
+  fetchedAtMs: number;
+  nowMs: number;
   hideDone: boolean;
   loading: boolean;
+  keyboardDisabled: boolean;
   composerInputRef: React.RefObject<HTMLTextAreaElement | null>;
   onToggleHideDone: () => void;
   onRefresh: () => void;
+  onCopyResume: (cmd: string, agent: string) => void;
   onOpenDrawer: (sel: DrawerSelection) => void;
   onQuickReply: (
     q: string,
@@ -52,11 +61,15 @@ interface ProjectBoardProps {
 export function ProjectBoard({
   serverName,
   view,
+  fetchedAtMs,
+  nowMs,
   hideDone,
   loading,
+  keyboardDisabled,
   composerInputRef,
   onToggleHideDone,
   onRefresh,
+  onCopyResume,
   onOpenDrawer,
   onQuickReply,
   onSendMessage,
@@ -78,7 +91,11 @@ export function ProjectBoard({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [busyQ, setBusyQ] = useState<string | null>(null);
+  const [resumeMenuOpen, setResumeMenuOpen] = useState(false);
+  const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const resumeMenuRef = useRef<HTMLDivElement | null>(null);
+  const taskRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const changeTaskOrder = (next: "newest" | "active" | "oldest") => {
     setTaskOrder(next);
@@ -98,6 +115,7 @@ export function ProjectBoard({
     view.counts.total > 0
       ? Math.round((view.counts.done / view.counts.total) * 100)
       : 0;
+  const sessions = view.sessions ?? [];
 
   const sortedQuestions = useMemo(
     () => sortQuestions(view.questions),
@@ -127,6 +145,80 @@ export function ProjectBoard({
     }
     return nodes;
   }, [view.tasks, hideDone, taskOrder]);
+
+  // Flat list of currently visible task IDs for j/k/Enter navigation
+  const visibleTaskIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const { task, children } of taskTree) {
+      ids.push(task.id);
+      if (children.length > 0 && !collapsed[task.id]) {
+        for (const c of children) ids.push(c.id);
+      }
+    }
+    return ids;
+  }, [taskTree, collapsed]);
+
+  // Reset focus when switching projects
+  useEffect(() => {
+    setFocusedTaskId(null);
+    setResumeMenuOpen(false);
+  }, [view.id]);
+
+  // Close resume dropdown on outside click
+  useEffect(() => {
+    if (!resumeMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        resumeMenuRef.current &&
+        !resumeMenuRef.current.contains(e.target as Node)
+      ) {
+        setResumeMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [resumeMenuOpen]);
+
+  // j / k / ArrowDown / ArrowUp / Enter task list keyboard navigation
+  useEffect(() => {
+    if (keyboardDisabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA")
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (visibleTaskIds.length === 0) return;
+
+      if (e.key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        setFocusedTaskId((cur) => {
+          const idx = cur ? visibleTaskIds.indexOf(cur) : -1;
+          const next = visibleTaskIds[Math.min(idx + 1, visibleTaskIds.length - 1)];
+          taskRowRefs.current.get(next)?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
+      } else if (e.key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setFocusedTaskId((cur) => {
+          const idx = cur ? visibleTaskIds.indexOf(cur) : visibleTaskIds.length;
+          const next = visibleTaskIds[Math.max(idx - 1, 0)];
+          taskRowRefs.current.get(next)?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
+      } else if (e.key === "Enter" && focusedTaskId) {
+        if (visibleTaskIds.includes(focusedTaskId)) {
+          e.preventDefault();
+          onOpenDrawer({ kind: "task", id: focusedTaskId });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [keyboardDisabled, visibleTaskIds, focusedTaskId, onOpenDrawer]);
 
   const handleQuickReply = async (
     q: string,
@@ -205,6 +297,68 @@ export function ProjectBoard({
               {view.counts.done}/{view.counts.total}
             </span>
           </div>
+
+          {/* One-click Copy Resume command */}
+          {sessions.length > 0 && (
+            <div ref={resumeMenuRef} className="relative">
+              <button
+                onClick={() => {
+                  if (sessions.length === 1) {
+                    onCopyResume(sessions[0].resume, sessions[0].agent);
+                  } else {
+                    setResumeMenuOpen((v) => !v);
+                  }
+                }}
+                title={
+                  sessions.length === 1
+                    ? `Copy resume command: ${sessions[0].resume}`
+                    : "Copy an agent resume command"
+                }
+                className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-white"
+              >
+                <Terminal className="h-3 w-3 text-emerald-400" />
+                <span>Resume</span>
+                {sessions.length > 1 && (
+                  <ChevronDown className="h-3 w-3 text-zinc-500" />
+                )}
+              </button>
+
+              {resumeMenuOpen && sessions.length > 1 && (
+                <div className="absolute right-0 z-30 mt-1 w-80 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900 shadow-2xl">
+                  <div className="border-b border-zinc-800/80 px-2.5 py-1.5 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    Copy session resume command
+                  </div>
+                  <div className="divide-y divide-zinc-800/60">
+                    {sessions.map((s) => (
+                      <button
+                        key={`${s.agent}:${s.id}`}
+                        onClick={() => {
+                          onCopyResume(s.resume, s.agent);
+                          setResumeMenuOpen(false);
+                        }}
+                        className="flex w-full items-start justify-between gap-2 px-2.5 py-2 text-left transition hover:bg-zinc-800/70"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 text-[11px]">
+                            <span className="font-semibold text-zinc-100">
+                              {s.agent}
+                            </span>
+                            <span className="text-[10px] text-zinc-500">
+                              {formatAgo(s.at, nowMs)}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 truncate font-mono text-[10px] text-zinc-400">
+                            {s.resume}
+                          </p>
+                        </div>
+                        <Copy className="mt-1 h-3 w-3 shrink-0 text-zinc-500" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <button
             onClick={toggleDensity}
@@ -322,7 +476,7 @@ export function ProjectBoard({
                               </span>
                             )}
                             <span className="text-[10px] text-zinc-600">
-                              · {formatAgo(q.asked)}
+                              · {formatAgo(q.asked, nowMs)}
                             </span>
                           </div>
                         )}
@@ -399,29 +553,45 @@ export function ProjectBoard({
                   return (
                     <div key={task.id}>
                       <TaskRow
+                        refCb={(el) => {
+                          if (el) taskRowRefs.current.set(task.id, el);
+                          else taskRowRefs.current.delete(task.id);
+                        }}
                         task={task}
+                        fetchedAtMs={fetchedAtMs}
+                        nowMs={nowMs}
                         compact={compact}
+                        focused={focusedTaskId === task.id}
                         hasChildren={children.length > 0}
                         collapsed={isCollapsed}
                         onToggle={() => toggleParent(task.id)}
-                        onClick={() =>
-                          onOpenDrawer({ kind: "task", id: task.id })
-                        }
+                        onClick={() => {
+                          setFocusedTaskId(task.id);
+                          onOpenDrawer({ kind: "task", id: task.id });
+                        }}
                       />
                       {children.length > 0 && !isCollapsed && (
                         <div className="divide-y divide-zinc-800/30 border-t border-zinc-800/40 bg-zinc-950/35">
                           {children.map((child) => (
                             <TaskRow
                               key={child.id}
+                              refCb={(el) => {
+                                if (el) taskRowRefs.current.set(child.id, el);
+                                else taskRowRefs.current.delete(child.id);
+                              }}
                               task={child}
+                              fetchedAtMs={fetchedAtMs}
+                              nowMs={nowMs}
                               compact={compact}
+                              focused={focusedTaskId === child.id}
                               isChild
                               hasChildren={false}
                               collapsed={false}
                               onToggle={() => {}}
-                              onClick={() =>
-                                onOpenDrawer({ kind: "task", id: child.id })
-                              }
+                              onClick={() => {
+                                setFocusedTaskId(child.id);
+                                onOpenDrawer({ kind: "task", id: child.id });
+                              }}
                             />
                           ))}
                         </div>
@@ -518,7 +688,9 @@ export function ProjectBoard({
                             {m.delivered ? "delivered" : "waiting"}
                           </span>
                         </div>
-                        <span className="text-zinc-500">{formatClock(m.at)}</span>
+                        <span className="text-zinc-500">
+                          {formatClock(m.at)}
+                        </span>
                       </div>
                       <p className="mt-1 whitespace-pre-wrap text-[11px] leading-snug text-zinc-100">
                         {m.text}
@@ -580,7 +752,9 @@ export function ProjectBoard({
                             </span>
                           )}
                         </div>
-                        <span className="text-zinc-500">{formatAgo(d.at)}</span>
+                        <span className="text-zinc-500">
+                          {formatAgo(d.at, nowMs)}
+                        </span>
                       </div>
                       <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-zinc-200">
                         {d.text}
@@ -624,7 +798,7 @@ export function ProjectBoard({
                             </span>
                           )}
                         </div>
-                        <span>{formatAgo(ev.at)}</span>
+                        <span>{formatAgo(ev.at, nowMs)}</span>
                       </div>
                       <p className="mt-0.5 leading-snug text-zinc-300">
                         {ev.text}
@@ -679,8 +853,12 @@ export function ProjectBoard({
 }
 
 interface TaskRowProps {
+  refCb: (el: HTMLDivElement | null) => void;
   task: TaskView;
+  fetchedAtMs: number;
+  nowMs: number;
   compact: boolean;
+  focused: boolean;
   isChild?: boolean;
   hasChildren: boolean;
   collapsed: boolean;
@@ -689,8 +867,12 @@ interface TaskRowProps {
 }
 
 function TaskRow({
+  refCb,
   task,
+  fetchedAtMs,
+  nowMs,
   compact,
+  focused,
   isChild = false,
   hasChildren,
   collapsed,
@@ -699,13 +881,18 @@ function TaskRow({
 }: TaskRowProps) {
   const st = statusMeta(task.status);
   const doneLike = task.status === "done" || task.status === "cancelled";
+  const liveWork = liveWorkingSecs(task, fetchedAtMs, nowMs);
+  const exp = expectBadge(task, liveWork);
 
   return (
     <div
+      ref={refCb}
       onClick={onClick}
-      className={`group flex cursor-pointer items-start gap-2 transition hover:bg-zinc-800/45 ${
-        compact ? "px-2.5 py-1" : "px-3 py-2"
-      } ${isChild ? "pl-7" : ""}`}
+      className={`group flex cursor-pointer items-start gap-2 transition ${
+        focused
+          ? "bg-sky-500/[0.08] ring-1 ring-inset ring-sky-500/50"
+          : "hover:bg-zinc-800/45"
+      } ${compact ? "px-2.5 py-1" : "px-3 py-2"} ${isChild ? "pl-7" : ""}`}
     >
       <div className="mt-1 flex shrink-0 items-center gap-1">
         {hasChildren ? (
@@ -725,7 +912,10 @@ function TaskRow({
         ) : (
           <span className="inline-block w-3" />
         )}
-        <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} title={st.label} />
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${st.dot}`}
+          title={st.label}
+        />
       </div>
 
       <div className="min-w-0 flex-1">
@@ -776,8 +966,18 @@ function TaskRow({
         )}
       </div>
 
-      {/* Right badges: pct, git delivery, age */}
+      {/* Right badges: expect/overdue, pct, git delivery, age */}
       <div className="mt-0.5 flex shrink-0 items-center gap-1.5">
+        {exp && !doneLike && (
+          <span
+            title={exp.title}
+            className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.2 font-mono text-[10px] font-medium ${exp.cls}`}
+          >
+            <Timer className="h-2.5 w-2.5" />
+            {exp.label}
+          </span>
+        )}
+
         {task.pct !== null && task.status !== "done" && (
           <div className="flex items-center gap-1">
             <div className="h-1 w-10 overflow-hidden rounded-full bg-zinc-800">
@@ -813,14 +1013,15 @@ function TaskRow({
 
         {task.pr && (
           <span className="inline-flex items-center gap-0.5 rounded bg-violet-500/15 px-1 py-0.2 font-mono text-[10px] text-violet-300">
-            <GitPullRequest className="h-2.5 w-2.5" />#{task.pr.replace(/^#/, "")}
+            <GitPullRequest className="h-2.5 w-2.5" />#
+            {task.pr.replace(/^#/, "")}
           </span>
         )}
 
         {task.status === "done" && (
           <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-zinc-500">
             <CheckCircle2 className="h-3 w-3 text-emerald-500/80" />
-            {formatAgo(task.updated)}
+            {formatAgo(task.updated, nowMs)}
           </span>
         )}
       </div>

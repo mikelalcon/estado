@@ -8,6 +8,25 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 
+export interface QuestionReplyState {
+  how: string;
+  text: string;
+}
+
+export interface QuestionView {
+  q: string;
+  task: string | null;
+  text: string;
+  asked: string;
+  pick: string | null;
+  sure: number | null;
+  options: string[];
+  why: string | null;
+  priority: number | null;
+  recall_pending: boolean;
+  reply: QuestionReplyState | null;
+}
+
 export interface ProjectSummary {
   id: string;
   name: string;
@@ -18,6 +37,7 @@ export interface ProjectSummary {
   active: number;
   stalled: number;
   open_questions: number;
+  questions?: QuestionView[];
   presence: Presence | null;
   last: string | null;
   missing: boolean;
@@ -37,6 +57,17 @@ export interface TaskStall {
   reason?: string;
 }
 
+export interface TaskContextNote {
+  at: string;
+  text: string;
+}
+
+export interface TaskHistoryEvent {
+  at: string | null;
+  text: string;
+  reconstructed: boolean;
+}
+
 export interface TaskView {
   id: string;
   parent: string | null;
@@ -52,27 +83,14 @@ export interface TaskView {
   pushed: string | null;
   pr: string | null;
   description: string | null;
+  context?: TaskContextNote[];
+  history?: TaskHistoryEvent[];
+  expect_secs?: number | null;
+  active_since?: string | null;
+  working_secs?: number;
+  waiting_secs?: number;
   created: string;
   updated: string;
-}
-
-export interface QuestionReplyState {
-  how: string;
-  text: string;
-}
-
-export interface QuestionView {
-  q: string;
-  task: string | null;
-  text: string;
-  asked: string;
-  pick: string | null;
-  sure: number | null;
-  options: string[];
-  why: string | null;
-  priority: number | null;
-  recall_pending: boolean;
-  reply: QuestionReplyState | null;
 }
 
 export interface DecisionView {
@@ -105,6 +123,14 @@ export interface RecentEvent {
   reconstructed: boolean;
 }
 
+export interface SessionView {
+  agent: string;
+  id: string;
+  folder: string | null;
+  at: string;
+  resume: string;
+}
+
 export interface ProjectView {
   id: string;
   name: string;
@@ -126,6 +152,7 @@ export interface ProjectView {
   decisions: DecisionView[];
   messages: MessageView[];
   recent: RecentEvent[];
+  sessions?: SessionView[];
 }
 
 export interface ProjectChangedEvent {
@@ -133,8 +160,19 @@ export interface ProjectChangedEvent {
   project_id: string;
 }
 
+export interface InboxQuestionItem {
+  server: string;
+  projectId: string;
+  projectName: string;
+  presence: Presence | null;
+  question: QuestionView;
+}
+
 export type DrawerSelection =
   | { kind: "task"; id: string }
   | { kind: "question"; q: string }
   | { kind: "decision"; d: string }
+  | { kind: "inbox_question"; projectId: string; projectName: string; q: string }
   | null;
+
+export const INBOX_PROJECT_ID = "__inbox__";
