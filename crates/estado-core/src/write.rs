@@ -167,6 +167,13 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             None
         }
+        Event::Expect { id, secs } => {
+            live(plan, *id)?;
+            if !(1..=604_800).contains(secs) {
+                return usage("expected duration must be between 1s and 7d");
+            }
+            None
+        }
         Event::Ask { task, .. } => {
             if let Some(t) = task {
                 live(plan, *t)?;

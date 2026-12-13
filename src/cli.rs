@@ -100,6 +100,9 @@ pub enum Cmd {
     },
     Start {
         id: TaskId,
+        /// Optional expected duration (e.g. 5m, 30m, 1h30m)
+        #[arg(long, value_name = "DUR")]
+        expect: Option<String>,
     },
     /// PCT is 40 or 40%
     Progress {
@@ -110,6 +113,9 @@ pub enum Cmd {
         msg: String,
         #[arg(allow_hyphen_values = true)]
         slow: Option<String>,
+        /// Optional expected duration (e.g. 5m, 30m, 1h30m)
+        #[arg(long, value_name = "DUR")]
+        expect: Option<String>,
     },
     /// Stall on an open question (QID) or a free-text reason
     Stall {

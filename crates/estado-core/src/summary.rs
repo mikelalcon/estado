@@ -94,7 +94,8 @@ pub fn event_task(ev: &Event) -> Option<TaskId> {
         | Pushed { id, .. }
         | Pr { id, .. }
         | Described { id, .. }
-        | Context { id, .. } => Some(*id),
+        | Context { id, .. }
+        | Expect { id, .. } => Some(*id),
         Ask { task, .. } | Decide { task, .. } => *task,
         _ => None,
     }
@@ -154,6 +155,10 @@ pub fn phrase(e: &Event) -> Option<String> {
         Decide { d, text, .. } => format!("decided {d}: {text}"),
         Described { .. } => "described".into(),
         Context { .. } => "context added".into(),
+        Expect { secs, .. } => format!(
+            "expected duration ~{}",
+            crate::event::format_duration(*secs)
+        ),
         Message { text, .. } => format!("you: {text}"),
         MessageDelivered { m } => format!("{m} reached the agent"),
         MessageReply { m, text } => format!("agent replied to {m}: {text}"),

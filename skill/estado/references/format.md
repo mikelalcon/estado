@@ -52,6 +52,7 @@ spellings alike. `[x]` marks an optional argument.
 | `TASK_PR`, `SUBTASK_PR` | id number-or-url | work has a PR |
 | `TASK_DESCRIBED`, `SUBTASK_DESCRIBED` | id "text" | the task's brief; the latest one wins (detail mode) |
 | `TASK_CONTEXT`, `SUBTASK_CONTEXT` | id "text" | a context note: what changed, why, what is left; all are kept, in order (detail mode) |
+| `TASK_EXPECT`, `SUBTASK_EXPECT` | id dur | expected working duration (e.g. `900s`, `15m`); latest wins |
 | `DETAIL_ON`, `DETAIL_OFF` | ["reason"] | detail mode on or off for the project; survives `CLEAN_TASKS` |
 | `PROJECT_ABOUT` | "text" | what the project is, one line of at most 100 characters; the latest one wins; survives `CLEAN_TASKS` |
 | `CLEAN_TASKS` | ["reason"] | start a new plan; the current plan is archived |

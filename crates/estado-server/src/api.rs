@@ -104,7 +104,7 @@ pub fn route(home: &Path, req: &Request, who: &Who, replays: &Replays) -> Reply 
         ["v1", "projects", id, rest @ ..] => {
             let go = || match find(home, id) {
                 None => error(404, format!("no such project: {id}")),
-                Some(root) => project_route(&root, id, rest, req, who),
+                Some(root) => project_route(home, &root, id, rest, req, who),
             };
             match (req.method.as_str(), req.idempotency_key.as_deref()) {
                 ("POST", Some(k)) if !(1..=200).contains(&k.len()) => {
@@ -128,7 +128,14 @@ fn missing(root: &Path, e: std::io::Error) -> Reply {
     )
 }
 
-fn project_route(root: &Path, id: &str, rest: &[&str], req: &Request, who: &Who) -> Reply {
+fn project_route(
+    home: &Path,
+    root: &Path,
+    id: &str,
+    rest: &[&str],
+    req: &Request,
+    who: &Who,
+) -> Reply {
     let log = || std::fs::read(root.join(estado_core::project::DIR).join("log"));
     match rest {
         ["log"] => {
@@ -142,7 +149,7 @@ fn project_route(root: &Path, id: &str, rest: &[&str], req: &Request, who: &Who)
                 Err(e) => missing(root, e),
             }
         }
-        ["view"] => match super::view::view_of(root, id) {
+        ["view"] => match super::view::view_of_with_home(root, id, Some(home)) {
             Ok(v) => Reply::Json(200, v),
             Err(e) => missing(root, e),
         },
@@ -258,16 +265,83 @@ pub fn authorize(home: &Path, token: Option<&str>, peer: std::net::IpAddr) -> Op
 }
 
 /// `GET /v1/projects`: every registered project, open questions first (as the all-projects
-/// screen sorts them).
+/// screen sorts them). Uses the cached board replay so untouched logs are not re-parsed.
 pub fn projects(home: &Path) -> Value {
-    let mut rows: Vec<_> = estado_core::registry::list(home)
-        .iter()
-        .map(|r| estado_core::summary::summarize(r))
+    use estado_core::replay::Status;
+    use estado_core::summary::ProjectSummary;
+
+    let mut rows: Vec<(ProjectSummary, Vec<Value>)> = estado_core::registry::list(home)
+        .into_iter()
+        .map(|root| {
+            let name = estado_core::project::name(&root);
+            match super::view::load_cached_board(&root) {
+                Ok(cached) => {
+                    let board = &cached.board;
+                    let plan = board.current();
+                    let open_qs = plan.open_questions();
+                    let (done, total) = plan.counts();
+                    let (mut active, mut stalled) = (0usize, 0usize);
+                    for t in plan.visible_tasks() {
+                        match t.status {
+                            Status::InProgress => active += 1,
+                            Status::Stalled => stalled += 1,
+                            _ => {}
+                        }
+                    }
+                    let q_json: Vec<Value> = open_qs
+                        .iter()
+                        .map(|q| super::view::question_json(q))
+                        .collect();
+                    let s = ProjectSummary {
+                        root: root.clone(),
+                        name,
+                        open_q: open_qs.len(),
+                        done,
+                        total,
+                        active,
+                        stalled,
+                        last: board.last_at,
+                        missing: false,
+                        about: board.about.clone(),
+                        presence: Some(estado_core::presence::of(
+                            &root,
+                            std::time::SystemTime::now(),
+                        )),
+                    };
+                    (s, q_json)
+                }
+                Err(_) => (
+                    ProjectSummary {
+                        root,
+                        name,
+                        open_q: 0,
+                        done: 0,
+                        total: 0,
+                        active: 0,
+                        stalled: 0,
+                        last: None,
+                        missing: true,
+                        about: None,
+                        presence: None,
+                    },
+                    Vec::new(),
+                ),
+            }
+        })
         .collect();
-    estado_core::summary::sort(&mut rows);
+
+    rows.sort_by(|(a, _), (b, _)| {
+        use std::cmp::Reverse;
+        (a.missing, Reverse(a.open_q), Reverse(a.last)).cmp(&(
+            b.missing,
+            Reverse(b.open_q),
+            Reverse(b.last),
+        ))
+    });
+
     let list: Vec<Value> = rows
-        .iter()
-        .map(|s| {
+        .into_iter()
+        .map(|(s, questions)| {
             json!({
                 "id": project_id(&s.root),
                 "name": s.name,
@@ -278,6 +352,7 @@ pub fn projects(home: &Path) -> Value {
                 "active": s.active,
                 "stalled": s.stalled,
                 "open_questions": s.open_q,
+                "questions": questions,
                 "presence": s.presence.map(presence_word),
                 "last": s.last.map(|t| t.to_string()),
                 "missing": s.missing,

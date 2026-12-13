@@ -26,9 +26,11 @@ interface Toast {
 
 export default function App() {
   const [servers, setServers] = useState<ServerSnapshot[]>([]);
-  const [selectedServer, setSelectedServer] = useState<string | null>(null);
+  const [selectedServer, setSelectedServer] = useState<string | null>(() =>
+    localStorage.getItem("estado.lastServer")
+  );
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
-    null
+    () => localStorage.getItem("estado.lastProject")
   );
   const [view, setView] = useState<ProjectView | null>(null);
   const [loadingView, setLoadingView] = useState(false);
@@ -90,9 +92,17 @@ export default function App() {
     [pushToast]
   );
 
-  // Auto-select first available project when none is selected yet
+  // Auto-select saved or first available project when none is selected or saved disappeared
   const pickDefaultProject = useCallback((list: ServerSnapshot[]) => {
-    if (selectedRef.current.server && selectedRef.current.project) return;
+    const curSrv = selectedRef.current.server;
+    const curProj = selectedRef.current.project;
+    if (curSrv && curProj) {
+      const srv = list.find((s) => s.name === curSrv);
+      // Keep current selection while its server is still connecting or still has the project.
+      if (!srv || !srv.online || srv.projects.some((p) => p.id === curProj)) {
+        return;
+      }
+    }
     for (const s of list) {
       if (s.online && s.projects.length > 0) {
         const first = s.projects.find((p) => !p.missing) ?? s.projects[0];
@@ -166,9 +176,11 @@ export default function App() {
     };
   }, [loadView, pickDefaultProject]);
 
-  // Fetch view whenever selected project changes
+  // Fetch view and persist selection whenever selected project changes
   useEffect(() => {
     if (!selectedServer || !selectedProjectId) return;
+    localStorage.setItem("estado.lastServer", selectedServer);
+    localStorage.setItem("estado.lastProject", selectedProjectId);
     setDrawer(null);
     void loadView(selectedServer, selectedProjectId);
   }, [selectedServer, selectedProjectId, loadView]);

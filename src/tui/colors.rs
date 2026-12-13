@@ -13,7 +13,7 @@ pub fn event_color(ev: &Event) -> Option<Color> {
         NewTask { .. } | Rename { .. } | Described { .. } | Context { .. } | About { .. } => {
             return None;
         }
-        Start { .. } | Progress { .. } | Resume { .. } => Color::Cyan,
+        Start { .. } | Progress { .. } | Resume { .. } | Expect { .. } => Color::Cyan,
         Done { .. } => Color::Green,
         Stall { .. } => Color::Yellow,
         Fail { .. } => Color::Red,

@@ -1,15 +1,71 @@
 //! What `/log` and `/view` return: the raw log from a line on, and the board computed
 //! from it in the shapes thin clients draw (the same words as the terminal viewer).
 
-use estado_core::event::Stall;
+use estado_core::event::{Event, Stall};
+use estado_core::ids::TaskId;
 use estado_core::presence::Presence;
 use estado_core::replay::{Board, Plan, Status, Task};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Lines per `/log` answer, at most; `more` says there are others after `next`.
 pub const MAX_LINES: usize = 5000;
 /// Events in `recent`.
 pub const RECENT: usize = 20;
+/// Per-task history entries in `/view`.
+const TASK_HISTORY_MAX: usize = 50;
+
+#[derive(Clone)]
+pub struct CachedLog {
+    pub board: Arc<Board>,
+    pub log_lines: usize,
+    pub size: usize,
+    pub log_id: String,
+    mtime: Option<SystemTime>,
+}
+
+fn board_cache() -> &'static Mutex<HashMap<PathBuf, CachedLog>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedLog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Load a project's replayed `Board`, reusing the cached replay whenever `(size, mtime, log_id)`
+/// is unchanged so SSE-triggered refreshes don't re-parse untouched logs from byte 0.
+pub fn load_cached_board(root: &Path) -> std::io::Result<CachedLog> {
+    let path = root.join(estado_core::project::DIR).join("log");
+    let meta = std::fs::metadata(&path)?;
+    let size = meta.len() as usize;
+    let mtime = meta.modified().ok();
+    let cur_id = log_id_of(&path);
+    {
+        let cache = board_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&path)
+            && hit.size == size
+            && hit.mtime == mtime
+            && hit.log_id == cur_id
+        {
+            return Ok(hit.clone());
+        }
+    }
+    let bytes = std::fs::read(&path)?;
+    let log_lines = complete_lines(&bytes).len();
+    let board = Arc::new(estado_core::replay::replay(
+        &estado_core::format::parse_all(&String::from_utf8_lossy(&bytes)),
+    ));
+    let entry = CachedLog {
+        board,
+        log_lines,
+        size: bytes.len(),
+        log_id: log_id(&bytes),
+        mtime,
+    };
+    let mut cache = board_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(path, entry.clone());
+    Ok(entry)
+}
 
 /// The complete lines of `bytes` (a last line with no newline is still being written).
 fn complete_lines(bytes: &[u8]) -> Vec<String> {
@@ -96,11 +152,86 @@ fn ts(t: jiff::Timestamp) -> String {
     t.to_string()
 }
 
-fn task(plan: &Plan, t: &Task) -> Value {
+fn task_durations(plan: &Plan, id: TaskId, now: jiff::Timestamp) -> (u64, u64) {
+    let mut working: i64 = 0;
+    let mut waiting: i64 = 0;
+    let mut phase: Option<(bool, jiff::Timestamp)> = None;
+    let acc =
+        |p: Option<(bool, jiff::Timestamp)>, at: jiff::Timestamp, w: &mut i64, wt: &mut i64| {
+            if let Some((is_work, since)) = p {
+                let dt = (at.as_second() - since.as_second()).max(0);
+                if is_work {
+                    *w += dt;
+                } else {
+                    *wt += dt;
+                }
+            }
+        };
+    for it in &plan.timeline {
+        let (Some(at), Some(ev)) = (it.at, it.event.as_ref()) else {
+            continue;
+        };
+        if estado_core::summary::event_task(ev) != Some(id) {
+            continue;
+        }
+        match ev {
+            Event::Start { .. } | Event::Resume { .. } => {
+                acc(phase, at, &mut working, &mut waiting);
+                phase = Some((true, at));
+            }
+            Event::Progress { .. } => {
+                if !matches!(phase, Some((true, _))) {
+                    acc(phase, at, &mut working, &mut waiting);
+                    phase = Some((true, at));
+                }
+            }
+            Event::Stall { .. } => {
+                acc(phase, at, &mut working, &mut waiting);
+                phase = Some((false, at));
+            }
+            Event::Done { .. } | Event::Fail { .. } | Event::Cancel { .. } => {
+                acc(phase, at, &mut working, &mut waiting);
+                phase = None;
+            }
+            _ => {}
+        }
+    }
+    acc(phase, now, &mut working, &mut waiting);
+    (working.max(0) as u64, waiting.max(0) as u64)
+}
+
+fn task_history(plan: &Plan, id: TaskId) -> Vec<Value> {
+    use estado_core::summary::{event_task, phrase};
+    plan.timeline
+        .iter()
+        .rev()
+        .filter_map(|it| {
+            let ev = it.event.as_ref()?;
+            if event_task(ev) != Some(id) {
+                return None;
+            }
+            Some(json!({
+                "at": it.at.map(ts),
+                "text": phrase(ev)?,
+                "reconstructed": it.reconstructed,
+            }))
+        })
+        .take(TASK_HISTORY_MAX)
+        .collect()
+}
+
+fn task(plan: &Plan, t: &Task, now: jiff::Timestamp) -> Value {
     let stall = t.stall.as_ref().map(|s| match s {
         Stall::Question(q) => json!({ "question": q.to_string() }),
         Stall::Text(r) => json!({ "reason": r }),
     });
+    let (working_secs, waiting_secs) = task_durations(plan, t.id, now);
+    let context: Vec<Value> = t
+        .context
+        .iter()
+        .rev()
+        .map(|(at, text)| json!({ "at": ts(*at), "text": text }))
+        .collect();
     json!({
         "id": t.id.to_string(),
         "parent": t.id.parent().map(|p| p.to_string()),
@@ -116,9 +247,48 @@ fn task(plan: &Plan, t: &Task) -> Value {
         "pushed": t.pushed,
         "pr": t.pr,
         "description": t.description,
+        "context": context,
+        "history": task_history(plan, t.id),
+        "expect_secs": t.expect_secs,
+        "active_since": t.active_since.map(ts),
+        "working_secs": working_secs,
+        "waiting_secs": waiting_secs,
         "created": ts(t.created),
         "updated": ts(t.updated),
     })
+}
+
+pub(crate) fn question_json(q: &estado_core::replay::Question) -> Value {
+    json!({
+        "q": q.q.to_string(),
+        "task": q.task.map(|t| t.to_string()),
+        "text": q.text,
+        "asked": ts(q.asked),
+        "pick": q.pick.as_ref().map(|(_, p)| p),
+        "sure": q.pick.as_ref().map(|(s, _)| s),
+        "options": q.options,
+        "why": q.why,
+        "priority": q.priority,
+        "recall_pending": q.recall_pending,
+        "reply": q.reply.as_ref().map(|(k, t)| json!({ "how": k.word(), "text": t })),
+    })
+}
+
+fn sessions_json(plan: &Plan, home: Option<&Path>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in plan.sessions.iter().rev() {
+        if seen.insert(s.agent.as_str()) {
+            out.push(json!({
+                "agent": s.agent,
+                "id": s.id,
+                "folder": s.folder,
+                "at": ts(s.at),
+                "resume": estado_core::status::resume_command(s, home),
+            }));
+        }
+    }
+    out
 }
 
 /// The plan's latest events in plain words, newest first.
@@ -149,27 +319,40 @@ pub fn view(
     log_lines: usize,
     size: usize,
 ) -> Value {
+    view_with_home(
+        id,
+        name,
+        board,
+        presence,
+        log_lines,
+        size,
+        estado_core::registry::home().as_deref(),
+        estado_core::clock::now().timestamp(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn view_with_home(
+    id: &str,
+    name: &str,
+    board: &Board,
+    presence: Presence,
+    log_lines: usize,
+    size: usize,
+    home: Option<&Path>,
+    now: jiff::Timestamp,
+) -> Value {
     let plan = board.current();
     let (done, total) = plan.counts();
-    let tasks: Vec<Value> = plan.visible_tasks().iter().map(|t| task(plan, t)).collect();
+    let tasks: Vec<Value> = plan
+        .visible_tasks()
+        .iter()
+        .map(|t| task(plan, t, now))
+        .collect();
     let questions: Vec<Value> = plan
         .open_questions()
         .iter()
-        .map(|q| {
-            json!({
-                "q": q.q.to_string(),
-                "task": q.task.map(|t| t.to_string()),
-                "text": q.text,
-                "asked": ts(q.asked),
-                "pick": q.pick.as_ref().map(|(_, p)| p),
-                "sure": q.pick.as_ref().map(|(s, _)| s),
-                "options": q.options,
-                "why": q.why,
-                "priority": q.priority,
-                "recall_pending": q.recall_pending,
-                "reply": q.reply.as_ref().map(|(k, t)| json!({ "how": k.word(), "text": t })),
-            })
-        })
+        .map(|q| question_json(q))
         .collect();
     let decisions: Vec<Value> = plan
         .decisions
@@ -213,26 +396,33 @@ pub fn view(
         "decisions": decisions,
         "messages": messages,
         "recent": recent(plan, RECENT),
+        "sessions": sessions_json(plan, home),
     })
 }
 
-/// `/view` for a project root: read the log once, replay it.
+/// `/view` for a project root: uses the cached board replay when the log is unchanged.
 pub fn view_of(root: &std::path::Path, id: &str) -> std::io::Result<Value> {
-    let bytes = std::fs::read(root.join(estado_core::project::DIR).join("log"))?;
-    let lines = complete_lines(&bytes).len();
-    let board = estado_core::replay::replay(&estado_core::format::parse_all(
-        &String::from_utf8_lossy(&bytes),
-    ));
+    view_of_with_home(root, id, estado_core::registry::home().as_deref())
+}
+
+pub fn view_of_with_home(
+    root: &std::path::Path,
+    id: &str,
+    home: Option<&Path>,
+) -> std::io::Result<Value> {
+    let cached = load_cached_board(root)?;
     let presence = estado_core::presence::of(root, std::time::SystemTime::now());
-    let mut v = view(
+    let mut v = view_with_home(
         id,
         &estado_core::project::name(root),
-        &board,
+        &cached.board,
         presence,
-        lines,
-        bytes.len(),
+        cached.log_lines,
+        cached.size,
+        home,
+        estado_core::clock::now().timestamp(),
     );
-    v["log_id"] = log_id(&bytes).into();
+    v["log_id"] = cached.log_id.into();
     Ok(v)
 }
 
@@ -311,5 +501,75 @@ mod tests {
         assert_eq!(v["messages"][0]["replies"][0]["text"], "hello");
         assert_eq!(v["recent"][0]["text"], "agent replied to M1: hello");
         assert_eq!(v["counts"], json!({ "done": 0, "total": 1 }));
+    }
+
+    #[test]
+    fn view_includes_sessions_context_history_expect_and_durations() {
+        let log = "\
+2026-12-10T10:00:00+00:00 SESSION antigravity abc-123 \"/home/u/proj\"
+2026-12-10T10:00:00+00:00 NEW_TASK 1 \"Build cache\"
+2026-12-10T10:01:00+00:00 TASK_STARTED 1
+2026-12-10T10:01:00+00:00 TASK_EXPECT 1 900s
+2026-12-10T10:03:00+00:00 TASK_CONTEXT 1 \"Keyed by size+mtime+log_id\"
+2026-12-10T10:04:00+00:00 TASK_STALLED 1 \"waiting on review\"
+2026-12-10T10:06:00+00:00 TASK_RESUMED 1 \"approved\"
+";
+        let board = replay(&parse_all(log));
+        let now: jiff::Timestamp = "2026-12-10T10:10:00Z".parse().unwrap();
+        let v = view_with_home(
+            "abc",
+            "proj",
+            &board,
+            Presence::Active,
+            7,
+            log.len(),
+            Some(Path::new("/home/u")),
+            now,
+        );
+        assert_eq!(v["sessions"][0]["agent"], "antigravity");
+        assert_eq!(
+            v["sessions"][0]["resume"],
+            "cd ~/proj && agy --resume abc-123"
+        );
+        let t = &v["tasks"][0];
+        assert_eq!(t["expect_secs"], 900);
+        assert_eq!(t["active_since"], "2026-12-10T10:06:00Z");
+        // Worked 10:01..10:04 (180s) + 10:06..10:10 (240s) = 420s; waited 10:04..10:06 = 120s.
+        assert_eq!(t["working_secs"], 420);
+        assert_eq!(t["waiting_secs"], 120);
+        assert_eq!(t["context"][0]["text"], "Keyed by size+mtime+log_id");
+        assert!(!t["history"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn board_cache_hits_and_invalidates_on_append() {
+        let d = tempfile::tempdir().unwrap();
+        let estado_dir = d.path().join(".estado");
+        std::fs::create_dir_all(&estado_dir).unwrap();
+        let log_path = estado_dir.join("log");
+        std::fs::write(
+            &log_path,
+            "# estado log v1\n2026-12-10T10:00:00+00:00 NEW_TASK 1 \"First\"\n",
+        )
+        .unwrap();
+        let first = load_cached_board(d.path()).unwrap();
+        let second = load_cached_board(d.path()).unwrap();
+        assert!(
+            Arc::ptr_eq(&first.board, &second.board),
+            "expected cache hit"
+        );
+        assert_eq!(first.board.current().counts(), (0, 1));
+
+        std::fs::write(
+            &log_path,
+            "# estado log v1\n2026-12-10T10:00:00+00:00 NEW_TASK 1 \"First\"\n2026-12-10T10:01:00+00:00 TASK_DONE 1\n",
+        )
+        .unwrap();
+        let third = load_cached_board(d.path()).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first.board, &third.board),
+            "expected cache invalidation"
+        );
+        assert_eq!(third.board.current().counts(), (1, 1));
     }
 }

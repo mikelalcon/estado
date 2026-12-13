@@ -36,6 +36,10 @@ pub struct Task {
     pub description: Option<String>,
     /// Context notes (detail mode), oldest first.
     pub context: Vec<(Ts, String)>,
+    /// Expected working duration in seconds (latest `TASK_EXPECT` wins).
+    pub expect_secs: Option<u64>,
+    /// Timestamp when the task last entered `IN_PROGRESS` (None when not in progress).
+    pub active_since: Option<Ts>,
     pub created: Ts,
     pub updated: Ts,
 }
@@ -352,6 +356,8 @@ impl Plan {
                             pr: None,
                             description: None,
                             context: vec![],
+                            expect_secs: None,
+                            active_since: None,
                             created: at,
                             updated: at,
                         },
@@ -359,8 +365,14 @@ impl Plan {
                 }
             },
             Event::Rename { id, title } => self.with_task(*id, at, |t| t.title = title.clone()),
-            Event::Start { id } => self.with_task(*id, at, |t| t.set_status(Status::InProgress)),
+            Event::Start { id } => self.with_task(*id, at, |t| {
+                t.set_status(Status::InProgress);
+                t.active_since = Some(at);
+            }),
             Event::Progress { id, pct, msg, slow } => self.with_task(*id, at, |t| {
+                if t.status != Status::InProgress {
+                    t.active_since = Some(at);
+                }
                 t.set_status(Status::InProgress);
                 t.pct = Some(*pct);
                 t.msg = Some(msg.clone());
@@ -368,26 +380,31 @@ impl Plan {
             }),
             Event::Stall { id, on } => self.with_task(*id, at, |t| {
                 t.set_status(Status::Stalled);
+                t.active_since = None;
                 t.stall = Some(on.clone());
             }),
             Event::Resume { id, msg } => self.with_task(*id, at, |t| {
                 t.set_status(Status::InProgress);
+                t.active_since = Some(at);
                 if msg.is_some() {
                     t.msg = msg.clone();
                 }
             }),
             Event::Done { id, msg } => self.with_task(*id, at, |t| {
                 t.set_status(Status::Done);
+                t.active_since = None;
                 if msg.is_some() {
                     t.msg = msg.clone();
                 }
             }),
             Event::Fail { id, reason } => self.with_task(*id, at, |t| {
                 t.set_status(Status::Failed);
+                t.active_since = None;
                 t.msg = Some(reason.clone());
             }),
             Event::Cancel { id, reason } => self.with_task(*id, at, |t| {
                 t.set_status(Status::Cancelled);
+                t.active_since = None;
                 t.msg = Some(reason.clone());
             }),
             Event::Delete { id, .. } => self.with_task(*id, at, |t| t.deleted = true),
@@ -405,6 +422,7 @@ impl Plan {
             Event::Context { id, text } => {
                 self.with_task(*id, at, |t| t.context.push((at, text.clone())))
             }
+            Event::Expect { id, secs } => self.with_task(*id, at, |t| t.expect_secs = Some(*secs)),
             Event::DetailOn { .. }
             | Event::DetailOff { .. }
             | Event::About { .. }
@@ -1015,6 +1033,7 @@ mod tests {
                     title: "t2".into(),
                 },
                 Event::Start { id },
+                Event::Expect { id, secs: 900 },
                 Event::Progress {
                     id,
                     pct: 40,
@@ -1285,10 +1304,40 @@ mod tests {
             r#"TASK_STALLED 9"#,
             r#"TASK_COMMITTED 9 "sha""#,
             r#"OPEN_QUESTION 3 "q""#,
+            "TASK_EXPECT 1 0",
+            "TASK_EXPECT 1 -5",
             "FOO 1",
         ] {
             let e = entry(&format!("2026-12-10T15:00:00+01:00 {l}"));
             assert_eq!(Event::from_entry(&e), None, "{l}");
         }
+    }
+
+    #[test]
+    fn duration_parse_format_and_expect_replay() {
+        use crate::event::{format_duration, parse_duration_secs};
+
+        assert_eq!(parse_duration_secs("45s"), Some(45));
+        assert_eq!(parse_duration_secs("15m"), Some(900));
+        assert_eq!(parse_duration_secs("1h30m"), Some(5400));
+        assert_eq!(parse_duration_secs("2d"), Some(172_800));
+        assert_eq!(parse_duration_secs("0s"), None);
+        assert_eq!(parse_duration_secs("15"), None);
+        assert_eq!(parse_duration_secs("8d"), None);
+        assert_eq!(format_duration(45), "45s");
+        assert_eq!(format_duration(900), "15m");
+        assert_eq!(format_duration(5400), "1h 30m");
+        assert_eq!(format_duration(86_400), "1d");
+
+        let b = board(&log!(
+            r#"NEW_TASK 1 "Long run""#,
+            "TASK_STARTED 1",
+            "TASK_EXPECT 1 900s",
+            "TASK_STALLED 1 \"waiting\"",
+            "TASK_RESUMED 1",
+        ));
+        let t = b.current().task(id("1")).unwrap();
+        assert_eq!(t.expect_secs, Some(900));
+        assert!(t.active_since.is_some());
     }
 }

@@ -113,6 +113,11 @@ pub enum Event {
         id: TaskId,
         text: String,
     },
+    /// Expected working duration for a task or subtask, in seconds (1s..=7d).
+    Expect {
+        id: TaskId,
+        secs: u64,
+    },
     DetailOn {
         reason: Option<String>,
     },
@@ -208,6 +213,8 @@ pub const EVENT_NAMES: &[&str] = &[
     "SUBTASK_DESCRIBED",
     "TASK_CONTEXT",
     "SUBTASK_CONTEXT",
+    "TASK_EXPECT",
+    "SUBTASK_EXPECT",
     "DETAIL_ON",
     "DETAIL_OFF",
     "PROJECT_ABOUT",
@@ -266,6 +273,7 @@ impl Event {
             Event::Pr { id, .. } => pick(id, "TASK_PR", "SUBTASK_PR"),
             Event::Described { id, .. } => pick(id, "TASK_DESCRIBED", "SUBTASK_DESCRIBED"),
             Event::Context { id, .. } => pick(id, "TASK_CONTEXT", "SUBTASK_CONTEXT"),
+            Event::Expect { id, .. } => pick(id, "TASK_EXPECT", "SUBTASK_EXPECT"),
             Event::DetailOn { .. } => "DETAIL_ON",
             Event::DetailOff { .. } => "DETAIL_OFF",
             Event::About { .. } => "PROJECT_ABOUT",
@@ -303,6 +311,7 @@ impl Event {
             Event::Described { id, text: t } | Event::Context { id, text: t } => {
                 vec![word(id), text(t)]
             }
+            Event::Expect { id, secs } => vec![word(id), word(format!("{secs}s"))],
             Event::DetailOn { reason } | Event::DetailOff { reason } => {
                 let mut v = vec![];
                 opt_text(&mut v, reason);
@@ -474,6 +483,10 @@ impl Event {
                 id: a.id()?,
                 text: a.text()?,
             },
+            "TASK_EXPECT" => Event::Expect {
+                id: a.id()?,
+                secs: parse_duration_secs(&a.word()?)?,
+            },
             "DETAIL_ON" => Event::DetailOn {
                 reason: a.opt_text(),
             },
@@ -621,6 +634,62 @@ impl Args<'_> {
             }
             Token::Text(_) => None,
         })
+    }
+}
+
+/// Parse a human duration (`30s`, `15m`, `1h`, `1h30m`, `2d`) into seconds (1..=604800).
+pub fn parse_duration_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total: u64 = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start || i >= bytes.len() {
+            return None;
+        }
+        let n: u64 = s[start..i].parse().ok()?;
+        let mult: u64 = match bytes[i] {
+            b's' | b'S' => 1,
+            b'm' | b'M' => 60,
+            b'h' | b'H' => 3600,
+            b'd' | b'D' => 86_400,
+            _ => return None,
+        };
+        i += 1;
+        total = total.checked_add(n.checked_mul(mult)?)?;
+    }
+    (1..=604_800).contains(&total).then_some(total)
+}
+
+/// Format seconds as a short duration (`45s`, `15m`, `1h 30m`, `2d`).
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else {
+        let d = secs / 86_400;
+        let h = (secs % 86_400) / 3600;
+        if h == 0 {
+            format!("{d}d")
+        } else {
+            format!("{d}d {h}h")
+        }
     }
 }
 

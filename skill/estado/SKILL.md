@@ -33,8 +33,8 @@ estado about "what is being built"        one line, max 100 characters (latest w
 estado reply M3 "answer"                  answer the user's message M3
 estado add "title"                        new task            -> 9
 estado add 9 "title"                      new subtask of 9    -> 9.1
-estado start 9.1
-estado progress 9.1 40 "what happened" ["why it is slow"]
+estado start 9.1 [--expect 15m]
+estado progress 9.1 40 "what happened" ["why it is slow"] [--expect 30m]
 estado stall 9.1 Q3                       waiting on question Q3
 estado stall 9.1 "waiting for CI"         waiting on something else
 estado resume 9.1 ["msg"]

@@ -37,6 +37,8 @@ const CONNECT: Duration = Duration::from_secs(5);
 const READ: Duration = Duration::from_secs(15);
 /// Longer than the server's 15 s keep-alive pings.
 const EVENTS_READ: Duration = Duration::from_secs(40);
+/// Upper bound on a single HTTP response body (16 MiB).
+const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 
 /// Accepts the server's certificate only if its fingerprint is the pinned one; names and
 /// dates are not checked (the certificate is self-signed and pinned).
@@ -215,11 +217,17 @@ impl Client {
         let mut tls = self.connect(READ)?;
         self.send(&mut tls, method, path, body, headers)?;
         let mut raw = Vec::new();
-        match tls.read_to_end(&mut raw) {
+        match (&mut tls).take(MAX_RESPONSE + 1).read_to_end(&mut raw) {
             Ok(_) => {}
             // Some servers close without close_notify; what arrived is still the answer.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
             Err(e) => return Err(format!("{}: {e}", self.addr)),
+        }
+        if raw.len() as u64 > MAX_RESPONSE {
+            return Err(format!(
+                "{}: response exceeded {MAX_RESPONSE} bytes",
+                self.addr
+            ));
         }
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut resp = httparse::Response::new(&mut headers);

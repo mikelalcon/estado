@@ -63,14 +63,26 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 Ok((ev, ok(id.to_string(), None)))
             })
         }
-        Cmd::Start { id } => transition(store, *id, "IN_PROGRESS", |id| Event::Start { id }),
-        Cmd::Progress { id, pct, msg, slow } => {
+        Cmd::Start { id, expect } => {
+            transition_with_expect(store, *id, "IN_PROGRESS", expect.as_deref(), |id| {
+                Event::Start { id }
+            })
+        }
+        Cmd::Progress {
+            id,
+            pct,
+            msg,
+            slow,
+            expect,
+        } => {
             let pct = parse_pct(pct)?;
-            transition(store, *id, "IN_PROGRESS", |id| Event::Progress {
-                id,
-                pct,
-                msg: msg.clone(),
-                slow: slow.clone(),
+            transition_with_expect(store, *id, "IN_PROGRESS", expect.as_deref(), |id| {
+                Event::Progress {
+                    id,
+                    pct,
+                    msg: msg.clone(),
+                    slow: slow.clone(),
+                }
             })
         }
         Cmd::Stall { id, on } => {
@@ -344,5 +356,34 @@ fn transition(
         let ev = make(id);
         let w = check(b, &ev)?;
         Ok((ev, ok(format!("{id} {label}"), w)))
+    })
+}
+
+fn transition_with_expect(
+    store: &Store,
+    id: TaskId,
+    label: &str,
+    expect: Option<&str>,
+    make: impl FnOnce(TaskId) -> Event,
+) -> Result<Outcome, CmdError> {
+    let Some(raw) = expect else {
+        return transition(store, id, label, make);
+    };
+    let secs = crate::event::parse_duration_secs(raw).ok_or_else(|| {
+        CmdError::Usage(format!(
+            "invalid duration {raw:?}: use e.g. 30s, 15m, 1h30m (1s to 7d)"
+        ))
+    })?;
+    let primary = make(id);
+    let stamp = crate::clock::stamp(&crate::clock::now());
+    store.transact_many(|b: &Board| {
+        let mut sim = b.clone();
+        let w = check(&sim, &primary)?;
+        let l1 = crate::format::render_entry(&stamp, primary.name(), &primary.args());
+        sim.push(&crate::format::parse_line(&l1));
+        let exp = Event::Expect { id, secs };
+        check(&sim, &exp)?;
+        let l2 = crate::format::render_entry(&stamp, exp.name(), &exp.args());
+        Ok((vec![l1, l2], ok(format!("{id} {label}"), w)))
     })
 }

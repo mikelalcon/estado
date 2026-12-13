@@ -5,9 +5,9 @@ use estado_client::servers::{
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -41,12 +41,14 @@ struct AppState {
     watchers: Mutex<HashMap<String, WatcherHandle>>,
 }
 
+type SharedState = Arc<AppState>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl AppState {
-    fn new() -> Self {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+    fn new(home: PathBuf) -> Self {
         Self {
             home,
             clients: Mutex::new(HashMap::new()),
@@ -56,15 +58,12 @@ impl AppState {
     }
 
     fn client_for(&self, server: &str) -> Result<Client, String> {
-        if let Some(c) = self.clients.lock().unwrap().get(server).cloned() {
+        if let Some(c) = lock(&self.clients).get(server).cloned() {
             return Ok(c);
         }
         if server == "local" {
             let c = Client::local(&self.home)?;
-            self.clients
-                .lock()
-                .unwrap()
-                .insert("local".to_string(), c.clone());
+            lock(&self.clients).insert("local".to_string(), c.clone());
             return Ok(c);
         }
         let saved = load_servers(&self.home)
@@ -72,16 +71,14 @@ impl AppState {
             .find(|s| s.name == server)
             .ok_or_else(|| format!("unknown server: {server}"))?;
         let (c, _) = Client::connect_any(&saved.addrs, &saved.fingerprint, &saved.token)?;
-        self.clients
-            .lock()
-            .unwrap()
-            .insert(server.to_string(), c.clone());
+        lock(&self.clients).insert(server.to_string(), c.clone());
         Ok(c)
     }
 
     fn ordered_snapshots(&self) -> Vec<ServerSnapshot> {
-        let map = self.snapshots.lock().unwrap();
+        let map = lock(&self.snapshots);
         let mut out = Vec::new();
+        #[cfg(not(mobile))]
         if let Some(local) = map.get("local") {
             out.push(local.clone());
         } else {
@@ -117,7 +114,7 @@ fn extract_projects(v: &Value) -> Vec<Value> {
 }
 
 fn fetch_snapshot(
-    home: &std::path::Path,
+    home: &Path,
     name: &str,
     saved: Option<&SavedServer>,
 ) -> (Option<Client>, ServerSnapshot) {
@@ -201,11 +198,10 @@ fn fetch_snapshot(
     }
 }
 
-fn spawn_watcher(app: AppHandle, name: String, saved: Option<SavedServer>) {
+fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option<SavedServer>) {
     let stop = Arc::new(AtomicBool::new(false));
     {
-        let state = app.state::<AppState>();
-        let mut watchers = state.watchers.lock().unwrap();
+        let mut watchers = lock(&state.watchers);
         if let Some(prev) = watchers.insert(
             name.clone(),
             WatcherHandle {
@@ -218,10 +214,9 @@ fn spawn_watcher(app: AppHandle, name: String, saved: Option<SavedServer>) {
     std::thread::spawn(move || {
         let mut backoff = Duration::from_secs(1);
         while !stop.load(Ordering::Relaxed) {
-            let state = app.state::<AppState>();
             let (client_opt, snap) = fetch_snapshot(&state.home, &name, saved.as_ref());
             {
-                let mut clients = state.clients.lock().unwrap();
+                let mut clients = lock(&state.clients);
                 match &client_opt {
                     Some(c) => {
                         clients.insert(name.clone(), c.clone());
@@ -231,11 +226,7 @@ fn spawn_watcher(app: AppHandle, name: String, saved: Option<SavedServer>) {
                     }
                 }
             }
-            state
-                .snapshots
-                .lock()
-                .unwrap()
-                .insert(name.clone(), snap.clone());
+            lock(&state.snapshots).insert(name.clone(), snap.clone());
             let _ = app.emit("estado://server-update", &snap);
 
             let Some(client) = client_opt else {
@@ -261,11 +252,7 @@ fn spawn_watcher(app: AppHandle, name: String, saved: Option<SavedServer>) {
                             error: None,
                             projects: extract_projects(&v),
                         };
-                        state
-                            .snapshots
-                            .lock()
-                            .unwrap()
-                            .insert(name.clone(), updated.clone());
+                        lock(&state.snapshots).insert(name.clone(), updated.clone());
                         let _ = app.emit("estado://server-update", &updated);
                     }
                     if ev_name == "changed"
@@ -295,62 +282,78 @@ fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
     }
 }
 
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("background task failed: {e}"))?
+}
+
 #[tauri::command]
-fn list_servers(state: State<'_, AppState>) -> Vec<ServerSnapshot> {
+fn list_servers(state: State<'_, SharedState>) -> Vec<ServerSnapshot> {
     state.ordered_snapshots()
 }
 
 #[tauri::command]
-fn refresh_all(app: AppHandle, state: State<'_, AppState>) -> Vec<ServerSnapshot> {
-    let (local_client, local_snap) = fetch_snapshot(&state.home, "local", None);
-    {
-        let mut clients = state.clients.lock().unwrap();
-        if let Some(c) = local_client {
-            clients.insert("local".into(), c);
-        } else {
-            clients.remove("local");
-        }
-    }
-    state
-        .snapshots
-        .lock()
-        .unwrap()
-        .insert("local".into(), local_snap.clone());
-    let _ = app.emit("estado://server-update", &local_snap);
-
-    for saved in load_servers(&state.home) {
-        let (c_opt, snap) = fetch_snapshot(&state.home, &saved.name, Some(&saved));
+async fn refresh_all(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<Vec<ServerSnapshot>, String> {
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        #[cfg(not(mobile))]
         {
-            let mut clients = state.clients.lock().unwrap();
-            if let Some(c) = c_opt {
-                clients.insert(saved.name.clone(), c);
-            } else {
-                clients.remove(&saved.name);
+            let (local_client, local_snap) = fetch_snapshot(&st.home, "local", None);
+            {
+                let mut clients = lock(&st.clients);
+                if let Some(c) = local_client {
+                    clients.insert("local".into(), c);
+                } else {
+                    clients.remove("local");
+                }
             }
+            lock(&st.snapshots).insert("local".into(), local_snap.clone());
+            let _ = app.emit("estado://server-update", &local_snap);
         }
-        state
-            .snapshots
-            .lock()
-            .unwrap()
-            .insert(saved.name.clone(), snap.clone());
-        let _ = app.emit("estado://server-update", &snap);
-    }
-    state.ordered_snapshots()
+
+        for saved in load_servers(&st.home) {
+            let (c_opt, snap) = fetch_snapshot(&st.home, &saved.name, Some(&saved));
+            {
+                let mut clients = lock(&st.clients);
+                if let Some(c) = c_opt {
+                    clients.insert(saved.name.clone(), c);
+                } else {
+                    clients.remove(&saved.name);
+                }
+            }
+            lock(&st.snapshots).insert(saved.name.clone(), snap.clone());
+            let _ = app.emit("estado://server-update", &snap);
+        }
+        Ok(st.ordered_snapshots())
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_project_view(
-    state: State<'_, AppState>,
+async fn get_project_view(
+    state: State<'_, SharedState>,
     server: String,
     project_id: String,
 ) -> Result<Value, String> {
-    let client = state.client_for(&server)?;
-    client.project_view(&project_id)
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let client = st.client_for(&server)?;
+        client.project_view(&project_id)
+    })
+    .await
 }
 
 #[tauri::command]
-fn reply_question(
-    state: State<'_, AppState>,
+async fn reply_question(
+    state: State<'_, SharedState>,
     server: String,
     project_id: String,
     q: String,
@@ -358,91 +361,121 @@ fn reply_question(
     n: Option<u8>,
     idempotency_key: Option<String>,
 ) -> Result<Value, String> {
-    let client = state.client_for(&server)?;
-    client.reply_question(&project_id, &q, &how, n, idempotency_key.as_deref())
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let client = st.client_for(&server)?;
+        client.reply_question(&project_id, &q, &how, n, idempotency_key.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
-fn send_message(
-    state: State<'_, AppState>,
+async fn send_message(
+    state: State<'_, SharedState>,
     server: String,
     project_id: String,
     text: String,
     idempotency_key: Option<String>,
 ) -> Result<Value, String> {
-    let client = state.client_for(&server)?;
-    client.send_message(&project_id, &text, idempotency_key.as_deref())
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let client = st.client_for(&server)?;
+        client.send_message(&project_id, &text, idempotency_key.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
-fn add_server(
+async fn add_server(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: State<'_, SharedState>,
     pair_url: String,
     custom_name: Option<String>,
 ) -> Result<ServerSnapshot, String> {
-    let parsed = parse_pair_url(&pair_url)?;
-    let raw_name = custom_name
-        .filter(|s| !s.trim().is_empty())
-        .or(parsed.name)
-        .unwrap_or_else(|| "remote".to_string());
-    let name = check_server_name(&raw_name)?;
-    let (client, v) = Client::connect_any(&parsed.addrs, &parsed.fingerprint, &parsed.token)?;
-    let saved = SavedServer {
-        name: name.clone(),
-        addrs: parsed.addrs,
-        fingerprint: parsed.fingerprint,
-        token: parsed.token,
-    };
-    save_server(&state.home, saved.clone())?;
-    let snap = ServerSnapshot {
-        name: name.clone(),
-        is_local: false,
-        online: true,
-        addr: Some(client.addr.clone()),
-        error: None,
-        projects: extract_projects(&v),
-    };
-    state.clients.lock().unwrap().insert(name.clone(), client);
-    state
-        .snapshots
-        .lock()
-        .unwrap()
-        .insert(name.clone(), snap.clone());
-    let _ = app.emit("estado://server-update", &snap);
-    spawn_watcher(app, name, Some(saved));
-    Ok(snap)
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let parsed = parse_pair_url(&pair_url)?;
+        let raw_name = custom_name
+            .filter(|s| !s.trim().is_empty())
+            .or(parsed.name)
+            .unwrap_or_else(|| "remote".to_string());
+        let name = check_server_name(&raw_name)?;
+        let (client, v) = Client::connect_any(&parsed.addrs, &parsed.fingerprint, &parsed.token)?;
+        let saved = SavedServer {
+            name: name.clone(),
+            addrs: parsed.addrs,
+            fingerprint: parsed.fingerprint,
+            token: parsed.token,
+        };
+        save_server(&st.home, saved.clone())?;
+        let snap = ServerSnapshot {
+            name: name.clone(),
+            is_local: false,
+            online: true,
+            addr: Some(client.addr.clone()),
+            error: None,
+            projects: extract_projects(&v),
+        };
+        lock(&st.clients).insert(name.clone(), client);
+        lock(&st.snapshots).insert(name.clone(), snap.clone());
+        let _ = app.emit("estado://server-update", &snap);
+        spawn_watcher(app, Arc::clone(&st), name, Some(saved));
+        Ok(snap)
+    })
+    .await
 }
 
 #[tauri::command]
-fn remove_remote_server(
-    state: State<'_, AppState>,
+async fn remove_remote_server(
+    state: State<'_, SharedState>,
     name: String,
 ) -> Result<Vec<ServerSnapshot>, String> {
-    if name == "local" {
-        return Err("cannot remove the local server".into());
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        if name == "local" {
+            return Err("cannot remove the local server".into());
+        }
+        remove_server(&st.home, &name)?;
+        if let Some(w) = lock(&st.watchers).remove(&name) {
+            w.stop.store(true, Ordering::Relaxed);
+        }
+        lock(&st.clients).remove(&name);
+        lock(&st.snapshots).remove(&name);
+        Ok(st.ordered_snapshots())
+    })
+    .await
+}
+
+fn resolve_home(app: &AppHandle) -> PathBuf {
+    #[cfg(mobile)]
+    if let Ok(dir) = app.path().app_data_dir() {
+        return dir;
     }
-    remove_server(&state.home, &name)?;
-    if let Some(w) = state.watchers.lock().unwrap().remove(&name) {
-        w.stop.store(true, Ordering::Relaxed);
-    }
-    state.clients.lock().unwrap().remove(&name);
-    state.snapshots.lock().unwrap().remove(&name);
-    Ok(state.ordered_snapshots())
+    let _ = app;
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app_state = AppState::new();
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
-        .manage(app_state)
         .setup(|app| {
             let handle = app.handle().clone();
-            let home = app.state::<AppState>().home.clone();
-            spawn_watcher(handle.clone(), "local".into(), None);
+            let home = resolve_home(&handle);
+            let app_state: SharedState = Arc::new(AppState::new(home.clone()));
+            app.manage(Arc::clone(&app_state));
+            #[cfg(not(mobile))]
+            spawn_watcher(handle.clone(), Arc::clone(&app_state), "local".into(), None);
             for saved in load_servers(&home) {
-                spawn_watcher(handle.clone(), saved.name.clone(), Some(saved));
+                spawn_watcher(
+                    handle.clone(),
+                    Arc::clone(&app_state),
+                    saved.name.clone(),
+                    Some(saved),
+                );
             }
             Ok(())
         })

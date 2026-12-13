@@ -157,6 +157,7 @@ fn projects_lists_registered_projects() {
     assert_eq!(p["path"], root.display().to_string());
     assert_eq!(p["total"], 1);
     assert_eq!(p["open_questions"], 1);
+    assert_eq!(p["questions"][0]["text"], "Keep old saves?");
     assert_eq!(p["presence"], "none");
     assert_eq!(p["missing"], false);
     assert_eq!(p["id"].as_str().unwrap().len(), 16);

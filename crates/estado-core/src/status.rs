@@ -127,6 +127,9 @@ fn in_progress_line(plan: &Plan, t: &Task, full: bool) -> String {
     if let Some(m) = &t.msg {
         s.push_str(&format!(" {}", qs(m, full)));
     }
+    if let Some(secs) = t.expect_secs {
+        s.push_str(&format!(" ~{}", crate::event::format_duration(secs)));
+    }
     if let Some(sl) = &t.slow {
         s.push_str(&format!(" slow: {}", qs(sl, full)));
     }

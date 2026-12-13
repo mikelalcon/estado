@@ -885,3 +885,33 @@ fn recent_flag_takes_a_count() {
         .assert()
         .code(2);
 }
+
+#[test]
+fn start_and_progress_accept_expect_duration() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "Backtest sweep"]);
+    ok(&root, &home, &["start", "1", "--expect", "15m"]);
+    assert!(log(&root).iter().any(|l| l.contains("TASK_EXPECT 1 900s")));
+    estado(&root, &home)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("~15m"));
+
+    ok(
+        &root,
+        &home,
+        &["progress", "1", "40", "halfway", "--expect", "1h30m"],
+    );
+    assert!(log(&root).iter().any(|l| l.contains("TASK_EXPECT 1 5400s")));
+    estado(&root, &home)
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("~1h 30m"));
+
+    estado(&root, &home)
+        .args(["start", "1", "--expect", "bogus"])
+        .assert()
+        .code(2);
+}
