@@ -541,7 +541,7 @@ fn assert_no_icons(text: &str) {
 }
 
 #[test]
-fn session_start_delivers_and_only_claude_mentions_wait() {
+fn session_start_delivers_and_only_supported_agents_mention_wait() {
     for agent in ["claude", "codex", "antigravity"] {
         let (_d, root, home) = recalled_project();
         let stdin = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
@@ -552,8 +552,13 @@ fn session_start_delivers_and_only_claude_mentions_wait() {
         // Delivered first, then rendered: the summary does not still say RECALLED.
         assert!(!out.contains("RECALLED"), "{agent}: {out}");
         assert_eq!(delivered(&root), 1);
-        let has_wait = out.contains("wait` running") && out.contains("run_in_background");
-        assert_eq!(has_wait, agent == "claude", "{agent}: {out}");
+        let has_claude_wait = out.contains("wait` running") && out.contains("run_in_background");
+        let has_agy_wait = out.contains("wait` running") && out.contains("WaitMsBeforeAsync");
+        assert_eq!(has_claude_wait, agent == "claude", "{agent}: {out}");
+        assert_eq!(has_agy_wait, agent == "antigravity", "{agent}: {out}");
+        if agent == "codex" {
+            assert!(!out.contains("estado wait"), "{agent}: {out}");
+        }
     }
 }
 

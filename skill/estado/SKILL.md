@@ -119,9 +119,10 @@ then shows DETAIL ON, and the session-start summary reminds you.
 
 ## Questions the user recalls from the viewer
 The user can click an open question in the viewer to have you ask it again. Only if your
-session-start summary tells you to keep `estado wait` running (Claude Code), and only in
-the main session (never in subagents): keep it running in the background (Bash with
-`run_in_background`). When it ends, do what it printed, then start it again. If it fails,
+session-start summary tells you to keep `estado wait` running (Claude Code, Antigravity),
+and only in the main session (never in subagents): keep it running in the background
+(Claude: Bash `run_in_background`; Antigravity: `run_command` with `WaitMsBeforeAsync: 500`,
+without `IsDaemon`). When it ends, do what it printed, then start it again. If it fails,
 tell the user once and don't restart it; if it says it's already running, leave it.
 What it prints is a question to put to the user again (ask it in plain words, labeled
 with its id), or their reply from the viewer: they accepted your pick or chose an option

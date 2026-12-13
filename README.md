@@ -82,7 +82,7 @@ pick, choose an option or reject it.
 | --- | --- | --- | --- |
 | Claude Code | yes | yes | within about a second, even while the agent is idle |
 | Codex | yes | after you trust them (`/hooks`) | with your next message |
-| Antigravity | yes | yes (the App/IDE needs one allowlist click) | with your next message |
+| Antigravity | yes | yes (the App/IDE needs one allowlist click) | within about a second, even while the agent is idle |
 
 ## Install
 
@@ -179,12 +179,13 @@ On a question's card (`→`) you can also accept the pick, choose an option or r
 pick. Either way the agent confirms your reply in chat, then records it with
 `estado answer`.
 
-- **Claude Code:** the session-start hook tells the agent to keep `estado wait` running in
-  the background. The question arrives within about a second, even while the agent is idle.
-  There is one waiter per session, and `/clear` starts a fresh one. If the session is gone,
-  the question is delivered on the next prompt or session start.
-- **Codex and Antigravity:** there is no background waiter yet. The question arrives with
-  your next message, and the viewer says it is queued, not sent.
+- **Claude Code and Antigravity:** the session-start hook tells the agent to keep
+  `estado wait` running in the background. The question arrives within about a second,
+  even while the agent is idle. There is one waiter per session, and starting a fresh
+  session replaces the old one. If the session is gone, the question is delivered on the
+  next prompt or session start.
+- **Codex:** there is no background waiter yet. The question arrives with your next
+  message, and the viewer says it is queued, not sent.
 
 ## Commands
 
@@ -220,7 +221,7 @@ estado import FILE "how it was reconstructed"
 estado status [--full]                    text summary
 estado handoff [9.1]                      Markdown brief for another agent (whole plan or one task)
 estado recall Q3 [accept|reject|option N] what the viewer sends: ask Q3 again, or pass your reply (the agent confirms it in chat)
-estado wait                               background only: delivers recalled questions (Claude Code)
+estado wait                               background only: delivers recalled questions (Claude Code, Antigravity)
 estado all                                viewer on all projects
 ```
 

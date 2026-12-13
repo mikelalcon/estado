@@ -170,6 +170,14 @@ fn wait_hint(root: &Path, source: Option<&str>) -> String {
     h
 }
 
+/// What the Antigravity session-start summary tells the agent about `estado wait`.
+fn antigravity_wait_hint(root: &Path) -> String {
+    format!(
+        "Keep `estado -C {} wait` running in the background (`run_command` with `WaitMsBeforeAsync: 500`, without `IsDaemon` or `NotificationTimeoutSeconds`). When it ends, do what it printed, then start it again. If it fails, tell the user once and don't restart it. If it says it's already running, leave it. Main session only; never in subagents.",
+        crate::proc::shell_quote(&root.display().to_string())
+    )
+}
+
 /// Write this session's SESSION line (when new) and the delivery lines for
 /// pending recalls in ONE locked append; nothing to write means no lock at all.
 /// Returns the instruction lines. Errors are logged, never fatal.
@@ -324,9 +332,9 @@ pub fn run(
         ));
     }
 
-    if agent == Agent::Claude
-        && event == HookEvent::SessionStart
-        && input.source.as_deref() == Some("clear")
+    if event == HookEvent::SessionStart
+        && ((agent == Agent::Claude && input.source.as_deref() == Some("clear"))
+            || agent == Agent::Antigravity)
     {
         stop_old_waiter(&store);
     }
@@ -360,6 +368,8 @@ pub fn run(
             }
             if agent == Agent::Claude {
                 ctx.push_str(&format!("\n{}", wait_hint(&root, input.source.as_deref())));
+            } else if agent == Agent::Antigravity {
+                ctx.push_str(&format!("\n{}", antigravity_wait_hint(&root)));
             }
             for l in &delivered {
                 ctx.push_str(&format!("\n{l}"));
