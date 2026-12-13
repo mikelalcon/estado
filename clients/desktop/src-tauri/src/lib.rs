@@ -364,7 +364,7 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
                         let _ = app.emit("estado://server-update", &updated);
                     }
                     if ev_name == "changed"
-                        && let Some(pid) = data["project"].as_str()
+                        && let Some(pid) = data["id"].as_str().or_else(|| data["project"].as_str())
                     {
                         let _ = app.emit(
                             "estado://project-changed",

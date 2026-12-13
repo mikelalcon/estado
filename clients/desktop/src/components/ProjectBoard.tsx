@@ -816,9 +816,15 @@ export function ProjectBoard({
             className="shrink-0 border-t border-zinc-800/80 bg-zinc-900/50 p-2"
           >
             {view.presence === "none" && (
-              <div className="mb-1.5 flex items-center gap-1.5 rounded border border-amber-500/25 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">
+              <div
+                title="No agent has an active hook (last 10m) or estado wait listener in this project."
+                className="mb-1.5 flex items-center gap-1.5 rounded border border-amber-500/25 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200"
+              >
                 <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
-                <span>No agent running — queued for next session.</span>
+                <span>
+                  No active agent in {view.name} — messages sent here will be
+                  queued for the next session.
+                </span>
               </div>
             )}
             <div className="flex items-end gap-1.5">
