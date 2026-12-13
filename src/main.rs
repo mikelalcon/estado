@@ -46,7 +46,9 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
             return init(&target, *detail);
         }
-        Some(Cmd::All) => return all(cli.recent, cli.server.as_deref()),
+        Some(Cmd::All { server }) => {
+            return all(cli.recent, server.as_deref().or(cli.server.as_deref()));
+        }
         Some(Cmd::Install(a)) => return install_cmd(*a, true),
         Some(Cmd::Uninstall(a)) => return install_cmd(*a, false),
         Some(Cmd::Serve(a)) => return serve_cmd(a),
