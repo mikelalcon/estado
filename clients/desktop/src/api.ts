@@ -11,6 +11,19 @@ import type {
   ServerSnapshot,
 } from "./types";
 
+export interface PairDeviceResponse {
+  name: string;
+  is_new: boolean;
+  url: string;
+  addrs: string[];
+  qr_svg: string;
+}
+
+export interface PairedClientInfo {
+  name: string;
+  created: string;
+}
+
 export function newIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return crypto.randomUUID();
@@ -82,6 +95,26 @@ export async function removeRemoteServer(
   return invoke<ServerSnapshot[]>("remove_remote_server", { name });
 }
 
+export async function pairLocalDevice(
+  deviceName: string,
+  customAddr?: string
+): Promise<PairDeviceResponse> {
+  return invoke<PairDeviceResponse>("pair_local_device", {
+    deviceName,
+    customAddr: customAddr?.trim() || null,
+  });
+}
+
+export async function listLocalPairedClients(): Promise<PairedClientInfo[]> {
+  return invoke<PairedClientInfo[]>("list_local_paired_clients");
+}
+
+export async function revokeLocalClient(
+  deviceName: string
+): Promise<PairedClientInfo[]> {
+  return invoke<PairedClientInfo[]>("revoke_local_client", { deviceName });
+}
+
 export function onServerUpdate(
   cb: (snap: ServerSnapshot) => void
 ): Promise<UnlistenFn> {
@@ -94,6 +127,10 @@ export function onProjectChanged(
   return listen<ProjectChangedEvent>("estado://project-changed", (e) =>
     cb(e.payload)
   );
+}
+
+export function onTrayRefresh(cb: () => void): Promise<UnlistenFn> {
+  return listen<void>("estado://tray-refresh", () => cb());
 }
 
 export async function notifyUrgentQuestion(

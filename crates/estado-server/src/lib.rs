@@ -59,6 +59,43 @@ fn pair_addrs(home: &Path, given: &[String]) -> Result<Vec<String>, CmdError> {
     Ok(addrs)
 }
 
+/// Structured output of pairing a device against this machine's `estado serve`.
+#[derive(Clone, Debug)]
+pub struct PairPayload {
+    pub name: String,
+    pub is_new: bool,
+    pub url: String,
+    pub addrs: Vec<String>,
+    pub qr_svg: String,
+}
+
+/// Pair (or look up) a device and return its pair URL, addresses, and SVG QR code.
+pub fn pair_device(
+    home: &Path,
+    name: &str,
+    addr: &[String],
+    now: &str,
+) -> Result<PairPayload, CmdError> {
+    creds::check_name(name)?;
+    let addrs = pair_addrs(home, addr)?;
+    let c = creds::ensure(home)?;
+    let (client, is_new) = creds::pair(home, name, now)?;
+    let url = creds::pair_url(
+        &addrs,
+        &client.token,
+        &c.fingerprint,
+        host_name().as_deref(),
+    );
+    let qr_svg = creds::qr_svg(&url)?;
+    Ok(PairPayload {
+        name: client.name,
+        is_new,
+        url,
+        addrs,
+        qr_svg,
+    })
+}
+
 /// `estado serve pair NAME`: the QR code, the pair URL and what to do with them.
 pub fn pair_cmd(home: &Path, name: &str, addr: &[String], now: &str) -> Result<String, CmdError> {
     creds::check_name(name)?;

@@ -7,6 +7,7 @@ import {
   notifyUrgentQuestion,
   onProjectChanged,
   onServerUpdate,
+  onTrayRefresh,
   refreshAll,
   removeRemoteServer,
   replyQuestion,
@@ -15,6 +16,7 @@ import {
 import { CommandPalette } from "./components/CommandPalette";
 import { ConnectServerModal } from "./components/ConnectServerModal";
 import { DetailDrawer } from "./components/DetailDrawer";
+import { PairPhoneModal } from "./components/PairPhoneModal";
 import { ProjectBoard } from "./components/ProjectBoard";
 import { ServerInbox } from "./components/ServerInbox";
 import { Sidebar } from "./components/Sidebar";
@@ -42,6 +44,7 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [hideDone, setHideDone] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
+  const [pairOpen, setPairOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawer, setDrawer] = useState<DrawerSelection>(null);
   const [toast, setToast] = useState<Toast | null>(null);
@@ -241,6 +244,21 @@ export default function App() {
     }
   }, [checkUrgentInSnapshot, loadView, pickDefaultProject, pushToast]);
 
+  // Tray "Refresh all servers" menu item
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    onTrayRefresh(() => {
+      void handleRefresh();
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [handleRefresh]);
+
   // Global keyboard shortcuts (⌘K / Ctrl+K, m, h, r, Esc)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -251,6 +269,7 @@ export default function App() {
       }
       if (e.key === "Escape") {
         if (paletteOpen) setPaletteOpen(false);
+        else if (pairOpen) setPairOpen(false);
         else if (connectOpen) setConnectOpen(false);
         else if (drawer) setDrawer(null);
         return;
@@ -268,6 +287,7 @@ export default function App() {
         e.altKey ||
         drawer ||
         connectOpen ||
+        pairOpen ||
         paletteOpen
       ) {
         return;
@@ -285,7 +305,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [connectOpen, drawer, paletteOpen, handleRefresh]);
+  }, [connectOpen, pairOpen, drawer, paletteOpen, handleRefresh]);
 
   const handleReplyQuestion = async (
     q: string,
@@ -417,6 +437,7 @@ export default function App() {
         }}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenConnect={() => setConnectOpen(true)}
+        onOpenPairPhone={() => setPairOpen(true)}
         onRemoveServer={(name) => void handleRemoveServer(name)}
         onRefresh={() => void handleRefresh()}
       />
@@ -440,7 +461,7 @@ export default function App() {
           nowMs={nowMs}
           hideDone={hideDone}
           loading={loadingView}
-          keyboardDisabled={!!drawer || connectOpen || paletteOpen}
+          keyboardDisabled={!!drawer || connectOpen || pairOpen || paletteOpen}
           composerInputRef={composerRef}
           onToggleHideDone={() => setHideDone((v) => !v)}
           onRefresh={() => void handleRefresh()}
@@ -510,6 +531,12 @@ export default function App() {
         open={connectOpen}
         onClose={() => setConnectOpen(false)}
         onConnect={handleAddServer}
+      />
+
+      <PairPhoneModal
+        open={pairOpen}
+        onClose={() => setPairOpen(false)}
+        onToast={pushToast}
       />
 
       {toast && (

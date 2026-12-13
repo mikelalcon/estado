@@ -6,6 +6,7 @@ import {
   Inbox,
   Laptop,
   Plus,
+  QrCode,
   RefreshCw,
   Search,
   Server,
@@ -24,6 +25,7 @@ interface SidebarProps {
   onSelect: (server: string, projectId: string) => void;
   onOpenPalette: () => void;
   onOpenConnect: () => void;
+  onOpenPairPhone: () => void;
   onRemoveServer: (name: string) => void;
   onRefresh: () => void;
 }
@@ -36,6 +38,7 @@ export function Sidebar({
   onSelect,
   onOpenPalette,
   onOpenConnect,
+  onOpenPairPhone,
   onRemoveServer,
   onRefresh,
 }: SidebarProps) {
@@ -185,7 +188,15 @@ export function Sidebar({
                     title={srv.online ? `Online (${srv.addr ?? ""})` : "Offline"}
                   />
                 </div>
-                {!srv.is_local && (
+                {srv.is_local ? (
+                  <button
+                    onClick={onOpenPairPhone}
+                    title="Pair a phone or remote client (QR)"
+                    className="rounded p-0.5 text-zinc-500 transition hover:bg-zinc-800 hover:text-sky-400"
+                  >
+                    <QrCode className="h-3 w-3" />
+                  </button>
+                ) : (
                   <button
                     onClick={() => onRemoveServer(srv.name)}
                     title={`Disconnect ${srv.name}`}

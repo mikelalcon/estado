@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+#[cfg(not(mobile))]
+const TRAY_ID: &str = "estado-tray";
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ServerSnapshot {
     pub name: String,
@@ -25,6 +28,21 @@ pub struct ServerSnapshot {
 struct ProjectChangedEvent {
     server: String,
     project_id: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PairDeviceResponse {
+    pub name: String,
+    pub is_new: bool,
+    pub url: String,
+    pub addrs: Vec<String>,
+    pub qr_svg: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PairedClientInfo {
+    pub name: String,
+    pub created: String,
 }
 
 struct WatcherHandle {
@@ -107,6 +125,94 @@ impl AppState {
         }
         out
     }
+
+    #[cfg(not(mobile))]
+    fn total_open_questions(&self) -> u64 {
+        lock(&self.snapshots)
+            .values()
+            .filter(|s| s.online)
+            .flat_map(|s| s.projects.iter())
+            .map(|p| p["open_questions"].as_u64().unwrap_or(0))
+            .sum()
+    }
+}
+
+#[cfg(not(mobile))]
+fn update_tray_badge(app: &AppHandle, state: &AppState) {
+    let total = state.total_open_questions();
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let title = if total > 0 {
+            format!("{total}Q")
+        } else {
+            String::new()
+        };
+        let tooltip = if total > 0 {
+            format!("estado · {total} open question(s)")
+        } else {
+            "estado · all caught up".to_string()
+        };
+        let _ = tray.set_title(Some(title));
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+#[cfg(mobile)]
+fn update_tray_badge(_app: &AppHandle, _state: &AppState) {}
+
+#[cfg(not(mobile))]
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(not(mobile))]
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show = MenuItemBuilder::with_id("show", "Show estado").build(app)?;
+    let refresh = MenuItemBuilder::with_id("refresh", "Refresh all servers").build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", "Quit estado").build(app)?;
+    let menu = MenuBuilder::new(app)
+        .items(&[&show, &refresh])
+        .separator()
+        .item(&quit)
+        .build()?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .menu(&menu)
+        .tooltip("estado")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_main_window(app),
+            "refresh" => {
+                let _ = app.emit("estado://tray-refresh", ());
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _ = builder.build(app)?;
+    Ok(())
 }
 
 fn extract_projects(v: &Value) -> Vec<Value> {
@@ -227,6 +333,7 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
                 }
             }
             lock(&state.snapshots).insert(name.clone(), snap.clone());
+            update_tray_badge(&app, &state);
             let _ = app.emit("estado://server-update", &snap);
 
             let Some(client) = client_opt else {
@@ -253,6 +360,7 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
                             projects: extract_projects(&v),
                         };
                         lock(&state.snapshots).insert(name.clone(), updated.clone());
+                        update_tray_badge(&app, &state);
                         let _ = app.emit("estado://server-update", &updated);
                     }
                     if ev_name == "changed"
@@ -332,6 +440,7 @@ async fn refresh_all(
             lock(&st.snapshots).insert(saved.name.clone(), snap.clone());
             let _ = app.emit("estado://server-update", &snap);
         }
+        update_tray_badge(&app, &st);
         Ok(st.ordered_snapshots())
     })
     .await
@@ -418,6 +527,7 @@ async fn add_server(
         };
         lock(&st.clients).insert(name.clone(), client);
         lock(&st.snapshots).insert(name.clone(), snap.clone());
+        update_tray_badge(&app, &st);
         let _ = app.emit("estado://server-update", &snap);
         spawn_watcher(app, Arc::clone(&st), name, Some(saved));
         Ok(snap)
@@ -427,6 +537,7 @@ async fn add_server(
 
 #[tauri::command]
 async fn remove_remote_server(
+    app: AppHandle,
     state: State<'_, SharedState>,
     name: String,
 ) -> Result<Vec<ServerSnapshot>, String> {
@@ -441,9 +552,98 @@ async fn remove_remote_server(
         }
         lock(&st.clients).remove(&name);
         lock(&st.snapshots).remove(&name);
+        update_tray_badge(&app, &st);
         Ok(st.ordered_snapshots())
     })
     .await
+}
+
+#[tauri::command]
+async fn pair_local_device(
+    state: State<'_, SharedState>,
+    device_name: String,
+    custom_addr: Option<String>,
+) -> Result<PairDeviceResponse, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (state, device_name, custom_addr);
+        Err("pairing local server is only available on desktop".into())
+    }
+    #[cfg(not(mobile))]
+    {
+        let st = Arc::clone(state.inner());
+        blocking(move || {
+            let addrs: Vec<String> = custom_addr
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .collect();
+            let now = estado_core::clock::stamp(&estado_core::clock::now());
+            let payload = estado_server::pair_device(&st.home, device_name.trim(), &addrs, &now)
+                .map_err(|e| e.to_string())?;
+            Ok(PairDeviceResponse {
+                name: payload.name,
+                is_new: payload.is_new,
+                url: payload.url,
+                addrs: payload.addrs,
+                qr_svg: payload.qr_svg,
+            })
+        })
+        .await
+    }
+}
+
+#[tauri::command]
+async fn list_local_paired_clients(
+    state: State<'_, SharedState>,
+) -> Result<Vec<PairedClientInfo>, String> {
+    #[cfg(mobile)]
+    {
+        let _ = state;
+        Ok(Vec::new())
+    }
+    #[cfg(not(mobile))]
+    {
+        let st = Arc::clone(state.inner());
+        blocking(move || {
+            Ok(estado_server::creds::clients(&st.home)
+                .into_iter()
+                .map(|c| PairedClientInfo {
+                    name: c.name,
+                    created: c.created,
+                })
+                .collect())
+        })
+        .await
+    }
+}
+
+#[tauri::command]
+async fn revoke_local_client(
+    state: State<'_, SharedState>,
+    device_name: String,
+) -> Result<Vec<PairedClientInfo>, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (state, device_name);
+        Err("revoking local devices is only available on desktop".into())
+    }
+    #[cfg(not(mobile))]
+    {
+        let st = Arc::clone(state.inner());
+        blocking(move || {
+            estado_server::creds::revoke(&st.home, device_name.trim())
+                .map_err(|e| e.to_string())?;
+            Ok(estado_server::creds::clients(&st.home)
+                .into_iter()
+                .map(|c| PairedClientInfo {
+                    name: c.name,
+                    created: c.created,
+                })
+                .collect())
+        })
+        .await
+    }
 }
 
 fn resolve_home(app: &AppHandle) -> PathBuf {
@@ -460,13 +660,15 @@ fn resolve_home(app: &AppHandle) -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let home = resolve_home(&handle);
             let app_state: SharedState = Arc::new(AppState::new(home.clone()));
             app.manage(Arc::clone(&app_state));
+            #[cfg(not(mobile))]
+            let _ = setup_tray(app);
             #[cfg(not(mobile))]
             spawn_watcher(handle.clone(), Arc::clone(&app_state), "local".into(), None);
             for saved in load_servers(&home) {
@@ -478,7 +680,17 @@ pub fn run() {
                 );
             }
             Ok(())
-        })
+        });
+
+    #[cfg(not(mobile))]
+    let builder = builder.on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = window.hide();
+        }
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             list_servers,
             refresh_all,
@@ -487,6 +699,9 @@ pub fn run() {
             send_message,
             add_server,
             remove_remote_server,
+            pair_local_device,
+            list_local_paired_clients,
+            revoke_local_client,
         ])
         .run(tauri::generate_context!())
         .expect("error while running estado desktop");

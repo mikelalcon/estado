@@ -338,6 +338,29 @@ pub fn qr(text: &str) -> Result<String, CmdError> {
         .build())
 }
 
+/// `text` as a crisp self-contained SVG QR code (dark modules on a white quiet zone).
+pub fn qr_svg(text: &str) -> Result<String, CmdError> {
+    use qrcode::Color;
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M)
+        .map_err(|e| CmdError::Io(format!("cannot draw the QR code: {e}")))?;
+    let w = code.width();
+    let quiet = 3usize;
+    let dim = w + quiet * 2;
+    let colors = code.to_colors();
+    let mut path = String::with_capacity(colors.len() * 6);
+    for y in 0..w {
+        for x in 0..w {
+            if colors[y * w + x] == Color::Dark {
+                use std::fmt::Write as _;
+                let _ = write!(path, "M{},{}h1v1h-1z", x + quiet, y + quiet);
+            }
+        }
+    }
+    Ok(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {dim} {dim}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#09090b" d="{path}"/></svg>"##
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +443,9 @@ mod tests {
         );
         let q = qr(&u).unwrap();
         assert!(q.lines().count() > 20, "{q}");
+        let svg = qr_svg(&u).unwrap();
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"), "{svg}");
+        assert!(svg.contains("<path fill=\"#09090b\""), "{svg}");
     }
 
     #[test]
