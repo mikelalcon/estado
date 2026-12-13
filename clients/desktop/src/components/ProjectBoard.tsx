@@ -61,6 +61,12 @@ export function ProjectBoard({
   onSendMessage,
 }: ProjectBoardProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [taskOrder, setTaskOrder] = useState<"newest" | "active" | "oldest">(
+    () => {
+      const saved = localStorage.getItem("estado.taskOrder");
+      return saved === "active" || saved === "oldest" ? saved : "newest";
+    }
+  );
   const [rightTab, setRightTab] = useState<"messages" | "decisions" | "recent">(
     "messages"
   );
@@ -68,6 +74,11 @@ export function ProjectBoard({
   const [sending, setSending] = useState(false);
   const [busyQ, setBusyQ] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  const changeTaskOrder = (next: "newest" | "active" | "oldest") => {
+    setTaskOrder(next);
+    localStorage.setItem("estado.taskOrder", next);
+  };
 
   const pres = presenceMeta(view.presence);
   const pct =
@@ -81,17 +92,28 @@ export function ProjectBoard({
   );
 
   const taskTree = useMemo(() => {
-    const nodes = buildTaskTree(view.tasks);
-    if (!hideDone) return nodes;
     const isPending = (t: TaskView) =>
       t.status !== "done" && t.status !== "cancelled";
-    return nodes
-      .map((n) => ({
-        task: n.task,
-        children: n.children.filter(isPending),
-      }))
-      .filter((n) => isPending(n.task) || n.children.length > 0);
-  }, [view.tasks, hideDone]);
+    let nodes = buildTaskTree(view.tasks);
+    if (hideDone) {
+      nodes = nodes
+        .map((n) => ({
+          task: n.task,
+          children: n.children.filter(isPending),
+        }))
+        .filter((n) => isPending(n.task) || n.children.length > 0);
+    }
+    if (taskOrder === "newest") {
+      return [...nodes].reverse();
+    }
+    if (taskOrder === "active") {
+      const hasOpen = (n: { task: TaskView; children: TaskView[] }) =>
+        isPending(n.task) || n.children.some(isPending);
+      const rev = [...nodes].reverse();
+      return [...rev.filter(hasOpen), ...rev.filter((n) => !hasOpen(n))];
+    }
+    return nodes;
+  }, [view.tasks, hideDone, taskOrder]);
 
   const handleQuickReply = async (
     q: string,
@@ -307,13 +329,31 @@ export function ProjectBoard({
 
           {/* Tasks Tree */}
           <section>
-            <div className="mb-2.5 flex items-center justify-between">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
               <h2 className="text-xs font-semibold tracking-wider text-zinc-400 uppercase">
                 Tasks ({view.tasks.length})
               </h2>
-              <span className="text-[11px] text-zinc-500">
-                Click any task for description &amp; details
-              </span>
+              <div className="flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900/90 p-0.5 text-[11px]">
+                {(
+                  [
+                    { id: "newest", label: "Newest" },
+                    { id: "active", label: "Active" },
+                    { id: "oldest", label: "Oldest" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    onClick={() => changeTaskOrder(opt.id)}
+                    className={`rounded px-2 py-0.5 font-medium transition ${
+                      taskOrder === opt.id
+                        ? "bg-zinc-800 text-zinc-100"
+                        : "text-zinc-500 hover:text-zinc-300"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {taskTree.length === 0 ? (
