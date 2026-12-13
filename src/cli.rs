@@ -57,7 +57,7 @@ pub struct ServeArgs {
 pub enum ServeCmd {
     /// Pair a device: print a QR code and a pair URL carrying its token
     Pair {
-        /// The device's name, one word (e.g. pixel)
+        /// The device's name, one word (e.g. phone)
         name: String,
         /// An address the device reaches this machine at, HOST or HOST:PORT (repeat);
         /// default: this machine's LAN and Tailscale addresses

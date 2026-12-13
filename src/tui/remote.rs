@@ -382,9 +382,9 @@ mod tests {
         let v = json!({
             "projects": [{
                 "id": "abc123",
-                "name": "stockflow",
-                "path": "/home/u/stockflow",
-                "about": "Trading terminal",
+                "name": "demo-app",
+                "path": "/home/u/demo-app",
+                "about": "Demo project",
                 "done": 3,
                 "total": 5,
                 "active": 1,
@@ -398,11 +398,11 @@ mod tests {
         let items = summaries_from_json("work", &v);
         assert_eq!(items.len(), 1);
         let (s, r) = &items[0];
-        assert_eq!(s.name, "work/stockflow");
+        assert_eq!(s.name, "work/demo-app");
         assert_eq!(s.open_q, 2);
         assert_eq!(s.presence, Some(Presence::Listening));
         assert_eq!(r.server, "work");
         assert_eq!(r.project_id, "abc123");
-        assert_eq!(r.name, "stockflow");
+        assert_eq!(r.name, "demo-app");
     }
 }

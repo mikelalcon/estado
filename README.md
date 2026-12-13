@@ -237,9 +237,9 @@ whether it runs or not.
 
 ```
 estado serve                  # listens on 127.0.0.1 and this machine's private addresses
-estado serve pair pixel       # QR code and pair URL for a device named "pixel"
+estado serve pair phone       # QR code and pair URL for a device named "phone"
 estado serve clients          # paired devices
-estado serve revoke pixel     # that device's token stops working at once
+estado serve revoke phone     # that device's token stops working at once
 estado install --server       # set it up as a service (launchd on macOS, systemd on Linux)
 estado serve start            # start the service now and at every login
 estado serve stop             # stop it (it starts again at the next login)

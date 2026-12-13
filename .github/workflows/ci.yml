@@ -19,7 +19,7 @@ env:
 
 jobs:
   linux:
-    if: github.actor == 'mikelalcon' && github.repository_owner == 'mikelalcon'
+    if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -40,8 +40,7 @@ jobs:
 
   macos:
     if: >-
-      github.actor == 'mikelalcon' &&
-      github.repository_owner == 'mikelalcon' &&
+      github.actor == github.repository_owner &&
       github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 15

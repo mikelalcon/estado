@@ -28,7 +28,7 @@ export function PairPhoneModal({
   onClose,
   onToast,
 }: PairPhoneModalProps) {
-  const [deviceName, setDeviceName] = useState("pixel");
+  const [deviceName, setDeviceName] = useState("");
   const [customAddr, setCustomAddr] = useState("");
   const [payload, setPayload] = useState<PairDeviceResponse | null>(null);
   const [clients, setClients] = useState<PairedClientInfo[]>([]);
@@ -132,7 +132,7 @@ export function PairPhoneModal({
                   type="text"
                   value={deviceName}
                   onChange={(e) => setDeviceName(e.target.value)}
-                  placeholder="pixel, ipad, laptop"
+                  placeholder="phone, tablet, laptop"
                   className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500/70"
                 />
               </div>
