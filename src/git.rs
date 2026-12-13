@@ -4,17 +4,46 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-fn run_raw(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("git")
+fn run_git(
+    bin: &str,
+    dir: &Path,
+    args: &[&str],
+    capture_err: bool,
+) -> Option<std::process::Output> {
+    Command::new(bin)
         .arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0") // never take .git/index.lock
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(if capture_err {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .output()
-        .ok()?;
-    out.status.success().then_some(out.stdout)
+        .ok()
+}
+
+fn run_raw(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let capture_err = cfg!(target_os = "macos");
+    let out = run_git("git", dir, args, capture_err)?;
+    if out.status.success() {
+        return Some(out.stdout);
+    }
+    // On macOS, `/usr/bin/git` is an `xcrun` shim that fails inside terminal
+    // sandboxes blocking `/var/db/xcode_select_link`. Fall back to the real
+    // Command Line Tools binary only when stderr reports an xcode-select error.
+    #[cfg(target_os = "macos")]
+    if out.stderr.windows(12).any(|w| w == b"xcode-select") {
+        let clt = "/Library/Developer/CommandLineTools/usr/bin/git";
+        if let Some(retry) = run_git(clt, dir, args, false)
+            && retry.status.success()
+        {
+            return Some(retry.stdout);
+        }
+    }
+    None
 }
 
 fn run(dir: &Path, args: &[&str]) -> Option<String> {

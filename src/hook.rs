@@ -64,6 +64,13 @@ pub struct HookInput {
     /// SessionStart `source`: "startup", "resume", "clear" or "compact".
     /// Absent (Codex, Antigravity) means "startup".
     pub source: Option<String>,
+    /// Antigravity PreInvocation `initialNumSteps`: constant across model
+    /// calls within a turn and advances on the next user turn.
+    pub initial_num_steps: Option<u64>,
+    /// Antigravity Stop `terminationReason` (e.g. "NO_TOOL_CALL", "USER_CANCELED").
+    pub termination_reason: Option<String>,
+    /// True when the hook was invoked from an Antigravity subagent.
+    pub is_subagent: bool,
 }
 
 fn first_str(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
@@ -73,11 +80,31 @@ fn first_str(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
         .map(String::from)
 }
 
+fn is_subagent_worktree(cwd: &Path) -> bool {
+    let comps: Vec<_> = cwd
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    comps
+        .windows(3)
+        .any(|w| w[0] == "worktrees" && w[2].starts_with("subagent-"))
+}
+
+fn is_antigravity_subagent(v: &serde_json::Value, cwd: &Path) -> bool {
+    v.get("isSubagent").and_then(|x| x.as_bool()) == Some(true)
+        || first_str(v, &["parentConversationId", "parent_conversation_id"]).is_some()
+        || is_subagent_worktree(cwd)
+}
+
 pub fn parse_input(json: &str, fallback_cwd: &Path) -> HookInput {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
     let continuing = ["stop_hook_active", "continuationActive"]
         .iter()
         .any(|k| v.get(*k).and_then(|x| x.as_bool()) == Some(true));
+    let cwd = first_str(&v, &["cwd", "workspace", "workingDirectory"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback_cwd.to_path_buf());
+    let is_subagent = is_antigravity_subagent(&v, &cwd);
     HookInput {
         session_id: first_str(
             &v,
@@ -88,11 +115,12 @@ pub fn parse_input(json: &str, fallback_cwd: &Path) -> HookInput {
                 "conversationId",
             ],
         ),
-        cwd: first_str(&v, &["cwd", "workspace", "workingDirectory"])
-            .map(PathBuf::from)
-            .unwrap_or_else(|| fallback_cwd.to_path_buf()),
+        cwd,
         continuing,
         source: first_str(&v, &["source"]),
+        initial_num_steps: v.get("initialNumSteps").and_then(|x| x.as_u64()),
+        termination_reason: first_str(&v, &["terminationReason"]),
+        is_subagent,
     }
 }
 
@@ -263,6 +291,15 @@ pub fn run(
     now: &jiff::ZonedDateTime,
 ) -> Option<String> {
     let root = project::find_root(&input.cwd, home)?;
+    // Antigravity invokes SessionStart/PreInvocation/Stop inside subagents too.
+    // Ignore them so subagents don't clobber RESUME, warn about the parent
+    // session, or steal pending recalls/messages meant for the main session.
+    if agent == Agent::Antigravity && input.is_subagent {
+        return match event {
+            HookEvent::SessionStart | HookEvent::Prompt => Some("{}".to_string()),
+            HookEvent::Stop => None,
+        };
+    }
     // Any hook means an agent is at work here (see presence); errors are ignored.
     crate::presence::touch(&root);
     let store = Store::new(root.clone());
@@ -330,13 +367,34 @@ pub fn run(
             Some(session_start_json(agent, &ctx))
         }
         HookEvent::Prompt => {
-            let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
             let path = turn_file(&root, input.session_id.as_deref());
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+            if agent == Agent::Antigravity {
+                // Antigravity's PreInvocation fires before every model call in a
+                // turn, not once per user prompt. Keep the turn's initial baseline
+                // across invocations until Stop clears it or initialNumSteps moves.
+                let key = turn_key(input);
+                let keep = std::fs::read_to_string(&path).ok().is_some_and(|t| {
+                    let mut parts = t.split_whitespace();
+                    matches!(
+                        (parts.next(), parts.next(), parts.next()),
+                        (Some(_), Some(_), Some(prev)) if prev == key
+                    )
+                });
+                if !keep {
+                    let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(&path, format!("{} {fp} {key}", log_len(&store)));
+                }
+            } else {
+                let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                // A fresh baseline: also clears the "already nudged" marker.
+                let _ = std::fs::write(&path, format!("{} {fp}", log_len(&store)));
             }
-            // A fresh baseline: also clears the "already nudged" marker.
-            let _ = std::fs::write(&path, format!("{} {fp}", log_len(&store)));
             if delivered.is_empty() {
                 return (agent == Agent::Antigravity).then(|| "{}".to_string());
             }
@@ -346,7 +404,16 @@ pub fn run(
     }
 }
 
+fn turn_key(input: &HookInput) -> String {
+    input
+        .initial_num_steps
+        .map_or_else(|| "-".to_string(), |n| n.to_string())
+}
+
 fn stop(agent: Agent, input: &HookInput, root: &Path, store: &Store) -> Option<String> {
+    if agent == Agent::Antigravity {
+        return stop_antigravity(input, root, store);
+    }
     if input.continuing {
         return None;
     }
@@ -367,4 +434,46 @@ fn stop(agent: Agent, input: &HookInput, root: &Path, store: &Store) -> Option<S
     // prompt hook writes a fresh baseline and re-arms the nudge.
     let _ = std::fs::write(&path, format!("{len} {fp} {NUDGED}"));
     Some(stop_json(agent, STOP_REASON))
+}
+
+fn stop_antigravity(input: &HookInput, root: &Path, store: &Store) -> Option<String> {
+    let path = turn_file(root, input.session_id.as_deref());
+    // Stop ends the turn whenever we do not force a continuation; removing the
+    // turn file ensures the next PreInvocation starts a fresh baseline.
+    if input.continuing {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    if let Some(reason) = input.termination_reason.as_deref()
+        && reason != "NO_TOOL_CALL"
+    {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let [len, fp, rest @ ..] = tokens.as_slice() else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    if rest.contains(&NUDGED) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let key = rest.first().copied().unwrap_or("-");
+    let Ok(base_len) = len.parse::<u64>() else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    if log_len(store) > base_len || *fp == "-" {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    if git::turn_fingerprint(&input.cwd).is_none_or(|now| now == *fp) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    // Keep the turn file marked nudged while forcing continuation.
+    let _ = std::fs::write(&path, format!("{len} {fp} {key} {NUDGED}"));
+    Some(stop_json(Agent::Antigravity, STOP_REASON))
 }

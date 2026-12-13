@@ -703,3 +703,247 @@ fn a_viewer_message_mid_turn_does_not_count_as_logging() {
     );
     assert_eq!(json(&out)["decision"], "block", "{out}");
 }
+
+#[test]
+fn antigravity_multi_invocation_turn_keeps_baseline_and_nudges() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    let s = |extra: &str| {
+        format!(
+            r#"{{"conversationId":"a1","cwd":"{}"{extra}}}"#,
+            root.display()
+        )
+    };
+    // Turn 1: invocation 1 records baseline, edits file, invocation 2 runs in same turn.
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "antigravity",
+            "prompt",
+            &s(r#","invocationNum":1,"initialNumSteps":10"#)
+        ),
+        (0, "{}".to_string())
+    );
+    std::fs::write(root.join("a.txt"), "two\n").unwrap();
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "antigravity",
+            "prompt",
+            &s(r#","invocationNum":2,"initialNumSteps":10"#)
+        ),
+        (0, "{}".to_string())
+    );
+    let (_, out) = hook(
+        &root,
+        &home,
+        "antigravity",
+        "stop",
+        &s(r#","continuationActive":false,"terminationReason":"NO_TOOL_CALL""#),
+    );
+    assert_eq!(json(&out)["decision"], "continue", "{out}");
+    // Continuation invocation + stop ends cleanly and clears the turn file.
+    hook(
+        &root,
+        &home,
+        "antigravity",
+        "prompt",
+        &s(r#","invocationNum":3,"initialNumSteps":10"#),
+    );
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "antigravity",
+            "stop",
+            &s(r#","continuationActive":true,"terminationReason":"NO_TOOL_CALL""#)
+        )
+        .1,
+        ""
+    );
+    assert!(!root.join(".estado/turn/a1").exists());
+
+    // Turn 2: no file edits -> quiet stop.
+    hook(
+        &root,
+        &home,
+        "antigravity",
+        "prompt",
+        &s(r#","invocationNum":1,"initialNumSteps":14"#),
+    );
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "antigravity",
+            "stop",
+            &s(r#","continuationActive":false,"terminationReason":"NO_TOOL_CALL""#)
+        )
+        .1,
+        ""
+    );
+
+    // Turn 3: edits file AND logs across invocations -> quiet stop.
+    hook(
+        &root,
+        &home,
+        "antigravity",
+        "prompt",
+        &s(r#","invocationNum":1,"initialNumSteps":16"#),
+    );
+    std::fs::write(root.join("a.txt"), "three\n").unwrap();
+    ok(&root, &home, &["add", "logged work"]);
+    hook(
+        &root,
+        &home,
+        "antigravity",
+        "prompt",
+        &s(r#","invocationNum":2,"initialNumSteps":16"#),
+    );
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "antigravity",
+            "stop",
+            &s(r#","continuationActive":false,"terminationReason":"NO_TOOL_CALL""#)
+        )
+        .1,
+        ""
+    );
+}
+
+#[test]
+fn antigravity_stop_ignores_cancel_and_resets_after_skipped_stop() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    let s = |extra: &str| {
+        format!(
+            r#"{{"conversationId":"a1","cwd":"{}"{extra}}}"#,
+            root.display()
+        )
+    };
+    hook(
+        &root,
+        &home,
+        "antigravity",
+        "prompt",
+        &s(r#","initialNumSteps":10"#),
+    );
+    std::fs::write(root.join("a.txt"), "cancelled edit\n").unwrap();
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "antigravity",
+            "stop",
+            &s(r#","terminationReason":"USER_CANCELED""#)
+        )
+        .1,
+        ""
+    );
+
+    // If Stop is skipped between turns, a new initialNumSteps refreshes the baseline.
+    hook(
+        &root,
+        &home,
+        "antigravity",
+        "prompt",
+        &s(r#","initialNumSteps":20"#),
+    );
+    std::fs::write(root.join("a.txt"), "prev turn edit\n").unwrap();
+    hook(
+        &root,
+        &home,
+        "antigravity",
+        "prompt",
+        &s(r#","initialNumSteps":25"#),
+    );
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "antigravity",
+            "stop",
+            &s(r#","terminationReason":"NO_TOOL_CALL""#)
+        )
+        .1,
+        ""
+    );
+}
+
+#[test]
+fn antigravity_subagent_hooks_do_not_clobber_session_or_steal_recalls() {
+    if !have_git() {
+        return;
+    }
+    let (_d, root, home) = git_project();
+    let parent_stdin = format!(
+        r#"{{"conversationId":"parent-1","cwd":"{}"}}"#,
+        root.display()
+    );
+    hook(&root, &home, "antigravity", "session-start", &parent_stdin);
+    ok(&root, &home, &["add", "Region index"]);
+    ok(&root, &home, &["ask", "1", "zstd or lz4?"]);
+    ok(&root, &home, &["recall", "Q1"]);
+
+    // Create a linked git worktree matching Antigravity's subagent path layout.
+    let wt_parent = home.join(".gemini/antigravity-cli/worktrees/parent-1");
+    std::fs::create_dir_all(&wt_parent).unwrap();
+    let wt = wt_parent.join("subagent-tester-abc");
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "sub-test",
+            wt.to_str().unwrap(),
+        ],
+    );
+
+    let sub_stdin = format!(r#"{{"conversationId":"sub-1","cwd":"{}"}}"#, wt.display());
+    assert_eq!(
+        hook(&wt, &home, "antigravity", "session-start", &sub_stdin),
+        (0, "{}".to_string())
+    );
+    assert_eq!(
+        hook(&wt, &home, "antigravity", "prompt", &sub_stdin),
+        (0, "{}".to_string())
+    );
+    std::fs::write(wt.join("a.txt"), "subagent edit\n").unwrap();
+    assert_eq!(
+        hook(&wt, &home, "antigravity", "stop", &sub_stdin),
+        (0, String::new())
+    );
+
+    // Explicit isSubagent flag in the main workspace is also ignored.
+    let inherit_sub = format!(
+        r#"{{"conversationId":"sub-2","cwd":"{}","isSubagent":true}}"#,
+        root.display()
+    );
+    assert_eq!(
+        hook(&root, &home, "antigravity", "session-start", &inherit_sub),
+        (0, "{}".to_string())
+    );
+
+    // Parent session stays the only SESSION and still gets Q1 on its next prompt.
+    let sess = sessions(&root);
+    assert_eq!(sess.len(), 1, "{sess:?}");
+    assert!(sess[0].contains("SESSION antigravity parent-1"), "{sess:?}");
+    assert_eq!(delivered(&root), 0);
+
+    let (_, out) = hook(&root, &home, "antigravity", "prompt", &parent_stdin);
+    assert_eq!(
+        json(&out)["injectSteps"][0]["systemMessage"]["systemMessage"],
+        Q1_LINE
+    );
+    assert_eq!(delivered(&root), 1);
+}

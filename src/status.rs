@@ -72,6 +72,7 @@ pub fn resume_command(s: &Session, home: Option<&Path>) -> String {
     match s.agent.as_str() {
         "claude" => format!("{cd}claude --resume {}", s.id),
         "codex" => format!("{cd}codex resume {}", s.id),
+        "antigravity" => format!("{cd}agy --resume {}", s.id),
         other => format!("{cd}{other} session {}", s.id),
     }
 }
@@ -374,6 +375,14 @@ mod tests {
         assert_eq!(
             resume_command(&sess("codex", Some("/srv/p")), h),
             "cd /srv/p && codex resume abc"
+        );
+        assert_eq!(
+            resume_command(&sess("antigravity", Some("/Users/me/dev/x")), h),
+            "cd ~/dev/x && agy --resume abc"
+        );
+        assert_eq!(
+            resume_command(&sess("antigravity", None), h),
+            "agy --resume abc"
         );
         assert_eq!(
             resume_command(&sess("aider", Some("/srv/p")), h),
