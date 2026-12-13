@@ -823,3 +823,109 @@ fn pair_says_plainly_what_the_code_allows() {
         assert!(out.contains(words), "{words:?} missing from:\n{out}");
     }
 }
+
+#[test]
+fn connect_list_server_status_and_remove() {
+    let (_d, root, server_home) = project();
+    ok(&root, &server_home, &["add", "Ship remote mode"]);
+    ok(&root, &server_home, &["ask", "Deploy now?"]);
+    let s = Server::start(&server_home);
+
+    let addr = format!("127.0.0.1:{}", s.port);
+    let pair_out = stdout(serve(&server_home, &["pair", "laptop", "--addr", &addr]).success());
+    let url = pair_out
+        .lines()
+        .find(|l| l.starts_with("estado://pair?"))
+        .expect("pair URL");
+
+    let client_home = tempfile::tempdir().unwrap();
+    let conn_out = stdout(
+        estado(client_home.path(), client_home.path())
+            .args(["connect", url, "--name", "work"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        conn_out.contains("connected to work") && conn_out.contains("1 project"),
+        "{conn_out}"
+    );
+
+    let list_out = stdout(
+        estado(client_home.path(), client_home.path())
+            .args(["connect", "--list"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        list_out.contains("work") && list_out.contains(&addr),
+        "{list_out}"
+    );
+
+    let status_out = stdout(
+        estado(client_home.path(), client_home.path())
+            .args(["--server", "work"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        status_out.contains("estado · server work")
+            && status_out.contains("proj")
+            && status_out.contains("1 open Q"),
+        "{status_out}"
+    );
+
+    let rm_out = stdout(
+        estado(client_home.path(), client_home.path())
+            .args(["connect", "--remove", "work"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(rm_out.trim(), "work REMOVED");
+}
+
+#[test]
+fn remote_project_sync_reply_and_message() {
+    use estado::cli::RecallHow;
+    use estado::ids::QId;
+    use estado::presence::Presence;
+    use estado::tui::remote::RemoteProject;
+
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "Remote TUI task"]);
+    ok(
+        &root,
+        &home,
+        &[
+            "ask",
+            "Use incremental log sync?",
+            "--pick",
+            "yes",
+            "--sure",
+            "90%",
+        ],
+    );
+    let s = Server::start(&home);
+    let client = s.local();
+    let projs = client.projects().unwrap();
+    let pid = projs["projects"][0]["id"].as_str().unwrap().to_string();
+
+    let mut rp =
+        RemoteProject::open("local".into(), client, pid, "proj".into(), Presence::Active).unwrap();
+    assert_eq!(rp.display_name(), "local/proj");
+    assert_eq!(rp.board().current().counts(), (0, 1));
+    assert_eq!(rp.board().current().open_questions().len(), 1);
+
+    // Send a reply and a message over HTTPS, then sync incrementally.
+    rp.reply(QId(1), Some(RecallHow::Accept), None).unwrap();
+    let mid = rp.send_message("hello from remote tui").unwrap();
+    assert_eq!(mid, "M1");
+
+    assert!(rp.sync().unwrap());
+    let board = rp.board();
+    assert!(board.current().open_questions()[0].recall_pending);
+    assert_eq!(board.messages.len(), 1);
+    assert_eq!(
+        board.messages.values().next().unwrap().text,
+        "hello from remote tui"
+    );
+}

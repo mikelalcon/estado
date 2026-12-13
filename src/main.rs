@@ -46,10 +46,16 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
             let target = path.clone().or_else(|| cli.project.clone()).unwrap_or(cwd);
             return init(&target, *detail);
         }
-        Some(Cmd::All) => return all(cli.recent),
+        Some(Cmd::All) => return all(cli.recent, cli.server.as_deref()),
         Some(Cmd::Install(a)) => return install_cmd(*a, true),
         Some(Cmd::Uninstall(a)) => return install_cmd(*a, false),
         Some(Cmd::Serve(a)) => return serve_cmd(a),
+        Some(Cmd::Connect {
+            url,
+            name,
+            list,
+            remove,
+        }) => return connect_cmd(url.as_deref(), name.as_deref(), *list, remove.as_deref()),
         None => return viewer(cli, &cwd),
         Some(c) => c,
     };
@@ -126,6 +132,16 @@ fn print_status(root: &Path, full: bool, home: Option<PathBuf>) -> Result<(), Cm
 /// No verb: the viewer on a terminal, `estado status` otherwise.
 fn viewer(cli: &Cli, cwd: &Path) -> Result<(), CmdError> {
     let home = registry::home();
+    if let Some(srv) = cli.server.as_deref() {
+        let h = home.ok_or_else(|| CmdError::Usage("HOME is not set".into()))?;
+        let (_client, v) = tui::remote::connect_server(&h, srv).map_err(CmdError::Usage)?;
+        if !std::io::stdout().is_terminal() {
+            sayn!("{}", tui::remote::render_server_status(srv, &v));
+            return Ok(());
+        }
+        return tui::project::run(Start::Server(srv.to_string()), cli.recent)
+            .map_err(|e| CmdError::Io(format!("viewer: {e}")));
+    }
     let start = cli.project.clone().unwrap_or_else(|| cwd.to_path_buf());
     let root = project::find_root(&start, home.as_deref());
     if !std::io::stdout().is_terminal() {
@@ -142,13 +158,90 @@ fn viewer(cli: &Cli, cwd: &Path) -> Result<(), CmdError> {
 }
 
 /// `estado all`: the all projects screen. Needs a terminal.
-fn all(recent: usize) -> Result<(), CmdError> {
+fn all(recent: usize, server: Option<&str>) -> Result<(), CmdError> {
     if !std::io::stdout().is_terminal() {
+        if let Some(srv) = server {
+            let h = registry::home().ok_or_else(|| CmdError::Usage("HOME is not set".into()))?;
+            let (_client, v) = tui::remote::connect_server(&h, srv).map_err(CmdError::Usage)?;
+            sayn!("{}", tui::remote::render_server_status(srv, &v));
+            return Ok(());
+        }
         return Err(CmdError::Usage(
             "estado all needs a terminal (try `estado status` inside a project)".into(),
         ));
     }
-    tui::project::run(Start::All, recent).map_err(|e| CmdError::Io(format!("viewer: {e}")))
+    let start = match server {
+        Some(srv) => Start::Server(srv.to_string()),
+        None => Start::All,
+    };
+    tui::project::run(start, recent).map_err(|e| CmdError::Io(format!("viewer: {e}")))
+}
+
+/// `estado connect`: save, list, or remove remote server connections in `~/.estado/servers`.
+fn connect_cmd(
+    url: Option<&str>,
+    name: Option<&str>,
+    list: bool,
+    remove: Option<&str>,
+) -> Result<(), CmdError> {
+    use estado::server::client::Client;
+    use estado::server::client::servers::{
+        SavedServer, check_server_name, load_servers, parse_pair_url, remove_server, save_server,
+    };
+
+    let home = registry::home().ok_or_else(|| CmdError::Usage("HOME is not set".into()))?;
+    if list {
+        let saved = load_servers(&home);
+        if saved.is_empty() {
+            say!("no saved remote servers (add one with `estado connect <PAIR_URL>`)");
+        } else {
+            let w = saved.iter().map(|s| s.name.len()).max().unwrap_or(0);
+            for s in saved {
+                say!("{:w$}  {}", s.name, s.addrs.join(", "));
+            }
+        }
+        return Ok(());
+    }
+    if let Some(target) = remove {
+        let removed = remove_server(&home, target).map_err(CmdError::Io)?;
+        if !removed {
+            return Err(CmdError::Usage(format!("no saved server named {target:?}")));
+        }
+        say!("{target} REMOVED");
+        return Ok(());
+    }
+    let Some(raw_url) = url else {
+        return Err(CmdError::Usage(
+            "pass a pair URL (`estado connect estado://pair?...`), `--list`, or `--remove NAME`"
+                .into(),
+        ));
+    };
+    let parsed = parse_pair_url(raw_url).map_err(CmdError::Usage)?;
+    let raw_name = name
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .or(parsed.name)
+        .unwrap_or_else(|| "remote".to_string());
+    let server_name = check_server_name(&raw_name).map_err(CmdError::Usage)?;
+    let (client, v) = Client::connect_any(&parsed.addrs, &parsed.fingerprint, &parsed.token)
+        .map_err(CmdError::Io)?;
+    let count = v["projects"].as_array().map_or(0, Vec::len);
+    save_server(
+        &home,
+        SavedServer {
+            name: server_name.clone(),
+            addrs: parsed.addrs,
+            fingerprint: parsed.fingerprint,
+            token: parsed.token,
+        },
+    )
+    .map_err(CmdError::Io)?;
+    say!(
+        "connected to {server_name} ({}, {count} project{})",
+        client.addr,
+        if count == 1 { "" } else { "s" }
+    );
+    Ok(())
 }
 
 fn init(target: &Path, detail: bool) -> Result<(), CmdError> {

@@ -7,4 +7,5 @@ pub mod plans;
 pub mod project;
 pub mod qcard;
 pub mod recent;
+pub mod remote;
 pub mod timeline;

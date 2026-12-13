@@ -21,6 +21,7 @@ use unicode_width::UnicodeWidthStr;
 use super::all::{self, ProjectSummary};
 use super::colors::{priority_style, styled, sure_style};
 use super::glyphs::{self, ago, fit};
+use super::remote::{self, RemoteEvent, RemoteProject, RemoteProjectRef, RemoteWatchers};
 use super::{card, dcard, plans, qcard, recent, timeline};
 use crate::cli::{Cmd, RecallHow};
 use crate::commands;
@@ -86,6 +87,7 @@ impl BodyLine {
 pub enum Start {
     Project(PathBuf),
     All,
+    Server(String),
 }
 
 pub struct ProjectView<'a> {
@@ -858,6 +860,16 @@ struct App {
     compose: Option<Compose>,
     /// Whether an agent is there to read what the user sends.
     presence: Presence,
+    /// Open remote project (mutually exclusive with `store`).
+    remote: Option<RemoteProject>,
+    /// When launched with `--server NAME`, restrict the all-projects screen to this server.
+    only_server: Option<String>,
+    /// Connected remote server clients keyed by server name.
+    remote_clients: HashMap<String, estado_client::Client>,
+    /// Synthetic `remote://server/id` -> remote project metadata for the all-projects screen.
+    remote_refs: HashMap<PathBuf, RemoteProjectRef>,
+    /// Background SSE listeners for connected remote servers.
+    watchers: Option<RemoteWatchers>,
 }
 
 /// A message to the agent being written in the compose box.
@@ -906,10 +918,19 @@ impl App {
             menu: 0,
             compose: None,
             presence: Presence::Absent,
+            remote: None,
+            only_server: None,
+            remote_clients: HashMap::new(),
+            remote_refs: HashMap::new(),
+            watchers: None,
         };
         match start {
             Start::Project(root) => app.load_project(root)?,
             Start::All => app.enter_all(),
+            Start::Server(name) => {
+                app.only_server = Some(name);
+                app.enter_all();
+            }
         }
         Ok(app)
     }
@@ -919,6 +940,7 @@ impl App {
         let board = store
             .board()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.remote = None;
         self.name = project::name(&root);
         self.git_repo = git::is_repo(&root);
         self.board = board;
@@ -933,6 +955,50 @@ impl App {
         Ok(())
     }
 
+    fn load_remote_project(
+        &mut self,
+        rref: RemoteProjectRef,
+        presence: Presence,
+    ) -> std::io::Result<()> {
+        let client = match self.remote_clients.get(&rref.server).cloned() {
+            Some(c) => c,
+            None => {
+                let home = self
+                    .home
+                    .as_deref()
+                    .ok_or_else(|| std::io::Error::other("HOME is not set"))?;
+                let (c, _) =
+                    remote::connect_server(home, &rref.server).map_err(std::io::Error::other)?;
+                self.remote_clients.insert(rref.server.clone(), c.clone());
+                c
+            }
+        };
+        let rp = RemoteProject::open(
+            rref.server.clone(),
+            client,
+            rref.project_id.clone(),
+            rref.name.clone(),
+            presence,
+        )
+        .map_err(std::io::Error::other)?;
+        self.name = rp.display_name();
+        self.git_repo = false;
+        self.board = rp.board();
+        self.stamp = None;
+        self.delivery.clear();
+        self.cache.clear();
+        self.root = Some(PathBuf::from(format!(
+            "remote://{}/{}",
+            rref.server, rref.project_id
+        )));
+        self.store = None;
+        self.presence = rp.presence;
+        self.remote = Some(rp);
+        self.refresh_delivery();
+        self.go(Screen::Project);
+        Ok(())
+    }
+
     /// Fresh entry or return from a project: the cursor lands on the open project's row,
     /// else on row 0.
     fn enter_all(&mut self) {
@@ -941,16 +1007,48 @@ impl App {
         self.go(Screen::All);
     }
 
-    /// Re-summarize every registered project, keeping the selection on the same project.
+    /// Re-summarize every registered project (local + saved remote servers), keeping selection.
     fn refresh_rows(&mut self, keep: Option<PathBuf>) {
-        let mut rows: Vec<ProjectSummary> = self
-            .home
-            .as_deref()
-            .map(registry::list)
-            .unwrap_or_default()
-            .iter()
-            .map(|r| all::summarize(r))
-            .collect();
+        let mut rows: Vec<ProjectSummary> = if self.only_server.is_none() {
+            self.home
+                .as_deref()
+                .map(registry::list)
+                .unwrap_or_default()
+                .iter()
+                .map(|r| all::summarize(r))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        self.remote_refs.clear();
+        if let Some(home) = self.home.as_deref() {
+            let has_remote = self.only_server.is_some()
+                || !estado_client::servers::load_servers(home).is_empty();
+            if has_remote {
+                let remote::RemoteFetch {
+                    clients,
+                    items: remote_items,
+                    offline,
+                } = remote::fetch_all_remote(home, self.only_server.as_deref());
+                let clients_changed = clients.len() != self.remote_clients.len()
+                    || clients.keys().any(|k| !self.remote_clients.contains_key(k));
+                for (name, c) in clients {
+                    self.remote_clients.insert(name, c);
+                }
+                if (self.watchers.is_none() || clients_changed) && !self.remote_clients.is_empty() {
+                    self.watchers = Some(RemoteWatchers::spawn(&self.remote_clients));
+                }
+                for (summary, rref) in remote_items {
+                    self.remote_refs.insert(summary.root.clone(), rref);
+                    rows.push(summary);
+                }
+                if !offline.is_empty() {
+                    self.notice = Some(format!("offline: {}", offline.join(", ")));
+                }
+            }
+        }
+
         all::sort(&mut rows);
         if let Some(i) = keep.and_then(|k| rows.iter().position(|r| r.root == k)) {
             self.cursor = i;
@@ -971,8 +1069,17 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(r) = self.rows.get(self.cursor).filter(|r| !r.missing) {
-                    let (root, name) = (r.root.clone(), r.name.clone());
-                    match self.load_project(root) {
+                    let (root, name, pres) = (
+                        r.root.clone(),
+                        r.name.clone(),
+                        r.presence.unwrap_or(Presence::Absent),
+                    );
+                    let res = if let Some(rref) = self.remote_refs.get(&root).cloned() {
+                        self.load_remote_project(rref, pres)
+                    } else {
+                        self.load_project(root)
+                    };
+                    match res {
                         Ok(()) => self.from_all = true,
                         Err(e) => self.notice = Some(format!("cannot open {name}: {e}")),
                     }
@@ -981,6 +1088,7 @@ impl App {
             KeyCode::Char('f') => {
                 if let (Some(r), Some(home)) = (self.rows.get(self.cursor), &self.home)
                     && r.missing
+                    && !self.remote_refs.contains_key(&r.root)
                 {
                     let _ = registry::forget(home, &r.root);
                     let keep = self.rows.get(self.cursor + 1).map(|r| r.root.clone());
@@ -993,6 +1101,25 @@ impl App {
     }
 
     fn refresh_delivery(&mut self) {
+        if self.remote.is_some() {
+            let plan = self.board.current();
+            self.delivery = plan
+                .visible_tasks()
+                .iter()
+                .map(|t| {
+                    (
+                        t.id,
+                        Delivery {
+                            committed: !t.commits.is_empty(),
+                            on_remote: t.pushed.is_some(),
+                            pr: t.pr.clone(),
+                        },
+                    )
+                })
+                .collect();
+            self.last_delivery = Instant::now();
+            return;
+        }
         let Some(root) = &self.root else { return };
         if self.git_repo {
             // Only positive answers are final; a push may land at any time.
@@ -1003,16 +1130,73 @@ impl App {
         self.last_delivery = Instant::now();
     }
 
-    /// Reload when the log's (len, mtime) changed. True when the screen needs a redraw.
+    /// Reload when the log's (len, mtime) or remote SSE changed. True when the screen needs a redraw.
     fn poll_log(&mut self) -> bool {
+        let remote_events = self
+            .watchers
+            .as_ref()
+            .map(RemoteWatchers::drain)
+            .unwrap_or_default();
+
         if self.screen == Screen::All {
-            if all_due(self.last_all, Instant::now()) {
+            if !remote_events.is_empty() || all_due(self.last_all, Instant::now()) {
                 let keep = self.rows.get(self.cursor).map(|r| r.root.clone());
                 self.refresh_rows(keep);
                 return true;
             }
             return false;
         }
+
+        if self.remote.is_some() {
+            let mut should_sync = false;
+            let mut presence_changed = false;
+            if let Some(rp) = self.remote.as_mut() {
+                for ev in remote_events {
+                    if let RemoteEvent::ProjectChanged {
+                        server,
+                        project_id,
+                        presence,
+                    } = ev
+                        && server == rp.server
+                        && project_id == rp.project_id
+                    {
+                        should_sync = true;
+                        if let Some(p) = presence
+                            && p != rp.presence
+                        {
+                            rp.presence = p;
+                            presence_changed = true;
+                        }
+                    }
+                }
+            }
+            if presence_changed && let Some(rp) = &self.remote {
+                self.presence = rp.presence;
+            }
+            if should_sync || self.last_delivery.elapsed() >= DELIVERY_EVERY {
+                let in_view = self.selection_in_view();
+                let synced = self
+                    .remote
+                    .as_mut()
+                    .and_then(|rp| rp.sync().ok())
+                    .unwrap_or(false);
+                self.last_delivery = Instant::now();
+                if synced {
+                    if let Some(rp) = &self.remote {
+                        self.board = rp.board();
+                    }
+                    self.refresh_delivery();
+                    self.reconcile_selection();
+                    if in_view {
+                        self.follow();
+                    }
+                    self.clamp_card_scroll();
+                    return true;
+                }
+            }
+            return presence_changed;
+        }
+
         let Some(store) = &self.store else {
             return false;
         };
@@ -1059,8 +1243,16 @@ impl App {
         self.scroll = self.scroll.min(max);
     }
 
-    /// Re-read the log into the board.
+    /// Re-read the log into the board (local file or remote `/log`).
     fn reload_board(&mut self) {
+        if let Some(rp) = self.remote.as_mut() {
+            if rp.sync().is_ok() {
+                self.board = rp.board();
+            }
+            self.presence = rp.presence;
+            self.refresh_delivery();
+            return;
+        }
         let Some(store) = &self.store else { return };
         self.stamp = log_stamp(&store.log_path());
         if let Ok(b) = store.board() {
@@ -1412,11 +1604,16 @@ impl App {
             ));
             return;
         }
-        let (Some(store), Some(root)) = (&self.store, &self.root) else {
-            return;
+        let res: Result<(), CmdError> = if let Some(rp) = &self.remote {
+            rp.reply(q, how, n).map_err(CmdError::Usage)
+        } else {
+            let (Some(store), Some(root)) = (&self.store, &self.root) else {
+                return;
+            };
+            commands::run_write(store, &Cmd::Recall { q, how, n }, root).map(|_| ())
         };
-        let notice = match commands::run_write(store, &Cmd::Recall { q, how, n }, root) {
-            Ok(_) => match how {
+        let notice = match res {
+            Ok(()) => match how {
                 None => format!("{q} queued for the agent"),
                 Some(RecallHow::Accept) => {
                     format!("{q}: pick accepted; the agent confirms it in chat")
@@ -1454,21 +1651,27 @@ impl App {
         if c.text.trim().is_empty() {
             return;
         }
-        let (Some(store), Some(root)) = (&self.store, &self.root) else {
-            return;
-        };
-        let cmd = Cmd::Message {
-            text: c.text.trim().to_string(),
-            from: None,
-        };
-        let notice = match commands::run_write(store, &cmd, root) {
-            Ok(out) => {
-                let m = out
-                    .stdout
+        let trimmed = c.text.trim().to_string();
+        let res: Result<String, CmdError> = if let Some(rp) = &self.remote {
+            rp.send_message(&trimmed).map_err(CmdError::Io)
+        } else {
+            let (Some(store), Some(root)) = (&self.store, &self.root) else {
+                return;
+            };
+            let cmd = Cmd::Message {
+                text: trimmed,
+                from: None,
+            };
+            commands::run_write(store, &cmd, root).map(|out| {
+                out.stdout
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
-                    .to_string();
+                    .to_string()
+            })
+        };
+        let notice = match res {
+            Ok(m) => {
                 self.compose = None;
                 self.reload_board();
                 if self.presence == Presence::Absent {

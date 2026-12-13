@@ -14,6 +14,9 @@ pub struct Cli {
     /// Project folder (any folder inside the project works)
     #[arg(short = 'C', global = true, value_name = "PATH")]
     pub project: Option<PathBuf>,
+    /// Connect the viewer to a saved remote server (from `estado connect`)
+    #[arg(long, global = true, value_name = "NAME")]
+    pub server: Option<String>,
     /// How many recent events the viewer lists under the tasks (0 hides them)
     #[arg(long, value_name = "N", default_value_t = 20)]
     pub recent: usize,
@@ -291,6 +294,20 @@ pub enum Cmd {
     Uninstall(InstallArgs),
     /// Serve every project on this machine to your own devices over HTTPS
     Serve(ServeArgs),
+    /// Save, list, or remove remote `estado serve` connections (~/.estado/servers)
+    Connect {
+        /// Pair URL printed by `estado serve pair NAME` (`estado://pair?...`)
+        url: Option<String>,
+        /// Name to save the server under (defaults to the URL's host name)
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// List saved remote servers
+        #[arg(long)]
+        list: bool,
+        /// Remove a saved remote server by name
+        #[arg(long, value_name = "NAME")]
+        remove: Option<String>,
+    },
 }
 
 /// `--sure`: a whole number from 0 to 100, with or without a trailing `%`.

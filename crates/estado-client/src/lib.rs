@@ -300,6 +300,16 @@ impl Client {
         }
     }
 
+    /// `GET /v1/projects/{id}/log?from={from}&limit={limit}`: raw log lines for replay.
+    pub fn project_log(&self, id: &str, from: usize, limit: usize) -> Result<Value, String> {
+        let (code, v) = self.get(&format!("/v1/projects/{id}/log?from={from}&limit={limit}"))?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
     /// `POST /v1/projects/{id}/questions/{q}/reply`.
     pub fn reply_question(
         &self,
