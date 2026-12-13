@@ -4,8 +4,7 @@
 name = "estado-desktop"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
-description = "Desktop client for estado (Tauri 2)"
+description = "Desktop and mobile client for estado (Tauri 2)"
 license = "Apache-2.0"
 
 [lib]
@@ -26,3 +25,6 @@ tauri-plugin-notification = "2"
 estado-core = { path = "../../../crates/estado-core" }
 estado-server = { path = "../../../crates/estado-server" }
 tauri = { version = "2", features = ["tray-icon"] }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"

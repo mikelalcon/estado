@@ -32,26 +32,26 @@ The Rust backend already gates desktop-only dependencies (`tray-icon`, `estado-s
 
 ### Prerequisites
 
-1. Install **Android Studio** (SDK + NDK) and set:
+1. Install Android CLI tools (`brew install --cask android-commandlinetools`) and NDK (`sdkmanager "ndk;27.2.12479018"`), then set:
    ```bash
-   export ANDROID_HOME="$HOME/Library/Android/sdk"
+   export ANDROID_HOME="$(brew --prefix)/share/android-commandlinetools"
    export NDK_HOME="$ANDROID_HOME/ndk/$(ls -1 "$ANDROID_HOME/ndk" | tail -1)"
    ```
-2. Add the Rust Android targets:
+2. Add the Rust Android target (`aarch64-linux-android` for modern 64-bit phones):
    ```bash
-   rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+   rustup target add aarch64-linux-android
    ```
 
-### Initialize & Run on Android
+### Initialize, Build & Install on Android
 
 ```bash
 cd clients/desktop
-npm run tauri android init
-npm run tauri android dev          # Run on connected phone or emulator
-npm run tauri android build -- --apk  # Build release APK
+npm run tauri -- android init --ci
+npm run tauri -- android build --apk --debug --target aarch64
+adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 ```
 
 ### Pairing a Phone
 
-1. Open the desktop app and click the QR icon next to **local** (or run `estado serve pair pixel` in a terminal).
-2. Paste or scan the `estado://pair?...` URL in the Android app's **+ Server** dialog.
+1. Open the desktop app and click the QR icon next to **local** (or run `estado serve pair phone` in a terminal).
+2. On Android, tap **+ Server** → **Scan QR code** (uses native CameraX via `tauri-plugin-barcode-scanner`), or paste the `estado://pair?...` URL manually.

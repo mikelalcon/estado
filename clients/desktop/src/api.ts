@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  Format,
+  checkPermissions as checkCameraPermissions,
+  requestPermissions as requestCameraPermissions,
+  scan as scanBarcode,
+} from "@tauri-apps/plugin-barcode-scanner";
+import {
   isPermissionGranted,
   requestPermission,
   sendNotification,
@@ -29,6 +35,33 @@ export function newIdempotencyKey(): string {
     return crypto.randomUUID();
   }
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export async function isMobile(): Promise<boolean> {
+  try {
+    return await invoke<boolean>("is_mobile");
+  } catch {
+    return false;
+  }
+}
+
+export async function scanPairQr(): Promise<string> {
+  let perm = await checkCameraPermissions();
+  if (perm !== "granted") {
+    perm = await requestCameraPermissions();
+  }
+  if (perm !== "granted") {
+    throw new Error("Camera permission is required to scan a pair QR code.");
+  }
+  const res = await scanBarcode({
+    windowed: false,
+    formats: [Format.QRCode],
+  });
+  const content = res.content?.trim() ?? "";
+  if (!content.startsWith("estado://pair?")) {
+    throw new Error("Scanned QR code is not an estado://pair URL.");
+  }
+  return content;
 }
 
 export async function listServers(): Promise<ServerSnapshot[]> {

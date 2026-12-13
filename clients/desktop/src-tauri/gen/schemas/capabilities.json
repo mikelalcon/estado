@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capability for estado desktop","local":true,"windows":["main"],"permissions":["core:default","notification:default"]}}
+{"default":{"identifier":"default","description":"Default capability for estado desktop","local":true,"windows":["main"],"permissions":["core:default","notification:default"]},"mobile":{"identifier":"mobile","description":"Mobile capabilities for estado (camera QR pairing)","local":true,"windows":["main"],"permissions":["barcode-scanner:default"],"platforms":["android","iOS"]}}

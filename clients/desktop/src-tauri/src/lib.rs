@@ -401,6 +401,11 @@ where
 }
 
 #[tauri::command]
+fn is_mobile() -> bool {
+    cfg!(mobile)
+}
+
+#[tauri::command]
 fn list_servers(state: State<'_, SharedState>) -> Vec<ServerSnapshot> {
     state.ordered_snapshots()
 }
@@ -660,27 +665,30 @@ fn resolve_home(app: &AppHandle) -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_notification::init())
-        .setup(|app| {
-            let handle = app.handle().clone();
-            let home = resolve_home(&handle);
-            let app_state: SharedState = Arc::new(AppState::new(home.clone()));
-            app.manage(Arc::clone(&app_state));
-            #[cfg(not(mobile))]
-            let _ = setup_tray(app);
-            #[cfg(not(mobile))]
-            spawn_watcher(handle.clone(), Arc::clone(&app_state), "local".into(), None);
-            for saved in load_servers(&home) {
-                spawn_watcher(
-                    handle.clone(),
-                    Arc::clone(&app_state),
-                    saved.name.clone(),
-                    Some(saved),
-                );
-            }
-            Ok(())
-        });
+    let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
+
+    #[cfg(mobile)]
+    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+
+    let builder = builder.setup(|app| {
+        let handle = app.handle().clone();
+        let home = resolve_home(&handle);
+        let app_state: SharedState = Arc::new(AppState::new(home.clone()));
+        app.manage(Arc::clone(&app_state));
+        #[cfg(not(mobile))]
+        let _ = setup_tray(app);
+        #[cfg(not(mobile))]
+        spawn_watcher(handle.clone(), Arc::clone(&app_state), "local".into(), None);
+        for saved in load_servers(&home) {
+            spawn_watcher(
+                handle.clone(),
+                Arc::clone(&app_state),
+                saved.name.clone(),
+                Some(saved),
+            );
+        }
+        Ok(())
+    });
 
     #[cfg(not(mobile))]
     let builder = builder.on_window_event(|window, event| {
@@ -692,6 +700,7 @@ pub fn run() {
 
     builder
         .invoke_handler(tauri::generate_handler![
+            is_mobile,
             list_servers,
             refresh_all,
             get_project_view,
