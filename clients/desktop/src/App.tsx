@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Terminal } from "lucide-react";
+import { Menu, Terminal } from "lucide-react";
 import {
   addServer,
   getProjectView,
@@ -46,6 +46,7 @@ export default function App() {
   const [connectOpen, setConnectOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [drawer, setDrawer] = useState<DrawerSelection>(null);
   const [toast, setToast] = useState<Toast | null>(null);
 
@@ -271,6 +272,7 @@ export default function App() {
         if (paletteOpen) setPaletteOpen(false);
         else if (pairOpen) setPairOpen(false);
         else if (connectOpen) setConnectOpen(false);
+        else if (sidebarOpen) setSidebarOpen(false);
         else if (drawer) setDrawer(null);
         return;
       }
@@ -305,7 +307,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [connectOpen, pairOpen, drawer, paletteOpen, handleRefresh]);
+  }, [connectOpen, pairOpen, sidebarOpen, drawer, paletteOpen, handleRefresh]);
 
   const handleReplyQuestion = async (
     q: string,
@@ -426,26 +428,67 @@ export default function App() {
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-zinc-950 text-zinc-100">
-      <Sidebar
-        servers={servers}
-        selectedServer={selectedServer}
-        selectedProjectId={selectedProjectId}
-        refreshing={refreshing}
-        onSelect={(srv, pid) => {
-          setSelectedServer(srv);
-          setSelectedProjectId(pid);
-        }}
-        onOpenPalette={() => setPaletteOpen(true)}
-        onOpenConnect={() => setConnectOpen(true)}
-        onOpenPairPhone={() => setPairOpen(true)}
-        onRemoveServer={(name) => void handleRemoveServer(name)}
-        onRefresh={() => void handleRefresh()}
-      />
+      {/* Desktop persistent sidebar */}
+      <div className="hidden h-full md:flex">
+        <Sidebar
+          servers={servers}
+          selectedServer={selectedServer}
+          selectedProjectId={selectedProjectId}
+          refreshing={refreshing}
+          onSelect={(srv, pid) => {
+            setSelectedServer(srv);
+            setSelectedProjectId(pid);
+          }}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenConnect={() => setConnectOpen(true)}
+          onOpenPairPhone={() => setPairOpen(true)}
+          onRemoveServer={(name) => void handleRemoveServer(name)}
+          onRefresh={() => void handleRefresh()}
+        />
+      </div>
+
+      {/* Mobile slide-over sidebar (< md) */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-40 flex bg-black/60 backdrop-blur-[1px] md:hidden"
+          onClick={() => setSidebarOpen(false)}
+        >
+          <div className="h-full" onClick={(e) => e.stopPropagation()}>
+            <Sidebar
+              servers={servers}
+              selectedServer={selectedServer}
+              selectedProjectId={selectedProjectId}
+              refreshing={refreshing}
+              onSelect={(srv, pid) => {
+                setSelectedServer(srv);
+                setSelectedProjectId(pid);
+                setSidebarOpen(false);
+              }}
+              onOpenPalette={() => {
+                setSidebarOpen(false);
+                setPaletteOpen(true);
+              }}
+              onOpenConnect={() => {
+                setSidebarOpen(false);
+                setConnectOpen(true);
+              }}
+              onOpenPairPhone={() => {
+                setSidebarOpen(false);
+                setPairOpen(true);
+              }}
+              onRemoveServer={(name) => void handleRemoveServer(name)}
+              onRefresh={() => void handleRefresh()}
+              onCloseMobile={() => setSidebarOpen(false)}
+            />
+          </div>
+        </div>
+      )}
 
       {selectedProjectId === INBOX_PROJECT_ID && activeServerSnap ? (
         <ServerInbox
           server={activeServerSnap}
           refreshing={refreshing}
+          onOpenSidebar={() => setSidebarOpen(true)}
           onRefresh={() => void handleRefresh()}
           onJumpToProject={(pid) => setSelectedProjectId(pid)}
           onOpenDrawer={setDrawer}
@@ -463,6 +506,7 @@ export default function App() {
           loading={loadingView}
           keyboardDisabled={!!drawer || connectOpen || pairOpen || paletteOpen}
           composerInputRef={composerRef}
+          onOpenSidebar={() => setSidebarOpen(true)}
           onToggleHideDone={() => setHideDone((v) => !v)}
           onRefresh={() => void handleRefresh()}
           onCopyResume={handleCopyResume}
@@ -471,7 +515,14 @@ export default function App() {
           onSendMessage={handleSendMessage}
         />
       ) : (
-        <main className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+        <main className="relative flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <button
+            onClick={() => setSidebarOpen(true)}
+            aria-label="Open servers menu"
+            className="absolute top-3 left-3 rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-300 hover:bg-zinc-800 md:hidden"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
           <div className="max-w-md rounded-2xl border border-zinc-800/80 bg-zinc-900/50 p-6">
             <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-zinc-800 text-sky-400">
               <Terminal className="h-5 w-5" />

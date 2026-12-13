@@ -6,6 +6,7 @@ import {
   HelpCircle,
   Inbox,
   Laptop,
+  Menu,
   RefreshCw,
   Server,
 } from "lucide-react";
@@ -24,6 +25,7 @@ import {
 interface ServerInboxProps {
   server: ServerSnapshot;
   refreshing: boolean;
+  onOpenSidebar: () => void;
   onRefresh: () => void;
   onJumpToProject: (projectId: string) => void;
   onOpenDrawer: (sel: DrawerSelection) => void;
@@ -38,6 +40,7 @@ interface ServerInboxProps {
 export function ServerInbox({
   server,
   refreshing,
+  onOpenSidebar,
   onRefresh,
   onJumpToProject,
   onOpenDrawer,
@@ -106,9 +109,16 @@ export function ServerInbox({
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col bg-zinc-950">
       {/* Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-4 py-2.5">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))]">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
+            <button
+              onClick={onOpenSidebar}
+              aria-label="Open servers menu"
+              className="rounded border border-zinc-800 bg-zinc-900 p-1 text-zinc-300 hover:bg-zinc-800 md:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
             <span className="inline-flex items-center gap-1 rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
               {server.is_local ? (
                 <Laptop className="h-3 w-3 text-zinc-400" />

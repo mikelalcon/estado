@@ -13,6 +13,8 @@ import {
   GitPullRequest,
   Globe,
   HelpCircle,
+  ListTodo,
+  Menu,
   MessageSquare,
   RefreshCw,
   Rows3,
@@ -46,6 +48,7 @@ interface ProjectBoardProps {
   loading: boolean;
   keyboardDisabled: boolean;
   composerInputRef: React.RefObject<HTMLTextAreaElement | null>;
+  onOpenSidebar: () => void;
   onToggleHideDone: () => void;
   onRefresh: () => void;
   onCopyResume: (cmd: string, agent: string) => void;
@@ -67,6 +70,7 @@ export function ProjectBoard({
   loading,
   keyboardDisabled,
   composerInputRef,
+  onOpenSidebar,
   onToggleHideDone,
   onRefresh,
   onCopyResume,
@@ -88,6 +92,7 @@ export function ProjectBoard({
   const [rightTab, setRightTab] = useState<"messages" | "decisions" | "recent">(
     "messages"
   );
+  const [mobilePane, setMobilePane] = useState<"board" | "side">("board");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [busyQ, setBusyQ] = useState<string | null>(null);
@@ -256,9 +261,16 @@ export function ProjectBoard({
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col bg-zinc-950">
       {/* Compact Project Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-3.5 py-2">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-3.5 py-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
+            <button
+              onClick={onOpenSidebar}
+              aria-label="Open servers menu"
+              className="rounded border border-zinc-800 bg-zinc-900 p-1 text-zinc-300 hover:bg-zinc-800 md:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
             <span className="rounded bg-zinc-800/90 px-1.5 py-0.2 font-mono text-[10px] text-zinc-400">
               {serverName}
             </span>
@@ -406,7 +418,9 @@ export function ProjectBoard({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left column */}
         <div
-          className={`flex min-w-0 flex-1 flex-col overflow-y-auto border-r border-zinc-800/80 ${
+          className={`${
+            mobilePane === "board" ? "flex" : "hidden lg:flex"
+          } min-w-0 flex-1 flex-col overflow-y-auto lg:border-r lg:border-zinc-800/80 ${
             compact ? "p-3" : "p-5"
           }`}
         >
@@ -605,7 +619,11 @@ export function ProjectBoard({
         </div>
 
         {/* Right column: Messages / Decisions / Recent + inline composer */}
-        <div className="flex w-[330px] shrink-0 flex-col bg-zinc-950/60">
+        <div
+          className={`${
+            mobilePane === "side" ? "flex w-full" : "hidden lg:flex"
+          } shrink-0 flex-col bg-zinc-950/60 lg:w-[330px]`}
+        >
           {/* Tabs */}
           <div className="flex shrink-0 border-b border-zinc-800/80 px-2 pt-1.5">
             {(
@@ -854,6 +872,78 @@ export function ProjectBoard({
           </form>
         </div>
       </div>
+
+      {/* Mobile & narrow-window bottom navigation bar (< lg) */}
+      <nav className="flex shrink-0 items-center border-t border-zinc-800/80 bg-zinc-950 px-2 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] lg:hidden">
+        {(
+          [
+            {
+              id: "board",
+              label: "Tasks",
+              count: sortedQuestions.length + view.tasks.length,
+              icon: ListTodo,
+              active: mobilePane === "board",
+              onClick: () => setMobilePane("board"),
+            },
+            {
+              id: "messages",
+              label: "Messages",
+              count: view.messages.length,
+              icon: MessageSquare,
+              active: mobilePane === "side" && rightTab === "messages",
+              onClick: () => {
+                setRightTab("messages");
+                setMobilePane("side");
+              },
+            },
+            {
+              id: "decisions",
+              label: "Decisions",
+              count: view.decisions.length,
+              icon: Scale,
+              active: mobilePane === "side" && rightTab === "decisions",
+              onClick: () => {
+                setRightTab("decisions");
+                setMobilePane("side");
+              },
+            },
+            {
+              id: "recent",
+              label: "Recent",
+              count: view.recent.length,
+              icon: Clock,
+              active: mobilePane === "side" && rightTab === "recent",
+              onClick: () => {
+                setRightTab("recent");
+                setMobilePane("side");
+              },
+            },
+          ] as const
+        ).map((tab) => {
+          const Icon = tab.icon;
+          return (
+            <button
+              key={tab.id}
+              onClick={tab.onClick}
+              className={`flex flex-1 flex-col items-center gap-0.5 rounded-lg py-1 text-[10px] font-medium transition ${
+                tab.active
+                  ? "bg-sky-500/15 text-sky-300"
+                  : "text-zinc-500 hover:text-zinc-300"
+              }`}
+            >
+              <div className="flex items-center gap-1">
+                <Icon className="h-3.5 w-3.5" />
+                {tab.count > 0 && (
+                  <span className="font-mono text-[9px] text-zinc-400">
+                    {tab.count}
+                  </span>
+                )}
+              </div>
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }

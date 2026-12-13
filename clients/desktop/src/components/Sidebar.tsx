@@ -12,6 +12,7 @@ import {
   Server,
   Trash2,
   WifiOff,
+  X,
 } from "lucide-react";
 import type { ProjectSummary, ServerSnapshot } from "../types";
 import { INBOX_PROJECT_ID } from "../types";
@@ -28,6 +29,7 @@ interface SidebarProps {
   onOpenPairPhone: () => void;
   onRemoveServer: (name: string) => void;
   onRefresh: () => void;
+  onCloseMobile?: () => void;
 }
 
 export function Sidebar({
@@ -41,6 +43,7 @@ export function Sidebar({
   onOpenPairPhone,
   onRemoveServer,
   onRefresh,
+  onCloseMobile,
 }: SidebarProps) {
   const [query, setQuery] = useState("");
   const [onlyWaiting, setOnlyWaiting] = useState(false);
@@ -67,9 +70,9 @@ export function Sidebar({
   };
 
   return (
-    <aside className="flex h-full w-60 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950/90">
+    <aside className="flex h-full w-72 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950 md:w-60 md:bg-zinc-950/90">
       {/* Top brand + actions */}
-      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2">
+      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2 pt-[max(0.5rem,env(safe-area-inset-top))]">
         <div className="flex items-center gap-1.5">
           <div className="flex h-5 w-5 items-center justify-center rounded bg-gradient-to-br from-emerald-500/20 via-sky-500/20 to-amber-500/20 ring-1 ring-zinc-700/80">
             <div className="flex flex-col gap-0.5">
@@ -113,6 +116,15 @@ export function Sidebar({
             <Plus className="h-3 w-3" />
             <span>Server</span>
           </button>
+          {onCloseMobile && (
+            <button
+              onClick={onCloseMobile}
+              aria-label="Close sidebar"
+              className="rounded p-1 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100 md:hidden"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </div>
 
