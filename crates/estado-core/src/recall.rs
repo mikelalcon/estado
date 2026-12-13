@@ -63,6 +63,9 @@ pub fn plan_delivery(board: &crate::replay::Board, stamp: &str) -> (Vec<String>,
             Some((ReplyKind::Reject, p)) => format!(
                 "In the estado viewer the user rejected your pick for {q_id} (\"{text}\"): \"{p}\". Ask them, in plain words, what they want instead, and wait for the answer."
             ),
+            Some((ReplyKind::Text, ans)) => format!(
+                "In the estado viewer the user answered {q_id} (\"{text}\"): \"{ans}\". Record it right away with estado answer {q_id}, mention it in one line in chat, and carry on without waiting for confirmation."
+            ),
         };
         if let Some(t) = q.task
             && let Some(task) = plan.tasks.get(&t)

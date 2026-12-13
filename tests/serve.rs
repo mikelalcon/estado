@@ -929,3 +929,42 @@ fn remote_project_sync_reply_and_message() {
         "hello from remote tui"
     );
 }
+
+#[test]
+fn reply_with_free_text_writes_and_validates() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["ask", "Which storage engine?"]);
+    let s = Server::start(&home);
+    let client = s.local();
+    let projs = client.projects().unwrap();
+    let pid = projs["projects"][0]["id"].as_str().unwrap();
+
+    // Empty text is rejected with 400.
+    let (code, _) = client
+        .post(
+            &format!("/v1/projects/{pid}/questions/Q1/reply"),
+            &serde_json::json!({ "how": "text", "text": "   " }),
+        )
+        .unwrap();
+    assert_eq!(code, 400);
+
+    // Valid free-text answer succeeds and writes QUESTION_RECALLED Q1 text "...".
+    let res = client
+        .reply_question_text(pid, "Q1", "Use SQLite with WAL mode", Some("k-text-1"))
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert!(
+        log(&root)
+            .iter()
+            .any(|l| l.contains("QUESTION_RECALLED Q1 text \"Use SQLite with WAL mode\""))
+    );
+
+    // plan_delivery instructs the agent to record it immediately.
+    let board = estado::store::Store::new(root).board().unwrap();
+    let (_, lines) = estado::recall::plan_delivery(&board, "2026-12-10T15:12:03Z");
+    assert!(
+        lines[0].contains("Use SQLite with WAL mode")
+            && lines[0].contains("Record it right away with estado answer Q1"),
+        "{lines:?}"
+    );
+}

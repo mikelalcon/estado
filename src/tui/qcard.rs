@@ -200,6 +200,7 @@ pub fn body(
             Some((ReplyKind::Accept, p)) => format!("you accepted the pick \"{p}\""),
             Some((ReplyKind::Choose, o)) => format!("you chose option {o}"),
             Some((ReplyKind::Reject, p)) => format!("you rejected the pick \"{p}\""),
+            Some((ReplyKind::Text, t)) => format!("you replied \"{t}\""),
         };
         let text = format!("Sent to the agent: {what}. It confirms with you in chat.");
         out.extend(

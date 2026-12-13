@@ -16,6 +16,7 @@ import {
   ListTodo,
   Menu,
   MessageSquare,
+  Mic,
   RefreshCw,
   Rows3,
   Scale,
@@ -25,6 +26,7 @@ import {
   Timer,
   Turtle,
 } from "lucide-react";
+import { startVoiceInput } from "../api";
 import type { DrawerSelection, ProjectView, TaskView } from "../types";
 import {
   buildTaskTree,
@@ -59,6 +61,7 @@ interface ProjectBoardProps {
     n?: number
   ) => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
+  onVoiceError?: (msg: string) => void;
 }
 
 export function ProjectBoard({
@@ -77,6 +80,7 @@ export function ProjectBoard({
   onOpenDrawer,
   onQuickReply,
   onSendMessage,
+  onVoiceError,
 }: ProjectBoardProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [taskOrder, setTaskOrder] = useState<"newest" | "active" | "oldest">(
@@ -95,6 +99,7 @@ export function ProjectBoard({
   const [mobilePane, setMobilePane] = useState<"board" | "side">("board");
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [listening, setListening] = useState(false);
   const [busyQ, setBusyQ] = useState<string | null>(null);
   const [resumeMenuOpen, setResumeMenuOpen] = useState(false);
   const [focusedTaskId, setFocusedTaskId] = useState<string | null>(null);
@@ -234,6 +239,27 @@ export function ProjectBoard({
       await onQuickReply(q, how);
     } finally {
       setBusyQ(null);
+    }
+  };
+
+  const handleVoiceMessage = async () => {
+    if (listening || sending) return;
+    setListening(true);
+    try {
+      const res = await startVoiceInput(
+        `Message for ${view.name}`,
+        composerInputRef.current
+      );
+      if (res.kind === "text") {
+        setDraft((prev) =>
+          prev.trim() ? `${prev.trim()} ${res.text}` : res.text
+        );
+        composerInputRef.current?.focus();
+      }
+    } catch (err) {
+      onVoiceError?.(String(err));
+    } finally {
+      setListening(false);
     }
   };
 
@@ -857,9 +883,22 @@ export function ProjectBoard({
                     void handleSend();
                   }
                 }}
-                placeholder="Message agent… (Enter to send)"
+                placeholder="Message agent… (mic or Enter to send)"
                 className="min-h-[32px] max-h-24 flex-1 resize-none rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
               />
+              <button
+                type="button"
+                disabled={sending || listening}
+                onClick={() => void handleVoiceMessage()}
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md border transition disabled:opacity-40 ${
+                  listening
+                    ? "animate-pulse border-rose-500/50 bg-rose-500/20 text-rose-300"
+                    : "border-zinc-700/80 bg-zinc-800 text-zinc-200 hover:border-sky-500/50 hover:text-sky-300"
+                }`}
+                title="Dictate message by voice"
+              >
+                <Mic className="h-3.5 w-3.5" />
+              </button>
               <button
                 type="submit"
                 disabled={sending || !draft.trim()}

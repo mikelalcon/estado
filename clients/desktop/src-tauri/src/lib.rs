@@ -405,6 +405,43 @@ fn is_mobile() -> bool {
     cfg!(mobile)
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceCapabilities {
+    pub android_recognizer: bool,
+    pub macos_dictation: bool,
+}
+
+#[tauri::command]
+fn voice_capabilities() -> VoiceCapabilities {
+    VoiceCapabilities {
+        android_recognizer: cfg!(target_os = "android"),
+        macos_dictation: cfg!(target_os = "macos"),
+    }
+}
+
+#[tauri::command]
+fn start_native_dictation(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        app.run_on_main_thread(|| {
+            use objc2::sel;
+            use objc2_app_kit::NSApplication;
+            // SAFETY: run_on_main_thread guarantees we are on the macOS main thread.
+            let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+            let ns_app = NSApplication::sharedApplication(mtm);
+            unsafe {
+                ns_app.sendAction_to_from(sel!(startDictation:), None, None);
+            }
+        })
+        .map_err(|e| format!("failed to trigger macOS dictation: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("native desktop dictation is only available on macOS".into())
+    }
+}
+
 #[tauri::command]
 fn list_servers(state: State<'_, SharedState>) -> Vec<ServerSnapshot> {
     state.ordered_snapshots()
@@ -479,6 +516,23 @@ async fn reply_question(
     blocking(move || {
         let client = st.client_for(&server)?;
         client.reply_question(&project_id, &q, &how, n, idempotency_key.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reply_question_text(
+    state: State<'_, SharedState>,
+    server: String,
+    project_id: String,
+    q: String,
+    text: String,
+    idempotency_key: Option<String>,
+) -> Result<Value, String> {
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let client = st.client_for(&server)?;
+        client.reply_question_text(&project_id, &q, &text, idempotency_key.as_deref())
     })
     .await
 }
@@ -701,10 +755,13 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             is_mobile,
+            voice_capabilities,
+            start_native_dictation,
             list_servers,
             refresh_all,
             get_project_view,
             reply_question,
+            reply_question_text,
             send_message,
             add_server,
             remove_remote_server,

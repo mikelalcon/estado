@@ -37,6 +37,136 @@ export function newIdempotencyKey(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export interface VoiceCapabilities {
+  android_recognizer: boolean;
+  macos_dictation: boolean;
+  web_speech: boolean;
+}
+
+declare global {
+  interface Window {
+    __estadoVoice?: {
+      isAvailable: () => boolean;
+      start: (prompt: string) => void;
+    };
+    __estadoVoiceCallback?: (payload: {
+      text?: string;
+      error?: string;
+    }) => void;
+  }
+}
+
+export async function getVoiceCapabilities(): Promise<VoiceCapabilities> {
+  const win = window as unknown as Record<string, unknown>;
+  const web_speech = Boolean(
+    win.SpeechRecognition || win.webkitSpeechRecognition
+  );
+  try {
+    const native = await invoke<{
+      android_recognizer: boolean;
+      macos_dictation: boolean;
+    }>("voice_capabilities");
+    return {
+      android_recognizer:
+        native.android_recognizer || Boolean(window.__estadoVoice?.isAvailable()),
+      macos_dictation: native.macos_dictation,
+      web_speech,
+    };
+  } catch {
+    return {
+      android_recognizer: Boolean(window.__estadoVoice?.isAvailable()),
+      macos_dictation: false,
+      web_speech,
+    };
+  }
+}
+
+export type VoiceCaptureResult =
+  | { kind: "text"; text: string }
+  | { kind: "native_dictation" }
+  | { kind: "cancelled" };
+
+export async function startVoiceInput(
+  prompt: string,
+  targetInput?: HTMLTextAreaElement | HTMLInputElement | null
+): Promise<VoiceCaptureResult> {
+  // 1. Android native RecognizerIntent bridge (MainActivity.kt)
+  if (window.__estadoVoice?.isAvailable()) {
+    return new Promise<VoiceCaptureResult>((resolve, reject) => {
+      window.__estadoVoiceCallback = (payload) => {
+        delete window.__estadoVoiceCallback;
+        if (payload.text) {
+          resolve({ kind: "text", text: payload.text });
+        } else if (payload.error === "cancelled") {
+          resolve({ kind: "cancelled" });
+        } else {
+          reject(new Error(payload.error || "Voice recognition failed"));
+        }
+      };
+      try {
+        window.__estadoVoice!.start(prompt);
+      } catch (err) {
+        delete window.__estadoVoiceCallback;
+        reject(err);
+      }
+    });
+  }
+
+  // 2. macOS native system Dictation (Edit -> Start Dictation on focused input)
+  const caps = await getVoiceCapabilities();
+  if (caps.macos_dictation) {
+    targetInput?.focus();
+    await new Promise((r) => setTimeout(r, 40));
+    await invoke("start_native_dictation");
+    return { kind: "native_dictation" };
+  }
+
+  // 3. Standard Web Speech API fallback (Chrome / Edge / Safari with Web Speech)
+  const win = window as unknown as Record<string, unknown>;
+  const SpeechRec = (win.SpeechRecognition || win.webkitSpeechRecognition) as
+    | (new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((ev: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      })
+    | undefined;
+  if (SpeechRec) {
+    return new Promise<VoiceCaptureResult>((resolve, reject) => {
+      const rec = new SpeechRec();
+      rec.lang = navigator.language || "en-US";
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      let settled = false;
+      rec.onresult = (ev) => {
+        settled = true;
+        const transcript = ev.results?.[0]?.[0]?.transcript?.trim() ?? "";
+        if (transcript) resolve({ kind: "text", text: transcript });
+        else resolve({ kind: "cancelled" });
+      };
+      rec.onerror = (ev) => {
+        settled = true;
+        if (ev.error === "aborted" || ev.error === "no-speech") {
+          resolve({ kind: "cancelled" });
+        } else {
+          reject(new Error(`Speech recognition error: ${ev.error}`));
+        }
+      };
+      rec.onend = () => {
+        if (!settled) resolve({ kind: "cancelled" });
+      };
+      rec.start();
+    });
+  }
+
+  throw new Error(
+    "Voice dictation is not available here — use your OS dictation key or type your reply."
+  );
+}
+
 export async function isMobile(): Promise<boolean> {
   try {
     return await invoke<boolean>("is_mobile");
@@ -95,6 +225,21 @@ export async function replyQuestion(
     q,
     how,
     n: n ?? null,
+    idempotencyKey: newIdempotencyKey(),
+  });
+}
+
+export async function replyQuestionText(
+  server: string,
+  projectId: string,
+  q: string,
+  text: string
+): Promise<{ ok: boolean; result?: string }> {
+  return invoke("reply_question_text", {
+    server,
+    projectId,
+    q,
+    text,
     idempotencyKey: newIdempotencyKey(),
   });
 }

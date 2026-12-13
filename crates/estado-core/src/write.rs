@@ -186,13 +186,22 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
         }
         Event::Recalled { q, reply } => {
             open_question(plan, *q)?;
-            if let Some((_, t)) = reply {
-                // A chosen option carries its number: "9. " on top of the option itself.
-                if t.trim().is_empty() || t.chars().count() > MAX_CHOICE + 3 {
-                    return usage(format!(
-                        "the reply must be 1 to {} characters",
-                        MAX_CHOICE + 3
-                    ));
+            if let Some((kind, t)) = reply {
+                match kind {
+                    ReplyKind::Text => {
+                        if t.trim().is_empty() || t.len() > MAX_TEXT {
+                            return usage("the reply must be 1 byte to 16 KiB of text");
+                        }
+                    }
+                    ReplyKind::Accept | ReplyKind::Choose | ReplyKind::Reject => {
+                        // A chosen option carries its number: "9. " on top of the option itself.
+                        if t.trim().is_empty() || t.chars().count() > MAX_CHOICE + 3 {
+                            return usage(format!(
+                                "the reply must be 1 to {} characters",
+                                MAX_CHOICE + 3
+                            ));
+                        }
+                    }
                 }
             }
             None
@@ -369,6 +378,24 @@ pub fn write_recall(
         let ev = Event::Recalled { q, reply };
         check(b, &ev)?;
         // The same request already waits for delivery: nothing to write.
+        let Event::Recalled { reply, .. } = &ev else {
+            unreachable!()
+        };
+        Ok((!(question.recall_pending && question.reply == *reply)).then_some(ev))
+    })?;
+    Ok(ok(format!("{q} RECALLED"), None))
+}
+
+/// Write a free-text question reply (`QUESTION_RECALLED Qn text "..."`), idempotent when
+/// the same text already waits for delivery.
+pub fn write_recall_text(store: &Store, q: QId, text: &str) -> Result<Outcome, CmdError> {
+    let trimmed = text.trim();
+    let now = crate::clock::now();
+    store.transact_opt_at(&now, |b| {
+        let reply = Some((ReplyKind::Text, trimmed.to_string()));
+        let ev = Event::Recalled { q, reply };
+        check(b, &ev)?;
+        let question = &b.current().questions[&q];
         let Event::Recalled { reply, .. } = &ev else {
             unreachable!()
         };

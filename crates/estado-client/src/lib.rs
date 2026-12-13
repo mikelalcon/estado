@@ -340,6 +340,32 @@ impl Client {
         }
     }
 
+    /// `POST /v1/projects/{id}/questions/{q}/reply` with free-text answer (`how: "text"`).
+    pub fn reply_question_text(
+        &self,
+        id: &str,
+        q: &str,
+        text: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = serde_json::json!({ "how": "text", "text": text });
+        let mut headers = Vec::new();
+        if let Some(k) = idempotency_key {
+            headers.push(("Idempotency-Key", k));
+        }
+        let (code, v) = self.request_with(
+            "POST",
+            &format!("/v1/projects/{id}/questions/{q}/reply"),
+            Some(&body),
+            &headers,
+        )?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
     /// `POST /v1/projects/{id}/messages`.
     pub fn send_message(
         &self,

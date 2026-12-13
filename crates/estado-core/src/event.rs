@@ -711,6 +711,8 @@ pub enum ReplyKind {
     Choose,
     /// Turned the agent's pick down.
     Reject,
+    /// Answered in the user's own words (typed or dictated).
+    Text,
 }
 
 impl ReplyKind {
@@ -719,6 +721,7 @@ impl ReplyKind {
             ReplyKind::Accept => "accept",
             ReplyKind::Choose => "option",
             ReplyKind::Reject => "reject",
+            ReplyKind::Text => "text",
         }
     }
 
@@ -727,6 +730,7 @@ impl ReplyKind {
             "accept" => Some(ReplyKind::Accept),
             "option" => Some(ReplyKind::Choose),
             "reject" => Some(ReplyKind::Reject),
+            "text" => Some(ReplyKind::Text),
             _ => None,
         }
     }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Check,
@@ -10,13 +10,16 @@ import {
   HelpCircle,
   History,
   MessageCircleReply,
+  Mic,
   RotateCcw,
   Scale,
+  Send,
   Timer,
   Turtle,
   X,
   XCircle,
 } from "lucide-react";
+import { startVoiceInput } from "../api";
 import type {
   DrawerSelection,
   ProjectView,
@@ -51,6 +54,12 @@ interface DetailDrawerProps {
     n?: number,
     projectIdOverride?: string
   ) => Promise<void>;
+  onReplyQuestionText: (
+    q: string,
+    text: string,
+    projectIdOverride?: string
+  ) => Promise<void>;
+  onVoiceError?: (msg: string) => void;
 }
 
 export function DetailDrawer({
@@ -63,8 +72,13 @@ export function DetailDrawer({
   onSelect,
   onJumpToProject,
   onReplyQuestion,
+  onReplyQuestionText,
+  onVoiceError,
 }: DetailDrawerProps) {
   const [busy, setBusy] = useState(false);
+  const [customReply, setCustomReply] = useState("");
+  const [listening, setListening] = useState(false);
+  const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isInboxQuestion = selection?.kind === "inbox_question";
   const question: QuestionView | null = isInboxQuestion
@@ -100,6 +114,41 @@ export function DetailDrawer({
       setBusy(false);
     }
   };
+
+  const sendCustomReply = async (qId: string) => {
+    const trimmed = customReply.trim();
+    if (!trimmed || busy) return;
+    setBusy(true);
+    try {
+      await onReplyQuestionText(qId, trimmed, questionProjectId);
+      setCustomReply("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVoiceReply = async (prompt: string) => {
+    if (listening || busy) return;
+    setListening(true);
+    try {
+      const res = await startVoiceInput(prompt, replyInputRef.current);
+      if (res.kind === "text") {
+        setCustomReply((prev) =>
+          prev.trim() ? `${prev.trim()} ${res.text}` : res.text
+        );
+        replyInputRef.current?.focus();
+      }
+    } catch (err) {
+      onVoiceError?.(String(err));
+    } finally {
+      setListening(false);
+    }
+  };
+
+  // Clear draft when switching to a different question
+  useEffect(() => {
+    setCustomReply("");
+  }, [question?.q]);
 
   // Keyboard shortcuts while a Question Card is open (1-9, y, n, a)
   useEffect(() => {
@@ -277,6 +326,54 @@ export function DetailDrawer({
                     </div>
                   </div>
                 )}
+
+                {/* Custom voice or text answer */}
+                <div className="space-y-2 border-t border-zinc-800 pt-4">
+                  <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                    <span>Answer in your own words</span>
+                    <span className="font-normal normal-case text-zinc-500">
+                      Voice or text
+                    </span>
+                  </div>
+                  <div className="flex items-end gap-1.5">
+                    <textarea
+                      ref={replyInputRef}
+                      rows={2}
+                      value={customReply}
+                      onChange={(e) => setCustomReply(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          void sendCustomReply(question.q);
+                        }
+                      }}
+                      placeholder="Tap the mic to speak, or type your answer..."
+                      className="min-h-[44px] max-h-32 flex-1 resize-none rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || listening}
+                      onClick={() => void handleVoiceReply(question.text)}
+                      title="Dictate answer by voice"
+                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-50 ${
+                        listening
+                          ? "animate-pulse border-rose-500/50 bg-rose-500/20 text-rose-300"
+                          : "border-zinc-700/80 bg-zinc-800 text-zinc-200 hover:border-sky-500/50 hover:text-sky-300"
+                      }`}
+                    >
+                      <Mic className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || !customReply.trim()}
+                      onClick={() => void sendCustomReply(question.q)}
+                      title="Send answer"
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-500 text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <Send className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
 
                 {/* Action buttons */}
                 <div className="space-y-2 border-t border-zinc-800 pt-4">

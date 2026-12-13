@@ -11,6 +11,7 @@ import {
   refreshAll,
   removeRemoteServer,
   replyQuestion,
+  replyQuestionText,
   sendMessage,
 } from "./api";
 import { CommandPalette } from "./components/CommandPalette";
@@ -336,6 +337,28 @@ export default function App() {
     }
   };
 
+  const handleReplyQuestionText = async (
+    q: string,
+    text: string,
+    projectIdOverride?: string
+  ) => {
+    const targetProject = projectIdOverride ?? selectedProjectId;
+    if (!selectedServer || !targetProject || targetProject === INBOX_PROJECT_ID)
+      return;
+    try {
+      await replyQuestionText(selectedServer, targetProject, q, text);
+      pushToast(`Sent answer for ${q}`);
+      if (selectedProjectId === INBOX_PROJECT_ID) {
+        const list = await refreshAll();
+        setServers(list);
+      } else {
+        await loadView(selectedServer, targetProject, true);
+      }
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
   const handleSendMessage = async (text: string) => {
     if (
       !selectedServer ||
@@ -513,6 +536,7 @@ export default function App() {
           onOpenDrawer={setDrawer}
           onQuickReply={(q, how, n) => handleReplyQuestion(q, how, n)}
           onSendMessage={handleSendMessage}
+          onVoiceError={(msg) => pushToast(msg, "err")}
         />
       ) : (
         <main className="relative flex flex-1 flex-col items-center justify-center p-6 text-center">
@@ -566,6 +590,8 @@ export default function App() {
           onSelect={setDrawer}
           onJumpToProject={(pid) => setSelectedProjectId(pid)}
           onReplyQuestion={handleReplyQuestion}
+          onReplyQuestionText={handleReplyQuestionText}
+          onVoiceError={(msg) => pushToast(msg, "err")}
         />
       )}
 

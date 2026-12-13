@@ -179,11 +179,12 @@ fn body_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Reply> {
     }
 }
 
-/// `POST /v1/projects/{id}/questions/{q}/reply` `{how: ask|accept|reject|option, n}`:
+/// `POST /v1/projects/{id}/questions/{q}/reply`
+/// `{how: ask|accept|reject|option|text, n?, text?}`:
 /// `estado recall`. The same reply twice writes once; 409 when the question moved on.
 fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
     use estado_core::store::Store;
-    use estado_core::write::{RecallAction, write_recall};
+    use estado_core::write::{RecallAction, write_recall, write_recall_text};
     let Ok(q) = q.parse::<estado_core::ids::QId>() else {
         return error(404, format!("no such question: {q}"));
     };
@@ -191,12 +192,32 @@ fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
         Ok(o) => o,
         Err(r) => return r,
     };
-    let how = match o.get("how").and_then(Value::as_str) {
+    let how_raw = o.get("how").and_then(Value::as_str);
+    if how_raw == Some("text") {
+        let Some(text) = o.get("text").and_then(Value::as_str) else {
+            return error(400, "how: text requires a text string");
+        };
+        if text.trim().is_empty() {
+            return error(400, "text must not be empty");
+        }
+        let store = Store::new(root.to_path_buf());
+        let known = store
+            .board()
+            .is_ok_and(|b| b.current().questions.contains_key(&q));
+        if !known {
+            return error(404, format!("no such question: {q}"));
+        }
+        return match write_reply(write_recall_text(&store, q, text), 409) {
+            Ok(out) => Reply::Json(200, json!({ "ok": true, "result": out })),
+            Err(r) => r,
+        };
+    }
+    let how = match how_raw {
         Some("ask") => None,
         Some("accept") => Some(RecallAction::Accept),
         Some("reject") => Some(RecallAction::Reject),
         Some("option") => Some(RecallAction::Option),
-        _ => return error(400, "how must be ask, accept, reject or option"),
+        _ => return error(400, "how must be ask, accept, reject, option or text"),
     };
     let n = match (how, o.get("n")) {
         (Some(RecallAction::Option), Some(n)) => {
