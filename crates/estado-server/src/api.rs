@@ -2,7 +2,7 @@
 
 use super::creds::{self, Who};
 use super::http::Request;
-use crate::presence::Presence;
+use estado_core::presence::Presence;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
@@ -38,7 +38,7 @@ pub fn presence_word(p: Presence) -> &'static str {
 
 /// The registered project with this id.
 pub fn find(home: &Path, id: &str) -> Option<PathBuf> {
-    crate::registry::list(home)
+    estado_core::registry::list(home)
         .into_iter()
         .find(|r| project_id(r) == id)
 }
@@ -121,12 +121,15 @@ pub fn route(home: &Path, req: &Request, who: &Who, replays: &Replays) -> Reply 
 fn missing(root: &Path, e: std::io::Error) -> Reply {
     error(
         404,
-        format!("cannot read {}'s log: {e}", crate::project::name(root)),
+        format!(
+            "cannot read {}'s log: {e}",
+            estado_core::project::name(root)
+        ),
     )
 }
 
 fn project_route(root: &Path, id: &str, rest: &[&str], req: &Request, who: &Who) -> Reply {
-    let log = || std::fs::read(root.join(crate::project::DIR).join("log"));
+    let log = || std::fs::read(root.join(estado_core::project::DIR).join("log"));
     match rest {
         ["log"] => {
             let from = match req.param("from").map(str::parse::<usize>) {
@@ -149,10 +152,13 @@ fn project_route(root: &Path, id: &str, rest: &[&str], req: &Request, who: &Who)
     }
 }
 
-/// Run one of the two commands a client may run, under the log lock like any other write.
-fn write(root: &Path, cmd: &crate::cli::Cmd, refused: u16) -> Result<String, Reply> {
-    use crate::store::{CmdError, Store};
-    match crate::commands::run_write(&Store::new(root.to_path_buf()), cmd, root) {
+/// Map a core write error to an HTTP reply.
+fn write_reply(
+    res: Result<estado_core::write::Outcome, estado_core::store::CmdError>,
+    refused: u16,
+) -> Result<String, Reply> {
+    use estado_core::store::CmdError;
+    match res {
         Ok(out) => Ok(out.stdout),
         Err(CmdError::Usage(m)) => Err(error(refused, m)),
         Err(CmdError::Io(m)) => Err(error(500, m)),
@@ -169,8 +175,9 @@ fn body_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Reply> {
 /// `POST /v1/projects/{id}/questions/{q}/reply` `{how: ask|accept|reject|option, n}`:
 /// `estado recall`. The same reply twice writes once; 409 when the question moved on.
 fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
-    use crate::cli::{Cmd, RecallHow};
-    let Ok(q) = q.parse::<crate::ids::QId>() else {
+    use estado_core::store::Store;
+    use estado_core::write::{RecallAction, write_recall};
+    let Ok(q) = q.parse::<estado_core::ids::QId>() else {
         return error(404, format!("no such question: {q}"));
     };
     let o = match body_object(body) {
@@ -179,27 +186,32 @@ fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
     };
     let how = match o.get("how").and_then(Value::as_str) {
         Some("ask") => None,
-        Some("accept") => Some(RecallHow::Accept),
-        Some("reject") => Some(RecallHow::Reject),
-        Some("option") => Some(RecallHow::Option),
+        Some("accept") => Some(RecallAction::Accept),
+        Some("reject") => Some(RecallAction::Reject),
+        Some("option") => Some(RecallAction::Option),
         _ => return error(400, "how must be ask, accept, reject or option"),
     };
     let n = match (how, o.get("n")) {
-        (Some(RecallHow::Option), Some(n)) => match n.as_u64().and_then(|n| u8::try_from(n).ok()) {
-            Some(n) => Some(n),
-            None => return error(400, "n must be an option number"),
-        },
-        (Some(RecallHow::Option), None) => return error(400, "option needs n, the option number"),
+        (Some(RecallAction::Option), Some(n)) => {
+            match n.as_u64().and_then(|n| u8::try_from(n).ok()) {
+                Some(n) => Some(n),
+                None => return error(400, "n must be an option number"),
+            }
+        }
+        (Some(RecallAction::Option), None) => {
+            return error(400, "option needs n, the option number");
+        }
         (_, Some(_)) => return error(400, "n goes only with how: option"),
         (_, None) => None,
     };
-    let known = crate::store::Store::new(root.to_path_buf())
+    let store = Store::new(root.to_path_buf());
+    let known = store
         .board()
         .is_ok_and(|b| b.current().questions.contains_key(&q));
     if !known {
         return error(404, format!("no such question: {q}"));
     }
-    match write(root, &Cmd::Recall { q, how, n }, 409) {
+    match write_reply(write_recall(&store, q, how, n), 409) {
         Ok(out) => Reply::Json(200, json!({ "ok": true, "result": out })),
         Err(r) => r,
     }
@@ -208,6 +220,8 @@ fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
 /// `POST /v1/projects/{id}/messages` `{text}`: `estado message`, from the paired device's
 /// name (none for the local token). A `kind` field from older clients is ignored.
 fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
+    use estado_core::store::Store;
+    use estado_core::write::write_message;
     let o = match body_object(body) {
         Ok(o) => o,
         Err(r) => return r,
@@ -217,13 +231,10 @@ fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
     };
     let from = match who {
         Who::Local => None,
-        Who::Client(name) => Some(name.clone()),
+        Who::Client(name) => Some(name.as_str()),
     };
-    let cmd = crate::cli::Cmd::Message {
-        text: text.to_string(),
-        from,
-    };
-    match write(root, &cmd, 400) {
+    let store = Store::new(root.to_path_buf());
+    match write_reply(write_message(&store, text, from), 400) {
         Ok(out) => {
             let m = out.split_whitespace().next().unwrap_or("");
             Reply::Json(200, json!({ "ok": true, "m": m }))
@@ -249,11 +260,11 @@ pub fn authorize(home: &Path, token: Option<&str>, peer: std::net::IpAddr) -> Op
 /// `GET /v1/projects`: every registered project, open questions first (as the all-projects
 /// screen sorts them).
 pub fn projects(home: &Path) -> Value {
-    let mut rows: Vec<_> = crate::registry::list(home)
+    let mut rows: Vec<_> = estado_core::registry::list(home)
         .iter()
-        .map(|r| crate::tui::all::summarize(r))
+        .map(|r| estado_core::summary::summarize(r))
         .collect();
-    crate::tui::all::sort(&mut rows);
+    estado_core::summary::sort(&mut rows);
     let list: Vec<Value> = rows
         .iter()
         .map(|s| {

@@ -1,7 +1,7 @@
 //! Watching every project once a second (log size and mtime, presence), and waking the
 //! event streams when something changed.
 
-use crate::presence::Presence;
+use estado_core::presence::Presence;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -53,17 +53,17 @@ pub struct Hub {
 /// The state of every registered project now.
 pub fn look(home: &Path) -> BTreeMap<String, ProjState> {
     let now = SystemTime::now();
-    crate::registry::list(home)
+    estado_core::registry::list(home)
         .into_iter()
         .map(|root| {
-            let log = root.join(crate::project::DIR).join("log");
+            let log = root.join(estado_core::project::DIR).join("log");
             let meta = std::fs::metadata(&log);
             let st = ProjState {
                 log_id: super::view::log_id_of(&log),
                 size: meta.as_ref().map_or(0, |m| m.len()),
                 mtime: meta.as_ref().ok().and_then(|m| m.modified().ok()),
                 missing: meta.is_err(),
-                presence: crate::presence::of(&root, now),
+                presence: estado_core::presence::of(&root, now),
                 root,
             };
             (super::api::project_id(&st.root), st)

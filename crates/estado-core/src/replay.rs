@@ -667,7 +667,9 @@ mod tests {
 
     #[test]
     fn example_log_replays() {
-        let b = replay(&parse_all(include_str!("../tests/fixtures/example.log")));
+        let b = replay(&parse_all(include_str!(
+            "../../../tests/fixtures/example.log"
+        )));
         let p = b.current();
         assert_eq!(p.task(TaskId::sub(9, 1)).unwrap().status, Status::Done);
         assert_eq!(

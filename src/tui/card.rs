@@ -12,6 +12,7 @@ use super::glyphs::{self, clean, fit};
 use crate::event::{Event, Stall};
 use crate::ids::{QId, TaskId};
 use crate::replay::{Plan, QState, Status, TimelineItem};
+pub(crate) use crate::summary::{event_question, event_task, phrase};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const AMBER: Color = Color::Yellow;
@@ -25,42 +26,6 @@ fn status_name(s: Status) -> &'static str {
         Status::Done => "DONE",
         Status::Failed => "FAILED",
         Status::Cancelled => "CANCELLED",
-    }
-}
-
-/// The task an event is about directly.
-pub(crate) fn event_task(ev: &Event) -> Option<TaskId> {
-    use Event::*;
-    match ev {
-        NewTask { id, .. }
-        | Rename { id, .. }
-        | Start { id }
-        | Progress { id, .. }
-        | Stall { id, .. }
-        | Resume { id, .. }
-        | Done { id, .. }
-        | Fail { id, .. }
-        | Cancel { id, .. }
-        | Delete { id, .. }
-        | Committed { id, .. }
-        | NoCommit { id, .. }
-        | Pushed { id, .. }
-        | Pr { id, .. }
-        | Described { id, .. }
-        | Context { id, .. } => Some(*id),
-        Ask { task, .. } | Decide { task, .. } => *task,
-        _ => None,
-    }
-}
-
-pub(crate) fn event_question(ev: &Event) -> Option<QId> {
-    match ev {
-        Event::Ask { q, .. }
-        | Event::Answer { q, .. }
-        | Event::Retire { q, .. }
-        | Event::Recalled { q, .. }
-        | Event::Delivered { q } => Some(*q),
-        _ => None,
     }
 }
 
@@ -270,59 +235,6 @@ fn items_for(plan: &Plan, id: TaskId) -> Vec<(&TimelineItem, &Event)> {
                 || event_question(e).is_some_and(|q| own_questions.contains(&q))
         })
         .collect()
-}
-
-fn opt(prefix: &str, s: &Option<String>) -> String {
-    s.as_ref().map_or(String::new(), |s| format!("{prefix}{s}"))
-}
-
-/// One history entry in plain words, never an event name.
-pub(crate) fn phrase(e: &Event) -> Option<String> {
-    use Event::*;
-    Some(match e {
-        NewTask { .. } => "created".into(),
-        Rename { title, .. } => format!("renamed to \"{title}\""),
-        Start { .. } => "started".into(),
-        Progress { pct, msg, slow, .. } => {
-            format!("progress {pct}%: {msg}{}", opt(" — slow: ", slow))
-        }
-        Stall {
-            on: crate::event::Stall::Question(q),
-            ..
-        } => format!("stalled, waiting on {q}"),
-        Stall {
-            on: crate::event::Stall::Text(t),
-            ..
-        } => format!("stalled: {t}"),
-        Resume { msg, .. } => format!("resumed{}", opt(": ", msg)),
-        Done { msg, .. } => format!("done{}", opt(": ", msg)),
-        Fail { reason, .. } => format!("failed: {reason}"),
-        Cancel { reason, .. } => format!("cancelled: {reason}"),
-        Delete { reason, .. } => format!("deleted{}", opt(": ", reason)),
-        Committed { sha, .. } => format!("committed {sha}"),
-        NoCommit { reason, .. } => format!("no commit needed{}", opt(": ", reason)),
-        Pushed { target, .. } => format!("pushed to {target}"),
-        Pr { pr, .. } => format!("PR #{}", pr.trim_start_matches('#')),
-        Ask { q, text, .. } => format!("asked {q}: {text}"),
-        Answer { q, summary } => format!("{q} answered: {summary}"),
-        Retire { q, why } => format!("{q} retired: {why}"),
-        Recalled { q, reply: None } => format!("{q} recalled from the viewer"),
-        Recalled {
-            q,
-            reply: Some((k, t)),
-        } => format!("{q} answered in the viewer: {} {t}", k.word()),
-        Delivered { q } => format!("{q} shown to the agent"),
-        Decide { d, text, .. } => format!("decided {d}: {text}"),
-        Described { .. } => "described".into(),
-        Context { .. } => "context added".into(),
-        Message { text, .. } => format!("you: {text}"),
-        MessageDelivered { m } => format!("{m} reached the agent"),
-        MessageReply { m, text } => format!("agent replied to {m}: {text}"),
-        DetailOn { .. } => "detail mode on".into(),
-        DetailOff { .. } => "detail mode off".into(),
-        About { text } => format!("project description: {text}"),
-        _ => return None,
-    })
 }
 
 /// The box title: id and title on the left, state on the right. Both are cut to fit the
@@ -625,7 +537,10 @@ pub fn lines_with(
             Event::NoCommit { reason, .. } => reason.clone(),
             _ => None,
         });
-        delivery.push(format!("no commit needed{}", opt(": ", &why)));
+        delivery.push(format!(
+            "no commit needed{}",
+            why.as_deref().map_or(String::new(), |w| format!(": {w}"))
+        ));
     } else if plan.needs_commit(task) {
         delivery.push("❗ not committed".into());
     }

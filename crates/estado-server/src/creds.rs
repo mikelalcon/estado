@@ -3,7 +3,7 @@
 //! (`local`: address, certificate fingerprint, token) and the paired clients' tokens
 //! (`clients`: one `NAME TOKEN CREATED` line each).
 
-use crate::store::CmdError;
+use estado_core::store::CmdError;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::fs;
@@ -52,7 +52,7 @@ impl Who {
 const RESERVED: &[&str] = &["local"];
 
 pub fn dir(home: &Path) -> PathBuf {
-    home.join(".estado").join("server")
+    estado_client::server_dir(home)
 }
 
 fn io_err(what: &Path) -> impl Fn(io::Error) -> CmdError + '_ {
@@ -125,15 +125,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// SHA-256 of `der`, lowercase hex.
-pub fn fingerprint(der: &[u8]) -> String {
-    hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der).as_ref())
-}
-
-/// Equal without leaking where they differ.
-pub fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
-}
+pub use estado_client::{fingerprint, same};
 
 fn read_local(d: &Path) -> serde_json::Value {
     fs::read_to_string(d.join("local"))

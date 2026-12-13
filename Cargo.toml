@@ -1,3 +1,12 @@
+[workspace]
+members = [
+    ".",
+    "crates/estado-core",
+    "crates/estado-client",
+    "crates/estado-server",
+]
+resolver = "3"
+
 [package]
 name = "estado"
 version = "0.1.0"
@@ -17,14 +26,12 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
-httparse = "1"
+estado-client = { path = "crates/estado-client" }
+estado-core = { path = "crates/estado-core" }
+estado-server = { path = "crates/estado-server" }
 jiff = "1.1.1"
 libc = "0.2.191"
-qrcode = { version = "0.14", default-features = false }
 ratatui = "0.30.2"
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-aws-lc-rs = "1"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 similar = "3.2.1"
 unicode-width = "0.2.3"

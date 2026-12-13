@@ -372,7 +372,10 @@ mod tests {
     use super::*;
     use crate::format::parse_all;
     use crate::replay::replay;
-    use crate::tui::glyphs::GLYPHS;
+
+    const GLYPHS: &[&str] = &[
+        "⬜", "🔄", "⏳", "✅", "❌", "🚫", "❓", "💾", "🌐", "🔀", "❗", "▶", "💬", "🐢", "📌",
+    ];
 
     fn board(log: &str) -> Board {
         replay(&parse_all(&format!("# estado log v1\n{log}")))

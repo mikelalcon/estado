@@ -1,0 +1,22 @@
+[package]
+name = "estado-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "HTTPS relay server (estado serve) over local estado logs"
+license = "Apache-2.0"
+
+[dependencies]
+aws-lc-rs = "1"
+estado-client = { path = "../estado-client" }
+estado-core = { path = "../estado-core" }
+httparse = "1"
+jiff = "1.1.1"
+libc = "0.2.191"
+qrcode = { version = "0.14", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,9 +1,9 @@
 //! What `/log` and `/view` return: the raw log from a line on, and the board computed
 //! from it in the shapes thin clients draw (the same words as the terminal viewer).
 
-use crate::event::Stall;
-use crate::presence::Presence;
-use crate::replay::{Board, Plan, Status, Task};
+use estado_core::event::Stall;
+use estado_core::presence::Presence;
+use estado_core::replay::{Board, Plan, Status, Task};
 use serde_json::{Value, json};
 
 /// Lines per `/log` answer, at most; `more` says there are others after `next`.
@@ -123,7 +123,7 @@ fn task(plan: &Plan, t: &Task) -> Value {
 
 /// The plan's latest events in plain words, newest first.
 fn recent(plan: &Plan, n: usize) -> Vec<Value> {
-    use crate::tui::card::{event_task, phrase};
+    use estado_core::summary::{event_task, phrase};
     plan.timeline
         .iter()
         .rev()
@@ -218,13 +218,15 @@ pub fn view(
 
 /// `/view` for a project root: read the log once, replay it.
 pub fn view_of(root: &std::path::Path, id: &str) -> std::io::Result<Value> {
-    let bytes = std::fs::read(root.join(crate::project::DIR).join("log"))?;
+    let bytes = std::fs::read(root.join(estado_core::project::DIR).join("log"))?;
     let lines = complete_lines(&bytes).len();
-    let board = crate::replay::replay(&crate::format::parse_all(&String::from_utf8_lossy(&bytes)));
-    let presence = crate::presence::of(root, std::time::SystemTime::now());
+    let board = estado_core::replay::replay(&estado_core::format::parse_all(
+        &String::from_utf8_lossy(&bytes),
+    ));
+    let presence = estado_core::presence::of(root, std::time::SystemTime::now());
     let mut v = view(
         id,
-        &crate::project::name(root),
+        &estado_core::project::name(root),
         &board,
         presence,
         lines,
@@ -237,8 +239,8 @@ pub fn view_of(root: &std::path::Path, id: &str) -> std::io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::parse_all;
-    use crate::replay::replay;
+    use estado_core::format::parse_all;
+    use estado_core::replay::replay;
 
     #[test]
     fn log_id_follows_the_first_event() {

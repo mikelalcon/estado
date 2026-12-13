@@ -585,21 +585,56 @@ name = "estado"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
- "aws-lc-rs",
  "clap",
  "crossterm",
- "httparse",
+ "estado-client",
+ "estado-core",
+ "estado-server",
  "jiff",
  "libc",
  "predicates",
- "qrcode",
  "ratatui",
- "rcgen",
- "rustls",
  "serde_json",
  "similar",
  "tempfile",
  "unicode-width",
+]
+
+[[package]]
+name = "estado-client"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "httparse",
+ "rustls",
+ "serde_json",
+]
+
+[[package]]
+name = "estado-core"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "libc",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "estado-server"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "estado-client",
+ "estado-core",
+ "httparse",
+ "jiff",
+ "libc",
+ "qrcode",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

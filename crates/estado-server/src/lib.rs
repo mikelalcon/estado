@@ -1,7 +1,7 @@
 //! `estado serve`: every registered project over HTTPS for the user's own devices.
 
 pub mod api;
-pub mod client;
+pub use estado_client as client;
 pub mod creds;
 pub mod http;
 pub mod limits;
@@ -10,7 +10,7 @@ pub mod run;
 pub mod view;
 pub mod watch;
 
-use crate::store::CmdError;
+use estado_core::store::CmdError;
 use std::path::Path;
 
 /// This machine's short host name, for the pair URL (`mac` from `mac.local`).

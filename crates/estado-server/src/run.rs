@@ -3,7 +3,7 @@
 use super::creds::{self, Creds};
 use super::limits::{DeadlineSock, Pending, PerIp, Slot, Streams};
 use super::{api, http, net, watch};
-use crate::store::CmdError;
+use estado_core::store::CmdError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::Write;
@@ -222,7 +222,7 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
         .or(bound.first())
         .ok_or_else(|| CmdError::Usage("no address to listen on".into()))?;
     creds::set_local_addr(home, &local.to_string())?;
-    let n = crate::registry::list(home).len();
+    let n = estado_core::registry::list(home).len();
     let urls: Vec<String> = bound.iter().map(|a| format!("https://{a}")).collect();
     {
         let mut out = std::io::stdout();
@@ -238,13 +238,13 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
         });
     }
     let port = port.unwrap_or(net::DEFAULT_PORT);
-    let exe = crate::recall::exe_stamp();
+    let exe = estado_core::recall::exe_stamp();
     let mut last_scan = Instant::now();
     loop {
         std::thread::sleep(EXE_CHECK);
         // Like `estado wait`: a reinstalled estado stops this one, and the service
         // manager (launchd KeepAlive, systemd Restart=always) starts the new one.
-        if exe.is_some() && crate::recall::exe_stamp() != exe {
+        if exe.is_some() && estado_core::recall::exe_stamp() != exe {
             let mut out = std::io::stdout();
             let _ = writeln!(
                 out,

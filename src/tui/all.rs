@@ -1,8 +1,5 @@
 //! The all-projects screen: one row per registered project, open questions first.
 
-use std::cmp::Reverse;
-use std::path::{Path, PathBuf};
-
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,78 +8,12 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::glyphs::{ago, bar, fit};
-use crate::format::parse_all;
-use crate::replay::{Status, replay};
+pub use crate::summary::{ProjectSummary, sort, summarize};
 
 const HEAD: Style = Style::new().add_modifier(Modifier::BOLD);
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
 const NAME_MAX: usize = 24;
-
-#[derive(Clone, Debug)]
-pub struct ProjectSummary {
-    pub root: PathBuf,
-    pub name: String,
-    pub open_q: usize,
-    pub done: usize,
-    pub total: usize,
-    pub active: usize,
-    pub stalled: usize,
-    pub last: Option<jiff::Timestamp>,
-    pub missing: bool,
-    /// The project's one-line description, if an agent wrote one.
-    pub about: Option<String>,
-    /// Whether an agent is there to read replies and messages (none when missing).
-    pub presence: Option<crate::presence::Presence>,
-}
-
-/// `missing` when `.estado/log` can't be read.
-pub fn summarize(root: &Path) -> ProjectSummary {
-    let mut s = ProjectSummary {
-        root: root.to_path_buf(),
-        name: crate::project::name(root),
-        open_q: 0,
-        done: 0,
-        total: 0,
-        active: 0,
-        stalled: 0,
-        last: None,
-        missing: true,
-        about: None,
-        presence: None,
-    };
-    let path = root.join(crate::project::DIR).join("log");
-    let Ok(bytes) = std::fs::read(path) else {
-        return s;
-    };
-    let board = replay(&parse_all(&String::from_utf8_lossy(&bytes)));
-    let plan = board.current();
-    s.missing = false;
-    s.open_q = plan.open_questions().len();
-    (s.done, s.total) = plan.counts();
-    for t in plan.visible_tasks() {
-        match t.status {
-            Status::InProgress => s.active += 1,
-            Status::Stalled => s.stalled += 1,
-            _ => {}
-        }
-    }
-    s.last = board.last_at;
-    s.about = board.about.clone();
-    s.presence = Some(crate::presence::of(root, std::time::SystemTime::now()));
-    s
-}
-
-/// Open questions descending, then most recent activity, missing last.
-pub fn sort(rows: &mut [ProjectSummary]) {
-    rows.sort_by(|a, b| {
-        (a.missing, Reverse(a.open_q), Reverse(a.last)).cmp(&(
-            b.missing,
-            Reverse(b.open_q),
-            Reverse(b.last),
-        ))
-    });
-}
 
 fn pad(s: &str, width: usize) -> String {
     format!("{s}{}", " ".repeat(width.saturating_sub(s.width())))
@@ -245,6 +176,7 @@ pub(crate) mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use std::path::{Path, PathBuf};
 
     pub fn project(parent: &Path, name: &str, log: Option<&str>) -> PathBuf {
         let root = parent.join(name);

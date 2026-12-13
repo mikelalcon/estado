@@ -2,11 +2,11 @@
 //! `BACKFILL_START` / `BACKFILL_END`.
 
 use crate::clock::stamp;
-use crate::commands::{Outcome, check};
 use crate::event::{EVENT_NAMES, Event};
 use crate::format::{Entry, LogLine, parse_line, render_entry};
 use crate::replay::Board;
 use crate::store::{CmdError, Store};
+use crate::write::{Outcome, check};
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 
 pub const DEFAULT_NOTE: &str = "reconstructed from an earlier session";

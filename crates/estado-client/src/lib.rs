@@ -1,7 +1,6 @@
 //! A small HTTPS client for `estado serve` that trusts exactly one certificate: the one
 //! whose SHA-256 fingerprint it was paired with (or read from `~/.estado/server/local`).
 
-use super::creds;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -9,9 +8,28 @@ use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureSch
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Folder holding the server's certificate, local credentials and paired clients.
+pub fn server_dir(home: &Path) -> PathBuf {
+    home.join(".estado").join("server")
+}
+
+/// SHA-256 of `der`, lowercase hex: what clients pin.
+pub fn fingerprint(der: &[u8]) -> String {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der)
+        .as_ref()
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
+/// Constant-time string comparison.
+pub fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
 
 const CONNECT: Duration = Duration::from_secs(5);
 const READ: Duration = Duration::from_secs(15);
@@ -35,7 +53,7 @@ impl ServerCertVerifier for Pinned {
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if creds::same(&creds::fingerprint(end_entity), &self.fingerprint) {
+        if same(&fingerprint(end_entity), &self.fingerprint) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
@@ -100,7 +118,7 @@ impl Client {
 
     /// The server on this machine, from `~/.estado/server/local` (no pairing needed).
     pub fn local(home: &Path) -> Result<Client, String> {
-        let p = creds::dir(home).join("local");
+        let p = server_dir(home).join("local");
         let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
         let field = |k: &str| {

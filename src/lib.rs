@@ -1,22 +1,13 @@
 pub mod assets;
 pub mod cli;
-pub mod clock;
 pub mod commands;
-pub mod event;
-pub mod format;
-pub mod git;
-pub mod handoff;
 pub mod hook;
-pub mod ids;
-pub mod import;
 pub mod install;
-pub mod presence;
-pub mod proc;
-pub mod project;
-pub mod recall;
-pub mod registry;
-pub mod replay;
-pub mod server;
-pub mod status;
-pub mod store;
 pub mod tui;
+
+pub use estado_client as client;
+pub use estado_core::{
+    clock, event, format, git, handoff, ids, import, presence, proc, project, recall, registry,
+    replay, status, store, summary, write,
+};
+pub use estado_server as server;

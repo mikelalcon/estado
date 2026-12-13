@@ -19,8 +19,8 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@example.com
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
 
   macos:
     if: github.event_name == 'workflow_dispatch'
@@ -36,5 +36,5 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@example.com
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace

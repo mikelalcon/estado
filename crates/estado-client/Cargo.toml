@@ -1,0 +1,13 @@
+[package]
+name = "estado-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Pinned-TLS HTTPS and SSE client for estado serve"
+license = "Apache-2.0"
+
+[dependencies]
+aws-lc-rs = "1"
+httparse = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
