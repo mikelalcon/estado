@@ -59,23 +59,23 @@ export function Sidebar({
   };
 
   return (
-    <aside className="flex h-full w-72 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950/90">
+    <aside className="flex h-full w-60 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950/90">
       {/* Top brand + actions */}
-      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3.5 py-3">
-        <div className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-md bg-gradient-to-br from-emerald-500/20 via-sky-500/20 to-amber-500/20 ring-1 ring-zinc-700/80">
+      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2">
+        <div className="flex items-center gap-1.5">
+          <div className="flex h-5 w-5 items-center justify-center rounded bg-gradient-to-br from-emerald-500/20 via-sky-500/20 to-amber-500/20 ring-1 ring-zinc-700/80">
             <div className="flex flex-col gap-0.5">
-              <span className="block h-0.5 w-3 rounded-full bg-emerald-400" />
-              <span className="block h-0.5 w-2.5 rounded-full bg-sky-400" />
-              <span className="block h-0.5 w-2 rounded-full bg-amber-400" />
+              <span className="block h-0.5 w-2.5 rounded-full bg-emerald-400" />
+              <span className="block h-0.5 w-2 rounded-full bg-sky-400" />
+              <span className="block h-0.5 w-1.5 rounded-full bg-amber-400" />
             </div>
           </div>
-          <span className="text-sm font-semibold tracking-tight text-zinc-100">
+          <span className="text-xs font-semibold tracking-tight text-zinc-100">
             estado
           </span>
           {totalOpenQuestions > 0 && (
-            <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-300 ring-1 ring-amber-500/30">
-              {totalOpenQuestions} Q
+            <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 font-mono text-[10px] font-medium text-amber-300 ring-1 ring-amber-500/30">
+              {totalOpenQuestions}Q
             </span>
           )}
         </div>
@@ -83,73 +83,73 @@ export function Sidebar({
           <button
             onClick={onRefresh}
             title="Refresh all servers (r)"
-            className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-800/80 hover:text-zinc-100"
+            className="rounded p-1 text-zinc-400 transition hover:bg-zinc-800/80 hover:text-zinc-100"
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${refreshing ? "animate-spin text-sky-400" : ""}`}
+              className={`h-3 w-3 ${refreshing ? "animate-spin text-sky-400" : ""}`}
             />
           </button>
           <button
             onClick={onOpenConnect}
             title="Connect remote estado server"
-            className="flex items-center gap-1 rounded-md bg-zinc-800/90 px-2 py-1 text-xs font-medium text-zinc-200 ring-1 ring-zinc-700/80 transition hover:bg-zinc-700/90 hover:text-white"
+            className="flex items-center gap-1 rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200 ring-1 ring-zinc-700/80 transition hover:bg-zinc-700/90 hover:text-white"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3 w-3" />
             <span>Server</span>
           </button>
         </div>
       </div>
 
       {/* Search & waiting filter */}
-      <div className="space-y-2 border-b border-zinc-800/60 px-3 py-2.5">
+      <div className="space-y-1.5 border-b border-zinc-800/60 px-2.5 py-2">
         <div className="relative">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <Search className="pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2 text-zinc-500" />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter projects..."
-            className="w-full rounded-md border border-zinc-800 bg-zinc-900/90 py-1.5 pr-2.5 pl-8 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/60 focus:ring-1 focus:ring-sky-500/30"
+            className="w-full rounded border border-zinc-800 bg-zinc-900/90 py-1 pr-2 pl-6.5 text-[11px] text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/60"
           />
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
           <button
             onClick={() => setOnlyWaiting(false)}
-            className={`flex-1 rounded px-2 py-1 text-[11px] font-medium transition ${
+            className={`flex-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
               !onlyWaiting
                 ? "bg-zinc-800 text-zinc-100"
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            All projects
+            All
           </button>
           <button
             onClick={() => setOnlyWaiting(true)}
-            className={`flex-1 rounded px-2 py-1 text-[11px] font-medium transition ${
+            className={`flex-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
               onlyWaiting
                 ? "bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/30"
                 : "text-zinc-400 hover:text-zinc-200"
             }`}
           >
-            Needs attention
+            Attention
           </button>
         </div>
       </div>
 
       {/* Grouped server & project list */}
-      <div className="flex-1 overflow-y-auto px-2 py-2.5">
+      <div className="flex-1 overflow-y-auto px-1.5 py-2">
         {servers.map((srv) => {
           const visible = srv.projects.filter(filterProject);
           return (
-            <div key={srv.name} className="mb-4 last:mb-0">
-              <div className="mb-1 flex items-center justify-between px-2">
+            <div key={srv.name} className="mb-3 last:mb-0">
+              <div className="mb-1 flex items-center justify-between px-1.5">
                 <div className="flex min-w-0 items-center gap-1.5">
                   {srv.is_local ? (
-                    <Laptop className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                    <Laptop className="h-3 w-3 shrink-0 text-zinc-500" />
                   ) : (
-                    <Server className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                    <Server className="h-3 w-3 shrink-0 text-zinc-500" />
                   )}
-                  <span className="truncate text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
+                  <span className="truncate text-[10px] font-semibold tracking-wider text-zinc-400 uppercase">
                     {srv.name}
                   </span>
                   <span
@@ -163,7 +163,7 @@ export function Sidebar({
                   <button
                     onClick={() => onRemoveServer(srv.name)}
                     title={`Disconnect ${srv.name}`}
-                    className="rounded p-1 text-zinc-500 transition hover:bg-zinc-800 hover:text-rose-400"
+                    className="rounded p-0.5 text-zinc-500 transition hover:bg-zinc-800 hover:text-rose-400"
                   >
                     <Trash2 className="h-3 w-3" />
                   </button>
@@ -171,9 +171,9 @@ export function Sidebar({
               </div>
 
               {!srv.online ? (
-                <div className="mx-1 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-2.5 text-[11px] text-zinc-400">
+                <div className="mx-1 rounded-md border border-zinc-800/80 bg-zinc-900/50 p-2 text-[10px] text-zinc-400">
                   <div className="flex items-center gap-1.5 font-medium text-zinc-300">
-                    <WifiOff className="h-3.5 w-3.5 text-zinc-500" />
+                    <WifiOff className="h-3 w-3 text-zinc-500" />
                     <span>{srv.is_local ? "Local server offline" : "Unreachable"}</span>
                   </div>
                   {srv.is_local ? (
@@ -194,13 +194,13 @@ export function Sidebar({
                   )}
                 </div>
               ) : visible.length === 0 ? (
-                <div className="px-2.5 py-2 text-xs text-zinc-500">
+                <div className="px-2 py-1.5 text-[11px] text-zinc-500">
                   {srv.projects.length === 0
-                    ? "No projects registered yet"
-                    : "No matching projects"}
+                    ? "No projects registered"
+                    : "No matches"}
                 </div>
               ) : (
-                <div className="space-y-1">
+                <div className="space-y-0.5">
                   {visible.map((p) => {
                     const selected =
                       selectedServer === srv.name && selectedProjectId === p.id;
@@ -211,42 +211,42 @@ export function Sidebar({
                       <button
                         key={p.id}
                         onClick={() => onSelect(srv.name, p.id)}
-                        className={`group w-full rounded-lg border px-2.5 py-2 text-left transition ${
+                        className={`group w-full rounded-md border px-2 py-1.5 text-left transition ${
                           selected
                             ? "border-sky-500/40 bg-sky-500/10 text-zinc-100"
-                            : "border-transparent bg-transparent text-zinc-300 hover:border-zinc-800 hover:bg-zinc-900/80"
+                            : "border-transparent bg-transparent text-zinc-300 hover:border-zinc-800/80 hover:bg-zinc-900/80"
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center justify-between gap-1.5">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span
-                              className={`h-2 w-2 shrink-0 rounded-full ${pres.dot}`}
+                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${pres.dot}`}
                               title={pres.label}
                             />
-                            <span className="truncate text-[13px] font-medium">
+                            <span className="truncate text-xs font-medium">
                               {p.name}
                             </span>
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
                             {p.open_questions > 0 && (
-                              <span className="flex items-center gap-0.5 rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                              <span className="flex items-center gap-0.5 rounded bg-amber-500/20 px-1 py-0.2 font-mono text-[10px] font-semibold text-amber-300">
                                 <HelpCircle className="h-2.5 w-2.5" />
                                 {p.open_questions}
                               </span>
                             )}
                             {p.missing && (
-                              <AlertCircle className="h-3.5 w-3.5 text-rose-400" />
+                              <AlertCircle className="h-3 w-3 text-rose-400" />
                             )}
                           </div>
                         </div>
 
                         {p.about && (
-                          <p className="mt-0.5 truncate text-[11px] text-zinc-500">
+                          <p className="mt-0.5 truncate text-[10px] leading-tight text-zinc-500">
                             {p.about}
                           </p>
                         )}
 
-                        <div className="mt-2 flex items-center gap-2">
+                        <div className="mt-1 flex items-center gap-1.5">
                           <div className="h-1 flex-1 overflow-hidden rounded-full bg-zinc-800">
                             <div
                               className={`h-full rounded-full transition-all ${
@@ -279,24 +279,24 @@ export function Sidebar({
       </div>
 
       {/* Footer shortcuts hint */}
-      <div className="flex items-center justify-between border-t border-zinc-800/80 px-3 py-2 text-[10px] text-zinc-500">
+      <div className="flex items-center justify-between border-t border-zinc-800/80 px-2.5 py-1.5 text-[10px] text-zinc-500">
         <span>
-          <kbd className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-zinc-300">
+          <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
             m
           </kbd>{" "}
-          message
+          msg
         </span>
         <span>
-          <kbd className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-zinc-300">
+          <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
             h
           </kbd>{" "}
           pending
         </span>
         <span>
-          <kbd className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-zinc-300">
+          <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
             r
           </kbd>{" "}
-          refresh
+          sync
         </span>
       </div>
     </aside>
