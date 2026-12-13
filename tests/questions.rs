@@ -198,7 +198,7 @@ fn recall_passes_the_users_reply_and_the_agent_is_told_to_confirm() {
     let out = prompt();
     assert!(
         out.contains("the user chose option 2. drop for Q1")
-            && out.contains("Confirm it with them in one line in chat"),
+            && out.contains("Record it right away with estado answer Q1"),
         "{out}"
     );
     ok(&root, &home, &["recall", "Q1", "reject"]);

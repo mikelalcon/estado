@@ -248,7 +248,7 @@ export function DetailDrawer({
                 {question.recall_pending && (
                   <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-200">
                     {question.reply
-                      ? `Reply queued (${question.reply.how}: ${question.reply.text}) — the agent will confirm in chat.`
+                      ? `Reply queued (${question.reply.how}: ${question.reply.text}) — sent to the agent.`
                       : "Recall sent — the agent will ask this again in chat."}
                   </div>
                 )}

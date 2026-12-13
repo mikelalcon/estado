@@ -55,10 +55,10 @@ pub fn plan_delivery(board: &crate::replay::Board, stamp: &str) -> (Vec<String>,
                 "The user clicked {q_id} in the estado viewer. Ask it again now, in plain words, and wait for the answer: {q_id}: \"{text}\""
             ),
             Some((ReplyKind::Accept, p)) => format!(
-                "In the estado viewer the user accepted your pick for {q_id} (\"{text}\"): \"{p}\". Confirm it with them in one line in chat; when they agree, record it with estado answer {q_id} and carry on."
+                "In the estado viewer the user accepted your pick for {q_id} (\"{text}\"): \"{p}\". Record it right away with estado answer {q_id}, mention it in one line in chat, and carry on without waiting for confirmation."
             ),
             Some((ReplyKind::Choose, o)) => format!(
-                "In the estado viewer the user chose option {o} for {q_id} (\"{text}\"). Confirm it with them in one line in chat; when they agree, record it with estado answer {q_id} and carry on."
+                "In the estado viewer the user chose option {o} for {q_id} (\"{text}\"). Record it right away with estado answer {q_id}, mention it in one line in chat, and carry on without waiting for confirmation."
             ),
             Some((ReplyKind::Reject, p)) => format!(
                 "In the estado viewer the user rejected your pick for {q_id} (\"{text}\"): \"{p}\". Ask them, in plain words, what they want instead, and wait for the answer."

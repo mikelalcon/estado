@@ -1616,15 +1616,14 @@ impl App {
             Ok(()) => match how {
                 None => format!("{q} queued for the agent"),
                 Some(RecallHow::Accept) => {
-                    format!("{q}: pick accepted; the agent confirms it in chat")
+                    format!("{q}: pick accepted; sent to the agent")
                 }
                 Some(RecallHow::Reject) => {
                     format!("{q}: pick rejected; the agent asks what you want")
                 }
-                Some(RecallHow::Option) => format!(
-                    "{q}: option {} sent; the agent confirms it in chat",
-                    n.unwrap_or(0)
-                ),
+                Some(RecallHow::Option) => {
+                    format!("{q}: option {} sent to the agent", n.unwrap_or(0))
+                }
             },
             Err(CmdError::Usage(m)) if m.contains("is not open") => {
                 format!("{q} is no longer open")
@@ -3478,7 +3477,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             app.notice.as_deref(),
-            Some("Q1: pick accepted; the agent confirms it in chat")
+            Some("Q1: pick accepted; sent to the agent")
         );
     }
 

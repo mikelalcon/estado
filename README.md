@@ -220,7 +220,7 @@ estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status [--full]                    text summary
 estado handoff [9.1]                      Markdown brief for another agent (whole plan or one task)
-estado recall Q3 [accept|reject|option N] what the viewer sends: ask Q3 again, or pass your reply (the agent confirms it in chat)
+estado recall Q3 [accept|reject|option N] what the viewer sends: ask Q3 again, or pass your reply to the agent
 estado wait                               background only: delivers recalled questions (Claude Code, Antigravity)
 estado all                                viewer on all projects
 ```
