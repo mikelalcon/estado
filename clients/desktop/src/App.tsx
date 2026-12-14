@@ -591,6 +591,7 @@ export default function App() {
           onJumpToProject={(pid) => setSelectedProjectId(pid)}
           onReplyQuestion={handleReplyQuestion}
           onReplyQuestionText={handleReplyQuestionText}
+          onSendMessage={handleSendMessage}
           onVoiceError={(msg) => pushToast(msg, "err")}
         />
       )}

@@ -10,6 +10,7 @@ import {
   HelpCircle,
   History,
   MessageCircleReply,
+  MessageSquare,
   Mic,
   RotateCcw,
   Scale,
@@ -59,6 +60,7 @@ interface DetailDrawerProps {
     text: string,
     projectIdOverride?: string
   ) => Promise<void>;
+  onSendMessage?: (text: string) => Promise<void>;
   onVoiceError?: (msg: string) => void;
 }
 
@@ -73,12 +75,15 @@ export function DetailDrawer({
   onJumpToProject,
   onReplyQuestion,
   onReplyQuestionText,
+  onSendMessage,
   onVoiceError,
 }: DetailDrawerProps) {
   const [busy, setBusy] = useState(false);
   const [customReply, setCustomReply] = useState("");
+  const [taskNote, setTaskNote] = useState("");
   const [listening, setListening] = useState(false);
   const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const taskNoteRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isInboxQuestion = selection?.kind === "inbox_question";
   const question: QuestionView | null = isInboxQuestion
@@ -145,10 +150,47 @@ export function DetailDrawer({
     }
   };
 
-  // Clear draft when switching to a different question
+  const sendTaskNote = async (taskId: string) => {
+    const trimmed = taskNote.trim();
+    if (!trimmed || busy || !onSendMessage) return;
+    setBusy(true);
+    try {
+      await onSendMessage(`[Task ${taskId}] ${trimmed}`);
+      setTaskNote("");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVoiceTaskNote = async (taskId: string, title: string) => {
+    if (listening || busy) return;
+    setListening(true);
+    try {
+      const res = await startVoiceInput(
+        `Task ${taskId}: ${title}`,
+        taskNoteRef.current
+      );
+      if (res.kind === "text") {
+        setTaskNote((prev) =>
+          prev.trim() ? `${prev.trim()} ${res.text}` : res.text
+        );
+        taskNoteRef.current?.focus();
+      }
+    } catch (err) {
+      onVoiceError?.(String(err));
+    } finally {
+      setListening(false);
+    }
+  };
+
+  // Clear drafts when switching items
   useEffect(() => {
     setCustomReply("");
   }, [question?.q]);
+
+  useEffect(() => {
+    setTaskNote("");
+  }, [task?.id]);
 
   // Keyboard shortcuts while a Question Card is open (1-9, y, n, a)
   useEffect(() => {
@@ -670,6 +712,74 @@ export function DetailDrawer({
                 </div>
               )}
 
+              {/* Task-linked messages & replies */}
+              {(() => {
+                const prefix = `[Task ${task.id}]`;
+                const linked = view.messages.filter((m) =>
+                  m.text.startsWith(prefix)
+                );
+                if (linked.length === 0) return null;
+                return (
+                  <div>
+                    <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                      <MessageSquare className="h-3 w-3 text-sky-400" />
+                      <span>Task Discussion ({linked.length})</span>
+                    </div>
+                    <div className="space-y-2">
+                      {linked.map((m) => (
+                        <div
+                          key={m.m}
+                          className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono font-semibold text-sky-300">
+                                {m.m}
+                              </span>
+                              <span
+                                className={`rounded px-1 py-0.2 ${
+                                  m.delivered
+                                    ? "bg-emerald-500/10 text-emerald-300"
+                                    : "bg-amber-500/15 text-amber-300"
+                                }`}
+                              >
+                                {m.delivered ? "delivered" : "waiting"}
+                              </span>
+                            </div>
+                            <span className="text-zinc-500">
+                              {formatClock(m.at)}
+                            </span>
+                          </div>
+                          <p className="mt-1 whitespace-pre-wrap leading-snug text-zinc-100">
+                            {m.text.slice(prefix.length).trim()}
+                          </p>
+                          {m.replies.length > 0 && (
+                            <div className="mt-2 space-y-1.5 border-t border-zinc-800/80 pt-2">
+                              {m.replies.map((r, i) => (
+                                <div
+                                  key={i}
+                                  className="rounded-lg bg-zinc-900/90 px-2.5 py-1.5 text-[11px] text-zinc-300"
+                                >
+                                  <div className="mb-0.5 flex items-center justify-between text-[10px] text-zinc-500">
+                                    <span className="font-medium text-emerald-300">
+                                      Agent
+                                    </span>
+                                    <span>{formatClock(r.at)}</span>
+                                  </div>
+                                  <p className="whitespace-pre-wrap leading-snug">
+                                    {r.text}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Task history timeline */}
               {task.history && task.history.length > 0 && (
                 <div>
@@ -699,6 +809,59 @@ export function DetailDrawer({
                 </div>
               )}
             </div>
+
+            {/* Pinned task-scoped question / correction composer */}
+            {onSendMessage && (
+              <div className="shrink-0 border-t border-zinc-800 bg-zinc-900/95 p-3">
+                <div className="mb-1.5 flex items-center justify-between text-[10px] text-zinc-400">
+                  <span className="font-medium">
+                    Ask, clarify, or correct on task{" "}
+                    <span className="font-mono text-zinc-200">{task.id}</span>
+                  </span>
+                  <span className="text-zinc-500">Voice or text</span>
+                </div>
+                <div className="flex items-end gap-1.5">
+                  <textarea
+                    ref={taskNoteRef}
+                    rows={1}
+                    value={taskNote}
+                    onChange={(e) => setTaskNote(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        void sendTaskNote(task.id);
+                      }
+                    }}
+                    placeholder={`Question or note about task ${task.id}...`}
+                    className="min-h-[36px] max-h-24 flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || listening}
+                    onClick={() =>
+                      void handleVoiceTaskNote(task.id, task.title)
+                    }
+                    title={`Dictate note about task ${task.id}`}
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition disabled:opacity-50 ${
+                      listening
+                        ? "animate-pulse border-rose-500/50 bg-rose-500/20 text-rose-300"
+                        : "border-zinc-700/80 bg-zinc-800 text-zinc-200 hover:border-sky-500/50 hover:text-sky-300"
+                    }`}
+                  >
+                    <Mic className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !taskNote.trim()}
+                    onClick={() => void sendTaskNote(task.id)}
+                    title={`Send about task ${task.id}`}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-500 text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
           </>
         )}
 
