@@ -806,10 +806,15 @@ impl Board {
             LogLine::Entry(e) => e,
         };
         let event = Event::from_entry(entry);
-        // Recall bookkeeping is the viewer's and the waiter's, not agent activity.
+        // Recall, human message, and delivery bookkeeping are viewer/waiter events, not agent activity.
         if !matches!(
             event,
-            Some(Event::Recalled { .. } | Event::Delivered { .. })
+            Some(
+                Event::Recalled { .. }
+                    | Event::Delivered { .. }
+                    | Event::Message { by: None, .. }
+                    | Event::MessageDelivered { .. }
+            )
         ) {
             self.last_at = Some(entry.at);
         }
@@ -1790,5 +1795,25 @@ mod tests {
         assert!(b2.current().task(id("1")).unwrap().owner.is_none());
         assert!(b2.locks.is_empty());
         assert!(!b2.is_multi_agent());
+    }
+
+    #[test]
+    fn human_message_and_delivery_do_not_advance_last_at() {
+        let b = board(&log!(
+            r#"NEW_TASK 1 "Build core""#,
+            r#"MESSAGE M1 "hello from viewer" "pixel""#,
+            r#"MESSAGE_DELIVERED M1"#,
+        ));
+        let t0: Ts = "2026-12-10T15:00:00+01:00".parse().unwrap();
+        assert_eq!(b.last_at, Some(t0));
+
+        // Agent-to-agent message and agent reply DO count as agent activity.
+        let b2 = board(&log!(
+            r#"NEW_TASK 1 "Build core""#,
+            r#"MESSAGE M1 @codex-otter from:@agy-fox "please review""#,
+            r#"MESSAGE_DELIVERED M1 @codex-otter"#,
+        ));
+        let t1: Ts = "2026-12-10T15:00:01+01:00".parse().unwrap();
+        assert_eq!(b2.last_at, Some(t1));
     }
 }

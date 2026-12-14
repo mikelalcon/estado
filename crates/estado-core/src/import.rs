@@ -36,7 +36,18 @@ fn parse_event(line: &str, inherited: &str) -> Result<(Entry, Event), String> {
     };
     if matches!(
         ev,
-        Event::Session { .. } | Event::BackfillStart { .. } | Event::BackfillEnd { .. }
+        Event::Session { .. }
+            | Event::BackfillStart { .. }
+            | Event::BackfillEnd { .. }
+            | Event::AgentJoin { .. }
+            | Event::AgentLeave { .. }
+            | Event::AgentMaster { .. }
+            | Event::TaskClaim { .. }
+            | Event::TaskRelease { .. }
+            | Event::TaskOffer { .. }
+            | Event::ResourceLock { .. }
+            | Event::ResourceUnlock { .. }
+            | Event::MessageDelivered { .. }
     ) {
         return Err(format!(
             "{} is reserved and cannot be imported",
@@ -65,6 +76,7 @@ fn check_fresh(board: &Board, ev: &Event) -> Result<(), String> {
         }
         Event::Ask { q, .. } if q.0 < board.alloc_q().0 => return used(q.to_string()),
         Event::Decide { d, .. } if d.0 < board.alloc_d().0 => return used(d.to_string()),
+        Event::Message { m, .. } if m.0 < board.alloc_m().0 => return used(m.to_string()),
         _ => {}
     }
     Ok(())
@@ -166,4 +178,67 @@ pub fn import(
             },
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts() -> ZonedDateTime {
+        "2026-12-10T15:00:00+00:00[UTC]".parse().unwrap()
+    }
+
+    #[test]
+    fn import_rejects_duplicate_mid_and_live_only_events() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::new(crate::project::init(d.path()).unwrap());
+
+        // First M1 succeeds.
+        import(
+            &store,
+            "2026-12-10T10:00:00Z MESSAGE M1 \"first\"\n",
+            DEFAULT_NOTE,
+            &ts(),
+        )
+        .unwrap();
+
+        // Reusing M1 fails.
+        let err = import(
+            &store,
+            "2026-12-10T10:01:00Z MESSAGE M1 \"dup\"\n",
+            DEFAULT_NOTE,
+            &ts(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("id already used: M1"), "{err}");
+
+        // Duplicate M2 within the same import file also fails.
+        let err = import(
+            &store,
+            "2026-12-10T10:01:00Z MESSAGE M2 \"a\"\n2026-12-10T10:02:00Z MESSAGE M2 \"b\"\n",
+            DEFAULT_NOTE,
+            &ts(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("id already used: M2"), "{err}");
+
+        // Live-only agent & delivery events are rejected as reserved.
+        for line in [
+            "2026-12-10T10:00:00Z AGENT_JOIN agy-fox antigravity sky push s1 \"/p\"",
+            "2026-12-10T10:00:00Z AGENT_LEAVE agy-fox \"done\"",
+            "2026-12-10T10:00:00Z AGENT_MASTER agy-fox",
+            "2026-12-10T10:00:00Z TASK_CLAIM 1 agy-fox",
+            "2026-12-10T10:00:00Z TASK_RELEASE 1 agy-fox",
+            "2026-12-10T10:00:00Z TASK_OFFER 1 agy-fox codex-owl",
+            "2026-12-10T10:00:00Z RESOURCE_LOCK build agy-fox",
+            "2026-12-10T10:00:00Z RESOURCE_UNLOCK build agy-fox",
+            "2026-12-10T10:00:00Z MESSAGE_DELIVERED M1",
+        ] {
+            let err = import(&store, line, DEFAULT_NOTE, &ts()).unwrap_err();
+            assert!(
+                err.to_string().contains("reserved and cannot be imported"),
+                "{line}: {err}"
+            );
+        }
+    }
 }

@@ -43,16 +43,48 @@ pub fn touch(root: &Path) {
     let _ = std::fs::write(active_file(root), b"");
 }
 
+/// True if a live `estado wait` process is currently listening for `handle`.
+pub fn listening_for(root: &Path, handle: &str) -> bool {
+    let store = crate::store::Store::new(root.to_path_buf());
+    crate::recall::has_live_waiter_for(&store, handle)
+}
+
+fn recently_active(root: &Path, now: SystemTime) -> bool {
+    std::fs::metadata(active_file(root))
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| now.duration_since(t).map_or(true, |age| age <= ACTIVE_FOR))
+}
+
 /// The project's presence at `now`.
 pub fn of(root: &Path, now: SystemTime) -> Presence {
     let store = crate::store::Store::new(root.to_path_buf());
     if crate::recall::live_waiters(&store) > 0 {
         return Presence::Listening;
     }
-    let recent = std::fs::metadata(active_file(root))
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| now.duration_since(t).map_or(true, |age| age <= ACTIVE_FOR));
-    if recent {
+    if recently_active(root, now) {
+        Presence::Active
+    } else {
+        Presence::Absent
+    }
+}
+
+/// Master-aware project presence at `now`.
+///
+/// When agents are registered in `board`, project-wide `Presence::Listening` requires the
+/// current active `master` itself to have a live waiter (so a pull master without a waiter
+/// or an offline master is not reported as listening solely because a non-master worker has
+/// a waiter). When `board.agents` is empty, falls back to `of(root, now)`.
+pub fn of_board(root: &Path, board: &crate::replay::Board, now: SystemTime) -> Presence {
+    if board.agents.is_empty() {
+        return of(root, now);
+    }
+    if board
+        .master_agent()
+        .is_some_and(|m| m.active && listening_for(root, &m.handle))
+    {
+        return Presence::Listening;
+    }
+    if recently_active(root, now) {
         Presence::Active
     } else {
         Presence::Absent
@@ -98,5 +130,43 @@ mod tests {
         // A pid that is not an estado process (or not alive), with a made-up start time.
         std::fs::write(wait.join("123"), "999999 1.0").unwrap();
         assert_eq!(of(d.path(), SystemTime::now()), Presence::Absent);
+        assert!(!listening_for(d.path(), "agy-fox"));
+    }
+
+    #[test]
+    fn of_board_checks_master_liveness_when_agents_exist() {
+        let d = project();
+        let now = SystemTime::now();
+        // Empty roster falls back to `of`.
+        let empty_board = crate::replay::Board::new();
+        assert_eq!(of_board(d.path(), &empty_board, now), Presence::Absent);
+        touch(d.path());
+        assert_eq!(of_board(d.path(), &empty_board, now), Presence::Active);
+
+        // Pull master without a waiter stays Active (when recently touched) or Absent, never Listening.
+        let log = "\
+2026-12-10T10:00:00Z AGENT_JOIN codex-otter codex amber pull s1 \"/p\"
+2026-12-10T10:01:00Z AGENT_JOIN claude-fox claude emerald push s2 \"/p\"
+";
+        let board = crate::replay::replay(&crate::format::parse_all(log));
+        assert_eq!(board.master.as_deref(), Some("codex-otter"));
+        assert!(!listening_for(d.path(), "codex-otter"));
+        assert_eq!(of_board(d.path(), &board, now), Presence::Active);
+        assert_eq!(
+            of_board(d.path(), &board, now + Duration::from_secs(11 * 60)),
+            Presence::Absent
+        );
+
+        // All agents left -> master is None -> never Listening.
+        let left_log = "\
+2026-12-10T10:00:00Z AGENT_JOIN codex-otter codex amber pull s1 \"/p\"
+2026-12-10T10:01:00Z AGENT_LEAVE codex-otter \"done\"
+";
+        let left_board = crate::replay::replay(&crate::format::parse_all(left_log));
+        assert!(left_board.master.is_none());
+        assert_eq!(
+            of_board(d.path(), &left_board, now + Duration::from_secs(11 * 60)),
+            Presence::Absent
+        );
     }
 }

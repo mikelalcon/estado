@@ -45,8 +45,14 @@ pub struct Snapshot {
 }
 
 #[derive(Default)]
+struct HubState {
+    snapshot: Snapshot,
+    wake: u64,
+}
+
+#[derive(Default)]
 pub struct Hub {
-    state: Mutex<Snapshot>,
+    state: Mutex<HubState>,
     cv: Condvar,
 }
 
@@ -58,12 +64,20 @@ pub fn look(home: &Path) -> BTreeMap<String, ProjState> {
         .map(|root| {
             let log = root.join(estado_core::project::DIR).join("log");
             let meta = std::fs::metadata(&log);
+            let presence = if meta.is_ok() {
+                match super::view::load_cached_board(&root) {
+                    Ok(cached) => estado_core::presence::of_board(&root, &cached.board, now),
+                    Err(_) => estado_core::presence::of(&root, now),
+                }
+            } else {
+                estado_core::presence::of(&root, now)
+            };
             let st = ProjState {
                 log_id: super::view::log_id_of(&log),
                 size: meta.as_ref().map_or(0, |m| m.len()),
                 mtime: meta.as_ref().ok().and_then(|m| m.modified().ok()),
                 missing: meta.is_err(),
-                presence: estado_core::presence::of(&root, now),
+                presence,
                 root,
             };
             (super::api::project_id(&st.root), st)
@@ -73,28 +87,43 @@ pub fn look(home: &Path) -> BTreeMap<String, ProjState> {
 
 impl Hub {
     pub fn snapshot(&self) -> Snapshot {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot
+            .clone()
+    }
+
+    /// Wake all streams waiting in `wait_newer` without advancing `generation`
+    /// (for example on shutdown or stream eviction).
+    pub fn notify_all(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.wake = s.wake.wrapping_add(1);
+        self.cv.notify_all();
     }
 
     /// Look at every project; wake the streams if anything changed.
     pub fn poll(&self, home: &Path) {
         let now = look(home);
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.projects != now {
-            s.projects = now;
-            s.generation += 1;
+        if s.snapshot.projects != now {
+            s.snapshot.projects = now;
+            s.snapshot.generation += 1;
             self.cv.notify_all();
         }
     }
 
-    /// Wait up to `timeout` for a generation newer than `seen`.
+    /// Wait up to `timeout` for a generation newer than `seen` (or an explicit `notify_all`).
     pub fn wait_newer(&self, seen: u64, timeout: Duration) -> Snapshot {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let start_wake = s.wake;
         let (s, _) = self
             .cv
-            .wait_timeout_while(s, timeout, |s| s.generation <= seen)
+            .wait_timeout_while(s, timeout, |s| {
+                s.snapshot.generation <= seen && s.wake == start_wake
+            })
             .unwrap_or_else(|e| e.into_inner());
-        s.clone()
+        s.snapshot.clone()
     }
 }
 
@@ -200,5 +229,19 @@ mod tests {
         hub.poll(h.path());
         assert_eq!(hub.snapshot().generation, 1, "no change, no new generation");
         assert!(hub.snapshot().projects.values().all(|p| p.missing));
+    }
+
+    #[test]
+    fn notify_all_wakes_wait_newer_without_changing_generation() {
+        use std::sync::Arc;
+        let hub = Arc::new(Hub::default());
+        let h2 = Arc::clone(&hub);
+        let start = Instant::now();
+        let waiter = std::thread::spawn(move || h2.wait_newer(0, Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(30));
+        hub.notify_all();
+        let snap = waiter.join().unwrap();
+        assert_eq!(snap.generation, 0);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

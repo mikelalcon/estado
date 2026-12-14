@@ -168,12 +168,12 @@ impl Client {
             .map_err(|e| format!("{}: {e}", self.addr))?
             .next()
             .ok_or_else(|| format!("{}: no address", self.addr))?;
-        let tcp =
-            TcpStream::connect_timeout(&sa, connect_timeout).map_err(|e| format!("{sa}: {e}"))?;
+        let tcp = TcpStream::connect_timeout(&sa, connect_timeout)
+            .map_err(|e| format!("{}: {e}", self.addr))?;
         tcp.set_read_timeout(Some(read))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{}: {e}", self.addr))?;
         tcp.set_write_timeout(Some(READ))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{}: {e}", self.addr))?;
         let name = ServerName::try_from("estado").map_err(|e| e.to_string())?;
         let conn = ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
         let mut tls = StreamOwned::new(conn, tcp);
@@ -782,11 +782,22 @@ fn parse_http_response(
     }
 }
 
+/// True when a `Client` error represents an authentication or authorization failure
+/// (HTTP 401/403 or revoked/unknown token), so callers can back off instead of fast-polling.
+pub fn is_auth_error(err: &str) -> bool {
+    err.contains("HTTP 401")
+        || err.contains("HTTP 403")
+        || err.contains("HTTP/1.1 401")
+        || err.contains("HTTP/1.1 403")
+        || err.contains("no or unknown token")
+}
+
 fn api_error(code: u16, v: &Value) -> String {
-    v["error"]
-        .as_str()
-        .map(String::from)
-        .unwrap_or_else(|| format!("server returned HTTP {code}"))
+    match v["error"].as_str() {
+        Some(msg) if matches!(code, 401 | 403) => format!("HTTP {code}: {msg}"),
+        Some(msg) => msg.to_string(),
+        None => format!("server returned HTTP {code}"),
+    }
 }
 
 /// Handle that interrupts an active `Events` SSE stream by shutting down its socket.
@@ -958,5 +969,28 @@ mod tests {
             validate_request_parts("GET", "/v1/projects", "tok123", &[("X-Test", "a\r\nb")])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn is_auth_error_detects_401_403_and_ignores_other_errors() {
+        let e401 = api_error(
+            401,
+            &serde_json::json!({"error": "no or unknown token: pair this device"}),
+        );
+        assert!(e401.starts_with("HTTP 401: "), "{e401}");
+        assert!(is_auth_error(&e401));
+
+        let e403 = api_error(403, &serde_json::json!({"error": "forbidden"}));
+        assert!(e403.starts_with("HTTP 403: "), "{e403}");
+        assert!(is_auth_error(&e403));
+
+        assert!(is_auth_error("HTTP/1.1 401 Unauthorized"));
+        assert!(is_auth_error("HTTP/1.1 403 Forbidden"));
+        assert!(is_auth_error("server returned HTTP 401"));
+
+        let e400 = api_error(400, &serde_json::json!({"error": "bad input"}));
+        assert_eq!(e400, "bad input");
+        assert!(!is_auth_error(&e400));
+        assert!(!is_auth_error("127.0.0.1:37823: Connection refused"));
     }
 }

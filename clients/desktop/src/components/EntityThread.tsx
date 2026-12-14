@@ -8,7 +8,7 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
-import { startVoiceInput } from "../api";
+import { newIdempotencyKey, startVoiceInput } from "../api";
 import { isSendKey, type AppSettings } from "../settings";
 import type {
   AgentView,
@@ -25,6 +25,8 @@ import {
   normalizeHandle,
   resolveRecipientAgent,
   surenessStyle,
+  syncTextareaHeight,
+  undeliveredStatusLabel,
 } from "../utils";
 
 export interface AgentBadgeProps {
@@ -146,6 +148,11 @@ export function RecipientSelector({
       (!selectedAgent.active ||
         !autoAgent ||
         selectedAgent.handle !== autoAgent.handle));
+
+  // Solo push mode: collapse redundant `To: @handle ★` chrome when there's a single active push agent.
+  if (!showSelect && selectedAgent.active && selectedAgent.mode === "push") {
+    return null;
+  }
 
   return (
     <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]">
@@ -583,7 +590,9 @@ export function EntityThreadView({
                           : "bg-amber-500/15 text-amber-300"
                       }`}
                     >
-                      {turn.delivered ? "delivered" : "waiting"}
+                      {turn.delivered
+                        ? "delivered"
+                        : undeliveredStatusLabel(turn.to, agents, master)}
                     </span>
                   </div>
                   <span className="text-zinc-500">{formatClock(turn.at)}</span>
@@ -647,41 +656,43 @@ export function EntityThreadView({
             return (
               <div
                 key={turn.key}
-                className="ml-3 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.05] px-3 py-2.5 text-xs"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.04] px-2.5 py-1.5 text-[11px]"
               >
-                <div className="flex items-center justify-between gap-2 text-[10px]">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Sparkles className="h-3 w-3 text-emerald-400" />
-                    <span className="font-semibold text-emerald-300">
-                      {turn.pickChanged
-                        ? "Recommendation revised"
-                        : "Confidence updated"}
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <Sparkles className="h-3 w-3 shrink-0 text-emerald-400" />
+                  <span className="font-medium text-emerald-300">
+                    {turn.pickChanged
+                      ? "Pick revised"
+                      : "Confidence updated"}
+                  </span>
+                  <span className="font-mono text-[10px] text-zinc-400">
+                    {turn.prevSure}% →{" "}
+                    <span
+                      className={`font-semibold ${surenessStyle(turn.sure)}`}
+                    >
+                      {turn.sure}%
                     </span>
-                    <span className="font-mono text-zinc-400">
-                      {turn.prevSure}% →{" "}
-                      <span
-                        className={`font-semibold ${surenessStyle(turn.sure)}`}
-                      >
-                        {turn.sure}%
-                      </span>
+                  </span>
+                  {deltaLabel && (
+                    <span
+                      className={`rounded px-1 py-0.2 font-mono text-[9px] font-semibold ${
+                        delta > 0
+                          ? "bg-emerald-500/15 text-emerald-300"
+                          : "bg-amber-500/15 text-amber-300"
+                      }`}
+                    >
+                      {deltaLabel}
                     </span>
-                    {deltaLabel && (
-                      <span
-                        className={`rounded px-1 py-0.2 font-mono text-[9px] font-semibold ${
-                          delta > 0
-                            ? "bg-emerald-500/15 text-emerald-300"
-                            : "bg-amber-500/15 text-amber-300"
-                        }`}
-                      >
-                        {deltaLabel}
-                      </span>
-                    )}
-                  </div>
-                  <span className="text-zinc-500">{formatClock(turn.at)}</span>
+                  )}
+                  {turn.pickChanged && (
+                    <span className="truncate text-zinc-300">
+                      · {turn.text}
+                    </span>
+                  )}
                 </div>
-                <p className="mt-1 whitespace-pre-wrap leading-snug text-zinc-200">
-                  {turn.text}
-                </p>
+                <span className="shrink-0 text-[10px] text-zinc-500">
+                  {formatClock(turn.at)}
+                </span>
               </div>
             );
           }
@@ -734,7 +745,11 @@ interface EntityComposerProps {
   /** Default recipient handle when the user has not explicitly chosen one (used only while active). */
   defaultTo?: string | null;
   disabled?: boolean;
-  onSend: (text: string, to?: string | null) => Promise<void>;
+  onSend: (
+    text: string,
+    to?: string | null,
+    idempotencyKey?: string
+  ) => Promise<void>;
   onVoiceError?: (msg: string) => void;
 }
 
@@ -756,11 +771,19 @@ export function EntityComposer({
   const [busy, setBusy] = useState(false);
   const [listening, setListening] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const entityKeyRef = useRef(entityKey);
+  entityKeyRef.current = entityKey;
+  const pendingKeyRef = useRef<{ sig: string; key: string } | null>(null);
 
   useEffect(() => {
     setDraft("");
     setUserTo(undefined);
+    pendingKeyRef.current = null;
   }, [entityKey]);
+
+  useEffect(() => {
+    syncTextareaHeight(inputRef.current);
+  }, [draft, entityKey, settings.fontScale]);
 
   const implicitTo = useMemo(() => {
     if (!defaultTo) return null;
@@ -780,14 +803,21 @@ export function EntityComposer({
   const submit = async () => {
     const trimmed = draft.trim();
     if (!trimmed || busy || disabled) return;
+    const sentEntityKey = entityKey;
+    const toHandle =
+      selectedTo !== null ? (effectiveRecipient?.handle ?? selectedTo) : null;
+    const sig = `${sentEntityKey}\0${toHandle ?? ""}\0${trimmed}`;
+    if (!pendingKeyRef.current || pendingKeyRef.current.sig !== sig) {
+      pendingKeyRef.current = { sig, key: newIdempotencyKey() };
+    }
+    const idempotencyKey = pendingKeyRef.current.key;
     setBusy(true);
     try {
-      const toHandle =
-        selectedTo !== null
-          ? effectiveRecipient?.handle ?? selectedTo
-          : null;
-      await onSend(trimmed, toHandle);
-      setDraft("");
+      await onSend(trimmed, toHandle, idempotencyKey);
+      pendingKeyRef.current = null;
+      if (entityKeyRef.current === sentEntityKey) {
+        setDraft("");
+      }
     } finally {
       setBusy(false);
     }
@@ -826,7 +856,7 @@ export function EntityComposer({
       <div className="flex items-end gap-1.5">
         <textarea
           ref={inputRef}
-          rows={1}
+          rows={2}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -840,7 +870,7 @@ export function EntityComposer({
               ? `${placeholder} (⌘/Ctrl+Enter to send)`
               : placeholder
           }
-          className="min-h-[36px] max-h-28 flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
+          className="min-h-[52px] max-h-[180px] flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs leading-relaxed text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
         />
         <button
           type="button"

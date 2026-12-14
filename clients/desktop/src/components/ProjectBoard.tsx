@@ -35,7 +35,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { startVoiceInput } from "../api";
+import { newIdempotencyKey, startVoiceInput } from "../api";
 import { isSendKey, type AppSettings } from "../settings";
 import type {
   AgentView,
@@ -58,13 +58,16 @@ import {
   messageBody,
   messageTarget,
   normalizeHandle,
+  pickDeltaMeta,
   presenceMeta,
   priorityStyle,
   resolveRecipientAgent,
   sortQuestions,
   statusMeta,
   surenessStyle,
+  syncTextareaHeight,
   targetLabel,
+  undeliveredStatusLabel,
 } from "../utils";
 import { AgentBadge, RecipientSelector } from "./EntityThread";
 
@@ -92,7 +95,8 @@ interface ProjectBoardProps {
     text: string,
     target?: string | null,
     projectIdOverride?: string,
-    to?: string | null
+    to?: string | null,
+    idempotencyKey?: string
   ) => Promise<void>;
   onSetMaster: (handle: string, note?: string | null) => Promise<void>;
   onRenameProject: (name: string) => Promise<void>;
@@ -133,12 +137,19 @@ export function ProjectBoard({
   const [messageScope, setMessageScope] = useState<"general" | "all">("general");
   const [messageTo, setMessageTo] = useState<string | null>(null);
   const [busyMaster, setBusyMaster] = useState<string | null>(null);
+  const [confirmMasterHandle, setConfirmMasterHandle] = useState<string | null>(
+    null
+  );
+  const [masterNoteDraft, setMasterNoteDraft] = useState("");
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState(view.name);
   const [renaming, setRenaming] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const viewIdRef = useRef(view.id);
+  viewIdRef.current = view.id;
+  const pendingKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const [listening, setListening] = useState(false);
   const [busyQ, setBusyQ] = useState<string | null>(null);
   const [resumeMenuOpen, setResumeMenuOpen] = useState(false);
@@ -163,7 +174,14 @@ export function ProjectBoard({
     setNameDraft(view.name);
     setQuestionFilter("active");
     setMessageTo(null);
+    setConfirmMasterHandle(null);
+    setMasterNoteDraft("");
+    pendingKeyRef.current = null;
   }, [view.id]);
+
+  useEffect(() => {
+    syncTextareaHeight(composerInputRef.current);
+  }, [draft, view.id, mobilePane, settings.fontScale, composerInputRef]);
 
   useEffect(() => {
     if (editingName) {
@@ -264,6 +282,22 @@ export function ProjectBoard({
     () => view.messages.filter((m) => Boolean(m.by)),
     [view.messages]
   );
+
+  // Hide the Agents tab and redundant solo-recipient chips when there's only 0 or 1 active push agent
+  // and no locks or peer agent messages.
+  const isSoloPushMode =
+    agents.length <= 1 &&
+    activeAgents.length <= 1 &&
+    (activeAgents[0]?.mode ?? "push") === "push" &&
+    locks.length === 0 &&
+    agentMessages.length === 0;
+  const showAgentsTab = !isSoloPushMode;
+
+  useEffect(() => {
+    if (!showAgentsTab && rightTab === "agents") {
+      setRightTab("messages");
+    }
+  }, [showAgentsTab, rightTab]);
 
   const generalMessages = useMemo(
     () => humanMessages.filter((m) => messageTarget(m) === null),
@@ -534,28 +568,35 @@ export function ProjectBoard({
     e?.preventDefault();
     const text = draft.trim();
     if (!text || sending) return;
+    const sentProjectId = view.id;
+    const toHandle = messageTo ? (effectiveRecipient?.handle ?? messageTo) : null;
+    const sig = `${sentProjectId}\0${toHandle ?? ""}\0${text}`;
+    if (!pendingKeyRef.current || pendingKeyRef.current.sig !== sig) {
+      pendingKeyRef.current = { sig, key: newIdempotencyKey() };
+    }
+    const idempotencyKey = pendingKeyRef.current.key;
     setSending(true);
     try {
-      await onSendMessage(
-        text,
-        null,
-        undefined,
-        messageTo ? (effectiveRecipient?.handle ?? messageTo) : null
-      );
-      setDraft("");
-      setRightTab("messages");
-      stickToMessagesBottomRef.current = true;
-      setMessagesScrollSignal((v) => v + 1);
+      await onSendMessage(text, null, undefined, toHandle, idempotencyKey);
+      pendingKeyRef.current = null;
+      if (viewIdRef.current === sentProjectId) {
+        setDraft("");
+        setRightTab("messages");
+        stickToMessagesBottomRef.current = true;
+        setMessagesScrollSignal((v) => v + 1);
+      }
     } finally {
       setSending(false);
     }
   };
 
-  const handleMakeMaster = async (handle: string) => {
+  const handleMakeMaster = async (handle: string, note?: string | null) => {
     if (busyMaster) return;
     setBusyMaster(handle);
     try {
-      await onSetMaster(handle);
+      await onSetMaster(handle, note?.trim() || null);
+      setConfirmMasterHandle(null);
+      setMasterNoteDraft("");
     } finally {
       setBusyMaster(null);
     }
@@ -979,29 +1020,49 @@ export function ProjectBoard({
                               </span>
                             )}
                           </div>
-                          {isOpen && q.pick && (
-                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                              <span className="text-zinc-500">pick:</span>
-                              <span className="truncate text-zinc-300">
-                                {q.pick}
-                              </span>
-                              {q.sure !== null && (
-                                <span
-                                  className={`font-mono text-[10px] font-semibold ${sureCls}`}
-                                >
-                                  {q.sure}%
+                          {isOpen && q.pick && (() => {
+                            const delta = pickDeltaMeta(q);
+                            return (
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                                <span className="text-zinc-500">pick:</span>
+                                <span className="truncate text-zinc-300">
+                                  {q.pick}
                                 </span>
-                              )}
-                              <span className="text-[10px] text-zinc-600">
-                                ·{" "}
-                                {formatTimestamp(
-                                  q.asked,
-                                  settings.timeFormat,
-                                  nowMs
+                                {q.sure !== null && (
+                                  <span
+                                    className={`font-mono text-[10px] font-semibold ${sureCls}`}
+                                  >
+                                    {q.sure}%
+                                  </span>
                                 )}
-                              </span>
-                            </div>
-                          )}
+                                {delta?.deltaLabel && (
+                                  <span
+                                    title={`Confidence updated from ${delta.prevSure}%`}
+                                    className={`rounded px-1 py-0.2 font-mono text-[9px] font-semibold ${
+                                      delta.delta > 0
+                                        ? "bg-emerald-500/15 text-emerald-300"
+                                        : "bg-amber-500/15 text-amber-300"
+                                    }`}
+                                  >
+                                    {delta.deltaLabel}
+                                  </span>
+                                )}
+                                {delta?.revised && (
+                                  <span className="rounded bg-sky-500/15 px-1 py-0.2 text-[9px] font-medium text-sky-300">
+                                    revised
+                                  </span>
+                                )}
+                                <span className="text-[10px] text-zinc-600">
+                                  ·{" "}
+                                  {formatTimestamp(
+                                    q.asked,
+                                    settings.timeFormat,
+                                    nowMs
+                                  )}
+                                </span>
+                              </div>
+                            );
+                          })()}
                           {!isOpen && q.resolution && (
                             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
                               <span className="text-zinc-500">
@@ -1202,7 +1263,9 @@ export function ProjectBoard({
                   icon: Clock,
                 },
               ] as const
-            ).map((tab) => {
+            )
+              .filter((tab) => tab.id !== "agents" || showAgentsTab)
+              .map((tab) => {
               const Icon = tab.icon;
               const active = rightTab === tab.id;
               return (
@@ -1295,14 +1358,18 @@ export function ProjectBoard({
                             <span className="font-mono font-semibold text-sky-300">
                               {m.m}
                             </span>
-                            {m.to && (
-                              <AgentBadge
-                                handle={m.to}
-                                agents={agents}
-                                master={view.master}
-                                prefix="→"
-                              />
-                            )}
+                            {m.to &&
+                              !(
+                                isSoloPushMode &&
+                                normalizeHandle(m.to) === activeAgents[0]?.handle
+                              ) && (
+                                <AgentBadge
+                                  handle={m.to}
+                                  agents={agents}
+                                  master={view.master}
+                                  prefix="→"
+                                />
+                              )}
                             {target && (
                               <button
                                 onClick={() =>
@@ -1331,7 +1398,13 @@ export function ProjectBoard({
                                   : "bg-amber-500/15 text-amber-300"
                               }`}
                             >
-                              {m.delivered ? "delivered" : "waiting"}
+                              {m.delivered
+                                ? "delivered"
+                                : undeliveredStatusLabel(
+                                    m.to,
+                                    agents,
+                                    view.master
+                                  )}
                             </span>
                           </div>
                           <span className="text-zinc-500">
@@ -1475,6 +1548,14 @@ export function ProjectBoard({
                                 >
                                   {agent.mode}
                                 </span>
+                                {agent.active && agent.listening && (
+                                  <span
+                                    title="Live estado wait listener running"
+                                    className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1 py-0.2 font-mono text-[9px] font-medium text-emerald-300"
+                                  >
+                                    listening
+                                  </span>
+                                )}
                               </div>
                               <span className="shrink-0 text-[10px] text-zinc-500">
                                 {formatTimestamp(
@@ -1549,9 +1630,15 @@ export function ProjectBoard({
                                 <button
                                   type="button"
                                   disabled={busyMaster !== null}
-                                  onClick={() =>
-                                    void handleMakeMaster(agent.handle)
-                                  }
+                                  onClick={() => {
+                                    if (confirmMasterHandle === agent.handle) {
+                                      setConfirmMasterHandle(null);
+                                      setMasterNoteDraft("");
+                                    } else {
+                                      setConfirmMasterHandle(agent.handle);
+                                      setMasterNoteDraft("");
+                                    }
+                                  }}
                                   className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
                                 >
                                   <Crown className="h-2.5 w-2.5" />
@@ -1563,6 +1650,54 @@ export function ProjectBoard({
                                 </button>
                               )}
                             </div>
+                            {confirmMasterHandle === agent.handle && (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  void handleMakeMaster(
+                                    agent.handle,
+                                    masterNoteDraft
+                                  );
+                                }}
+                                className="mt-2 space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/[0.06] p-2"
+                              >
+                                <div className="text-[10px] font-medium text-amber-200">
+                                  Transfer project master to @{agent.handle}?
+                                </div>
+                                <input
+                                  type="text"
+                                  value={masterNoteDraft}
+                                  onChange={(e) =>
+                                    setMasterNoteDraft(e.target.value)
+                                  }
+                                  disabled={busyMaster !== null}
+                                  placeholder="Optional handoff note (e.g. quota, backend lead)…"
+                                  className="w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-500/60"
+                                />
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={busyMaster !== null}
+                                    onClick={() => {
+                                      setConfirmMasterHandle(null);
+                                      setMasterNoteDraft("");
+                                    }}
+                                    className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[10px] text-zinc-300 hover:text-white disabled:opacity-50"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={busyMaster !== null}
+                                    className="rounded bg-amber-500 px-2 py-0.5 text-[10px] font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+                                  >
+                                    {busyMaster === agent.handle
+                                      ? "Transferring…"
+                                      : "Confirm"}
+                                  </button>
+                                </div>
+                              </form>
+                            )}
                           </div>
                         );
                       })}
@@ -1841,7 +1976,7 @@ export function ProjectBoard({
             <div className="flex items-end gap-1.5">
               <textarea
                 ref={composerInputRef}
-                rows={1}
+                rows={2}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -1859,7 +1994,7 @@ export function ProjectBoard({
                       ? "Message agent… (mic or ⌘/Ctrl+Enter to send)"
                       : "Message agent… (mic or Enter to send)"
                 }
-                className="min-h-[32px] max-h-24 flex-1 resize-none rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
+                className="min-h-[48px] max-h-[180px] flex-1 resize-none rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs leading-relaxed text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
               />
               <button
                 type="button"
@@ -1949,7 +2084,9 @@ export function ProjectBoard({
               },
             },
           ] as const
-        ).map((tab) => {
+        )
+          .filter((tab) => tab.id !== "agents" || showAgentsTab)
+          .map((tab) => {
           const Icon = tab.icon;
           return (
             <button

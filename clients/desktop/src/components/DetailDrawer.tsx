@@ -66,7 +66,8 @@ interface DetailDrawerProps {
     text: string,
     target?: string | null,
     projectIdOverride?: string,
-    to?: string | null
+    to?: string | null,
+    idempotencyKey?: string
   ) => Promise<void>;
   onSetTaskPriority?: (taskId: string, priority: number) => Promise<void>;
   onVoiceError?: (msg: string) => void;
@@ -521,8 +522,14 @@ export function DetailDrawer({
                   agents={effectiveQuestionView?.agents}
                   master={effectiveQuestionView?.master}
                   disabled={busy}
-                  onSend={async (text, to) => {
-                    await onSendMessage(text, question.q, questionProjectId, to);
+                  onSend={async (text, to, idempotencyKey) => {
+                    await onSendMessage(
+                      text,
+                      question.q,
+                      questionProjectId,
+                      to,
+                      idempotencyKey
+                    );
                     setThreadScrollSignal((v) => v + 1);
                   }}
                   onVoiceError={onVoiceError}
@@ -1016,8 +1023,14 @@ export function DetailDrawer({
                     : null
                 }
                 disabled={busy}
-                onSend={async (text, to) => {
-                  await onSendMessage(text, task.id, undefined, to);
+                onSend={async (text, to, idempotencyKey) => {
+                  await onSendMessage(
+                    text,
+                    task.id,
+                    undefined,
+                    to,
+                    idempotencyKey
+                  );
                   setThreadScrollSignal((v) => v + 1);
                 }}
                 onVoiceError={onVoiceError}
@@ -1146,8 +1159,14 @@ export function DetailDrawer({
                 agents={view.agents}
                 master={view.master}
                 disabled={busy}
-                onSend={async (text, to) => {
-                  await onSendMessage(text, decision.d, undefined, to);
+                onSend={async (text, to, idempotencyKey) => {
+                  await onSendMessage(
+                    text,
+                    decision.d,
+                    undefined,
+                    to,
+                    idempotencyKey
+                  );
                   setThreadScrollSignal((v) => v + 1);
                 }}
                 onVoiceError={onVoiceError}

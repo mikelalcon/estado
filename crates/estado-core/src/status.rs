@@ -53,6 +53,40 @@ pub fn describe(ev: &Event) -> String {
     clip(line.trim_start().to_string(), DESCRIBE_MAX)
 }
 
+/// Newest session per tool, ordered most-recent first.
+/// Falls back to active/recent `board.agents` sessions when `plan.sessions` is empty
+/// (for example right after `estado clean`, since `board.agents` survives `CLEAN_TASKS`).
+pub fn recent_sessions(board: &Board) -> Vec<Session> {
+    let plan = board.current();
+    let mut newest: Vec<Session> = Vec::new();
+    for s in plan.sessions.iter().rev() {
+        if !newest.iter().any(|n| n.agent == s.agent) {
+            newest.push(s.clone());
+        }
+    }
+    if !newest.is_empty() {
+        newest.sort_by_key(|s| std::cmp::Reverse(s.at));
+        return newest;
+    }
+    let mut agents: Vec<&crate::replay::AgentInfo> = board
+        .agents
+        .values()
+        .filter(|a| !a.session_id.is_empty())
+        .collect();
+    agents.sort_by_key(|a| (std::cmp::Reverse(a.active), std::cmp::Reverse(a.last_seen)));
+    for a in agents {
+        if !newest.iter().any(|n| n.agent == a.tool) {
+            newest.push(Session {
+                agent: a.tool.clone(),
+                id: a.session_id.clone(),
+                folder: a.folder.clone(),
+                at: a.last_seen,
+            });
+        }
+    }
+    newest
+}
+
 pub fn resume_command(s: &Session, home: Option<&Path>) -> String {
     let cd = s.folder.as_deref().map(|f| {
         if f.contains(char::is_whitespace) {
@@ -300,17 +334,10 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     if !last.is_empty() {
         tail.push(format!("LAST {}", last.join(" · ")));
     }
-    let mut newest: Vec<&Session> = Vec::new();
-    for s in plan.sessions.iter().rev() {
-        if !newest.iter().any(|n| n.agent == s.agent) {
-            newest.push(s);
-        }
-    }
-    newest.sort_by_key(|s| std::cmp::Reverse(s.at));
-    for s in newest.into_iter().take(2) {
+    for s in recent_sessions(board).into_iter().take(2) {
         tail.push(format!(
             "RESUME {}",
-            resume_command(s, opts.home.as_deref())
+            resume_command(&s, opts.home.as_deref())
         ));
     }
 
@@ -461,6 +488,37 @@ mod tests {
         assert_eq!(
             resume_command(&sess("claude", Some("/Users/me/my dir")), h),
             "cd \"/Users/me/my dir\" && claude --resume abc"
+        );
+    }
+
+    #[test]
+    fn resume_survives_clean_via_agent_roster_fallback() {
+        let log = "\
+2026-12-10T10:00:00Z AGENT_JOIN agy-fox antigravity sky push sess-agy \"/Users/me/dev/x\"
+2026-12-10T10:00:00Z SESSION antigravity sess-agy \"/Users/me/dev/x\"
+2026-12-10T10:01:00Z AGENT_JOIN codex-otter codex amber pull sess-codex \"/Users/me/dev/x\"
+2026-12-10T10:01:00Z SESSION codex sess-codex \"/Users/me/dev/x\"
+2026-12-10T10:02:00Z CLEAN_TASKS \"fresh\"
+";
+        let board = crate::replay::replay(&crate::format::parse_all(log));
+        assert!(board.current().sessions.is_empty());
+        let rendered = render(
+            &board,
+            "x",
+            &StatusOpts {
+                full: false,
+                now: ts(),
+                home: Some(PathBuf::from("/Users/me")),
+                git_repo: false,
+            },
+        );
+        assert!(
+            rendered.contains("RESUME cd ~/dev/x && agy --resume sess-agy"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("RESUME cd ~/dev/x && codex resume sess-codex"),
+            "{rendered}"
         );
     }
 }

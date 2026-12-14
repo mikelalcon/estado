@@ -100,6 +100,7 @@ export interface AgentView {
   color: string;
   mode: "push" | "pull";
   active: boolean;
+  listening?: boolean;
   is_master: boolean;
   session_id: string;
   folder: string | null;

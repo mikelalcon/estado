@@ -305,8 +305,13 @@ fn project_route(
                 Some(Ok(n)) => n,
                 Some(Err(_)) => return error(400, "from must be a line number"),
             };
+            let limit = match req.param("limit").map(str::parse::<usize>) {
+                None => super::view::MAX_LINES,
+                Some(Ok(n)) => n.clamp(1, super::view::MAX_LINES),
+                Some(Err(_)) => return error(400, "limit must be a positive number"),
+            };
             match log() {
-                Ok(b) => Reply::Json(200, super::view::log_from(&b, from, super::view::MAX_LINES)),
+                Ok(b) => Reply::Json(200, super::view::log_from(&b, from, limit)),
                 Err(e) => missing(root, e),
             }
         }
@@ -329,11 +334,29 @@ fn write_reply(
     res: Result<estado_core::write::Outcome, estado_core::store::CmdError>,
     refused: u16,
 ) -> Result<String, Reply> {
+    write_reply_with(res, |_| refused)
+}
+
+fn write_reply_with(
+    res: Result<estado_core::write::Outcome, estado_core::store::CmdError>,
+    usage_status: impl FnOnce(&str) -> u16,
+) -> Result<String, Reply> {
     use estado_core::store::CmdError;
     match res {
         Ok(out) => Ok(out.stdout),
-        Err(CmdError::Usage(m)) => Err(error(refused, m)),
+        Err(CmdError::Usage(m)) => Err(error(usage_status(&m), m)),
         Err(CmdError::Io(m)) => Err(error(500, m)),
+    }
+}
+
+/// Distinguish question-reply state conflicts (409) from client validation errors (400).
+fn reply_usage_status(msg: &str) -> u16 {
+    if msg.contains("unknown question") {
+        404
+    } else if msg.contains("is not open") || msg.contains("already") {
+        409
+    } else {
+        400
     }
 }
 
@@ -372,7 +395,7 @@ fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
         if !known {
             return error(404, format!("no such question: {q}"));
         }
-        return match write_reply(write_recall_text(&store, q, text), 409) {
+        return match write_reply_with(write_recall_text(&store, q, text), reply_usage_status) {
             Ok(out) => Reply::Json(200, json!({ "ok": true, "result": out })),
             Err(r) => r,
         };
@@ -404,7 +427,7 @@ fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
     if !known {
         return error(404, format!("no such question: {q}"));
     }
-    match write_reply(write_recall(&store, q, how, n), 409) {
+    match write_reply_with(write_recall(&store, q, how, n), reply_usage_status) {
         Ok(out) => Reply::Json(200, json!({ "ok": true, "result": out })),
         Err(r) => r,
     }
@@ -414,7 +437,10 @@ fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
 /// without touching any files on disk.
 fn forget(home: &Path, root: &Path) -> Reply {
     match estado_core::registry::forget(home, root) {
-        Ok(()) => Reply::Json(200, json!({ "ok": true })),
+        Ok(()) => {
+            super::view::prune_board_cache(root);
+            Reply::Json(200, json!({ "ok": true }))
+        }
         Err(e) => error(500, format!("cannot update project registry: {e}")),
     }
 }
@@ -612,8 +638,9 @@ pub fn projects(home: &Path) -> Value {
                     last: board.last_at,
                     missing: false,
                     about: board.about.clone(),
-                    presence: Some(estado_core::presence::of(
+                    presence: Some(estado_core::presence::of_board(
                         &root,
+                        board,
                         std::time::SystemTime::now(),
                     )),
                 };
@@ -1057,5 +1084,116 @@ mod tests {
             }
             assert_eq!(n.load(Ordering::SeqCst), 2, "status {code} must not cache");
         }
+    }
+
+    #[test]
+    fn log_endpoint_honors_and_clamps_limit_query_param() {
+        let h = tempfile::tempdir().unwrap();
+        let proj = h.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = estado_core::project::init(&proj).unwrap();
+        estado_core::registry::add(h.path(), &proj).unwrap();
+        let pid = project_id(&proj);
+        std::fs::write(
+            proj.join(".estado/log"),
+            "# estado log v1\n\
+2026-12-10T10:00:00Z NEW_TASK 1 \"A\"\n\
+2026-12-10T10:01:00Z NEW_TASK 2 \"B\"\n\
+2026-12-10T10:02:00Z NEW_TASK 3 \"C\"\n",
+        )
+        .unwrap();
+
+        let replays = Replays::default();
+        let get = |query: Vec<(String, String)>| {
+            let req = Request {
+                method: "GET".into(),
+                path: format!("/v1/projects/{pid}/log"),
+                query,
+                token: None,
+                idempotency_key: None,
+                len: 0,
+                body: Vec::new(),
+            };
+            route(h.path(), &req, &Who::Local, &replays)
+        };
+
+        let Reply::Json(status, body) = get(vec![
+            ("from".into(), "1".into()),
+            ("limit".into(), "2".into()),
+        ]) else {
+            panic!("json");
+        };
+        assert_eq!(status, 200);
+        assert_eq!(body["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(body["next"], 3);
+        assert_eq!(body["more"], true);
+
+        // limit=0 clamps to 1.
+        let Reply::Json(status, body) = get(vec![("limit".into(), "0".into())]) else {
+            panic!("json");
+        };
+        assert_eq!(status, 200);
+        assert_eq!(body["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(body["more"], true);
+
+        // Invalid limit returns 400.
+        let Reply::Json(bad_status, _) = get(vec![("limit".into(), "abc".into())]) else {
+            panic!("json");
+        };
+        assert_eq!(bad_status, 400);
+    }
+
+    #[test]
+    fn question_reply_returns_400_for_validation_errors_and_409_for_state_conflicts() {
+        let h = tempfile::tempdir().unwrap();
+        let proj = h.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = estado_core::project::init(&proj).unwrap();
+        estado_core::registry::add(h.path(), &proj).unwrap();
+        let pid = project_id(&proj);
+        std::fs::write(
+            proj.join(".estado/log"),
+            "# estado log v1\n\
+2026-12-10T10:00:00Z OPEN_QUESTION Q1 \"no pick or options?\"\n\
+2026-12-10T10:01:00Z OPEN_QUESTION Q2 \"pick an option?\"\n\
+2026-12-10T10:01:01Z QUESTION_OPTION Q2 \"one\"\n\
+2026-12-10T10:02:00Z OPEN_QUESTION Q3 \"done?\"\n\
+2026-12-10T10:02:01Z QUESTION_ANSWERED Q3 \"yes\"\n",
+        )
+        .unwrap();
+
+        let replays = Replays::default();
+        let post = |q: &str, body: Value| {
+            let raw = body.to_string().into_bytes();
+            let req = Request {
+                method: "POST".into(),
+                path: format!("/v1/projects/{pid}/questions/{q}/reply"),
+                query: Vec::new(),
+                token: None,
+                idempotency_key: None,
+                len: raw.len(),
+                body: raw,
+            };
+            route(h.path(), &req, &Who::Local, &replays)
+        };
+
+        // Validation errors -> 400.
+        for (q, body) in [
+            ("Q1", json!({"how": "accept"})),
+            ("Q1", json!({"how": "option", "n": 1})),
+            ("Q2", json!({"how": "option", "n": 5})),
+            ("Q1", json!({"how": "text", "text": "x".repeat(17 * 1024)})),
+        ] {
+            let Reply::Json(code, res) = post(q, body) else {
+                panic!("json");
+            };
+            assert_eq!(code, 400, "{q}: {res}");
+        }
+
+        // State conflict (already answered) -> 409.
+        let Reply::Json(code, res) = post("Q3", json!({"how": "ask"})) else {
+            panic!("json");
+        };
+        assert_eq!(code, 409, "{res}");
     }
 }

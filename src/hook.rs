@@ -562,6 +562,23 @@ pub fn run(
         return stop(agent, input, &root, &store, now);
     }
 
+    // Fast path for Antigravity PreInvocation (fires before every LLM step in a turn):
+    // when this session already has a cached agent handle, `.estado/inbox/` is in sync,
+    // and its inbox has nothing pending, skip replaying `.estado/log` completely.
+    if agent == Agent::Antigravity
+        && event == HookEvent::Prompt
+        && let Some(sid) = input
+            .session_id
+            .as_deref()
+            .filter(|id| crate::commands::word("session id", id).is_ok())
+        && let Some(cached_handle) = read_agent_cache(&root, sid)
+        && !crate::inbox::needs_resync(&root, &store.log_path())
+        && !crate::inbox::has_pending(&root, Some(&cached_handle))
+    {
+        update_antigravity_turn_baseline(&root, &store, input);
+        return Some("{}".to_string());
+    }
+
     // Warning first: it must look at the log before this session is appended.
     let mut warning = None;
     if event == HookEvent::SessionStart
@@ -642,24 +659,10 @@ pub fn run(
             Some(session_start_json(agent, &ctx))
         }
         HookEvent::Prompt => {
-            let path = turn_file(&root, input.session_id.as_deref());
             if agent == Agent::Antigravity {
-                // Antigravity's PreInvocation fires before every model call in a
-                // turn, not once per user prompt. Keep the turn's initial baseline
-                // across invocations until Stop clears it or initialNumSteps moves.
-                let key = turn_key(input);
-                let keep = std::fs::read_to_string(&path).ok().is_some_and(|t| {
-                    let mut parts = t.split_whitespace();
-                    matches!(
-                        (parts.next(), parts.next(), parts.next()),
-                        (Some(_), Some(_), Some(prev)) if prev == key
-                    )
-                });
-                if !keep {
-                    let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
-                    atomic_write_turn(&path, &format!("{} {fp} {key}", log_len(&store)));
-                }
+                update_antigravity_turn_baseline(&root, &store, input);
             } else {
+                let path = turn_file(&root, input.session_id.as_deref());
                 let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
                 // A fresh baseline: also clears the "already nudged" and "inbox_drained" markers.
                 atomic_write_turn(&path, &format!("{} {fp}", log_len(&store)));
@@ -670,6 +673,25 @@ pub fn run(
             Some(prompt_json(agent, &delivered.join("\n")))
         }
         HookEvent::PostToolUse | HookEvent::Stop => None,
+    }
+}
+
+fn update_antigravity_turn_baseline(root: &Path, store: &Store, input: &HookInput) {
+    // Antigravity's PreInvocation fires before every model call in a
+    // turn, not once per user prompt. Keep the turn's initial baseline
+    // across invocations until Stop clears it or initialNumSteps moves.
+    let path = turn_file(root, input.session_id.as_deref());
+    let key = turn_key(input);
+    let keep = std::fs::read_to_string(&path).ok().is_some_and(|t| {
+        let mut parts = t.split_whitespace();
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(_), Some(_), Some(prev)) if prev == key
+        )
+    });
+    if !keep {
+        let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
+        atomic_write_turn(&path, &format!("{} {fp} {key}", log_len(store)));
     }
 }
 

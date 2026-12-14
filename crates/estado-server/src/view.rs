@@ -6,7 +6,7 @@ use estado_core::ids::TaskId;
 use estado_core::presence::Presence;
 use estado_core::replay::{Board, Plan, Status, Task};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -37,6 +37,14 @@ pub struct CachedLog {
 fn board_cache() -> &'static Mutex<HashMap<PathBuf, CachedLog>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedLog>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remove a project (passed as either its project root or its `.estado/log` path) from the
+/// in-memory board replay cache so forgotten projects do not stay resident forever.
+pub fn prune_board_cache(path: &Path) {
+    let mut cache = board_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.remove(path);
+    cache.remove(&path.join(estado_core::project::DIR).join("log"));
 }
 
 /// Load a project's replayed `Board`, reusing the cached replay whenever `(size, mtime, log_id)`
@@ -350,21 +358,19 @@ pub(crate) fn question_json(q: &estado_core::replay::Question) -> Value {
     })
 }
 
-fn sessions_json(plan: &Plan, home: Option<&Path>) -> Vec<Value> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for s in plan.sessions.iter().rev() {
-        if seen.insert(s.agent.as_str()) {
-            out.push(json!({
+fn sessions_json(board: &Board, home: Option<&Path>) -> Vec<Value> {
+    estado_core::status::recent_sessions(board)
+        .into_iter()
+        .map(|s| {
+            json!({
                 "agent": s.agent,
                 "id": s.id,
                 "folder": s.folder,
                 "at": ts(s.at),
-                "resume": estado_core::status::resume_command(s, home),
-            }));
-        }
-    }
-    out
+                "resume": estado_core::status::resume_command(&s, home),
+            })
+        })
+        .collect()
 }
 
 /// The plan's latest events in plain words, newest first.
@@ -417,6 +423,21 @@ pub fn view_with_home(
     size: usize,
     home: Option<&Path>,
     now: jiff::Timestamp,
+) -> Value {
+    view_inner(id, name, board, presence, log_lines, size, home, now, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_inner(
+    id: &str,
+    name: &str,
+    board: &Board,
+    presence: Presence,
+    log_lines: usize,
+    size: usize,
+    home: Option<&Path>,
+    now: jiff::Timestamp,
+    root: Option<&Path>,
 ) -> Value {
     let name = board.name.as_deref().unwrap_or(name);
     let plan = board.current();
@@ -522,12 +543,15 @@ pub fn view_with_home(
                 } else {
                     0
                 };
+            let listening = a.active
+                && root.is_some_and(|r| estado_core::presence::listening_for(r, &a.handle));
             json!({
                 "handle": a.handle,
                 "tool": a.tool,
                 "color": a.color,
                 "mode": a.mode.word(),
                 "active": a.active,
+                "listening": listening,
                 "is_master": board.master.as_deref() == Some(a.handle.as_str()),
                 "session_id": a.session_id,
                 "folder": a.folder,
@@ -567,7 +591,7 @@ pub fn view_with_home(
         "agents": agents,
         "locks": locks,
         "recent": recent(plan, RECENT),
-        "sessions": sessions_json(plan, home),
+        "sessions": sessions_json(board, home),
     })
 }
 
@@ -582,8 +606,9 @@ pub fn view_of_with_home(
     home: Option<&Path>,
 ) -> std::io::Result<Value> {
     let cached = load_cached_board(root)?;
-    let presence = estado_core::presence::of(root, std::time::SystemTime::now());
-    let mut v = view_with_home(
+    let presence =
+        estado_core::presence::of_board(root, &cached.board, std::time::SystemTime::now());
+    let mut v = view_inner(
         id,
         &cached.board.display_name(root),
         &cached.board,
@@ -592,6 +617,7 @@ pub fn view_of_with_home(
         cached.size,
         home,
         estado_core::clock::now().timestamp(),
+        Some(root),
     );
     v["log_id"] = cached.log_id.into();
     Ok(v)
@@ -910,5 +936,34 @@ mod tests {
         .unwrap();
         let cached = load_cached_board(d.path()).unwrap();
         assert_eq!(cached.board.current().tasks.len(), 1);
+    }
+
+    #[test]
+    fn prune_board_cache_evicts_entry_and_agents_include_listening() {
+        let d = tempfile::tempdir().unwrap();
+        let estado_dir = d.path().join(".estado");
+        std::fs::create_dir_all(&estado_dir).unwrap();
+        let log_path = estado_dir.join("log");
+        std::fs::write(
+            &log_path,
+            "# estado log v1\n\
+2026-12-10T10:00:00Z AGENT_JOIN codex-otter codex amber pull sess-x \"/proj\"\n\
+2026-12-10T10:01:00Z CLEAN_TASKS \"fresh\"\n",
+        )
+        .unwrap();
+
+        let first = load_cached_board(d.path()).unwrap();
+        prune_board_cache(d.path());
+        let second = load_cached_board(d.path()).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first.board, &second.board),
+            "expected cache entry to be evicted by prune_board_cache"
+        );
+
+        let v = view_of_with_home(d.path(), "pid", None).unwrap();
+        assert_eq!(v["agents"][0]["listening"], false);
+        // `sessions` falls back to `board.agents` after `CLEAN_TASKS`.
+        assert_eq!(v["sessions"][0]["agent"], "codex");
+        assert_eq!(v["sessions"][0]["id"], "sess-x");
     }
 }

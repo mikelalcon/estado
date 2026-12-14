@@ -249,7 +249,8 @@ export async function sendMessage(
   projectId: string,
   text: string,
   target?: string | null,
-  to?: string | null
+  to?: string | null,
+  idempotencyKey?: string
 ): Promise<{ ok: boolean; m?: string }> {
   return invoke("send_message", {
     server,
@@ -257,7 +258,7 @@ export async function sendMessage(
     text,
     target: target ?? null,
     to: to ?? null,
-    idempotencyKey: newIdempotencyKey(),
+    idempotencyKey: idempotencyKey ?? newIdempotencyKey(),
   });
 }
 

@@ -17,6 +17,7 @@ import type {
 } from "../types";
 import {
   formatAgo,
+  pickDeltaMeta,
   presenceMeta,
   priorityStyle,
   surenessStyle,
@@ -279,20 +280,40 @@ export function ServerInbox({
                       {q.text}
                     </p>
 
-                    {q.pick && (
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-                        <HelpCircle className="h-3 w-3 shrink-0 text-emerald-400/80" />
-                        <span className="text-zinc-500">pick:</span>
-                        <span className="text-zinc-300">{q.pick}</span>
-                        {q.sure !== null && (
-                          <span
-                            className={`font-mono text-[10px] font-semibold ${sureCls}`}
-                          >
-                            {q.sure}%
-                          </span>
-                        )}
-                      </div>
-                    )}
+                    {q.pick && (() => {
+                      const delta = pickDeltaMeta(q);
+                      return (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <HelpCircle className="h-3 w-3 shrink-0 text-emerald-400/80" />
+                          <span className="text-zinc-500">pick:</span>
+                          <span className="text-zinc-300">{q.pick}</span>
+                          {q.sure !== null && (
+                            <span
+                              className={`font-mono text-[10px] font-semibold ${sureCls}`}
+                            >
+                              {q.sure}%
+                            </span>
+                          )}
+                          {delta?.deltaLabel && (
+                            <span
+                              title={`Confidence updated from ${delta.prevSure}%`}
+                              className={`rounded px-1 py-0.2 font-mono text-[9px] font-semibold ${
+                                delta.delta > 0
+                                  ? "bg-emerald-500/15 text-emerald-300"
+                                  : "bg-amber-500/15 text-amber-300"
+                              }`}
+                            >
+                              {delta.deltaLabel}
+                            </span>
+                          )}
+                          {delta?.revised && (
+                            <span className="rounded bg-sky-500/15 px-1 py-0.2 text-[9px] font-medium text-sky-300">
+                              revised
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {q.why && (
                       <p className="mt-1 line-clamp-1 text-[11px] text-zinc-500">

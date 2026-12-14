@@ -299,6 +299,17 @@ pub fn lines_with(
     width: usize,
     on_remote: bool,
 ) -> Vec<Line<'static>> {
+    lines_with_owner_color(plan, id, now, width, on_remote, None)
+}
+
+pub fn lines_with_owner_color(
+    plan: &Plan,
+    id: TaskId,
+    now: ZonedDateTime,
+    width: usize,
+    on_remote: bool,
+    owner_color: Option<Color>,
+) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let Some(task) = plan.task(id) else {
         for l in wrap("", &format!("Task {id} is no longer in this plan"), width) {
@@ -404,8 +415,9 @@ pub fn lines_with(
         sec.push(Line::styled(l, BOLD));
     }
     if let Some(owner) = &task.owner {
+        let style = Style::new().fg(owner_color.unwrap_or(Color::Cyan));
         for l in wrap("Owner: ", &format!("@{owner}"), width) {
-            sec.push(Line::styled(l, Style::new().fg(Color::Cyan)));
+            sec.push(Line::styled(l, style));
         }
     }
     if let Some(offer) = &task.offered_to {
@@ -665,6 +677,20 @@ pub fn render(
     scroll: u16,
     on_remote: bool,
 ) {
+    render_with_owner_color(f, area, plan, id, now, scroll, on_remote, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_with_owner_color(
+    f: &mut Frame,
+    area: Rect,
+    plan: &Plan,
+    id: TaskId,
+    now: &ZonedDateTime,
+    scroll: u16,
+    on_remote: bool,
+    owner_color: Option<Color>,
+) {
     let (body, footer) = split(area);
     let (left, right, _) = title_parts(plan, id, body.width as usize);
     let color = plan
@@ -675,7 +701,14 @@ pub fn render(
     );
     let inner = block.inner(body);
     f.render_widget(block, body);
-    let all = lines_with(plan, id, now.clone(), inner.width as usize, on_remote);
+    let all = lines_with_owner_color(
+        plan,
+        id,
+        now.clone(),
+        inner.width as usize,
+        on_remote,
+        owner_color,
+    );
     let max = all.len().saturating_sub(inner.height as usize);
     let scroll = (scroll as usize).min(max) as u16;
     f.render_widget(Paragraph::new(all).scroll((scroll, 0)), inner);

@@ -144,7 +144,9 @@ pub fn body(
         let head = format!("Pick: {p} · ");
         let prev_note = if x.pick_history.len() > 1 {
             let (_, prev_sure, prev_text) = &x.pick_history[x.pick_history.len() - 2];
-            if prev_sure != sure {
+            if prev_text != p && prev_sure != sure {
+                format!(" (revised, was {prev_sure}%)")
+            } else if prev_sure != sure {
                 format!(" (was {prev_sure}%)")
             } else if prev_text != p {
                 " (revised)".to_string()

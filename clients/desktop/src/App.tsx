@@ -271,12 +271,9 @@ export default function App() {
       checkUrgentInSnapshot(snap);
       setServers((prev) => {
         const idx = prev.findIndex((s) => s.name === snap.name);
-        const next =
-          idx >= 0
-            ? prev.map((s, i) => (i === idx ? snap : s))
-            : [...prev, snap];
-        pickDefaultProject(next);
-        return next;
+        return idx >= 0
+          ? prev.map((s, i) => (i === idx ? snap : s))
+          : [...prev, snap];
       });
       if (
         wasOnline === false &&
@@ -293,7 +290,10 @@ export default function App() {
         }
       }
     })
-      .then((fn) => unlisteners.push(fn))
+      .then((fn) => {
+        if (!active) fn();
+        else unlisteners.push(fn);
+      })
       .catch(() => {});
 
     onProjectChanged((ev) => {
@@ -315,7 +315,10 @@ export default function App() {
         void loadInboxView(ev.server, curDrawer.projectId);
       }
     })
-      .then((fn) => unlisteners.push(fn))
+      .then((fn) => {
+        if (!active) fn();
+        else unlisteners.push(fn);
+      })
       .catch(() => {});
 
     return () => {
@@ -323,6 +326,13 @@ export default function App() {
       for (const fn of unlisteners) fn();
     };
   }, [checkUrgentInSnapshot, loadInboxView, loadView, pickDefaultProject]);
+
+  // Keep selected project valid when server snapshots arrive/update (outside setState updater).
+  useEffect(() => {
+    if (servers.length > 0) {
+      pickDefaultProject(servers);
+    }
+  }, [servers, pickDefaultProject]);
 
   // Fetch view and persist selection whenever selected project changes
   useEffect(() => {
@@ -391,15 +401,18 @@ export default function App() {
 
   // Tray "Refresh all servers" menu item
   useEffect(() => {
+    let active = true;
     let unlisten: (() => void) | undefined;
     onTrayRefresh(() => {
       void handleRefresh();
     })
       .then((fn) => {
-        unlisten = fn;
+        if (!active) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
+      active = false;
       unlisten?.();
     };
   }, [handleRefresh]);
@@ -530,7 +543,8 @@ export default function App() {
     text: string,
     target?: string | null,
     projectIdOverride?: string,
-    to?: string | null
+    to?: string | null,
+    idempotencyKey?: string
   ) => {
     const targetProject = projectIdOverride ?? selectedProjectId;
     if (!selectedServer || !targetProject || targetProject === INBOX_PROJECT_ID)
@@ -541,7 +555,8 @@ export default function App() {
         targetProject,
         text,
         target,
-        to
+        to,
+        idempotencyKey
       );
       const toSuffix = to ? ` to @${to.replace(/^@/, "")}` : "";
       pushToast(

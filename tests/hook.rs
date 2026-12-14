@@ -1275,3 +1275,49 @@ fn subagent_markers_skip_registration_and_delivery() {
     assert!(board.active_agents()[0].handle == main_handle);
     assert_eq!(board.pending_messages_for(&main_handle).len(), 1);
 }
+
+#[test]
+fn antigravity_pre_invocation_fast_path_skips_log_and_lock_until_inbox_pending() {
+    let (_d, root, home) = project();
+    let agy_in = |extra: &str| {
+        format!(
+            r#"{{"conversationId":"fast-1","cwd":"{}"{extra}}}"#,
+            root.display()
+        )
+    };
+    hook(&root, &home, "antigravity", "session-start", &agy_in(""));
+    assert!(root.join(".estado/turn/agent-fast-1").is_file());
+
+    // Empty inbox + synced `.sync_len`: PreInvocation returns `{}` without touching `.estado/lock`.
+    {
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".estado/lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        assert_eq!(
+            hook(
+                &root,
+                &home,
+                "antigravity",
+                "prompt",
+                &agy_in(r#","initialNumSteps":1"#)
+            ),
+            (0, "{}".to_string())
+        );
+    }
+
+    // Queueing a message writes the agent's inbox -> PreInvocation exits fast path and delivers it.
+    ok(&root, &home, &["message", "Check fast path"]);
+    let (code, out) = hook(
+        &root,
+        &home,
+        "antigravity",
+        "prompt",
+        &agy_in(r#","initialNumSteps":1"#),
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("Check fast path"), "{out}");
+}

@@ -415,6 +415,52 @@ export function findAgent(
   return agents.find((a) => a.handle === norm);
 }
 
+/** Compute confidence delta & revision info when a question's pick has been reevaluated. */
+export function pickDeltaMeta(q: Pick<QuestionView, "pick" | "sure" | "pick_history">): {
+  delta: number;
+  deltaLabel: string | null;
+  revised: boolean;
+  prevSure: number;
+} | null {
+  const history = q.pick_history;
+  if (!history || history.length < 2) return null;
+  const prev = history[history.length - 2];
+  const cur = history[history.length - 1];
+  const sure = q.sure ?? cur.sure;
+  const delta = sure - prev.sure;
+  const deltaLabel = delta > 0 ? `+${delta}%` : delta < 0 ? `${delta}%` : null;
+  const revised = (q.pick ?? cur.text) !== prev.text;
+  if (!deltaLabel && !revised) return null;
+  return { delta, deltaLabel, revised, prevSure: prev.sure };
+}
+
+/** Label an undelivered message's delivery status based on its resolved recipient agent. */
+export function undeliveredStatusLabel(
+  to: string | null | undefined,
+  agents: AgentView[] | undefined,
+  master: string | null | undefined
+): string {
+  if (!agents || agents.length === 0) return "waiting";
+  const target = to
+    ? findAgent(agents, to)
+    : resolveRecipientAgent(agents, master, null);
+  if (!target || !target.active) return "queued (offline)";
+  if (target.mode === "pull") return "waiting (pull)";
+  return "waiting";
+}
+
+/** Auto-grow a message composer textarea up to `maxPx` (~8 lines), scrolling past the cap. */
+export function syncTextareaHeight(
+  el: HTMLTextAreaElement | null,
+  maxPx = 180
+): void {
+  if (!el) return;
+  el.style.height = "auto";
+  const next = Math.min(el.scrollHeight, maxPx);
+  el.style.height = `${next}px`;
+  el.style.overflowY = el.scrollHeight > maxPx ? "auto" : "hidden";
+}
+
 /** Return true when a keyboard event target is an editable form control or contentEditable region. */
 export function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;

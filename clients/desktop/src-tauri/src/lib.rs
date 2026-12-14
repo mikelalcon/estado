@@ -9,8 +9,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+/// Backoff used by background watchers when a server rejects credentials (HTTP 401/403).
+const AUTH_BACKOFF: Duration = Duration::from_secs(60);
+/// Coalesce back-to-back `changed` SSE events so bursts don't hammer `/v1/projects`.
+const PROJECTS_COALESCE: Duration = Duration::from_millis(250);
 
 #[cfg(not(mobile))]
 const TRAY_ID: &str = "estado-tray";
@@ -117,7 +122,55 @@ impl AppState {
         Ok(c)
     }
 
+    fn evict_client(&self, server: &str, stale: &Client) {
+        let mut clients = lock(&self.clients);
+        if clients.get(server).is_some_and(|c| c.addr == stale.addr) {
+            clients.remove(server);
+        }
+    }
+
+    /// Run an RPC with the cached `Client` for `server`. On a transport or auth failure,
+    /// evicts the stale cached client so subsequent calls reconnect cleanly; when
+    /// `retry_once` is true (idempotent operations) and the client came from cache,
+    /// transparently reconnects and retries once.
+    fn with_client<T>(
+        &self,
+        server: &str,
+        retry_once: bool,
+        f: impl Fn(&Client) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let cached = lock(&self.clients).get(server).cloned();
+        let (client, was_cached) = match cached {
+            Some(c) => (c, true),
+            None => (self.client_for(server)?, false),
+        };
+        let is_stale = |c: &Client, err: &str| {
+            err.starts_with(&format!("{}: ", c.addr)) || estado_client::is_auth_error(err)
+        };
+        match f(&client) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if is_stale(&client, &e) {
+                    self.evict_client(server, &client);
+                    if retry_once
+                        && was_cached
+                        && !estado_client::is_auth_error(&e)
+                        && let Ok(fresh) = self.client_for(server)
+                    {
+                        return f(&fresh).inspect_err(|e2| {
+                            if is_stale(&fresh, e2) {
+                                self.evict_client(server, &fresh);
+                            }
+                        });
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn ordered_snapshots(&self) -> Vec<ServerSnapshot> {
+        let saved = load_servers(&self.home);
         let map = lock(&self.snapshots);
         let mut out = Vec::new();
         #[cfg(not(mobile))]
@@ -133,7 +186,7 @@ impl AppState {
                 projects: Vec::new(),
             });
         }
-        for s in load_servers(&self.home) {
+        for s in saved {
             if let Some(snap) = map.get(&s.name) {
                 out.push(snap.clone());
             } else {
@@ -389,78 +442,124 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
             let _ = app.emit("estado://server-update", &snap);
 
             let Some(client) = client_opt else {
-                sleep_interruptible(&stop, backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(10));
+                if snap
+                    .error
+                    .as_deref()
+                    .is_some_and(estado_client::is_auth_error)
+                {
+                    sleep_interruptible(&stop, AUTH_BACKOFF);
+                } else {
+                    sleep_interruptible(&stop, backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                }
                 continue;
             };
 
             let mut received_hello = false;
-            if let Ok(mut stream) = client.events() {
-                *lock(&cancel_slot) = Some(stream.cancel_handle());
-                if !is_current_watcher(&state, &name, &stop) {
-                    if let Some(c) = lock(&cancel_slot).take() {
-                        c.cancel();
-                    }
-                    return;
-                }
-                while let Some((ev_name, data)) = stream.next_until(&stop) {
+            let mut auth_failed: Option<String> = None;
+            let mut last_projects_fetch: Option<Instant> = None;
+            match client.events() {
+                Ok(mut stream) => {
+                    *lock(&cancel_slot) = Some(stream.cancel_handle());
                     if !is_current_watcher(&state, &name, &stop) {
-                        break;
+                        if let Some(c) = lock(&cancel_slot).take() {
+                            c.cancel();
+                        }
+                        return;
                     }
-                    if ev_name == "hello" {
-                        received_hello = true;
-                        backoff = Duration::from_secs(1);
-                        if had_stream_before {
+                    while let Some((ev_name, data)) = stream.next_until(&stop) {
+                        if !is_current_watcher(&state, &name, &stop) {
+                            break;
+                        }
+                        if ev_name == "hello" {
+                            received_hello = true;
+                            backoff = Duration::from_secs(1);
+                            if had_stream_before {
+                                let _ = app.emit(
+                                    "estado://project-changed",
+                                    ProjectChangedEvent {
+                                        server: name.clone(),
+                                        project_id: "*".to_string(),
+                                    },
+                                );
+                            }
+                            had_stream_before = true;
+                            continue;
+                        }
+                        let should_fetch_projects = match ev_name.as_str() {
+                            "projects" => true,
+                            "changed" => {
+                                last_projects_fetch.is_none_or(|t| t.elapsed() >= PROJECTS_COALESCE)
+                            }
+                            _ => false,
+                        };
+                        if should_fetch_projects {
+                            match client.projects() {
+                                Ok(v) => {
+                                    last_projects_fetch = Some(Instant::now());
+                                    if !is_current_watcher(&state, &name, &stop) {
+                                        break;
+                                    }
+                                    let updated = ServerSnapshot {
+                                        name: name.clone(),
+                                        is_local: name == "local",
+                                        online: true,
+                                        addr: Some(client.addr.clone()),
+                                        error: None,
+                                        projects: extract_projects(&v),
+                                    };
+                                    lock(&state.snapshots).insert(name.clone(), updated.clone());
+                                    update_tray_badge(&app, &state);
+                                    let _ = app.emit("estado://server-update", &updated);
+                                }
+                                Err(e) if estado_client::is_auth_error(&e) => {
+                                    auth_failed = Some(e);
+                                    break;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if ev_name == "changed"
+                            && let Some(pid) =
+                                data["id"].as_str().or_else(|| data["project"].as_str())
+                        {
+                            if !is_current_watcher(&state, &name, &stop) {
+                                break;
+                            }
                             let _ = app.emit(
                                 "estado://project-changed",
                                 ProjectChangedEvent {
                                     server: name.clone(),
-                                    project_id: "*".to_string(),
+                                    project_id: pid.to_string(),
                                 },
                             );
                         }
-                        had_stream_before = true;
-                        continue;
                     }
-                    if matches!(ev_name.as_str(), "changed" | "projects")
-                        && let Ok(v) = client.projects()
-                    {
-                        if !is_current_watcher(&state, &name, &stop) {
-                            break;
-                        }
-                        let updated = ServerSnapshot {
-                            name: name.clone(),
-                            is_local: name == "local",
-                            online: true,
-                            addr: Some(client.addr.clone()),
-                            error: None,
-                            projects: extract_projects(&v),
-                        };
-                        lock(&state.snapshots).insert(name.clone(), updated.clone());
-                        update_tray_badge(&app, &state);
-                        let _ = app.emit("estado://server-update", &updated);
-                    }
-                    if ev_name == "changed"
-                        && let Some(pid) = data["id"].as_str().or_else(|| data["project"].as_str())
-                    {
-                        if !is_current_watcher(&state, &name, &stop) {
-                            break;
-                        }
-                        let _ = app.emit(
-                            "estado://project-changed",
-                            ProjectChangedEvent {
-                                server: name.clone(),
-                                project_id: pid.to_string(),
-                            },
-                        );
-                    }
+                    *lock(&cancel_slot) = None;
                 }
-                *lock(&cancel_slot) = None;
+                Err(e) if estado_client::is_auth_error(&e) => {
+                    auth_failed = Some(e);
+                }
+                Err(_) => {}
             }
             if !is_current_watcher(&state, &name, &stop) {
                 return;
             }
-            if received_hello {
+            if let Some(err) = auth_failed {
+                lock(&state.clients).remove(&name);
+                let failed_snap = ServerSnapshot {
+                    name: name.clone(),
+                    is_local: name == "local",
+                    online: false,
+                    addr: Some(client.addr.clone()),
+                    error: Some(err),
+                    projects: Vec::new(),
+                };
+                lock(&state.snapshots).insert(name.clone(), failed_snap.clone());
+                update_tray_badge(&app, &state);
+                let _ = app.emit("estado://server-update", &failed_snap);
+                sleep_interruptible(&stop, AUTH_BACKOFF);
+            } else if received_hello {
                 sleep_interruptible(&stop, Duration::from_secs(1));
             } else {
                 sleep_interruptible(&stop, backoff);
@@ -543,34 +642,45 @@ async fn refresh_all(
 ) -> Result<Vec<ServerSnapshot>, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        #[cfg(not(mobile))]
-        {
-            let (local_client, local_snap) = fetch_snapshot(&st.home, "local", None);
+        let saved_servers = load_servers(&st.home);
+        std::thread::scope(|scope| {
+            #[cfg(not(mobile))]
             {
-                let mut clients = lock(&st.clients);
-                if let Some(c) = local_client {
-                    clients.insert("local".into(), c);
-                } else {
-                    clients.remove("local");
-                }
+                let st_local = &st;
+                let app_local = &app;
+                scope.spawn(move || {
+                    let (local_client, local_snap) = fetch_snapshot(&st_local.home, "local", None);
+                    {
+                        let mut clients = lock(&st_local.clients);
+                        if let Some(c) = local_client {
+                            clients.insert("local".into(), c);
+                        } else {
+                            clients.remove("local");
+                        }
+                    }
+                    lock(&st_local.snapshots).insert("local".into(), local_snap.clone());
+                    let _ = app_local.emit("estado://server-update", &local_snap);
+                });
             }
-            lock(&st.snapshots).insert("local".into(), local_snap.clone());
-            let _ = app.emit("estado://server-update", &local_snap);
-        }
 
-        for saved in load_servers(&st.home) {
-            let (c_opt, snap) = fetch_snapshot(&st.home, &saved.name, Some(&saved));
-            {
-                let mut clients = lock(&st.clients);
-                if let Some(c) = c_opt {
-                    clients.insert(saved.name.clone(), c);
-                } else {
-                    clients.remove(&saved.name);
-                }
+            for saved in &saved_servers {
+                let st_ref = &st;
+                let app_ref = &app;
+                scope.spawn(move || {
+                    let (c_opt, snap) = fetch_snapshot(&st_ref.home, &saved.name, Some(saved));
+                    {
+                        let mut clients = lock(&st_ref.clients);
+                        if let Some(c) = c_opt {
+                            clients.insert(saved.name.clone(), c);
+                        } else {
+                            clients.remove(&saved.name);
+                        }
+                    }
+                    lock(&st_ref.snapshots).insert(saved.name.clone(), snap.clone());
+                    let _ = app_ref.emit("estado://server-update", &snap);
+                });
             }
-            lock(&st.snapshots).insert(saved.name.clone(), snap.clone());
-            let _ = app.emit("estado://server-update", &snap);
-        }
+        });
         update_tray_badge(&app, &st);
         Ok(st.ordered_snapshots())
     })
@@ -584,11 +694,7 @@ async fn get_project_view(
     project_id: String,
 ) -> Result<Value, String> {
     let st = Arc::clone(state.inner());
-    blocking(move || {
-        let client = st.client_for(&server)?;
-        client.project_view(&project_id)
-    })
-    .await
+    blocking(move || st.with_client(&server, true, |c| c.project_view(&project_id))).await
 }
 
 #[tauri::command]
@@ -603,8 +709,9 @@ async fn reply_question(
 ) -> Result<Value, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        let client = st.client_for(&server)?;
-        client.reply_question(&project_id, &q, &how, n, idempotency_key.as_deref())
+        st.with_client(&server, idempotency_key.is_some(), |c| {
+            c.reply_question(&project_id, &q, &how, n, idempotency_key.as_deref())
+        })
     })
     .await
 }
@@ -620,8 +727,9 @@ async fn reply_question_text(
 ) -> Result<Value, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        let client = st.client_for(&server)?;
-        client.reply_question_text(&project_id, &q, &text, idempotency_key.as_deref())
+        st.with_client(&server, idempotency_key.is_some(), |c| {
+            c.reply_question_text(&project_id, &q, &text, idempotency_key.as_deref())
+        })
     })
     .await
 }
@@ -638,14 +746,15 @@ async fn send_message(
 ) -> Result<Value, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        let client = st.client_for(&server)?;
-        client.send_message_to(
-            &project_id,
-            &text,
-            target.as_deref(),
-            to.as_deref(),
-            idempotency_key.as_deref(),
-        )
+        st.with_client(&server, idempotency_key.is_some(), |c| {
+            c.send_message_to(
+                &project_id,
+                &text,
+                target.as_deref(),
+                to.as_deref(),
+                idempotency_key.as_deref(),
+            )
+        })
     })
     .await
 }
@@ -661,13 +770,14 @@ async fn set_master(
 ) -> Result<Value, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        let client = st.client_for(&server)?;
-        client.set_master(
-            &project_id,
-            &handle,
-            note.as_deref(),
-            idempotency_key.as_deref(),
-        )
+        st.with_client(&server, idempotency_key.is_some(), |c| {
+            c.set_master(
+                &project_id,
+                &handle,
+                note.as_deref(),
+                idempotency_key.as_deref(),
+            )
+        })
     })
     .await
 }
@@ -683,8 +793,9 @@ async fn set_task_priority(
 ) -> Result<Value, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        let client = st.client_for(&server)?;
-        client.set_task_priority(&project_id, &task_id, priority, idempotency_key.as_deref())
+        st.with_client(&server, idempotency_key.is_some(), |c| {
+            c.set_task_priority(&project_id, &task_id, priority, idempotency_key.as_deref())
+        })
     })
     .await
 }
@@ -700,8 +811,9 @@ async fn rename_project(
 ) -> Result<Vec<ServerSnapshot>, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        let client = st.client_for(&server)?;
-        client.rename_project(&project_id, &name, idempotency_key.as_deref())?;
+        st.with_client(&server, idempotency_key.is_some(), |c| {
+            c.rename_project(&project_id, &name, idempotency_key.as_deref())
+        })?;
         let saved = if server == "local" {
             None
         } else {
@@ -734,8 +846,7 @@ async fn forget_project(
 ) -> Result<Vec<ServerSnapshot>, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        let client = st.client_for(&server)?;
-        client.forget_project(&project_id)?;
+        st.with_client(&server, true, |c| c.forget_project(&project_id))?;
         let saved = if server == "local" {
             None
         } else {

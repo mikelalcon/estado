@@ -166,12 +166,15 @@ fn row(left: &str, right: &str, width: usize, style: Style) -> Line<'static> {
     Line::from(spans)
 }
 
-fn task_right(plan: &Plan, t: &Task, v: &ProjectView, with_age: bool) -> String {
+fn task_right(plan: &Plan, t: &Task, v: &ProjectView, with_age: bool, with_owner: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(owner) = &t.owner {
-        parts.push(format!("@{owner}"));
-    } else if let Some(offer) = &t.offered_to {
-        parts.push(format!("->@{}", offer.to));
+    if with_owner {
+        if let Some(owner) = &t.owner {
+            parts.push(format!("@{owner}"));
+        }
+        if let Some(offer) = &t.offered_to {
+            parts.push(format!("->@{}", offer.to));
+        }
     }
     if t.status == Status::InProgress
         && let Some(p) = plan.pct(t.id)
@@ -362,12 +365,20 @@ fn task_lines(v: &ProjectView, width: usize) -> (Vec<BodyLine>, usize) {
             _ => Style::new(),
         };
         // The age goes first when the title would be cut for it.
-        let full = task_right(plan, t, v, true);
+        let show_owner = width >= 70;
+        let full = task_right(plan, t, v, true, show_owner);
         let right_max = width.saturating_sub(width * 40 / 100 + 1);
-        let right = if full.width() <= right_max && left.width() + 1 + full.width() <= width {
+        let fits = |s: &str| s.width() <= right_max && left.width() + 1 + s.width() <= width;
+        let right = if fits(&full) {
             full
         } else {
-            task_right(plan, t, v, false)
+            let no_age = task_right(plan, t, v, false, show_owner);
+            if fits(&no_age) || !show_owner {
+                no_age
+            } else {
+                // Drop @owner before cutting the task title on narrow terminals.
+                task_right(plan, t, v, false, false)
+            }
         };
         let mut line = row(&left, &right, width, style);
         if let Some(owner) = t.owner.as_deref()
@@ -378,15 +389,19 @@ fn task_lines(v: &ProjectView, width: usize) -> (Vec<BodyLine>, usize) {
             let tag = format!("@{owner}");
             if last_span.content.contains(&tag) {
                 let text = last_span.content.as_ref().to_string();
+                let base_style = last_span.style;
                 if let Some(pos) = text.find(&tag) {
                     let color = super::colors::agent_color(&info.color);
                     let mut rebuilt = Vec::new();
                     if pos > 0 {
-                        rebuilt.push(Span::styled(text[..pos].to_string(), style));
+                        rebuilt.push(Span::styled(text[..pos].to_string(), base_style));
                     }
                     rebuilt.push(Span::styled(tag.clone(), Style::new().fg(color)));
                     if pos + tag.len() < text.len() {
-                        rebuilt.push(Span::styled(text[pos + tag.len()..].to_string(), style));
+                        rebuilt.push(Span::styled(
+                            text[pos + tag.len()..].to_string(),
+                            base_style,
+                        ));
                     }
                     line.spans.pop();
                     line.spans.extend(rebuilt);
@@ -1994,7 +2009,12 @@ impl App {
             }
             Screen::Card(id) => {
                 if let Some(p) = self.card_plan() {
-                    card::render(
+                    let owner_color = p
+                        .task(id)
+                        .and_then(|t| t.owner.as_deref())
+                        .and_then(|o| self.board.agents.get(o))
+                        .map(|info| super::colors::agent_color(&info.color));
+                    card::render_with_owner_color(
                         f,
                         area,
                         p,
@@ -2002,6 +2022,7 @@ impl App {
                         &clock::now(),
                         self.scroll,
                         self.on_remote(id),
+                        owner_color,
                     );
                 }
             }

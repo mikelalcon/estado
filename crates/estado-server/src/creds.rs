@@ -10,6 +10,11 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The certificate, its key, its fingerprint and the local token.
 pub struct Creds {
@@ -84,6 +89,10 @@ fn fix_modes(d: &Path) -> Result<(), CmdError> {
 /// An exclusive lock on `~/.estado/server/lock`, held until the file is dropped, so two
 /// `pair` runs (or a `pair` and a starting server) cannot lose each other's writes.
 fn lock(home: &Path) -> Result<fs::File, CmdError> {
+    lock_with_timeout(home, LOCK_TIMEOUT)
+}
+
+fn lock_with_timeout(home: &Path, timeout: Duration) -> Result<fs::File, CmdError> {
     let p = open_dir(home)?.join("lock");
     let f = fs::OpenOptions::new()
         .write(true)
@@ -92,24 +101,48 @@ fn lock(home: &Path) -> Result<fs::File, CmdError> {
         .mode(0o600)
         .open(&p)
         .map_err(io_err(&p))?;
-    f.lock().map_err(io_err(&p))?;
-    Ok(f)
+    let start = Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(fs::TryLockError::WouldBlock) => {
+                if start.elapsed() >= timeout {
+                    return Err(CmdError::Io(format!("{}: lock busy", p.display())));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(io_err(&p)(e)),
+        }
+    }
 }
 
-/// Write a whole file, 0600 from the start, through a temporary file and a rename so
+/// Write a whole file, 0600 from the start, through a unique temporary file and a rename so
 /// readers never see half of it.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), CmdError> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "file".into());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&tmp)
         .map_err(io_err(&tmp))?;
-    f.write_all(bytes).map_err(io_err(&tmp))?;
+    if let Err(e) = f.write_all(bytes) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(&tmp)(e));
+    }
     drop(f);
-    fs::rename(&tmp, path).map_err(io_err(path))
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_err(path)(e));
+    }
+    Ok(())
 }
 
 /// `n` random bytes as lowercase hex.
@@ -458,5 +491,27 @@ mod tests {
         // ensure keeps the address
         ensure(h.path()).unwrap();
         assert_eq!(local_port(h.path()), Some(4000));
+    }
+
+    #[test]
+    fn lock_times_out_when_held_and_write_private_uses_unique_temps() {
+        let h = tempfile::tempdir().unwrap();
+        let held = lock_with_timeout(h.path(), Duration::from_millis(100)).unwrap();
+        let err = lock_with_timeout(h.path(), Duration::from_millis(60)).unwrap_err();
+        assert!(err.to_string().contains("lock busy"), "{err}");
+        drop(held);
+
+        let target = dir(h.path()).join("concurrent.txt");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let p = target.clone();
+                scope.spawn(move || {
+                    write_private(&p, format!("val-{i}\n").as_bytes()).unwrap();
+                });
+            }
+        });
+        assert_eq!(mode(&target), 0o600);
+        let content = fs::read_to_string(&target).unwrap();
+        assert!(content.starts_with("val-"), "{content:?}");
     }
 }

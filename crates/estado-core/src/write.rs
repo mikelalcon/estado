@@ -5,6 +5,7 @@ use crate::ids::{EntityId, QId, TaskId};
 use crate::replay::{Board, Plan, QState, Status};
 use crate::store::{CmdError, Store};
 
+#[derive(Debug)]
 pub struct Outcome {
     pub stdout: String,
     pub warning: Option<String>,
@@ -542,14 +543,16 @@ pub fn write_message_full(
         };
         let resolved_by = match by {
             Some(q) => {
-                let h = match b.resolve_agent(q) {
-                    Ok(a) => a.handle.clone(),
-                    Err(_) => crate::agents::strip_at(q.trim()).to_ascii_lowercase(),
-                };
-                if !crate::agents::is_valid_handle(&h) {
-                    return usage(format!("invalid sender agent handle {q:?}"));
+                if b.agents.is_empty() {
+                    let h = crate::agents::strip_at(q.trim()).to_ascii_lowercase();
+                    if !crate::agents::is_valid_handle(&h) {
+                        return usage(format!("invalid sender agent handle {q:?}"));
+                    }
+                    Some(h)
+                } else {
+                    let info = b.resolve_agent(q).map_err(CmdError::Usage)?;
+                    Some(info.handle.clone())
                 }
-                Some(h)
             }
             None => None,
         };
@@ -734,7 +737,8 @@ pub fn write_pick(
 /// are active and no explicit handle was given).
 pub fn resolve_actor(board: &Board, explicit: Option<&str>) -> Result<Option<String>, CmdError> {
     if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(info) = board.resolve_agent(raw) {
+        if !board.agents.is_empty() {
+            let info = board.resolve_agent(raw).map_err(CmdError::Usage)?;
             return Ok(Some(info.handle.clone()));
         }
         let clean = crate::agents::strip_at(raw).to_ascii_lowercase();
@@ -789,6 +793,29 @@ pub fn checked_append_lines(
     Ok((lines, warning))
 }
 
+/// Remove any cached `.estado/turn/agent-<session_id>` handle mapping so hooks re-read the
+/// updated handle after manual `estado join --handle` or `estado leave`.
+pub fn clear_agent_cache(root: &std::path::Path, session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    let sanitized: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = root
+        .join(crate::project::DIR)
+        .join("turn")
+        .join(format!("agent-{sanitized}"));
+    let _ = std::fs::remove_file(path);
+}
+
 /// Register (or refresh) an agent in the project roster. If the session already has an active
 /// registration with matching tool/mode, this is idempotent and returns its existing handle.
 pub fn write_agent_join(
@@ -802,7 +829,7 @@ pub fn write_agent_join(
     let tool = word("tool", tool)?.to_ascii_lowercase();
     let session_id = word("session id", session_id)?;
     let mode = mode.unwrap_or_else(|| crate::agents::DeliveryMode::default_for_tool(&tool));
-    store.transact_many_stamped(|b, stamp| {
+    let out = store.transact_many_stamped(|b, stamp| {
         if preferred_handle.is_none()
             && let Some(existing) = b.agent_by_session(&session_id)
             && existing.active
@@ -847,12 +874,14 @@ pub fn write_agent_join(
             tool,
             color: color.clone(),
             mode,
-            session_id,
+            session_id: session_id.clone(),
             folder: folder.map(String::from),
         };
         let (lines, _) = checked_append_lines(b, stamp, vec![ev])?;
         Ok((lines, (handle, color, will_be_master)))
-    })
+    })?;
+    clear_agent_cache(&store.root, &session_id);
+    Ok(out)
 }
 
 /// Mark an agent as inactive and release its claims, locks, and master role.
@@ -862,18 +891,23 @@ pub fn write_agent_leave(
     explicit_actor: Option<&str>,
     reason: Option<&str>,
 ) -> Result<Outcome, CmdError> {
-    store.transact_many_stamped(|b, stamp| {
+    let (outcome, left_sid) = store.transact_many_stamped(|b, stamp| {
         let handle = match target {
             Some(q) => b.resolve_agent(q).map_err(CmdError::Usage)?.handle.clone(),
             None => require_actor(b, explicit_actor)?,
         };
+        let left_sid = b.agents.get(&handle).map(|a| a.session_id.clone());
         let ev = Event::AgentLeave {
             handle: handle.clone(),
             reason: reason.map(String::from),
         };
         let (lines, w) = checked_append_lines(b, stamp, vec![ev])?;
-        Ok((lines, ok(format!("@{handle} LEFT"), w)))
-    })
+        Ok((lines, (ok(format!("@{handle} LEFT"), w), left_sid)))
+    })?;
+    if let Some(sid) = left_sid {
+        clear_agent_cache(&store.root, &sid);
+    }
+    Ok(outcome)
 }
 
 fn clip_utf8(s: &str, max_bytes: usize) -> &str {
@@ -1391,4 +1425,54 @@ pub fn write_unlock(
         let (lines, w) = checked_append_lines(b, stamp, vec![ev])?;
         Ok((lines, ok(format!("UNLOCKED {resource}"), w)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_actor_rejects_unknown_explicit_once_roster_exists() {
+        let empty = Board::new();
+        assert_eq!(
+            resolve_actor(&empty, Some("agy-fox")).unwrap().as_deref(),
+            Some("agy-fox")
+        );
+
+        let log = "\
+2026-12-10T10:00:00Z AGENT_JOIN agy-fox antigravity sky push s1 \"/p\"
+2026-12-10T10:01:00Z AGENT_JOIN agy-owl antigravity emerald push s2 \"/p\"
+";
+        let board = crate::replay::replay(&crate::format::parse_all(log));
+        assert_eq!(
+            resolve_actor(&board, Some("@agy-fox")).unwrap().as_deref(),
+            Some("agy-fox")
+        );
+        // Unknown handle must error instead of fabricating a phantom handle.
+        let err = resolve_actor(&board, Some("ghost-wolf")).unwrap_err();
+        assert!(err.to_string().contains("unknown agent"), "{err}");
+        // Ambiguous tool shorthand must also error.
+        let err = resolve_actor(&board, Some("@agy")).unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn write_agent_join_clears_stale_turn_agent_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::project::init(d.path()).unwrap();
+        let store = Store::new(root.clone());
+        let turn_dir = root.join(".estado/turn");
+        std::fs::create_dir_all(&turn_dir).unwrap();
+        let cache = turn_dir.join("agent-sess-1");
+        std::fs::write(&cache, "agy-old").unwrap();
+        assert!(cache.exists());
+
+        let (handle, _, _) =
+            write_agent_join(&store, "antigravity", "sess-1", None, None, Some("agy-new")).unwrap();
+        assert_eq!(handle, "agy-new");
+        assert!(
+            !cache.exists(),
+            "stale agent cache must be cleared on write_agent_join"
+        );
+    }
 }
