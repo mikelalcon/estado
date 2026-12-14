@@ -1,3 +1,4 @@
+import type { TimeFormat } from "./settings";
 import type { Presence, QuestionView, TaskStatus, TaskView } from "./types";
 
 export function formatAgo(iso: string | null, nowMs = Date.now()): string {
@@ -41,7 +42,9 @@ export function liveWorkingSecs(
 
 export function expectBadge(
   task: TaskView,
-  liveWorkSecs: number
+  liveWorkSecs: number,
+  longMult = 1.5,
+  overdueMult = 2.0
 ): {
   level: "overdue" | "long" | "ok" | "idle";
   label: string;
@@ -63,7 +66,7 @@ export function expectBadge(
 
   const ratio = liveWorkSecs / expect;
   const workStr = formatDurationSecs(liveWorkSecs);
-  if (ratio >= 2.0) {
+  if (ratio >= overdueMult) {
     return {
       level: "overdue",
       label: `${workStr} / ~${expStr} overdue`,
@@ -71,7 +74,7 @@ export function expectBadge(
       cls: "border-rose-500/40 bg-rose-500/15 text-rose-300",
     };
   }
-  if (ratio >= 1.5) {
+  if (ratio >= longMult) {
     return {
       level: "long",
       label: `${workStr} / ~${expStr} long`,
@@ -85,6 +88,14 @@ export function expectBadge(
     title: `Working ${workStr} of ~${expStr} expected`,
     cls: "border-zinc-700/80 bg-zinc-800/80 text-zinc-300",
   };
+}
+
+export function formatTimestamp(
+  iso: string | null,
+  format: TimeFormat,
+  nowMs = Date.now()
+): string {
+  return format === "clock" ? formatClock(iso) : formatAgo(iso, nowMs);
 }
 
 export function formatClock(iso: string | null): string {

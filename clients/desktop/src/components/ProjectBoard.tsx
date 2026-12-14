@@ -28,12 +28,13 @@ import {
   Turtle,
 } from "lucide-react";
 import { startVoiceInput } from "../api";
+import { isSendKey, type AppSettings } from "../settings";
 import type { DrawerSelection, ProjectView, TaskView } from "../types";
 import {
   buildTaskTree,
   expectBadge,
-  formatAgo,
   formatClock,
+  formatTimestamp,
   liveWorkingSecs,
   presenceMeta,
   priorityStyle,
@@ -50,8 +51,10 @@ interface ProjectBoardProps {
   hideDone: boolean;
   loading: boolean;
   keyboardDisabled: boolean;
+  settings: AppSettings;
   composerInputRef: React.RefObject<HTMLTextAreaElement | null>;
   onOpenSidebar: () => void;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onToggleHideDone: () => void;
   onRefresh: () => void;
   onCopyResume: (cmd: string, agent: string) => void;
@@ -73,8 +76,10 @@ export function ProjectBoard({
   hideDone,
   loading,
   keyboardDisabled,
+  settings,
   composerInputRef,
   onOpenSidebar,
+  onUpdateSettings,
   onToggleHideDone,
   onRefresh,
   onCopyResume,
@@ -84,18 +89,10 @@ export function ProjectBoard({
   onVoiceError,
 }: ProjectBoardProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const [taskOrder, setTaskOrder] = useState<"newest" | "active" | "oldest">(
-    () => {
-      const saved = localStorage.getItem("estado.taskOrder");
-      return saved === "active" || saved === "oldest" ? saved : "newest";
-    }
-  );
-  const [compact, setCompact] = useState<boolean>(() => {
-    const saved = localStorage.getItem("estado.density");
-    return saved !== "comfy";
-  });
+  const taskOrder = settings.defaultTaskOrder;
+  const compact = settings.density === "compact";
   const [rightTab, setRightTab] = useState<"messages" | "decisions" | "recent">(
-    "messages"
+    settings.defaultSideTab
   );
   const [mobilePane, setMobilePane] = useState<"board" | "side">("board");
   const [draft, setDraft] = useState("");
@@ -108,17 +105,16 @@ export function ProjectBoard({
   const resumeMenuRef = useRef<HTMLDivElement | null>(null);
   const taskRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
+  useEffect(() => {
+    setRightTab(settings.defaultSideTab);
+  }, [settings.defaultSideTab]);
+
   const changeTaskOrder = (next: "newest" | "active" | "oldest") => {
-    setTaskOrder(next);
-    localStorage.setItem("estado.taskOrder", next);
+    onUpdateSettings({ defaultTaskOrder: next });
   };
 
   const toggleDensity = () => {
-    setCompact((prev) => {
-      const next = !prev;
-      localStorage.setItem("estado.density", next ? "compact" : "comfy");
-      return next;
-    });
+    onUpdateSettings({ density: compact ? "comfy" : "compact" });
   };
 
   const pres = presenceMeta(view.presence);
@@ -383,7 +379,7 @@ export function ProjectBoard({
                               {s.agent}
                             </span>
                             <span className="text-[10px] text-zinc-500">
-                              {formatAgo(s.at, nowMs)}
+                              {formatTimestamp(s.at, settings.timeFormat, nowMs)}
                             </span>
                           </div>
                           <p className="mt-0.5 truncate font-mono text-[10px] text-zinc-400">
@@ -525,7 +521,7 @@ export function ProjectBoard({
                               </span>
                             )}
                             <span className="text-[10px] text-zinc-600">
-                              · {formatAgo(q.asked, nowMs)}
+                              · {formatTimestamp(q.asked, settings.timeFormat, nowMs)}
                             </span>
                           </div>
                         )}
@@ -610,6 +606,7 @@ export function ProjectBoard({
                         fetchedAtMs={fetchedAtMs}
                         nowMs={nowMs}
                         compact={compact}
+                        settings={settings}
                         focused={focusedTaskId === task.id}
                         hasChildren={children.length > 0}
                         collapsed={isCollapsed}
@@ -632,6 +629,7 @@ export function ProjectBoard({
                               fetchedAtMs={fetchedAtMs}
                               nowMs={nowMs}
                               compact={compact}
+                              settings={settings}
                               focused={focusedTaskId === child.id}
                               isChild
                               hasChildren={false}
@@ -814,7 +812,7 @@ export function ProjectBoard({
                           )}
                         </div>
                         <span className="text-zinc-500">
-                          {formatAgo(d.at, nowMs)}
+                          {formatTimestamp(d.at, settings.timeFormat, nowMs)}
                         </span>
                       </div>
                       <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-zinc-200">
@@ -859,7 +857,7 @@ export function ProjectBoard({
                             </span>
                           )}
                         </div>
-                        <span>{formatAgo(ev.at, nowMs)}</span>
+                        <span>{formatTimestamp(ev.at, settings.timeFormat, nowMs)}</span>
                       </div>
                       <p className="mt-0.5 leading-snug text-zinc-300">
                         {ev.text}
@@ -876,7 +874,7 @@ export function ProjectBoard({
             onSubmit={handleSend}
             className="shrink-0 border-t border-zinc-800/80 bg-zinc-900/50 p-2"
           >
-            {view.presence === "none" && (
+            {settings.showNoAgentBanner && view.presence === "none" && (
               <div
                 title="No agent has an active hook (last 10m) or estado wait listener in this project."
                 className="mb-1.5 flex items-center gap-1.5 rounded border border-amber-500/25 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200"
@@ -895,12 +893,16 @@ export function ProjectBoard({
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
+                  if (isSendKey(e, settings.sendShortcut)) {
                     e.preventDefault();
                     void handleSend();
                   }
                 }}
-                placeholder="Message agent… (mic or Enter to send)"
+                placeholder={
+                  settings.sendShortcut === "mod_enter"
+                    ? "Message agent… (mic or ⌘/Ctrl+Enter to send)"
+                    : "Message agent… (mic or Enter to send)"
+                }
                 className="min-h-[32px] max-h-24 flex-1 resize-none rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
               />
               <button
@@ -1010,6 +1012,7 @@ interface TaskRowProps {
   fetchedAtMs: number;
   nowMs: number;
   compact: boolean;
+  settings: AppSettings;
   focused: boolean;
   isChild?: boolean;
   hasChildren: boolean;
@@ -1024,6 +1027,7 @@ function TaskRow({
   fetchedAtMs,
   nowMs,
   compact,
+  settings,
   focused,
   isChild = false,
   hasChildren,
@@ -1034,7 +1038,12 @@ function TaskRow({
   const st = statusMeta(task.status);
   const doneLike = task.status === "done" || task.status === "cancelled";
   const liveWork = liveWorkingSecs(task, fetchedAtMs, nowMs);
-  const exp = expectBadge(task, liveWork);
+  const exp = expectBadge(
+    task,
+    liveWork,
+    settings.expectLongMult,
+    settings.expectOverdueMult
+  );
 
   return (
     <div
@@ -1181,7 +1190,7 @@ function TaskRow({
         {task.status === "done" && (
           <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-zinc-500">
             <CheckCircle2 className="h-3 w-3 text-emerald-500/80" />
-            {formatAgo(task.updated, nowMs)}
+            {formatTimestamp(task.updated, settings.timeFormat, nowMs)}
           </span>
         )}
       </div>

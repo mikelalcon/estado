@@ -21,6 +21,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { startVoiceInput } from "../api";
+import { isSendKey, type AppSettings } from "../settings";
 import type {
   DrawerSelection,
   ProjectView,
@@ -45,6 +46,7 @@ interface DetailDrawerProps {
   } | null;
   fetchedAtMs: number;
   nowMs: number;
+  settings: AppSettings;
   selection: DrawerSelection;
   onClose: () => void;
   onSelect: (sel: DrawerSelection) => void;
@@ -69,6 +71,7 @@ export function DetailDrawer({
   inboxQuestion,
   fetchedAtMs,
   nowMs,
+  settings,
   selection,
   onClose,
   onSelect,
@@ -232,7 +235,14 @@ export function DetailDrawer({
   const totalTimeSecs = liveWork + waitSecs;
   const workShare =
     totalTimeSecs > 0 ? Math.round((liveWork / totalTimeSecs) * 100) : 0;
-  const exp = task ? expectBadge(task, liveWork) : null;
+  const exp = task
+    ? expectBadge(
+        task,
+        liveWork,
+        settings.expectLongMult,
+        settings.expectOverdueMult
+      )
+    : null;
 
   return (
     <div
@@ -240,7 +250,9 @@ export function DetailDrawer({
       onClick={onClose}
     >
       <aside
-        className="flex h-full w-full max-w-lg flex-col border-l border-zinc-800 bg-zinc-900 shadow-2xl"
+        className={`flex h-full w-full flex-col border-l border-zinc-800 bg-zinc-900 shadow-2xl ${
+          settings.drawerWidth === "wide" ? "max-w-2xl" : "max-w-lg"
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Question Card (Project or Server Inbox) */}
@@ -385,12 +397,16 @@ export function DetailDrawer({
                       value={customReply}
                       onChange={(e) => setCustomReply(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
+                        if (isSendKey(e, settings.sendShortcut)) {
                           e.preventDefault();
                           void sendCustomReply(question.q);
                         }
                       }}
-                      placeholder="Tap the mic to speak, or type your answer..."
+                      placeholder={
+                        settings.sendShortcut === "mod_enter"
+                          ? "Tap the mic or type (⌘/Ctrl+Enter to send)..."
+                          : "Tap the mic to speak, or type your answer..."
+                      }
                       className="min-h-[44px] max-h-32 flex-1 resize-none rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
                     />
                     <button
@@ -829,12 +845,16 @@ export function DetailDrawer({
                     value={taskNote}
                     onChange={(e) => setTaskNote(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
+                      if (isSendKey(e, settings.sendShortcut)) {
                         e.preventDefault();
                         void sendTaskNote(task.id);
                       }
                     }}
-                    placeholder={`Question or note about task ${task.id}...`}
+                    placeholder={
+                      settings.sendShortcut === "mod_enter"
+                        ? `Question or note about task ${task.id} (⌘/Ctrl+Enter to send)...`
+                        : `Question or note about task ${task.id}...`
+                    }
                     className="min-h-[36px] max-h-24 flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
                   />
                   <button

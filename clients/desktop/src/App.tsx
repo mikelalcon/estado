@@ -20,7 +20,18 @@ import { DetailDrawer } from "./components/DetailDrawer";
 import { PairPhoneModal } from "./components/PairPhoneModal";
 import { ProjectBoard } from "./components/ProjectBoard";
 import { ServerInbox } from "./components/ServerInbox";
+import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
+import {
+  applySettingsToDocument,
+  DEFAULT_SETTINGS,
+  FONT_SCALE_ORDER,
+  FONT_SCALE_VALUES,
+  loadSettings,
+  saveSettings,
+  shouldNotifyQuestion,
+  type AppSettings,
+} from "./settings";
 import type { DrawerSelection, ProjectView, ServerSnapshot } from "./types";
 import { INBOX_PROJECT_ID } from "./types";
 
@@ -41,17 +52,22 @@ export default function App() {
   const [view, setView] = useState<ProjectView | null>(null);
   const [fetchedAtMs, setFetchedAtMs] = useState<number>(() => Date.now());
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [loadingView, setLoadingView] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [hideDone, setHideDone] = useState(false);
+  const [hideDone, setHideDone] = useState<boolean>(
+    () => loadSettings().hideDoneByDefault
+  );
   const [connectOpen, setConnectOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [drawer, setDrawer] = useState<DrawerSelection>(null);
   const [toast, setToast] = useState<Toast | null>(null);
 
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const settingsRef = useRef<AppSettings>(settings);
   const seenUrgentQuestions = useRef<Set<string>>(new Set());
   const initializedUrgent = useRef(false);
   const pendingDrawerRef = useRef<DrawerSelection>(null);
@@ -59,7 +75,26 @@ export default function App() {
     { server: null, project: null }
   );
 
+  settingsRef.current = settings;
   selectedRef.current = { server: selectedServer, project: selectedProjectId };
+
+  // Apply font scale & theme CSS variables and persist whenever settings change
+  useEffect(() => {
+    applySettingsToDocument(settings);
+    saveSettings(settings);
+  }, [settings]);
+
+  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+    if (patch.hideDoneByDefault !== undefined) {
+      setHideDone(patch.hideDoneByDefault);
+    }
+  }, []);
+
+  const resetSettings = useCallback(() => {
+    setSettings(DEFAULT_SETTINGS);
+    setHideDone(DEFAULT_SETTINGS.hideDoneByDefault);
+  }, []);
 
   // Tick every 30s for live task expected-duration & relative-age display
   useEffect(() => {
@@ -76,15 +111,21 @@ export default function App() {
   }, []);
 
   const checkUrgentInSnapshot = useCallback((snap: ServerSnapshot) => {
+    const level = settingsRef.current.notifyLevel;
     for (const p of snap.projects) {
       if (!p.questions) continue;
       for (const q of p.questions) {
-        if (q.priority !== null && q.priority <= 1) {
+        if (shouldNotifyQuestion(q.priority, level)) {
           const key = `${snap.name}:${p.id}:${q.q}`;
           if (!seenUrgentQuestions.current.has(key)) {
             seenUrgentQuestions.current.add(key);
             if (initializedUrgent.current) {
-              void notifyUrgentQuestion(p.name, q.q, q.priority, q.text);
+              void notifyUrgentQuestion(
+                p.name,
+                q.q,
+                q.priority ?? 2,
+                q.text
+              );
             }
           }
         }
@@ -99,13 +140,19 @@ export default function App() {
       if (!silent) setLoadingView(true);
       try {
         const next = await getProjectView(server, projectId);
+        const level = settingsRef.current.notifyLevel;
         for (const q of next.questions) {
-          if (q.priority !== null && q.priority <= 1) {
+          if (shouldNotifyQuestion(q.priority, level)) {
             const key = `${server}:${projectId}:${q.q}`;
             if (!seenUrgentQuestions.current.has(key)) {
               seenUrgentQuestions.current.add(key);
               if (initializedUrgent.current) {
-                void notifyUrgentQuestion(next.name, q.q, q.priority, q.text);
+                void notifyUrgentQuestion(
+                  next.name,
+                  q.q,
+                  q.priority ?? 2,
+                  q.text
+                );
               }
             }
           }
@@ -261,16 +308,51 @@ export default function App() {
     };
   }, [handleRefresh]);
 
-  // Global keyboard shortcuts (⌘K / Ctrl+K, m, h, r, Esc)
+  // Global keyboard shortcuts (⌘K, ⌘,, ⌘+/-/0, m, h, r, Esc)
   useEffect(() => {
+    const stepFont = (delta: number) => {
+      const cur = settingsRef.current.fontScale;
+      const idx = FONT_SCALE_ORDER.indexOf(cur);
+      const next =
+        FONT_SCALE_ORDER[
+          Math.max(0, Math.min(FONT_SCALE_ORDER.length - 1, idx + delta))
+        ];
+      if (next !== cur) {
+        updateSettings({ fontScale: next });
+        pushToast(`Font size ${Math.round(FONT_SCALE_VALUES[next] * 100)}%`);
+      }
+    };
+
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        stepFont(1);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "-") {
+        e.preventDefault();
+        stepFont(-1);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "0") {
+        e.preventDefault();
+        updateSettings({ fontScale: "md" });
+        pushToast("Font size 100%");
+        return;
+      }
       if (e.key === "Escape") {
         if (paletteOpen) setPaletteOpen(false);
+        else if (settingsOpen) setSettingsOpen(false);
         else if (pairOpen) setPairOpen(false);
         else if (connectOpen) setConnectOpen(false);
         else if (sidebarOpen) setSidebarOpen(false);
@@ -291,6 +373,7 @@ export default function App() {
         drawer ||
         connectOpen ||
         pairOpen ||
+        settingsOpen ||
         paletteOpen
       ) {
         return;
@@ -300,7 +383,11 @@ export default function App() {
         composerRef.current?.focus();
       } else if (e.key === "h") {
         e.preventDefault();
-        setHideDone((v) => !v);
+        setHideDone((v) => {
+          const next = !v;
+          setSettings((prev) => ({ ...prev, hideDoneByDefault: next }));
+          return next;
+        });
       } else if (e.key === "r") {
         e.preventDefault();
         void handleRefresh();
@@ -308,7 +395,17 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [connectOpen, pairOpen, sidebarOpen, drawer, paletteOpen, handleRefresh]);
+  }, [
+    connectOpen,
+    pairOpen,
+    settingsOpen,
+    sidebarOpen,
+    drawer,
+    paletteOpen,
+    handleRefresh,
+    updateSettings,
+    pushToast,
+  ]);
 
   const handleReplyQuestion = async (
     q: string,
@@ -458,6 +555,7 @@ export default function App() {
           selectedServer={selectedServer}
           selectedProjectId={selectedProjectId}
           refreshing={refreshing}
+          timeFormat={settings.timeFormat}
           onSelect={(srv, pid) => {
             setSelectedServer(srv);
             setSelectedProjectId(pid);
@@ -465,6 +563,7 @@ export default function App() {
           onOpenPalette={() => setPaletteOpen(true)}
           onOpenConnect={() => setConnectOpen(true)}
           onOpenPairPhone={() => setPairOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
           onRemoveServer={(name) => void handleRemoveServer(name)}
           onRefresh={() => void handleRefresh()}
         />
@@ -482,6 +581,7 @@ export default function App() {
               selectedServer={selectedServer}
               selectedProjectId={selectedProjectId}
               refreshing={refreshing}
+              timeFormat={settings.timeFormat}
               onSelect={(srv, pid) => {
                 setSelectedServer(srv);
                 setSelectedProjectId(pid);
@@ -498,6 +598,10 @@ export default function App() {
               onOpenPairPhone={() => {
                 setSidebarOpen(false);
                 setPairOpen(true);
+              }}
+              onOpenSettings={() => {
+                setSidebarOpen(false);
+                setSettingsOpen(true);
               }}
               onRemoveServer={(name) => void handleRemoveServer(name)}
               onRefresh={() => void handleRefresh()}
@@ -527,10 +631,20 @@ export default function App() {
           nowMs={nowMs}
           hideDone={hideDone}
           loading={loadingView}
-          keyboardDisabled={!!drawer || connectOpen || pairOpen || paletteOpen}
+          keyboardDisabled={
+            !!drawer || connectOpen || pairOpen || settingsOpen || paletteOpen
+          }
+          settings={settings}
           composerInputRef={composerRef}
           onOpenSidebar={() => setSidebarOpen(true)}
-          onToggleHideDone={() => setHideDone((v) => !v)}
+          onUpdateSettings={updateSettings}
+          onToggleHideDone={() =>
+            setHideDone((v) => {
+              const next = !v;
+              setSettings((prev) => ({ ...prev, hideDoneByDefault: next }));
+              return next;
+            })
+          }
           onRefresh={() => void handleRefresh()}
           onCopyResume={handleCopyResume}
           onOpenDrawer={setDrawer}
@@ -585,6 +699,7 @@ export default function App() {
           inboxQuestion={inboxDrawerQuestion}
           fetchedAtMs={fetchedAtMs}
           nowMs={nowMs}
+          settings={settings}
           selection={drawer}
           onClose={() => setDrawer(null)}
           onSelect={setDrawer}
@@ -602,7 +717,19 @@ export default function App() {
         selectedServer={selectedServer}
         view={view}
         onClose={() => setPaletteOpen(false)}
+        onOpenSettings={() => setSettingsOpen(true)}
         onSelectTarget={handlePaletteSelect}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        settings={settings}
+        onChange={updateSettings}
+        onReset={() => {
+          resetSettings();
+          pushToast("Settings reset to defaults");
+        }}
+        onClose={() => setSettingsOpen(false)}
       />
 
       <ConnectServerModal

@@ -10,23 +10,27 @@ import {
   RefreshCw,
   Search,
   Server,
+  Settings,
   Trash2,
   WifiOff,
   X,
 } from "lucide-react";
+import type { TimeFormat } from "../settings";
 import type { ProjectSummary, ServerSnapshot } from "../types";
 import { INBOX_PROJECT_ID } from "../types";
-import { formatAgo, presenceMeta } from "../utils";
+import { formatTimestamp, presenceMeta } from "../utils";
 
 interface SidebarProps {
   servers: ServerSnapshot[];
   selectedServer: string | null;
   selectedProjectId: string | null;
   refreshing: boolean;
+  timeFormat: TimeFormat;
   onSelect: (server: string, projectId: string) => void;
   onOpenPalette: () => void;
   onOpenConnect: () => void;
   onOpenPairPhone: () => void;
+  onOpenSettings: () => void;
   onRemoveServer: (name: string) => void;
   onRefresh: () => void;
   onCloseMobile?: () => void;
@@ -37,10 +41,12 @@ export function Sidebar({
   selectedServer,
   selectedProjectId,
   refreshing,
+  timeFormat,
   onSelect,
   onOpenPalette,
   onOpenConnect,
   onOpenPairPhone,
+  onOpenSettings,
   onRemoveServer,
   onRefresh,
   onCloseMobile,
@@ -358,7 +364,7 @@ export function Sidebar({
                             </span>
                             {p.last && (
                               <span className="text-[10px] text-zinc-600">
-                                {formatAgo(p.last)}
+                                {formatTimestamp(p.last, timeFormat)}
                               </span>
                             )}
                           </div>
@@ -373,32 +379,36 @@ export function Sidebar({
         })}
       </div>
 
-      {/* Footer shortcuts hint */}
-      <div className="flex items-center justify-between border-t border-zinc-800/80 px-2.5 py-1.5 text-[10px] text-zinc-500">
-        <span>
-          <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
-            j/k
-          </kbd>{" "}
-          nav
-        </span>
-        <span>
-          <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
-            m
-          </kbd>{" "}
-          msg
-        </span>
-        <span>
-          <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
-            h
-          </kbd>{" "}
-          hide
-        </span>
-        <span>
-          <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
-            r
-          </kbd>{" "}
-          sync
-        </span>
+      {/* Footer shortcuts + settings */}
+      <div className="flex items-center justify-between border-t border-zinc-800/80 px-2.5 py-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] text-[10px] text-zinc-500">
+        <div className="flex items-center gap-2">
+          <span>
+            <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
+              j/k
+            </kbd>{" "}
+            nav
+          </span>
+          <span>
+            <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
+              m
+            </kbd>{" "}
+            msg
+          </span>
+          <span>
+            <kbd className="rounded bg-zinc-800 px-1 py-0.2 font-mono text-zinc-300">
+              h
+            </kbd>{" "}
+            hide
+          </span>
+        </div>
+        <button
+          onClick={onOpenSettings}
+          title="Settings (⌘,)"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+        >
+          <Settings className="h-3 w-3" />
+          <span>Settings</span>
+        </button>
       </div>
     </aside>
   );

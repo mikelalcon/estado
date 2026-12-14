@@ -6,6 +6,7 @@ import {
   ListTodo,
   Scale,
   Search,
+  Settings,
 } from "lucide-react";
 import type {
   DrawerSelection,
@@ -20,6 +21,7 @@ interface CommandPaletteProps {
   selectedServer: string | null;
   view: ProjectView | null;
   onClose: () => void;
+  onOpenSettings: () => void;
   onSelectTarget: (
     server: string,
     projectId: string,
@@ -29,7 +31,7 @@ interface CommandPaletteProps {
 
 interface PaletteItem {
   key: string;
-  kind: "inbox" | "project" | "question" | "task" | "decision";
+  kind: "inbox" | "project" | "question" | "task" | "decision" | "action";
   title: string;
   subtitle: string;
   badge?: string;
@@ -43,6 +45,7 @@ export function CommandPalette({
   selectedServer,
   view,
   onClose,
+  onOpenSettings,
   onSelectTarget,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
@@ -139,8 +142,20 @@ export function CommandPalette({
       }
     }
 
+    // 4. App actions
+    list.push({
+      key: "action:settings",
+      kind: "action",
+      title: "Open Settings",
+      subtitle: "Font size, theme, density, notifications, duration thresholds, shortcuts",
+      badge: "⌘,",
+      searchText:
+        "settings preferences font size theme dark light high contrast density notifications composer shortcuts",
+      action: onOpenSettings,
+    });
+
     return list;
-  }, [servers, selectedServer, view, onSelectTarget]);
+  }, [servers, selectedServer, view, onSelectTarget, onOpenSettings]);
 
   const filtered = useMemo(() => {
     const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -174,6 +189,8 @@ export function CommandPalette({
         return <ListTodo className="h-3.5 w-3.5 text-zinc-400" />;
       case "decision":
         return <Scale className="h-3.5 w-3.5 text-violet-400" />;
+      case "action":
+        return <Settings className="h-3.5 w-3.5 text-sky-400" />;
     }
   };
 
