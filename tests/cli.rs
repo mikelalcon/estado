@@ -915,3 +915,77 @@ fn start_and_progress_accept_expect_duration() {
         .assert()
         .code(2);
 }
+
+#[test]
+fn body_flag_works_on_add_done_fail_ask_and_decide() {
+    let (_d, root, home) = project();
+    let id = ok(
+        &root,
+        &home,
+        &[
+            "add",
+            "Short title",
+            "--body",
+            "Long newcomer explanation.\nWith two lines.",
+        ],
+    );
+    assert_eq!(id, "1");
+    let sub = ok(
+        &root,
+        &home,
+        &["add", "1", "Subtask", "--body", "Subtask background."],
+    );
+    assert_eq!(sub, "1.1");
+    ok(&root, &home, &["start", "1"]);
+    ok(&root, &home, &["start", "1.1"]);
+    ok(
+        &root,
+        &home,
+        &["done", "1.1", "--body", "Done without short msg."],
+    );
+    let q = ok(
+        &root,
+        &home,
+        &[
+            "ask",
+            "1",
+            "Short question?",
+            "--body",
+            "Background for someone unfamiliar with the issue.",
+        ],
+    );
+    assert_eq!(q, "Q1");
+    let d = ok(
+        &root,
+        &home,
+        &[
+            "decide",
+            "Q1",
+            "1",
+            "Short decision",
+            "--body",
+            "Full reasoning and tradeoffs.\nLine 2.",
+            "--alt",
+            "other: slower",
+        ],
+    );
+    assert_eq!(d, "D1");
+    ok(
+        &root,
+        &home,
+        &["done", "1", "wrapped up", "--body", "Verified end to end."],
+    );
+
+    let lines = log(&root);
+    assert!(lines.iter().any(|l| l.contains("TASK_DESCRIBED 1")));
+    assert!(lines.iter().any(|l| l.contains("QUESTION_WHY Q1")));
+    assert!(lines.iter().any(|l| l.contains("DECISION_BODY D1")));
+    assert!(lines.iter().any(|l| l.contains("TASK_CONTEXT 1")));
+
+    // Handoff includes the decision body too.
+    estado(&root, &home)
+        .arg("handoff")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Full reasoning and tradeoffs."));
+}

@@ -363,6 +363,7 @@ pub fn view_with_home(
                 "q": d.q.map(|q| q.to_string()),
                 "task": d.task.map(|t| t.to_string()),
                 "text": d.text,
+                "body": d.body,
                 "at": ts(d.at),
                 "alts": d.alts,
             })

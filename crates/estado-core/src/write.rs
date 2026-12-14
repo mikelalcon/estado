@@ -261,6 +261,21 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             choice_text("alternative", text)?;
             None
         }
+        Event::DecisionBody { d, text } => {
+            if !plan.decisions.iter().any(|x| x.d == *d) {
+                return usage(format!("unknown decision {d} in the current plan"));
+            }
+            if text.trim().is_empty() {
+                return usage("the decision body is empty");
+            }
+            if text.len() > MAX_TEXT {
+                return usage(format!(
+                    "text is {} bytes; the limit is {MAX_TEXT} (16 KiB)",
+                    text.len()
+                ));
+            }
+            None
+        }
         Event::Pick { q, text, .. } => {
             open_question(plan, *q)?;
             choice_text("pick", text)?;

@@ -307,10 +307,11 @@ export function DetailDrawer({
 
                 {question.why && (
                   <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
-                    <div className="mb-1 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
-                      Why it matters
+                    <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                      <FileText className="h-3 w-3" />
+                      <span>Context &amp; background</span>
                     </div>
-                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-300">
+                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-200">
                       {question.why}
                     </p>
                   </div>
@@ -494,6 +495,18 @@ export function DetailDrawer({
                 </div>
               </div>
 
+              {task.description && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    <FileText className="h-3 w-3" />
+                    <span>Details &amp; background</span>
+                  </div>
+                  <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-200">
+                    {task.description}
+                  </p>
+                </div>
+              )}
+
               {task.pct !== null && (
                 <div>
                   <div className="mb-1 flex items-center justify-between text-xs">
@@ -582,18 +595,7 @@ export function DetailDrawer({
                 </div>
               )}
 
-              {task.description && (
-                <div>
-                  <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
-                    Description
-                  </div>
-                  <p className="whitespace-pre-wrap rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5 text-xs leading-relaxed text-zinc-300">
-                    {task.description}
-                  </p>
-                </div>
-              )}
-
-              {/* Context notes (detail mode, newest first) */}
+              {/* Context notes (newest first) */}
               {task.context && task.context.length > 0 && (
                 <div>
                   <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
@@ -903,13 +905,25 @@ export function DetailDrawer({
                 <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
                   Decision
                 </div>
-                <p className="text-sm leading-relaxed text-zinc-100">
+                <p className="text-base font-semibold leading-snug text-zinc-100">
                   {decision.text}
                 </p>
                 <p className="mt-1.5 text-xs text-zinc-500">
                   Recorded {formatClock(decision.at)}
                 </p>
               </div>
+
+              {decision.body && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
+                    <FileText className="h-3 w-3" />
+                    <span>Context &amp; reasoning</span>
+                  </div>
+                  <p className="whitespace-pre-wrap text-xs leading-relaxed text-zinc-200">
+                    {decision.body}
+                  </p>
+                </div>
+              )}
 
               {decision.alts.length > 0 && (
                 <div>

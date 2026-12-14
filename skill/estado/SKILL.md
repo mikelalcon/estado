@@ -31,23 +31,23 @@ At session start you may get an estado summary injected by a hook. If not, run
 estado init [--detail]                    start the log in the current folder
 estado about "what is being built"        one line, max 100 characters (latest wins)
 estado reply M3 "answer"                  answer the user's message M3
-estado add "title"                        new task            -> 9
-estado add 9 "title"                      new subtask of 9    -> 9.1
+estado add "short title" [--body "context"] new task            -> 9
+estado add 9 "short title" [--body "…"]   new subtask of 9    -> 9.1
 estado start 9.1 [--expect 15m]
 estado progress 9.1 40 "what happened" ["why it is slow"] [--expect 30m]
 estado stall 9.1 Q3                       waiting on question Q3
 estado stall 9.1 "waiting for CI"         waiting on something else
 estado resume 9.1 ["msg"]
-estado done 9.1 ["result"]
-estado fail 9.1 "reason"
+estado done 9.1 ["result"] [--body "…"]   mark done (+ optional wrap-up context)
+estado fail 9.1 "reason" [--body "…"]     mark failed (+ optional root-cause context)
 estado cancel 9.1 "reason"                decided not to do it (stays visible)
 estado rename 9.1 "new title"
 estado delete 9.1 ["reason"]              created by mistake (hidden)
-estado ask [9.2] "question" --priority P1 --pick "what you'd choose" --sure 80
-          [--option "A"]... [--why "context"]  -> Q3   (task id first, optional; 9 options max)
+estado ask [9.2] "short question" --priority P1 --pick "what you'd choose" --sure 80
+          [--option "A"]... [--body "full context"] -> Q3 (--why aliases --body; max 9 options)
 estado answer Q3 "summary of the answer"
 estado retire Q3 "why it no longer matters"
-estado decide [Q3] [9.1] "decision, and why" [--alt "option: why not"]...   -> D2
+estado decide [Q3] [9.1] "short decision" [--body "full reasoning"] [--alt "option: why not"]... -> D2
 estado committed 9.1 [sha]                default: HEAD of your current folder
 estado no-commit 9.1 ["why"]              this work needs no commit
 estado pushed 9.1 [remote/branch]         default: upstream of the current branch
@@ -94,19 +94,22 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
   `estado answer`. When their reply makes a question moot, `estado retire`.
 - A question that blocks a task: `estado ask 9.2 "…"`, then `estado stall 9.2 Q3`.
   After the answer: `estado answer Q3 "…"`, then `estado resume 9.2`.
-- When a choice changes the plan, `estado decide`. Write it for someone new to the project:
-  what was decided and why, in a sentence or two. Add each real alternative you did not
-  take with `--alt "option: why not"`. Brief beats complete.
+- When a choice changes the plan, `estado decide` with a short title, `--body` explaining
+  the problem, reasoning, and tradeoffs for someone unfamiliar with the codebase, and
+  `--alt "option: why not"` for each real alternative not taken.
 - After committing: `estado committed ID`. Work that produces no commit (research, setup, a decision): `estado no-commit ID "why"`, so it doesn't show as not committed. After pushing or opening a PR: `estado pushed` / `estado pr`.
 - Starting over: retire questions that no longer matter, then `estado clean "reason"`.
-- Keep messages short (under 80 characters). Never put secrets in the log.
+- **Title + Body:** keep titles and status lines short (under 80 characters) so lists stay
+  scannable, and pass `--body` (multi-line, up to 16 KiB) on tasks, questions, decisions,
+  and wrap-ups whenever there is non-trivial context. Write bodies for someone unfamiliar
+  with the problem so they can understand everything in the viewer without opening the
+  agent console. Never put secrets in the log.
 - Never edit `.estado/log` by hand; it is append-only and estado validates every line.
 
 ## Detail mode
 
-Off by default; turn it on only when the user asks for full context or a log another agent
-can pick up from: `estado detail on` (`estado init --detail` for a new log). `estado status`
-then shows DETAIL ON, and the session-start summary reminds you.
+`--body`, `estado describe`, and `estado context` always work. Turn detail mode on when the
+user wants full handoff notes on every task (`estado detail on` / `estado init --detail`):
 
 - `estado describe ID "..."` once per task, when you add it: the goal, constraints, and how
   to know it is done. Describing again replaces the brief. Text may span several lines.

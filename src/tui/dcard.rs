@@ -44,6 +44,12 @@ pub fn lines(plan: &Plan, d: DId, now: Timestamp, width: usize) -> Vec<Line<'sta
     for l in wrap_lines(&x.text, width) {
         out.push(Line::styled(l, BOLD));
     }
+    if let Some(body) = &x.body {
+        out.push(Line::raw(""));
+        for l in wrap_lines(body, width) {
+            out.push(Line::raw(l));
+        }
+    }
     if let Some(q) = x.q.and_then(|q| plan.questions.get(&q)) {
         out.push(Line::raw(""));
         out.extend(
@@ -128,6 +134,7 @@ mod tests {
 2026-12-10T09:00:00+00:00 NEW_TASK 9 \"World saving\"\n\
 2026-12-10T09:30:00+00:00 OPEN_QUESTION Q3 9 \"Compress the saves?\"\n\
 2026-12-10T10:00:00+00:00 DECISION D2 Q3 9 \"Compress saves with zstd: loads twice as fast\"\n\
+2026-12-10T10:00:00+00:00 DECISION_BODY D2 \"Benchmarked on a 200MB world; zstd cut load time in half.\"\n\
 2026-12-10T10:00:00+00:00 DECISION_ALT D2 \"lz4: faster to write, but files are 40% bigger\"\n\
 2026-12-10T10:00:00+00:00 DECISION_ALT D2 \"no compression: saves get too big\"\n\
 2026-12-10T10:05:00+00:00 DECISION D3 \"Plain one\"\n";
@@ -149,6 +156,7 @@ mod tests {
         for want in [
             "task 9 \"World saving\" · decided 2h ago",
             "Compress saves with zstd: loads twice as fast",
+            "Benchmarked on a 200MB world; zstd cut load time in half.",
             "Answers Q3: Compress the saves?",
             "Not chosen",
             "• lz4: faster to write, but files are 40% bigger",

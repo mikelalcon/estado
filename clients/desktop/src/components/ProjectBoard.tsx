@@ -9,6 +9,7 @@ import {
   Copy,
   Eye,
   EyeOff,
+  FileText,
   GitCommitHorizontal,
   GitPullRequest,
   Globe,
@@ -496,6 +497,14 @@ export function ProjectBoard({
                           <span className="min-w-0 truncate text-xs font-medium text-zinc-100">
                             {q.text}
                           </span>
+                          {q.why && (
+                            <span
+                              title="Has detailed context — click to read"
+                              className="inline-flex shrink-0 items-center text-zinc-500"
+                            >
+                              <FileText className="h-3 w-3" />
+                            </span>
+                          )}
                           {q.recall_pending && (
                             <span className="rounded bg-sky-500/20 px-1.5 py-0.2 text-[10px] font-medium text-sky-300">
                               {q.reply ? `sent (${q.reply.how})` : "recalled"}
@@ -795,6 +804,14 @@ export function ProjectBoard({
                               {d.alts.length === 1 ? "" : "s"}
                             </span>
                           )}
+                          {d.body && (
+                            <span
+                              title="Has full context & reasoning — click to read"
+                              className="inline-flex items-center text-zinc-500"
+                            >
+                              <FileText className="h-2.5 w-2.5" />
+                            </span>
+                          )}
                         </div>
                         <span className="text-zinc-500">
                           {formatAgo(d.at, nowMs)}
@@ -1066,6 +1083,14 @@ function TaskRow({
           >
             {task.title}
           </span>
+          {(task.description || (task.context && task.context.length > 0)) && (
+            <span
+              title="Has detailed context — click to read"
+              className="inline-flex shrink-0 items-center text-zinc-500"
+            >
+              <FileText className="h-3 w-3" />
+            </span>
+          )}
           {task.ready_to_resume && (
             <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/30">
               <Sparkles className="h-2.5 w-2.5" />

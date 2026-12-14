@@ -98,8 +98,13 @@ pub enum Cmd {
     },
     /// Add a task, or a subtask with PARENT; prints the new id
     Add {
-        #[arg(num_args = 1..=2, allow_hyphen_values = true, value_name = "[PARENT] TITLE")]
-        args: Vec<String>,
+        #[arg(allow_hyphen_values = true, value_name = "PARENT_OR_TITLE")]
+        first: String,
+        #[arg(allow_hyphen_values = true, value_name = "TITLE")]
+        second: Option<String>,
+        /// Full self-contained explanation for someone unfamiliar with the problem
+        #[arg(long, alias = "desc", allow_hyphen_values = true, value_name = "TEXT")]
+        body: Option<String>,
     },
     Start {
         id: TaskId,
@@ -135,11 +140,17 @@ pub enum Cmd {
         id: TaskId,
         #[arg(allow_hyphen_values = true)]
         msg: Option<String>,
+        /// Detailed wrap-up context (what changed, why, how to verify)
+        #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+        body: Option<String>,
     },
     Fail {
         id: TaskId,
         #[arg(allow_hyphen_values = true)]
         reason: String,
+        /// Detailed failure context (root cause, diagnostics, next steps)
+        #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+        body: Option<String>,
     },
     Cancel {
         id: TaskId,
@@ -233,8 +244,8 @@ pub enum Cmd {
         /// A choice the user can take from the viewer (repeat, up to 9)
         #[arg(long = "option", allow_hyphen_values = true, value_name = "TEXT")]
         options: Vec<String>,
-        /// Why you ask: what depends on it, what you know so far
-        #[arg(long, allow_hyphen_values = true)]
+        /// Full self-contained context: what the problem is, why it matters, and tradeoffs
+        #[arg(long, alias = "body", allow_hyphen_values = true)]
         why: Option<String>,
         /// How urgent: P0 nothing can move, P1 blocks most or critical work, P2 important
         /// but work goes on, P3 can wait
@@ -266,6 +277,9 @@ pub enum Cmd {
         /// Text starting with `-` goes after `--`, so the flags after it still parse.
         #[arg(num_args = 1..=3, value_name = "[QID] [TASK] TEXT")]
         args: Vec<String>,
+        /// Full self-contained explanation of the problem, reasoning, and tradeoffs
+        #[arg(long, alias = "why", allow_hyphen_values = true, value_name = "TEXT")]
+        body: Option<String>,
         /// An alternative not taken, and why not (repeat)
         #[arg(long = "alt", allow_hyphen_values = true, value_name = "TEXT")]
         alts: Vec<String>,

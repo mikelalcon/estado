@@ -129,6 +129,11 @@ pub enum Event {
         d: DId,
         text: String,
     },
+    /// Full background and reasoning for a decision (latest wins).
+    DecisionBody {
+        d: DId,
+        text: String,
+    },
     /// The asking agent's pick for an open question and how sure it is (latest wins).
     Pick {
         q: QId,
@@ -229,6 +234,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "MESSAGE_DELIVERED",
     "MESSAGE_REPLY",
     "DECISION_ALT",
+    "DECISION_BODY",
     "QUESTION_OPTION",
     "QUESTION_WHY",
     "QUESTION_PRIORITY",
@@ -288,6 +294,7 @@ impl Event {
             Event::MessageDelivered { .. } => "MESSAGE_DELIVERED",
             Event::MessageReply { .. } => "MESSAGE_REPLY",
             Event::DecisionAlt { .. } => "DECISION_ALT",
+            Event::DecisionBody { .. } => "DECISION_BODY",
             Event::QOption { .. } => "QUESTION_OPTION",
             Event::Why { .. } => "QUESTION_WHY",
             Event::Priority { .. } => "QUESTION_PRIORITY",
@@ -376,7 +383,9 @@ impl Event {
             Event::Pick { q, sure, text: t } => vec![word(q), word(format!("{sure}%")), text(t)],
             Event::QOption { q, text: t } | Event::Why { q, text: t } => vec![word(q), text(t)],
             Event::Priority { q, p } => vec![word(q), word(format!("P{p}"))],
-            Event::DecisionAlt { d, text: t } => vec![word(d), text(t)],
+            Event::DecisionAlt { d, text: t } | Event::DecisionBody { d, text: t } => {
+                vec![word(d), text(t)]
+            }
             Event::Message { m, text: t, from } => {
                 let mut v = vec![word(m), text(t)];
                 opt_text(&mut v, from);
@@ -547,6 +556,10 @@ impl Event {
                 text: a.text()?,
             },
             "DECISION_ALT" => Event::DecisionAlt {
+                d: a.d()?,
+                text: a.text()?,
+            },
+            "DECISION_BODY" => Event::DecisionBody {
                 d: a.d()?,
                 text: a.text()?,
             },

@@ -321,6 +321,9 @@ fn render_in(
             quote(&d.text),
             when(d.at, tz)
         ));
+        if let Some(body) = &d.body {
+            out.push(format!("  - context: {}", quote(body)));
+        }
         for a in &d.alts {
             out.push(format!("  - not chosen: {}", quote(a)));
         }

@@ -98,6 +98,7 @@ export interface DecisionView {
   q: string | null;
   task: string | null;
   text: string;
+  body?: string | null;
   at: string;
   alts: string[];
 }

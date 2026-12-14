@@ -40,13 +40,17 @@ fn word_to_q(s: &str) -> Result<QId, CmdError> {
 
 pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdError> {
     match cmd {
-        Cmd::Add { args } => {
-            let (parent, title) = match args.as_slice() {
-                [t] => (None, t),
-                [p, t] => (Some(task_arg(p)?), t),
-                _ => return usage("usage: estado add [PARENT] \"title\""),
+        Cmd::Add {
+            first,
+            second,
+            body,
+        } => {
+            let (parent, title) = match second {
+                None => (None, first),
+                Some(t) => (Some(task_arg(first)?), t),
             };
-            store.transact(|b| {
+            let stamp = crate::clock::stamp(&crate::clock::now());
+            store.transact_many(|b| {
                 let parent = match parent {
                     None => None,
                     Some(p) if p.is_sub() => {
@@ -55,12 +59,18 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                     Some(p) => Some(p.task),
                 };
                 let id = b.alloc_task(parent);
-                let ev = Event::NewTask {
+                let mut evs = vec![Event::NewTask {
                     id,
                     title: title.clone(),
-                };
-                check(b, &ev)?;
-                Ok((ev, ok(id.to_string(), None)))
+                }];
+                if let Some(desc) = body.as_ref().filter(|s| !s.trim().is_empty()) {
+                    evs.push(Event::Described {
+                        id,
+                        text: desc.clone(),
+                    });
+                }
+                let lines = checked_lines(b, &stamp, evs)?;
+                Ok((lines, ok(id.to_string(), None)))
             })
         }
         Cmd::Start { id, expect } => {
@@ -101,14 +111,18 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             id,
             msg: msg.clone(),
         }),
-        Cmd::Done { id, msg } => transition(store, *id, "DONE", |id| Event::Done {
-            id,
-            msg: msg.clone(),
-        }),
-        Cmd::Fail { id, reason } => transition(store, *id, "FAILED", |id| Event::Fail {
-            id,
-            reason: reason.clone(),
-        }),
+        Cmd::Done { id, msg, body } => {
+            transition_with_body(store, *id, "DONE", body.as_deref(), |id| Event::Done {
+                id,
+                msg: msg.clone(),
+            })
+        }
+        Cmd::Fail { id, reason, body } => {
+            transition_with_body(store, *id, "FAILED", body.as_deref(), |id| Event::Fail {
+                id,
+                reason: reason.clone(),
+            })
+        }
         Cmd::Cancel { id, reason } => transition(store, *id, "CANCELLED", |id| Event::Cancel {
             id,
             reason: reason.clone(),
@@ -289,7 +303,7 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             });
             write_recall(store, *q, action, *n)
         }
-        Cmd::Decide { args, alts } => {
+        Cmd::Decide { args, body, alts } => {
             let (text, lead) = match args.split_last() {
                 Some((t, lead)) => (t, lead),
                 None => return usage("usage: estado decide [QID] [TASK] \"decision\""),
@@ -318,6 +332,12 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                     task,
                     text: text.clone(),
                 }];
+                if let Some(b_text) = body {
+                    evs.push(Event::DecisionBody {
+                        d,
+                        text: b_text.clone(),
+                    });
+                }
                 evs.extend(
                     alts.iter()
                         .map(|a| Event::DecisionAlt { d, text: a.clone() }),
@@ -356,6 +376,33 @@ fn transition(
         let ev = make(id);
         let w = check(b, &ev)?;
         Ok((ev, ok(format!("{id} {label}"), w)))
+    })
+}
+
+fn transition_with_body(
+    store: &Store,
+    id: TaskId,
+    label: &str,
+    body: Option<&str>,
+    make: impl FnOnce(TaskId) -> Event,
+) -> Result<Outcome, CmdError> {
+    let Some(body_text) = body.filter(|s| !s.trim().is_empty()) else {
+        return transition(store, id, label, make);
+    };
+    let primary = make(id);
+    let stamp = crate::clock::stamp(&crate::clock::now());
+    store.transact_many(|b: &Board| {
+        let mut sim = b.clone();
+        let w = check(&sim, &primary)?;
+        let l1 = crate::format::render_entry(&stamp, primary.name(), &primary.args());
+        sim.push(&crate::format::parse_line(&l1));
+        let ctx = Event::Context {
+            id,
+            text: body_text.to_string(),
+        };
+        check(&sim, &ctx)?;
+        let l2 = crate::format::render_entry(&stamp, ctx.name(), &ctx.args());
+        Ok((vec![l1, l2], ok(format!("{id} {label}"), w)))
     })
 }
 

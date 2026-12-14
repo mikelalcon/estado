@@ -70,6 +70,7 @@ spellings alike. `[x]` marks an optional argument.
 | `MESSAGE_DELIVERED` | Mn | the message reached the agent |
 | `MESSAGE_REPLY` | Mn "text" | the agent's answer to message Mn; they add up in order |
 | `DECISION_ALT` | Dn "alternative: why not" | an alternative decision Dn did not take; they add up in order |
+| `DECISION_BODY` | Dn "text" | full background and reasoning for decision Dn (up to 16 KiB; latest wins) |
 | `SESSION` | agent session-id ["start folder"] | an agent session worked here (resume: `cd "start folder"`) |
 | `BACKFILL_START` | "how it was reconstructed" | following lines were reconstructed by `estado import` |
 | `BACKFILL_END` | count | end of the reconstructed block |

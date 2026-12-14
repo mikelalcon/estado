@@ -78,6 +78,8 @@ pub struct Decision {
     pub q: Option<QId>,
     pub task: Option<TaskId>,
     pub text: String,
+    /// Full self-contained explanation and reasoning (latest `DECISION_BODY`).
+    pub body: Option<String>,
     pub at: Ts,
     /// Alternatives not taken, each with why not.
     pub alts: Vec<String>,
@@ -503,6 +505,7 @@ impl Plan {
                     q: *q,
                     task: *task,
                     text: text.clone(),
+                    body: None,
                     at,
                     alts: Vec::new(),
                 });
@@ -510,6 +513,11 @@ impl Plan {
             Event::DecisionAlt { d, text } => {
                 if let Some(x) = self.decisions.iter_mut().find(|x| x.d == *d) {
                     x.alts.push(text.clone());
+                }
+            }
+            Event::DecisionBody { d, text } => {
+                if let Some(x) = self.decisions.iter_mut().find(|x| x.d == *d) {
+                    x.body = Some(text.clone());
                 }
             }
             Event::Session { agent, id, folder } => {
