@@ -47,11 +47,16 @@ The Rust backend already gates desktop-only dependencies (`tray-icon`, `estado-s
 ```bash
 cd clients/desktop
 npm run tauri -- android init --ci
+cp android-overrides/AndroidManifest.xml src-tauri/gen/android/app/src/main/
+cp android-overrides/MainActivity.kt src-tauri/gen/android/app/src/main/java/dev/estado/desktop/
 npm run tauri -- android build --apk --debug --target aarch64
 adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 ```
 
+Copying `android-overrides/` enables native voice dictation, edge-to-edge system-bar insets, the Wi-Fi multicast lock for LAN mDNS auto-discovery, and the Android 16/17+ `ACCESS_LOCAL_NETWORK` runtime prompt.
+
 ### Pairing a Phone
 
 1. Open the desktop app and click the QR icon next to **local** (or run `estado serve pair phone` in a terminal).
-2. On Android, tap **+ Server** → **Scan QR code** (uses native CameraX via `tauri-plugin-barcode-scanner`), or paste the `estado://pair?...` URL manually.
+2. On Android, allow **Local network** if prompted (Android 16/17+), then tap **+ Server** → **Scan QR code** (uses native CameraX via `tauri-plugin-barcode-scanner`), or paste the `estado://pair?...` URL manually.
+3. The app prefers your local LAN IP first (with automatic mDNS rediscovery on DHCP changes) and falls back to Tailscale when you're away from home.

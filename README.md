@@ -11,6 +11,54 @@ decision in a small log file in your project, as it works. You open the viewer w
 want to know where things stand, and nothing has to be asked or retyped. After a restart,
 the agent reads the same log and picks up where it left off.
 
+## Let's start
+
+The fastest path from zero to **CLI + background server + Desktop app** (plus optional **Android**).
+Prerequisites: `git`, **Rust 1.89+** ([rustup](https://rustup.rs)), and **Node.js 18+** (for the desktop/mobile UI).
+
+### 1. Install `estado` + background server
+
+```bash
+git clone https://github.com/mikelalcon/estado-skill.git
+cd estado-skill
+cargo install --path . --locked
+estado install              # installs skill, rule & hooks for Claude Code, Codex, Antigravity
+estado install --server     # registers launchd (macOS) / systemd (Linux) server service
+estado serve start          # starts pinned-TLS HTTPS server now and on login
+```
+
+*(One-time agent step: in **Codex** run `/hooks` and trust the estado hooks; in **Antigravity IDE/App** allow `estado` in Settings → Global Permissions.)*
+
+### 2. Launch the Desktop app
+
+```bash
+cd clients/desktop
+npm install
+npm run tauri dev           # opens the live desktop app (or `npm run tauri build` for a native bundle)
+```
+
+It connects automatically to your local `estado serve` via `~/.estado/server/local` — no pairing needed. Start a multi-step task in Claude Code, Codex, or Antigravity and watch it appear live. *(Prefer the terminal? Run `estado` or `estado all` anytime.)*
+
+### 3. Optional: Android app
+
+Requires Android SDK + NDK (`ANDROID_HOME`, `NDK_HOME`, `JAVA_HOME`), `adb`, and the 64-bit ARM Rust target (`rustup target add aarch64-linux-android`).
+
+```bash
+cd clients/desktop
+npm run tauri -- android init --ci
+cp android-overrides/AndroidManifest.xml src-tauri/gen/android/app/src/main/
+cp android-overrides/MainActivity.kt src-tauri/gen/android/app/src/main/java/dev/estado/desktop/
+npm run tauri -- android build --apk --debug --target aarch64
+adb install -r src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+```
+
+**Pair your phone:**
+1. Click the QR icon next to **local** in the desktop app (or run `estado serve pair phone`).
+2. Open the Android app (allow **Local network** if prompted on Android 16/17+), tap **+ Server → Scan QR code**, and scan.
+3. It connects directly over your LAN (with automatic mDNS rediscovery if your computer's IP changes) and falls back to Tailscale when you're away from home.
+
+> Need more detail on agent flags, remote TUI mode, or uninstalling? See [Install](#install), [Server](#server), and [clients/desktop/README.md](clients/desktop/README.md).
+
 ## What it looks like
 
 The project screen has four windows: open questions, tasks, decisions and the latest
@@ -270,20 +318,24 @@ and `POST /v1/projects/{id}/messages` (`{"text": "…"}`). Either POST may carry
 `Idempotency-Key` header: a repeat with the same key within 10 minutes gets the first answer
 again and writes nothing, so a client can retry safely after a dropped connection.
 
-## Desktop client
+## Desktop & Android client
 
-A Tauri 2 desktop app lives in `clients/desktop` (React + TypeScript + Tailwind UI over the
-shared `estado-client` pinned-TLS + SSE backend). It connects automatically to the local
-`estado serve` via `~/.estado/server/local`, supports pairing remote servers over LAN or
-Tailscale (`~/.estado/servers`), renders live project boards and detail cards, sends
-question replies and messages, and raises OS notifications for new P0/P1 questions.
+A Tauri 2 desktop & Android app lives in [clients/desktop](clients/desktop/README.md) (React +
+TypeScript + Tailwind UI over the shared `estado-client` pinned-TLS + SSE + mDNS backend). It
+connects automatically to the local `estado serve` via `~/.estado/server/local`, supports pairing
+remote servers and phones over LAN or Tailscale (`~/.estado/servers`), renders live project boards,
+per-server question inboxes, inline task discussions, voice & text replies, and OS notifications
+for new P0/P1 questions.
 
-```
+```bash
 cd clients/desktop
 npm install
 npm run tauri dev       # live desktop window during development
-npm run tauri build     # release desktop bundle
+npm run tauri build     # release desktop bundle (.app / .dmg / .AppImage / .deb)
 ```
+
+For Android setup, wireless ADB install, and pairing instructions, see
+[Let's start](#3-optional-android-app) above or [clients/desktop/README.md](clients/desktop/README.md).
 
 ## Uninstall
 
