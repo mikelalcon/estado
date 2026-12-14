@@ -231,11 +231,7 @@ impl RemoteProject {
         self.send_message_on(text, None)
     }
 
-    pub fn send_message_on(
-        &self,
-        text: &str,
-        target: Option<EntityId>,
-    ) -> Result<String, String> {
+    pub fn send_message_on(&self, text: &str, target: Option<EntityId>) -> Result<String, String> {
         let key = idempotency_key("msg");
         let target_str = target.map(|t| t.to_string());
         let v = self.client.send_message_on(

@@ -3426,10 +3426,7 @@ pub(crate) mod tests {
         let mut t = Terminal::new(TestBackend::new(80, 14)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         let l = lines(t.backend().buffer());
-        assert!(
-            l.iter().any(|row| row.contains("1 P0 Ship fix")),
-            "{l:#?}"
-        );
+        assert!(l.iter().any(|row| row.contains("1 P0 Ship fix")), "{l:#?}");
     }
 
     #[test]

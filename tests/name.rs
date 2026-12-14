@@ -87,10 +87,7 @@ fn name_survives_clean_and_shows_in_status_handoff_and_hooks() {
 
     for a in ["claude", "codex", "antigravity"] {
         let out = session_start(&root, &home, a);
-        assert!(
-            out.contains("estado · PF rewrite · plan 2"),
-            "{a}: {out}"
-        );
+        assert!(out.contains("estado · PF rewrite · plan 2"), "{a}: {out}");
     }
 }
 
@@ -99,7 +96,11 @@ fn registry_and_minus_c_stay_keyed_by_path() {
     let (_d, root, home) = project();
     let other = home.join("somewhere-else");
     std::fs::create_dir_all(&other).unwrap();
-    ok(&other, &home, &["-C", root.to_str().unwrap(), "name", "PF rewrite"]);
+    ok(
+        &other,
+        &home,
+        &["-C", root.to_str().unwrap(), "name", "PF rewrite"],
+    );
     assert_eq!(
         ok(&other, &home, &["-C", root.to_str().unwrap(), "name"]),
         "PF rewrite (set)"

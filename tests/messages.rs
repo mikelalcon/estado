@@ -163,7 +163,10 @@ fn threaded_messages_anchor_to_task_question_and_decision() {
         &format!("{T} MESSAGE M1 1 \"Check header size\"")
     );
     let s = ok(&root, &home, &["status"]);
-    assert!(s.contains("MESSAGE M1 on 1 \"Check header size\" WAITING"), "{s}");
+    assert!(
+        s.contains("MESSAGE M1 on 1 \"Check header size\" WAITING"),
+        "{s}"
+    );
     let out = hook(&root, &home, "prompt", "s1");
     assert!(
         out.contains("On task 1 (\\\"Chunk format\\\"), the user wrote (M1)")
@@ -186,7 +189,11 @@ fn threaded_messages_anchor_to_task_question_and_decision() {
     // Answer Q1, then continue the thread on answered Q1!
     ok(&root, &home, &["answer", "Q1", "zstd"]);
     assert_eq!(
-        ok(&root, &home, &["message", "--on", "Q1", "Make level configurable?"]),
+        ok(
+            &root,
+            &home,
+            &["message", "--on", "Q1", "Make level configurable?"]
+        ),
         "M3 SENT"
     );
     let out = hook(&root, &home, "prompt", "s1");
@@ -198,7 +205,11 @@ fn threaded_messages_anchor_to_task_question_and_decision() {
 
     // Decision thread
     assert_eq!(
-        ok(&root, &home, &["message", "--on", "D1", "Any migration impact?"]),
+        ok(
+            &root,
+            &home,
+            &["message", "--on", "D1", "Any migration impact?"]
+        ),
         "M4 SENT"
     );
     let out = hook(&root, &home, "prompt", "s1");

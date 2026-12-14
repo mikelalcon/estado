@@ -209,9 +209,7 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 None,
             ))
         }
-        Cmd::Message { text, on, from } => {
-            write_message_on(store, text, from.as_deref(), *on)
-        }
+        Cmd::Message { text, on, from } => write_message_on(store, text, from.as_deref(), *on),
         Cmd::Reply { m, text } => store.transact(|b| {
             let ev = Event::MessageReply {
                 m: *m,

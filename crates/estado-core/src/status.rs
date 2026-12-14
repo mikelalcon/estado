@@ -198,9 +198,7 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         .collect();
     head.extend(questions);
     head.extend(board.pending_messages().into_iter().map(|m| {
-        let on = m
-            .target
-            .map_or(String::new(), |t| format!(" on {t}"));
+        let on = m.target.map_or(String::new(), |t| format!(" on {t}"));
         let from = m
             .from
             .as_ref()

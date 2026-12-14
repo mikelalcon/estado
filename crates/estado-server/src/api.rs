@@ -283,7 +283,10 @@ fn task_priority(root: &Path, id: &str, body: &[u8]) -> Reply {
     };
     let store = Store::new(root.to_path_buf());
     match write_reply(write_task_priority(&store, task_id, p), 400) {
-        Ok(_) => Reply::Json(200, json!({ "ok": true, "id": task_id.to_string(), "priority": p })),
+        Ok(_) => Reply::Json(
+            200,
+            json!({ "ok": true, "id": task_id.to_string(), "priority": p }),
+        ),
         Err(r) => r,
     }
 }
@@ -368,63 +371,61 @@ pub fn projects(home: &Path) -> Value {
 
     let mut rows: Vec<(ProjectSummary, Vec<Value>)> = estado_core::registry::list(home)
         .into_iter()
-        .map(|root| {
-            match super::view::load_cached_board(&root) {
-                Ok(cached) => {
-                    let board = &cached.board;
-                    let name = board.display_name(&root);
-                    let plan = board.current();
-                    let open_qs = plan.open_questions();
-                    let (done, total) = plan.counts();
-                    let (mut active, mut stalled) = (0usize, 0usize);
-                    for t in plan.visible_tasks() {
-                        match t.status {
-                            Status::InProgress => active += 1,
-                            Status::Stalled => stalled += 1,
-                            _ => {}
-                        }
+        .map(|root| match super::view::load_cached_board(&root) {
+            Ok(cached) => {
+                let board = &cached.board;
+                let name = board.display_name(&root);
+                let plan = board.current();
+                let open_qs = plan.open_questions();
+                let (done, total) = plan.counts();
+                let (mut active, mut stalled) = (0usize, 0usize);
+                for t in plan.visible_tasks() {
+                    match t.status {
+                        Status::InProgress => active += 1,
+                        Status::Stalled => stalled += 1,
+                        _ => {}
                     }
-                    let q_json: Vec<Value> = open_qs
-                        .iter()
-                        .map(|q| super::view::question_json(q))
-                        .collect();
-                    let s = ProjectSummary {
-                        root: root.clone(),
+                }
+                let q_json: Vec<Value> = open_qs
+                    .iter()
+                    .map(|q| super::view::question_json(q))
+                    .collect();
+                let s = ProjectSummary {
+                    root: root.clone(),
+                    name,
+                    open_q: open_qs.len(),
+                    done,
+                    total,
+                    active,
+                    stalled,
+                    last: board.last_at,
+                    missing: false,
+                    about: board.about.clone(),
+                    presence: Some(estado_core::presence::of(
+                        &root,
+                        std::time::SystemTime::now(),
+                    )),
+                };
+                (s, q_json)
+            }
+            Err(_) => {
+                let name = estado_core::project::name(&root);
+                (
+                    ProjectSummary {
+                        root,
                         name,
-                        open_q: open_qs.len(),
-                        done,
-                        total,
-                        active,
-                        stalled,
-                        last: board.last_at,
-                        missing: false,
-                        about: board.about.clone(),
-                        presence: Some(estado_core::presence::of(
-                            &root,
-                            std::time::SystemTime::now(),
-                        )),
-                    };
-                    (s, q_json)
-                }
-                Err(_) => {
-                    let name = estado_core::project::name(&root);
-                    (
-                        ProjectSummary {
-                            root,
-                            name,
-                            open_q: 0,
-                            done: 0,
-                            total: 0,
-                            active: 0,
-                            stalled: 0,
-                            last: None,
-                            missing: true,
-                            about: None,
-                            presence: None,
-                        },
-                        Vec::new(),
-                    )
-                }
+                        open_q: 0,
+                        done: 0,
+                        total: 0,
+                        active: 0,
+                        stalled: 0,
+                        last: None,
+                        missing: true,
+                        about: None,
+                        presence: None,
+                    },
+                    Vec::new(),
+                )
             }
         })
         .collect();

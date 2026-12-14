@@ -408,10 +408,7 @@ pub fn write_task_priority(store: &Store, id: TaskId, p: u8) -> Result<Outcome, 
     store.transact_opt_at(&now, |b| {
         let ev = Event::TaskPriority { id, p };
         check(b, &ev)?;
-        let same = b
-            .current()
-            .task(id)
-            .is_some_and(|t| t.priority == Some(p));
+        let same = b.current().task(id).is_some_and(|t| t.priority == Some(p));
         Ok((!same).then_some(ev))
     })?;
     Ok(ok(format!("{id} PRIORITY P{p}"), None))
