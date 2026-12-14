@@ -986,6 +986,7 @@ struct App {
     area: Rect,
     home: Option<PathBuf>,
     rows: Vec<ProjectSummary>,
+    all_by_activity: bool,
     last_all: Instant,
     /// The open project came from the all projects screen, so Esc goes back there.
     from_all: bool,
@@ -1064,6 +1065,7 @@ impl App {
             pressed: None,
             home,
             rows: Vec::new(),
+            all_by_activity: false,
             last_all: Instant::now(),
             from_all: false,
             notice: None,
@@ -1204,7 +1206,11 @@ impl App {
             }
         }
 
-        all::sort(&mut rows);
+        if self.all_by_activity {
+            all::sort_by_activity(&mut rows);
+        } else {
+            all::sort(&mut rows);
+        }
         if let Some(i) = keep.and_then(|k| rows.iter().position(|r| r.root == k)) {
             self.cursor = i;
         }
@@ -1238,6 +1244,18 @@ impl App {
                         Ok(()) => self.from_all = true,
                         Err(e) => self.notice = Some(format!("cannot open {name}: {e}")),
                     }
+                }
+            }
+            KeyCode::Char('s') => {
+                let keep = self.rows.get(self.cursor).map(|r| r.root.clone());
+                self.all_by_activity = !self.all_by_activity;
+                if self.all_by_activity {
+                    all::sort_by_activity(&mut self.rows);
+                } else {
+                    all::sort(&mut self.rows);
+                }
+                if let Some(i) = keep.and_then(|k| self.rows.iter().position(|r| r.root == k)) {
+                    self.cursor = i;
                 }
             }
             KeyCode::Char('f') => {
@@ -1978,13 +1996,14 @@ impl App {
     fn draw(&self, f: &mut Frame) {
         let area = f.area();
         match self.screen {
-            Screen::All => all::render_all_with(
+            Screen::All => all::render_all_sorted(
                 f,
                 area,
                 &self.rows,
                 self.cursor,
                 clock::now().timestamp(),
                 self.notice.as_deref(),
+                self.all_by_activity,
             ),
             Screen::Project => {
                 render_project(f, area, &self.view(self.last_plan()));

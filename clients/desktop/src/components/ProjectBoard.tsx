@@ -211,9 +211,7 @@ export function ProjectBoard({
     }
   };
 
-  const changeTaskOrder = (
-    next: "priority" | "newest" | "active" | "oldest"
-  ) => {
+  const changeTaskOrder = (next: "updated" | "number") => {
     onUpdateSettings({ defaultTaskOrder: next });
   };
 
@@ -423,42 +421,24 @@ export function ProjectBoard({
         }))
         .filter((n) => keep(n.task) || n.children.length > 0);
     }
-    if (taskOrder === "priority") {
-      const rank = (t: TaskView) => t.priority ?? 99;
-      const effectiveRank = (n: { task: TaskView; children: TaskView[] }) => {
-        const openChildRanks = n.children
-          .filter(isPending)
-          .map(rank);
-        return Math.min(rank(n.task), ...openChildRanks);
+    if (taskOrder === "updated") {
+      const ts = (iso: string) => {
+        const ms = Date.parse(iso);
+        return Number.isNaN(ms) ? 0 : ms;
       };
-      const hasOpen = (n: { task: TaskView; children: TaskView[] }) =>
-        isPending(n.task) || n.children.some(isPending);
-      const rev = [...nodes].reverse().map((n) => ({
-        task: n.task,
-        children: [...n.children].sort((a, b) => {
-          const oa = isPending(a) ? 0 : 1;
-          const ob = isPending(b) ? 0 : 1;
-          if (oa !== ob) return oa - ob;
-          return rank(a) - rank(b);
-        }),
-      }));
-      return rev.sort((a, b) => {
-        const oa = hasOpen(a) ? 0 : 1;
-        const ob = hasOpen(b) ? 0 : 1;
-        if (oa !== ob) return oa - ob;
-        return effectiveRank(a) - effectiveRank(b);
-      });
+      const latestMs = (n: { task: TaskView; children: TaskView[] }) =>
+        Math.max(ts(n.task.updated), ...n.children.map((c) => ts(c.updated)));
+      return [...nodes]
+        .reverse()
+        .map((n) => ({
+          task: n.task,
+          children: [...n.children]
+            .reverse()
+            .sort((a, b) => ts(b.updated) - ts(a.updated)),
+        }))
+        .sort((a, b) => latestMs(b) - latestMs(a));
     }
-    if (taskOrder === "newest") {
-      return [...nodes].reverse();
-    }
-    if (taskOrder === "active") {
-      const hasOpen = (n: { task: TaskView; children: TaskView[] }) =>
-        isPending(n.task) || n.children.some(isPending);
-      const rev = [...nodes].reverse();
-      return [...rev.filter(hasOpen), ...rev.filter((n) => !hasOpen(n))];
-    }
-    return nodes;
+    return [...nodes].reverse();
   }, [view.tasks, taskFilter, taskOrder]);
 
   // Flat list of currently visible task IDs for j/k/Enter navigation
@@ -1126,10 +1106,8 @@ export function ProjectBoard({
               <div className="flex items-center gap-0.5 rounded border border-zinc-800 bg-zinc-900/90 p-0.5 text-[10px]">
                 {(
                   [
-                    { id: "priority", label: "Priority" },
-                    { id: "newest", label: "Newest" },
-                    { id: "active", label: "Active" },
-                    { id: "oldest", label: "Oldest" },
+                    { id: "updated", label: "Last updated" },
+                    { id: "number", label: "Task #" },
                   ] as const
                 ).map((opt) => (
                   <button

@@ -76,6 +76,18 @@ pub fn sort(rows: &mut [ProjectSummary]) {
     });
 }
 
+/// Most recent activity descending, then open questions descending, missing last.
+pub fn sort_by_activity(rows: &mut [ProjectSummary]) {
+    rows.sort_by(|a, b| {
+        (a.missing, Reverse(a.last), Reverse(a.open_q), &a.name).cmp(&(
+            b.missing,
+            Reverse(b.last),
+            Reverse(b.open_q),
+            &b.name,
+        ))
+    });
+}
+
 /// The task an event is about directly.
 pub fn event_task(ev: &Event) -> Option<TaskId> {
     use Event::*;

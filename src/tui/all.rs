@@ -8,7 +8,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::glyphs::{ago, bar, fit};
-pub use crate::summary::{ProjectSummary, sort, summarize};
+pub use crate::summary::{ProjectSummary, sort, sort_by_activity, summarize};
 
 const HEAD: Style = Style::new().add_modifier(Modifier::BOLD);
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -88,6 +88,19 @@ pub fn render_all_with(
     now: jiff::Timestamp,
     notice: Option<&str>,
 ) {
+    render_all_sorted(f, area, rows, selected, now, notice, false);
+}
+
+/// Like `render_all_with`, with a `by_activity` flag reflecting the active sort mode.
+pub fn render_all_sorted(
+    f: &mut Frame,
+    area: Rect,
+    rows: &[ProjectSummary],
+    selected: usize,
+    now: jiff::Timestamp,
+    notice: Option<&str>,
+    by_activity: bool,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -98,10 +111,12 @@ pub fn render_all_with(
         Constraint::Length(1),
     ])
     .split(area);
-    f.render_widget(
-        Paragraph::new(Line::styled(fit("estado · all projects", w), HEAD)),
-        parts[0],
-    );
+    let title = if by_activity {
+        "estado · all projects (latest activity)"
+    } else {
+        "estado · all projects"
+    };
+    f.render_widget(Paragraph::new(Line::styled(fit(title, w), HEAD)), parts[0]);
     let name_w = rows
         .iter()
         .map(|r| r.name.width().min(NAME_MAX))
@@ -163,7 +178,11 @@ pub fn render_all_with(
             .collect()
     };
     f.render_widget(Paragraph::new(lines), parts[1]);
-    let footer = "[Enter] open  [j/k] select  [f] forget missing  [q] quit";
+    let footer = if by_activity {
+        "[Enter] open  [j/k] select  [s] questions first  [f] forget missing  [q] quit"
+    } else {
+        "[Enter] open  [j/k] select  [s] latest activity  [f] forget missing  [q] quit"
+    };
     let line = match notice {
         Some(n) => Line::styled(fit(n, w), Style::new().fg(Color::Red)),
         None => Line::styled(fit(footer, w), DIM),
@@ -347,5 +366,21 @@ pub(crate) mod tests {
         let ia = l.iter().position(|s| s.contains("❓2")).unwrap();
         let id = l.iter().position(|s| s.contains("(missing")).unwrap();
         assert!(ia < id);
+    }
+
+    #[test]
+    fn sort_by_activity_puts_most_recent_before_older_open_questions() {
+        let d = tempfile::tempdir().unwrap();
+        let mut rows: Vec<_> = fixtures(d.path()).iter().map(|p| summarize(p)).collect();
+        sort(&mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["A", "B", "C", "D"]
+        );
+        sort_by_activity(&mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["B", "A", "C", "D"]
+        );
     }
 }

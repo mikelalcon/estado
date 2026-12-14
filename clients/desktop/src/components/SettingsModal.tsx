@@ -5,6 +5,7 @@ import type {
   DrawerWidth,
   FontScale,
   NotifyLevel,
+  ProjectSortOrder,
   SendShortcut,
   SideTab,
   TaskFilter,
@@ -241,14 +242,23 @@ export function SettingsModal({
                 <Segmented<TaskSortOrder>
                   value={settings.defaultTaskOrder}
                   options={[
-                    { value: "priority", label: "Priority" },
-                    { value: "newest", label: "Newest" },
-                    { value: "active", label: "Active" },
-                    { value: "oldest", label: "Oldest" },
+                    { value: "updated", label: "Last updated" },
+                    { value: "number", label: "Task #" },
                   ]}
                   onSelect={(defaultTaskOrder) =>
                     onChange({ defaultTaskOrder })
                   }
+                />
+              </SettingRow>
+
+              <SettingRow label="Project list sort">
+                <Segmented<ProjectSortOrder>
+                  value={settings.projectOrder}
+                  options={[
+                    { value: "questions", label: "Questions first" },
+                    { value: "recent", label: "Latest activity" },
+                  ]}
+                  onSelect={(projectOrder) => onChange({ projectOrder })}
                 />
               </SettingRow>
 

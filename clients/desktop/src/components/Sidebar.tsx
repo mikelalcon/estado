@@ -15,7 +15,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import type { TimeFormat } from "../settings";
+import type { ProjectSortOrder, TimeFormat } from "../settings";
 import type { ProjectSummary, ServerSnapshot } from "../types";
 import { INBOX_PROJECT_ID } from "../types";
 import { formatTimestamp, presenceMeta } from "../utils";
@@ -26,6 +26,8 @@ interface SidebarProps {
   selectedProjectId: string | null;
   refreshing: boolean;
   timeFormat: TimeFormat;
+  projectOrder: ProjectSortOrder;
+  onChangeProjectOrder: (order: ProjectSortOrder) => void;
   onSelect: (server: string, projectId: string) => void;
   onOpenPalette: () => void;
   onOpenConnect: () => void;
@@ -48,6 +50,8 @@ export function Sidebar({
   selectedProjectId,
   refreshing,
   timeFormat,
+  projectOrder,
+  onChangeProjectOrder,
   onSelect,
   onOpenPalette,
   onOpenConnect,
@@ -176,13 +180,43 @@ export function Sidebar({
           >
             Attention
           </button>
+          <button
+            type="button"
+            onClick={() =>
+              onChangeProjectOrder(
+                projectOrder === "recent" ? "questions" : "recent"
+              )
+            }
+            title={
+              projectOrder === "recent"
+                ? "Sorted by latest activity — click for questions first"
+                : "Sorted by open questions first — click for latest activity"
+            }
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium transition ${
+              projectOrder === "recent"
+                ? "border-sky-500/35 bg-sky-500/15 text-sky-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+            }`}
+          >
+            {projectOrder === "recent" ? "Recent" : "Q first"}
+          </button>
         </div>
       </div>
 
       {/* Grouped server & project list */}
       <div className="flex-1 overflow-y-auto px-1.5 py-2">
         {servers.map((srv) => {
-          const visible = srv.projects.filter(filterProject);
+          const filtered = srv.projects.filter(filterProject);
+          const visible =
+            projectOrder === "recent"
+              ? [...filtered].sort((a, b) => {
+                  if (a.missing !== b.missing) return a.missing ? 1 : -1;
+                  const ta = a.last ? Date.parse(a.last) || 0 : 0;
+                  const tb = b.last ? Date.parse(b.last) || 0 : 0;
+                  if (ta !== tb) return tb - ta;
+                  return a.name.localeCompare(b.name);
+                })
+              : filtered;
           const missingProjects = srv.projects.filter((p) => p.missing);
           const serverOpenQ = srv.projects.reduce(
             (n, p) => n + p.open_questions,

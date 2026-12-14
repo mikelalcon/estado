@@ -2,7 +2,8 @@ export type FontScale = "sm" | "md" | "lg" | "xl";
 export type ThemeMode = "dark" | "high-contrast" | "light";
 export type DensityMode = "compact" | "comfy";
 export type DrawerWidth = "normal" | "wide";
-export type TaskSortOrder = "priority" | "newest" | "active" | "oldest";
+export type TaskSortOrder = "updated" | "number";
+export type ProjectSortOrder = "questions" | "recent";
 export type TaskFilter = "all" | "pending" | "active";
 export type SideTab = "messages" | "decisions" | "recent";
 export type TimeFormat = "relative" | "clock";
@@ -15,6 +16,7 @@ export interface AppSettings {
   density: DensityMode;
   drawerWidth: DrawerWidth;
   defaultTaskOrder: TaskSortOrder;
+  projectOrder: ProjectSortOrder;
   taskFilter: TaskFilter;
   defaultSideTab: SideTab;
   timeFormat: TimeFormat;
@@ -39,7 +41,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
   density: "compact",
   drawerWidth: "normal",
-  defaultTaskOrder: "newest",
+  defaultTaskOrder: "updated",
+  projectOrder: "questions",
   taskFilter: "all",
   defaultSideTab: "messages",
   timeFormat: "relative",
@@ -65,13 +68,15 @@ export function loadSettings(): AppSettings {
     base.density = legacyDensity;
   }
   const legacyOrder = localStorage.getItem("estado.taskOrder");
-  if (
-    legacyOrder === "priority" ||
+  if (legacyOrder === "updated" || legacyOrder === "active") {
+    base.defaultTaskOrder = "updated";
+  } else if (
+    legacyOrder === "number" ||
     legacyOrder === "newest" ||
-    legacyOrder === "active" ||
-    legacyOrder === "oldest"
+    legacyOrder === "oldest" ||
+    legacyOrder === "priority"
   ) {
-    base.defaultTaskOrder = legacyOrder;
+    base.defaultTaskOrder = "number";
   }
 
   try {
@@ -92,13 +97,17 @@ export function loadSettings(): AppSettings {
     if (isOneOf(parsed.drawerWidth, ["normal", "wide"] as const)) {
       base.drawerWidth = parsed.drawerWidth;
     }
-    if (
-      isOneOf(
-        parsed.defaultTaskOrder,
-        ["priority", "newest", "active", "oldest"] as const
-      )
-    ) {
+    if (isOneOf(parsed.defaultTaskOrder, ["updated", "number"] as const)) {
       base.defaultTaskOrder = parsed.defaultTaskOrder;
+    } else if (parsed.defaultTaskOrder === "active") {
+      base.defaultTaskOrder = "updated";
+    } else if (
+      isOneOf(parsed.defaultTaskOrder, ["priority", "newest", "oldest"] as const)
+    ) {
+      base.defaultTaskOrder = "number";
+    }
+    if (isOneOf(parsed.projectOrder, ["questions", "recent"] as const)) {
+      base.projectOrder = parsed.projectOrder;
     }
     if (isOneOf(parsed.taskFilter, ["all", "pending", "active"] as const)) {
       base.taskFilter = parsed.taskFilter;

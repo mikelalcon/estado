@@ -774,6 +774,10 @@ export default function App() {
           selectedProjectId={selectedProjectId}
           refreshing={refreshing}
           timeFormat={settings.timeFormat}
+          projectOrder={settings.projectOrder}
+          onChangeProjectOrder={(projectOrder) =>
+            updateSettings({ projectOrder })
+          }
           onSelect={(srv, pid) => {
             setSelectedServer(srv);
             setSelectedProjectId(pid);
@@ -806,6 +810,10 @@ export default function App() {
               selectedProjectId={selectedProjectId}
               refreshing={refreshing}
               timeFormat={settings.timeFormat}
+              projectOrder={settings.projectOrder}
+              onChangeProjectOrder={(projectOrder) =>
+                updateSettings({ projectOrder })
+              }
               onSelect={(srv, pid) => {
                 setSelectedServer(srv);
                 setSelectedProjectId(pid);
