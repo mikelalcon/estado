@@ -7,6 +7,7 @@ import type {
   NotifyLevel,
   SendShortcut,
   SideTab,
+  TaskFilter,
   TaskSortOrder,
   ThemeMode,
   TimeFormat,
@@ -251,14 +252,17 @@ export function SettingsModal({
               </SettingRow>
 
               <SettingRow
-                label="Hide completed & cancelled tasks"
-                hint="Remembered across restarts (toggle anytime with h)"
+                label="Visible tasks"
+                hint="All tasks, Pending (hide done/cancelled), or Active only (in progress, stalled, failed) — cycle with h"
               >
-                <Toggle
-                  checked={settings.hideDoneByDefault}
-                  onToggle={(hideDoneByDefault) =>
-                    onChange({ hideDoneByDefault })
-                  }
+                <Segmented<TaskFilter>
+                  value={settings.taskFilter}
+                  options={[
+                    { value: "all", label: "All" },
+                    { value: "pending", label: "Pending" },
+                    { value: "active", label: "Active" },
+                  ]}
+                  onSelect={(taskFilter) => onChange({ taskFilter })}
                 />
               </SettingRow>
 

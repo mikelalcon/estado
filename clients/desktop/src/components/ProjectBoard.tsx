@@ -48,14 +48,13 @@ interface ProjectBoardProps {
   view: ProjectView;
   fetchedAtMs: number;
   nowMs: number;
-  hideDone: boolean;
   loading: boolean;
   keyboardDisabled: boolean;
   settings: AppSettings;
   composerInputRef: React.RefObject<HTMLTextAreaElement | null>;
   onOpenSidebar: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
-  onToggleHideDone: () => void;
+  onCycleTaskFilter: () => void;
   onRefresh: () => void;
   onCopyResume: (cmd: string, agent: string) => void;
   onOpenDrawer: (sel: DrawerSelection) => void;
@@ -73,14 +72,13 @@ export function ProjectBoard({
   view,
   fetchedAtMs,
   nowMs,
-  hideDone,
   loading,
   keyboardDisabled,
   settings,
   composerInputRef,
   onOpenSidebar,
   onUpdateSettings,
-  onToggleHideDone,
+  onCycleTaskFilter,
   onRefresh,
   onCopyResume,
   onOpenDrawer,
@@ -129,17 +127,24 @@ export function ProjectBoard({
     [view.questions]
   );
 
+  const taskFilter = settings.taskFilter;
+
   const taskTree = useMemo(() => {
     const isPending = (t: TaskView) =>
       t.status !== "done" && t.status !== "cancelled";
+    const isActive = (t: TaskView) =>
+      t.status === "in_progress" ||
+      t.status === "stalled" ||
+      t.status === "failed";
     let nodes = buildTaskTree(view.tasks);
-    if (hideDone) {
+    if (taskFilter !== "all") {
+      const keep = taskFilter === "active" ? isActive : isPending;
       nodes = nodes
         .map((n) => ({
           task: n.task,
-          children: n.children.filter(isPending),
+          children: n.children.filter(keep),
         }))
-        .filter((n) => isPending(n.task) || n.children.length > 0);
+        .filter((n) => keep(n.task) || n.children.length > 0);
     }
     if (taskOrder === "newest") {
       return [...nodes].reverse();
@@ -151,7 +156,7 @@ export function ProjectBoard({
       return [...rev.filter(hasOpen), ...rev.filter((n) => !hasOpen(n))];
     }
     return nodes;
-  }, [view.tasks, hideDone, taskOrder]);
+  }, [view.tasks, taskFilter, taskOrder]);
 
   // Flat list of currently visible task IDs for j/k/Enter navigation
   const visibleTaskIds = useMemo(() => {
@@ -409,20 +414,26 @@ export function ProjectBoard({
           </button>
 
           <button
-            onClick={onToggleHideDone}
-            title="Toggle hide completed tasks (h)"
+            onClick={onCycleTaskFilter}
+            title="Filter tasks: All / Pending / Active (h)"
             className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium transition ${
-              hideDone
+              taskFilter !== "all"
                 ? "border-sky-500/40 bg-sky-500/15 text-sky-200"
                 : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-100"
             }`}
           >
-            {hideDone ? (
+            {taskFilter !== "all" ? (
               <Eye className="h-3 w-3" />
             ) : (
               <EyeOff className="h-3 w-3" />
             )}
-            <span>{hideDone ? "Pending" : "All"}</span>
+            <span>
+              {taskFilter === "active"
+                ? "Active"
+                : taskFilter === "pending"
+                  ? "Pending"
+                  : "All"}
+            </span>
           </button>
 
           <button
@@ -587,9 +598,11 @@ export function ProjectBoard({
 
             {taskTree.length === 0 ? (
               <div className="rounded-lg border border-dashed border-zinc-800 p-6 text-center text-xs text-zinc-500">
-                {hideDone
-                  ? "All tasks are completed or cancelled. Press h to show all."
-                  : "No tasks logged in the current plan yet."}
+                {taskFilter === "active"
+                  ? "No active tasks (in progress, stalled, or failed). Press h to show all."
+                  : taskFilter === "pending"
+                    ? "All tasks are completed or cancelled. Press h to show all."
+                    : "No tasks logged in the current plan yet."}
               </div>
             ) : (
               <div className="divide-y divide-zinc-800/50 overflow-hidden rounded-lg border border-zinc-800/80 bg-zinc-900/35">

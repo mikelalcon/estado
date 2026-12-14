@@ -55,9 +55,6 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [loadingView, setLoadingView] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [hideDone, setHideDone] = useState<boolean>(
-    () => loadSettings().hideDoneByDefault
-  );
   const [connectOpen, setConnectOpen] = useState(false);
   const [pairOpen, setPairOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -86,14 +83,22 @@ export default function App() {
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
-    if (patch.hideDoneByDefault !== undefined) {
-      setHideDone(patch.hideDoneByDefault);
-    }
+  }, []);
+
+  const cycleTaskFilter = useCallback(() => {
+    setSettings((prev) => {
+      const next =
+        prev.taskFilter === "all"
+          ? "pending"
+          : prev.taskFilter === "pending"
+            ? "active"
+            : "all";
+      return { ...prev, taskFilter: next };
+    });
   }, []);
 
   const resetSettings = useCallback(() => {
     setSettings(DEFAULT_SETTINGS);
-    setHideDone(DEFAULT_SETTINGS.hideDoneByDefault);
   }, []);
 
   // Tick every 30s for live task expected-duration & relative-age display
@@ -383,11 +388,7 @@ export default function App() {
         composerRef.current?.focus();
       } else if (e.key === "h") {
         e.preventDefault();
-        setHideDone((v) => {
-          const next = !v;
-          setSettings((prev) => ({ ...prev, hideDoneByDefault: next }));
-          return next;
-        });
+        cycleTaskFilter();
       } else if (e.key === "r") {
         e.preventDefault();
         void handleRefresh();
@@ -404,6 +405,7 @@ export default function App() {
     paletteOpen,
     handleRefresh,
     updateSettings,
+    cycleTaskFilter,
     pushToast,
   ]);
 
@@ -629,7 +631,6 @@ export default function App() {
           view={view}
           fetchedAtMs={fetchedAtMs}
           nowMs={nowMs}
-          hideDone={hideDone}
           loading={loadingView}
           keyboardDisabled={
             !!drawer || connectOpen || pairOpen || settingsOpen || paletteOpen
@@ -638,13 +639,7 @@ export default function App() {
           composerInputRef={composerRef}
           onOpenSidebar={() => setSidebarOpen(true)}
           onUpdateSettings={updateSettings}
-          onToggleHideDone={() =>
-            setHideDone((v) => {
-              const next = !v;
-              setSettings((prev) => ({ ...prev, hideDoneByDefault: next }));
-              return next;
-            })
-          }
+          onCycleTaskFilter={cycleTaskFilter}
           onRefresh={() => void handleRefresh()}
           onCopyResume={handleCopyResume}
           onOpenDrawer={setDrawer}

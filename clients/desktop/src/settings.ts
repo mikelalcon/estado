@@ -3,6 +3,7 @@ export type ThemeMode = "dark" | "high-contrast" | "light";
 export type DensityMode = "compact" | "comfy";
 export type DrawerWidth = "normal" | "wide";
 export type TaskSortOrder = "newest" | "active" | "oldest";
+export type TaskFilter = "all" | "pending" | "active";
 export type SideTab = "messages" | "decisions" | "recent";
 export type TimeFormat = "relative" | "clock";
 export type NotifyLevel = "off" | "p0" | "p0_p1" | "all";
@@ -14,7 +15,7 @@ export interface AppSettings {
   density: DensityMode;
   drawerWidth: DrawerWidth;
   defaultTaskOrder: TaskSortOrder;
-  hideDoneByDefault: boolean;
+  taskFilter: TaskFilter;
   defaultSideTab: SideTab;
   timeFormat: TimeFormat;
   notifyLevel: NotifyLevel;
@@ -39,7 +40,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   density: "compact",
   drawerWidth: "normal",
   defaultTaskOrder: "newest",
-  hideDoneByDefault: false,
+  taskFilter: "all",
   defaultSideTab: "messages",
   timeFormat: "relative",
   notifyLevel: "p0_p1",
@@ -95,8 +96,10 @@ export function loadSettings(): AppSettings {
     ) {
       base.defaultTaskOrder = parsed.defaultTaskOrder;
     }
-    if (typeof parsed.hideDoneByDefault === "boolean") {
-      base.hideDoneByDefault = parsed.hideDoneByDefault;
+    if (isOneOf(parsed.taskFilter, ["all", "pending", "active"] as const)) {
+      base.taskFilter = parsed.taskFilter;
+    } else if (typeof parsed.hideDoneByDefault === "boolean") {
+      base.taskFilter = parsed.hideDoneByDefault ? "pending" : "all";
     }
     if (
       isOneOf(parsed.defaultSideTab, ["messages", "decisions", "recent"] as const)
