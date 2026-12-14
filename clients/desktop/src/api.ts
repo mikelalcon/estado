@@ -259,6 +259,21 @@ export async function sendMessage(
   });
 }
 
+export async function setTaskPriority(
+  server: string,
+  projectId: string,
+  taskId: string,
+  priority: number
+): Promise<{ ok: boolean; id?: string; priority?: number }> {
+  return invoke("set_task_priority", {
+    server,
+    projectId,
+    taskId,
+    priority,
+    idempotencyKey: newIdempotencyKey(),
+  });
+}
+
 export async function renameProject(
   server: string,
   projectId: string,

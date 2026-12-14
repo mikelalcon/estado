@@ -53,6 +53,7 @@ spellings alike. `[x]` marks an optional argument.
 | `TASK_DESCRIBED`, `SUBTASK_DESCRIBED` | id "text" | the task's brief; the latest one wins (detail mode) |
 | `TASK_CONTEXT`, `SUBTASK_CONTEXT` | id "text" | a context note: what changed, why, what is left; all are kept, in order (detail mode) |
 | `TASK_EXPECT`, `SUBTASK_EXPECT` | id dur | expected working duration (e.g. `900s`, `15m`); latest wins |
+| `TASK_PRIORITY`, `SUBTASK_PRIORITY` | id P0-P3 | task priority: P0 urgent/critical, P1 high, P2 normal, P3 low (latest wins) |
 | `DETAIL_ON`, `DETAIL_OFF` | ["reason"] | detail mode on or off for the project; survives `CLEAN_TASKS` |
 | `PROJECT_ABOUT` | "text" | what the project is, one line of at most 100 characters; the latest one wins; survives `CLEAN_TASKS` |
 | `PROJECT_NAME` | "text" | the project's display name, one line of at most 40 characters; the latest one wins; survives `CLEAN_TASKS` |

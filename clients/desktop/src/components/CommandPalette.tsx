@@ -127,13 +127,17 @@ export function CommandPalette({
         });
       }
       for (const t of [...view.tasks].reverse()) {
+        const prioBadge =
+          t.priority !== null && t.priority !== undefined
+            ? `P${t.priority}`
+            : undefined;
         list.push({
           key: `t:${view.id}:${t.id}`,
           kind: "task",
           title: `${t.id} ${t.title}`,
           subtitle: `${view.name} · ${t.status.replace("_", " ")}${t.msg ? ` · ${t.msg}` : ""}`,
-          badge: t.pct !== null ? `${t.pct}%` : undefined,
-          searchText: `${t.id} ${t.title} ${t.status} ${t.msg ?? ""} ${view.name}`.toLowerCase(),
+          badge: prioBadge ?? (t.pct !== null ? `${t.pct}%` : undefined),
+          searchText: `${t.id} ${prioBadge ?? ""} ${t.title} ${t.status} ${t.msg ?? ""} ${view.name}`.toLowerCase(),
           action: () =>
             onSelectTarget(selectedServer, view.id, { kind: "task", id: t.id }),
         });

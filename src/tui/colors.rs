@@ -14,6 +14,7 @@ pub fn event_color(ev: &Event) -> Option<Color> {
         | Rename { .. }
         | Described { .. }
         | Context { .. }
+        | TaskPriority { .. }
         | About { .. }
         | ProjectName { .. } => {
             return None;

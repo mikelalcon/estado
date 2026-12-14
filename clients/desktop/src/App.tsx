@@ -14,6 +14,7 @@ import {
   renameProject,
   replyQuestion,
   sendMessage,
+  setTaskPriority,
 } from "./api";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConnectServerModal } from "./components/ConnectServerModal";
@@ -471,6 +472,23 @@ export default function App() {
     }
   };
 
+  const handleSetTaskPriority = async (taskId: string, priority: number) => {
+    if (
+      !selectedServer ||
+      !selectedProjectId ||
+      selectedProjectId === INBOX_PROJECT_ID
+    )
+      return;
+    try {
+      await setTaskPriority(selectedServer, selectedProjectId, taskId, priority);
+      await loadView(selectedServer, selectedProjectId, true);
+      pushToast(`Task ${taskId} priority set to P${priority}`);
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
+  };
+
   const handleRenameProject = async (name: string) => {
     if (
       !selectedServer ||
@@ -777,6 +795,7 @@ export default function App() {
           onJumpToProject={(pid) => setSelectedProjectId(pid)}
           onReplyQuestion={handleReplyQuestion}
           onSendMessage={handleSendMessage}
+          onSetTaskPriority={handleSetTaskPriority}
           onVoiceError={(msg) => pushToast(msg, "err")}
         />
       )}

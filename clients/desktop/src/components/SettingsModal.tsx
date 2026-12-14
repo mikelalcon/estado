@@ -241,6 +241,7 @@ export function SettingsModal({
                 <Segmented<TaskSortOrder>
                   value={settings.defaultTaskOrder}
                   options={[
+                    { value: "priority", label: "Priority" },
                     { value: "newest", label: "Newest" },
                     { value: "active", label: "Active" },
                     { value: "oldest", label: "Oldest" },

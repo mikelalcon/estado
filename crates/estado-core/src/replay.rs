@@ -38,6 +38,8 @@ pub struct Task {
     pub context: Vec<(Ts, String)>,
     /// Expected working duration in seconds (latest `TASK_EXPECT` wins).
     pub expect_secs: Option<u64>,
+    /// Priority: 0 (P0: urgent/critical) to 3 (P3: low); latest `TASK_PRIORITY` wins.
+    pub priority: Option<u8>,
     /// Timestamp when the task last entered `IN_PROGRESS` (None when not in progress).
     pub active_since: Option<Ts>,
     pub created: Ts,
@@ -383,6 +385,7 @@ impl Plan {
                             description: None,
                             context: vec![],
                             expect_secs: None,
+                            priority: None,
                             active_since: None,
                             created: at,
                             updated: at,
@@ -449,6 +452,7 @@ impl Plan {
                 self.with_task(*id, at, |t| t.context.push((at, text.clone())))
             }
             Event::Expect { id, secs } => self.with_task(*id, at, |t| t.expect_secs = Some(*secs)),
+            Event::TaskPriority { id, p } => self.with_task(*id, at, |t| t.priority = Some(*p)),
             Event::DetailOn { .. }
             | Event::DetailOff { .. }
             | Event::About { .. }

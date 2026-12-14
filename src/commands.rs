@@ -8,7 +8,7 @@ use crate::replay::Board;
 use crate::store::{CmdError, Store};
 pub use crate::write::{
     MAX_ABOUT, MAX_CHOICE, MAX_NAME, MAX_OPTIONS, MAX_TEXT, Outcome, RecallAction, check, word,
-    write_message, write_message_on, write_name, write_recall,
+    write_message, write_message_on, write_name, write_recall, write_task_priority,
 };
 use std::path::Path;
 
@@ -44,6 +44,7 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             first,
             second,
             body,
+            priority,
         } => {
             let (parent, title) = match second {
                 None => (None, first),
@@ -63,6 +64,9 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                     id,
                     title: title.clone(),
                 }];
+                if let Some(p) = priority {
+                    evs.push(Event::TaskPriority { id, p: *p });
+                }
                 if let Some(desc) = body.as_ref().filter(|s| !s.trim().is_empty()) {
                     evs.push(Event::Described {
                         id,
@@ -73,6 +77,7 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 Ok((lines, ok(id.to_string(), None)))
             })
         }
+        Cmd::Priority { id, priority } => write_task_priority(store, *id, *priority),
         Cmd::Start { id, expect } => {
             transition_with_expect(store, *id, "IN_PROGRESS", expect.as_deref(), |id| {
                 Event::Start { id }

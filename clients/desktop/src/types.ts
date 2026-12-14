@@ -98,6 +98,7 @@ export interface TaskView {
   context?: TaskContextNote[];
   history?: TaskHistoryEvent[];
   expect_secs?: number | null;
+  priority?: number | null;
   active_since?: string | null;
   working_secs?: number;
   waiting_secs?: number;

@@ -345,12 +345,13 @@ fn task_lines(v: &ProjectView, width: usize) -> (Vec<BodyLine>, usize) {
         } else {
             ("", top_w)
         };
-        let left = format!(
-            "{indent}{} {:<idw$} {}",
+        let prio = t.priority.map_or(String::new(), |p| format!("P{p} "));
+        let prefix = format!(
+            "{indent}{} {:<idw$} ",
             glyphs::status(t.status),
-            t.id.to_string(),
-            t.title
+            t.id.to_string()
         );
+        let left = format!("{prefix}{prio}{}", t.title);
         let style = match t.status {
             Status::Done | Status::Cancelled => DIM,
             _ => Style::new(),
@@ -363,8 +364,20 @@ fn task_lines(v: &ProjectView, width: usize) -> (Vec<BodyLine>, usize) {
         } else {
             task_right(plan, t, v, false)
         };
+        let mut line = row(&left, &right, width, style);
+        if let Some(p) = t.priority
+            && !matches!(t.status, Status::Done | Status::Cancelled)
+        {
+            let first = line.spans.remove(0).content.into_owned();
+            let colored = styled(
+                first,
+                &[(prefix.len(), style), (prio.len(), priority_style(p))],
+                style,
+            );
+            line.spans.splice(0..0, colored.spans);
+        }
         out.push(BodyLine {
-            line: row(&left, &right, width, style),
+            line,
             target: Some(Target::Task(t.id)),
         });
     }
@@ -3402,6 +3415,21 @@ pub(crate) mod tests {
         assert!(app.compose.is_none());
         assert_eq!(app.name, "PF rewrite");
         assert!(log_text(&d).contains("PROJECT_NAME \"PF rewrite\""));
+    }
+
+    #[test]
+    fn task_rows_show_priority_in_color() {
+        let log = "# estado log v1\n\
+2026-12-10T10:00:00+00:00 NEW_TASK 1 \"Ship fix\"\n\
+2026-12-10T10:01:00+00:00 TASK_PRIORITY 1 P0\n";
+        let (_d, app) = app_with(log);
+        let mut t = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let l = lines(t.backend().buffer());
+        assert!(
+            l.iter().any(|row| row.contains("1 P0 Ship fix")),
+            "{l:#?}"
+        );
     }
 
     #[test]

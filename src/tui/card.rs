@@ -243,10 +243,13 @@ fn items_for(plan: &Plan, id: TaskId) -> Vec<(&TimelineItem, &Event)> {
 fn title_parts(plan: &Plan, id: TaskId, outer: usize) -> (String, String, bool) {
     let room = outer.saturating_sub(2);
     let (title, right) = match plan.task(id) {
-        Some(t) => (
-            format!(" {id} {} ", clean(&t.title)),
-            format!(" {} {} ", glyphs::status(t.status), status_name(t.status)),
-        ),
+        Some(t) => {
+            let prio = t.priority.map_or(String::new(), |p| format!("P{p} "));
+            (
+                format!(" {id} {prio}{} ", clean(&t.title)),
+                format!(" {} {} ", glyphs::status(t.status), status_name(t.status)),
+            )
+        }
         None => (format!(" {id} "), String::new()),
     };
     let glyph_only = right

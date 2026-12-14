@@ -245,8 +245,9 @@ estado about "what is being built"        the project's one-line description (ma
 estado name ["display name"]              show or set the project's display name (max 40 characters)
 estado message [--on ID] "text"           write to the agent (general, or threaded on a task, question, or decision)
 estado reply M3 "text"                    the agent's answer to message M3 (shown in the viewer)
-estado add "title"                        new task            -> 9
-estado add 9 "title"                      new subtask of 9    -> 9.1
+estado add "title" [--priority P0-P3]     new task            -> 9
+estado add 9 "title" [--priority P0-P3]   new subtask of 9    -> 9.1
+estado priority 9.1 P1                    set or change a task's priority (P0 urgent..P3 low)
 estado start 9.1
 estado progress 9.1 40 "what happened" ["why it is slow"]
 estado stall 9.1 Q3                       waiting on question Q3 (or a free-text reason)

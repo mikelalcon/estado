@@ -2,7 +2,7 @@ export type FontScale = "sm" | "md" | "lg" | "xl";
 export type ThemeMode = "dark" | "high-contrast" | "light";
 export type DensityMode = "compact" | "comfy";
 export type DrawerWidth = "normal" | "wide";
-export type TaskSortOrder = "newest" | "active" | "oldest";
+export type TaskSortOrder = "priority" | "newest" | "active" | "oldest";
 export type TaskFilter = "all" | "pending" | "active";
 export type SideTab = "messages" | "decisions" | "recent";
 export type TimeFormat = "relative" | "clock";
@@ -66,6 +66,7 @@ export function loadSettings(): AppSettings {
   }
   const legacyOrder = localStorage.getItem("estado.taskOrder");
   if (
+    legacyOrder === "priority" ||
     legacyOrder === "newest" ||
     legacyOrder === "active" ||
     legacyOrder === "oldest"
@@ -92,7 +93,10 @@ export function loadSettings(): AppSettings {
       base.drawerWidth = parsed.drawerWidth;
     }
     if (
-      isOneOf(parsed.defaultTaskOrder, ["newest", "active", "oldest"] as const)
+      isOneOf(
+        parsed.defaultTaskOrder,
+        ["priority", "newest", "active", "oldest"] as const
+      )
     ) {
       base.defaultTaskOrder = parsed.defaultTaskOrder;
     }

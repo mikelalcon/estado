@@ -118,6 +118,11 @@ pub enum Event {
         id: TaskId,
         secs: u64,
     },
+    /// Task or subtask priority: 0 (P0: urgent/critical) to 3 (P3: low); latest wins.
+    TaskPriority {
+        id: TaskId,
+        p: u8,
+    },
     DetailOn {
         reason: Option<String>,
     },
@@ -226,6 +231,8 @@ pub const EVENT_NAMES: &[&str] = &[
     "SUBTASK_CONTEXT",
     "TASK_EXPECT",
     "SUBTASK_EXPECT",
+    "TASK_PRIORITY",
+    "SUBTASK_PRIORITY",
     "DETAIL_ON",
     "DETAIL_OFF",
     "PROJECT_ABOUT",
@@ -287,6 +294,7 @@ impl Event {
             Event::Described { id, .. } => pick(id, "TASK_DESCRIBED", "SUBTASK_DESCRIBED"),
             Event::Context { id, .. } => pick(id, "TASK_CONTEXT", "SUBTASK_CONTEXT"),
             Event::Expect { id, .. } => pick(id, "TASK_EXPECT", "SUBTASK_EXPECT"),
+            Event::TaskPriority { id, .. } => pick(id, "TASK_PRIORITY", "SUBTASK_PRIORITY"),
             Event::DetailOn { .. } => "DETAIL_ON",
             Event::DetailOff { .. } => "DETAIL_OFF",
             Event::About { .. } => "PROJECT_ABOUT",
@@ -327,6 +335,7 @@ impl Event {
                 vec![word(id), text(t)]
             }
             Event::Expect { id, secs } => vec![word(id), word(format!("{secs}s"))],
+            Event::TaskPriority { id, p } => vec![word(id), word(format!("P{p}"))],
             Event::DetailOn { reason } | Event::DetailOff { reason } => {
                 let mut v = vec![];
                 opt_text(&mut v, reason);
@@ -512,6 +521,10 @@ impl Event {
             "TASK_EXPECT" => Event::Expect {
                 id: a.id()?,
                 secs: parse_duration_secs(&a.word()?)?,
+            },
+            "TASK_PRIORITY" => Event::TaskPriority {
+                id: a.id()?,
+                p: parse_priority(&a.word()?)?,
             },
             "DETAIL_ON" => Event::DetailOn {
                 reason: a.opt_text(),

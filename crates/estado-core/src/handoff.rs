@@ -60,8 +60,9 @@ fn fenced(text: &str, out: &mut Vec<String>) {
 
 fn task_block(plan: &Plan, t: &Task, detail: bool, tz: &jiff::tz::TimeZone, out: &mut Vec<String>) {
     let level = if t.id.is_sub() { "####" } else { "###" };
+    let prio = t.priority.map_or(String::new(), |p| format!(" [P{p}]"));
     let mut head = format!(
-        "{level} {} {} - {}",
+        "{level} {} {}{prio} - {}",
         t.id,
         quote(&t.title),
         state_name(t.status)

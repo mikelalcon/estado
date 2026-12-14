@@ -50,6 +50,7 @@ mod tests {
             "estado detail",
             "estado about",
             "estado name",
+            "estado priority",
             "estado wait",
         ] {
             assert!(SKILL_MD.contains(v), "{v}");

@@ -96,7 +96,8 @@ pub fn event_task(ev: &Event) -> Option<TaskId> {
         | Pr { id, .. }
         | Described { id, .. }
         | Context { id, .. }
-        | Expect { id, .. } => Some(*id),
+        | Expect { id, .. }
+        | TaskPriority { id, .. } => Some(*id),
         Ask { task, .. } | Decide { task, .. } => *task,
         Message {
             target: Some(EntityId::Task(id)),
@@ -168,6 +169,7 @@ pub fn phrase(e: &Event) -> Option<String> {
             "expected duration ~{}",
             crate::event::format_duration(*secs)
         ),
+        TaskPriority { p, .. } => format!("priority P{p}"),
         Message {
             target: Some(t),
             text,

@@ -159,7 +159,9 @@ export function ProjectBoard({
     }
   };
 
-  const changeTaskOrder = (next: "newest" | "active" | "oldest") => {
+  const changeTaskOrder = (
+    next: "priority" | "newest" | "active" | "oldest"
+  ) => {
     onUpdateSettings({ defaultTaskOrder: next });
   };
 
@@ -223,6 +225,32 @@ export function ProjectBoard({
           children: n.children.filter(keep),
         }))
         .filter((n) => keep(n.task) || n.children.length > 0);
+    }
+    if (taskOrder === "priority") {
+      const rank = (t: TaskView) => t.priority ?? 99;
+      const effectiveRank = (n: { task: TaskView; children: TaskView[] }) => {
+        const openChildRanks = n.children
+          .filter(isPending)
+          .map(rank);
+        return Math.min(rank(n.task), ...openChildRanks);
+      };
+      const hasOpen = (n: { task: TaskView; children: TaskView[] }) =>
+        isPending(n.task) || n.children.some(isPending);
+      const rev = [...nodes].reverse().map((n) => ({
+        task: n.task,
+        children: [...n.children].sort((a, b) => {
+          const oa = isPending(a) ? 0 : 1;
+          const ob = isPending(b) ? 0 : 1;
+          if (oa !== ob) return oa - ob;
+          return rank(a) - rank(b);
+        }),
+      }));
+      return rev.sort((a, b) => {
+        const oa = hasOpen(a) ? 0 : 1;
+        const ob = hasOpen(b) ? 0 : 1;
+        if (oa !== ob) return oa - ob;
+        return effectiveRank(a) - effectiveRank(b);
+      });
     }
     if (taskOrder === "newest") {
       return [...nodes].reverse();
@@ -834,6 +862,7 @@ export function ProjectBoard({
               <div className="flex items-center gap-0.5 rounded border border-zinc-800 bg-zinc-900/90 p-0.5 text-[10px]">
                 {(
                   [
+                    { id: "priority", label: "Priority" },
                     { id: "newest", label: "Newest" },
                     { id: "active", label: "Active" },
                     { id: "oldest", label: "Oldest" },
@@ -1411,6 +1440,18 @@ function TaskRow({
           <span className="shrink-0 font-mono text-[11px] font-semibold text-zinc-500">
             {task.id}
           </span>
+          {task.priority !== null && task.priority !== undefined && (
+            <span
+              className={`shrink-0 rounded border px-1 py-0.2 font-mono text-[10px] font-semibold ${
+                doneLike
+                  ? "border-zinc-800 bg-zinc-900 text-zinc-500"
+                  : priorityStyle(task.priority).cls
+              }`}
+              title={`Priority P${task.priority}`}
+            >
+              P{task.priority}
+            </span>
+          )}
           <span
             className={`truncate font-medium ${
               compact ? "text-xs leading-5" : "text-[13px] leading-5"

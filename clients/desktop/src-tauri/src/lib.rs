@@ -578,6 +578,23 @@ async fn send_message(
 }
 
 #[tauri::command]
+async fn set_task_priority(
+    state: State<'_, SharedState>,
+    server: String,
+    project_id: String,
+    task_id: String,
+    priority: u8,
+    idempotency_key: Option<String>,
+) -> Result<Value, String> {
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let client = st.client_for(&server)?;
+        client.set_task_priority(&project_id, &task_id, priority, idempotency_key.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn rename_project(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -871,6 +888,7 @@ pub fn run() {
             reply_question,
             reply_question_text,
             send_message,
+            set_task_priority,
             rename_project,
             forget_project,
             add_server,

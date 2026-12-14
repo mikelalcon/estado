@@ -177,6 +177,13 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             None
         }
+        Event::TaskPriority { id, p } => {
+            live(plan, *id)?;
+            if *p > 3 {
+                return usage(format!("priority must be P0 to P3, got P{p}"));
+            }
+            None
+        }
         Event::Ask { task, .. } => {
             if let Some(t) = task {
                 live(plan, *t)?;
@@ -392,6 +399,22 @@ pub fn write_message_on(
         check(b, &ev)?;
         Ok((ev, ok(format!("{m} SENT"), None)))
     })
+}
+
+/// Set a task or subtask's priority (`TASK_PRIORITY ID Pn`), idempotent when unchanged.
+/// Used by both CLI and `estado-server`.
+pub fn write_task_priority(store: &Store, id: TaskId, p: u8) -> Result<Outcome, CmdError> {
+    let now = crate::clock::now();
+    store.transact_opt_at(&now, |b| {
+        let ev = Event::TaskPriority { id, p };
+        check(b, &ev)?;
+        let same = b
+            .current()
+            .task(id)
+            .is_some_and(|t| t.priority == Some(p));
+        Ok((!same).then_some(ev))
+    })?;
+    Ok(ok(format!("{id} PRIORITY P{p}"), None))
 }
 
 /// Set the project's display name (`PROJECT_NAME "..."`), idempotent when unchanged.

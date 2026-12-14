@@ -532,6 +532,32 @@ impl Client {
         }
     }
 
+    /// `POST /v1/projects/{id}/tasks/{task_id}/priority`: set a task's priority (0..=3).
+    pub fn set_task_priority(
+        &self,
+        id: &str,
+        task_id: &str,
+        priority: u8,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = serde_json::json!({ "priority": priority });
+        let mut headers = Vec::new();
+        if let Some(k) = idempotency_key {
+            headers.push(("Idempotency-Key", k));
+        }
+        let (code, v) = self.request_with(
+            "POST",
+            &format!("/v1/projects/{id}/tasks/{task_id}/priority"),
+            Some(&body),
+            &headers,
+        )?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
     /// `POST /v1/projects/{id}/name`: set a project's display name.
     pub fn rename_project(
         &self,

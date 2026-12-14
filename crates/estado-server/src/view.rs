@@ -250,6 +250,7 @@ fn task(plan: &Plan, t: &Task, now: jiff::Timestamp) -> Value {
         "context": context,
         "history": task_history(plan, t.id),
         "expect_secs": t.expect_secs,
+        "priority": t.priority,
         "active_since": t.active_since.map(ts),
         "working_secs": working_secs,
         "waiting_secs": waiting_secs,

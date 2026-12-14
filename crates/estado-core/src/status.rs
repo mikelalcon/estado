@@ -99,7 +99,8 @@ fn timeline_items(plan: &Plan, n: usize, now: jiff::Timestamp) -> Vec<String> {
 }
 
 fn stalled_line(plan: &Plan, t: &Task, full: bool) -> String {
-    let mut s = format!("STALLED {} {}", t.id, qs(&t.title, full));
+    let prio = t.priority.map_or(String::new(), |p| format!(" P{p}"));
+    let mut s = format!("STALLED {}{prio} {}", t.id, qs(&t.title, full));
     match &t.stall {
         Some(Stall::Question(q)) => {
             let state = plan.questions.get(q).map(|x| &x.state);
@@ -120,7 +121,8 @@ fn stalled_line(plan: &Plan, t: &Task, full: bool) -> String {
 }
 
 fn in_progress_line(plan: &Plan, t: &Task, full: bool) -> String {
-    let mut s = format!("IN_PROGRESS {} {}", t.id, qs(&t.title, full));
+    let prio = t.priority.map_or(String::new(), |p| format!(" P{p}"));
+    let mut s = format!("IN_PROGRESS {}{prio} {}", t.id, qs(&t.title, full));
     if let Some(p) = plan.pct(t.id) {
         s.push_str(&format!(" {p}%"));
     }
@@ -219,11 +221,19 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         .collect();
 
     let mut tail = Vec::new();
-    let next: Vec<String> = tasks
+    let mut next_tasks: Vec<&Task> = tasks
         .iter()
+        .copied()
         .filter(|t| t.status == Status::Defined && plan.is_leaf(t))
+        .collect();
+    next_tasks.sort_by_key(|t| (t.priority.unwrap_or(4), t.id));
+    let next: Vec<String> = next_tasks
+        .into_iter()
         .take(3)
-        .map(|t| format!("{} {}", t.id, qs(&t.title, opts.full)))
+        .map(|t| {
+            let prio = t.priority.map_or(String::new(), |p| format!(" P{p}"));
+            format!("{}{prio} {}", t.id, qs(&t.title, opts.full))
+        })
         .collect();
     if !next.is_empty() {
         tail.push(format!("NEXT {}", next.join(" · ")));

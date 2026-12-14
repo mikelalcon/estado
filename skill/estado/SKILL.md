@@ -32,8 +32,9 @@ estado init [--detail]                    start the log in the current folder
 estado about "what is being built"        one line, max 100 characters (latest wins)
 estado name ["display name"]              show or set the project's display name (max 40 characters)
 estado reply M3 "answer"                  answer the user's message M3
-estado add "short title" [--body "context"] new task            -> 9
-estado add 9 "short title" [--body "…"]   new subtask of 9    -> 9.1
+estado add "short title" [--priority P0-P3] [--body "…"]  new task -> 9
+estado add 9 "short title" [--priority P0-P3] [--body "…"] new subtask -> 9.1
+estado priority 9.1 P1                    set or change task priority (P0 urgent..P3 low)
 estado start 9.1 [--expect 15m]
 estado progress 9.1 40 "what happened" ["why it is slow"] [--expect 30m]
 estado stall 9.1 Q3                       waiting on question Q3
@@ -86,7 +87,8 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
 
 - Right after `estado init`, or when the summary says there is no description: `estado about`,
   one line on what is being built. Run it again when your understanding changes.
-- Log the plan as soon as it exists: one `add` per task, subtasks under their parent.
+- Log the plan as soon as it exists: one `add` per task, subtasks under their parent; set
+  `--priority P0..P3` (or `estado priority ID Pn`) so it is clear why work is ordered this way.
 - Log every transition when it happens, not in a batch at the end: start, progress at
   meaningful steps (a sentence, not an essay), stall, resume, done, fail, cancel.
   Run `start` before you touch a step and `done` right after it: the viewer shows what

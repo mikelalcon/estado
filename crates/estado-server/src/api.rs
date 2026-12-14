@@ -50,6 +50,7 @@ fn method_for(parts: &[&str]) -> Option<&'static str> {
         ["v1", "projects", _, "log" | "view"] => Some("GET"),
         ["v1", "projects", _, "messages"] => Some("POST"),
         ["v1", "projects", _, "name"] => Some("POST"),
+        ["v1", "projects", _, "tasks", _, "priority"] => Some("POST"),
         ["v1", "projects", _, "questions", _, "reply"] => Some("POST"),
         ["v1", "projects", _, "forget"] => Some("POST"),
         _ => None,
@@ -156,6 +157,7 @@ fn project_route(
             Err(e) => missing(root, e),
         },
         ["questions", q, "reply"] => reply(root, q, &req.body),
+        ["tasks", id, "priority"] => task_priority(root, id, &req.body),
         ["messages"] => message(root, &req.body, who),
         ["name"] => rename(root, &req.body),
         ["forget"] => forget(home, root),
@@ -255,6 +257,34 @@ fn forget(home: &Path, root: &Path) -> Reply {
     match estado_core::registry::forget(home, root) {
         Ok(()) => Reply::Json(200, json!({ "ok": true })),
         Err(e) => error(500, format!("cannot update project registry: {e}")),
+    }
+}
+
+/// `POST /v1/projects/{id}/tasks/{task_id}/priority` `{priority: 0..3 | "P0".."P3"}`.
+fn task_priority(root: &Path, id: &str, body: &[u8]) -> Reply {
+    use estado_core::event::parse_priority;
+    use estado_core::ids::TaskId;
+    use estado_core::store::Store;
+    use estado_core::write::write_task_priority;
+    let Ok(task_id) = id.parse::<TaskId>() else {
+        return error(404, format!("no such task: {id}"));
+    };
+    let o = match body_object(body) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let p = match o.get("priority") {
+        Some(Value::Number(n)) => n.as_u64().filter(|&v| v <= 3).map(|v| v as u8),
+        Some(Value::String(s)) => parse_priority(s),
+        _ => None,
+    };
+    let Some(p) = p else {
+        return error(400, "priority must be 0..3 or P0..P3");
+    };
+    let store = Store::new(root.to_path_buf());
+    match write_reply(write_task_priority(&store, task_id, p), 400) {
+        Ok(_) => Reply::Json(200, json!({ "ok": true, "id": task_id.to_string(), "priority": p })),
+        Err(r) => r,
     }
 }
 
@@ -619,5 +649,40 @@ mod tests {
         assert_eq!(v["messages"][0]["m"], "M1");
         assert_eq!(v["messages"][0]["target"], "Q1");
         assert_eq!(v["messages"][0]["text"], "Can we tune level?");
+    }
+
+    #[test]
+    fn task_priority_endpoint_sets_priority_and_exposes_in_view() {
+        let h = tempfile::tempdir().unwrap();
+        let proj = h.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = estado_core::project::init(&proj).unwrap();
+        estado_core::registry::add(h.path(), &proj).unwrap();
+        let pid = project_id(&proj);
+        std::fs::write(
+            proj.join(".estado/log"),
+            "# estado log v1\n2026-12-10T10:00:00+00:00 NEW_TASK 1 \"Build cache\"\n",
+        )
+        .unwrap();
+
+        let replays = Replays::default();
+        let body = r#"{"priority":0}"#;
+        let req = Request {
+            method: "POST".into(),
+            path: format!("/v1/projects/{pid}/tasks/1/priority"),
+            query: Vec::new(),
+            token: None,
+            idempotency_key: None,
+            len: body.len(),
+            body: body.as_bytes().to_vec(),
+        };
+        let Reply::Json(status, res) = route(h.path(), &req, &Who::Local, &replays) else {
+            panic!("expected json");
+        };
+        assert_eq!(status, 200);
+        assert_eq!(res["priority"], 0);
+
+        let v = crate::view::view_of_with_home(&proj, &pid, Some(h.path())).unwrap();
+        assert_eq!(v["tasks"][0]["priority"], 0);
     }
 }

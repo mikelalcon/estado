@@ -105,6 +105,15 @@ pub enum Cmd {
         /// Full self-contained explanation for someone unfamiliar with the problem
         #[arg(long, alias = "desc", allow_hyphen_values = true, value_name = "TEXT")]
         body: Option<String>,
+        /// Priority: P0 urgent/critical, P1 high, P2 normal, P3 low
+        #[arg(long, value_parser = parse_priority_arg)]
+        priority: Option<u8>,
+    },
+    /// Set or change a task or subtask's priority (P0-P3)
+    Priority {
+        id: TaskId,
+        #[arg(value_parser = parse_priority_arg, value_name = "P0-P3")]
+        priority: u8,
     },
     Start {
         id: TaskId,

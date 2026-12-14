@@ -61,6 +61,7 @@ interface DetailDrawerProps {
     target?: string | null,
     projectIdOverride?: string
   ) => Promise<void>;
+  onSetTaskPriority?: (taskId: string, priority: number) => Promise<void>;
   onVoiceError?: (msg: string) => void;
 }
 
@@ -76,6 +77,7 @@ export function DetailDrawer({
   onJumpToProject,
   onReplyQuestion,
   onSendMessage,
+  onSetTaskPriority,
   onVoiceError,
 }: DetailDrawerProps) {
   const [busy, setBusy] = useState(false);
@@ -458,6 +460,13 @@ export function DetailDrawer({
                 <span className="font-mono text-sm font-semibold text-zinc-300">
                   {task.id}
                 </span>
+                {task.priority !== null && task.priority !== undefined && (
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${priorityStyle(task.priority).cls}`}
+                  >
+                    P{task.priority}
+                  </span>
+                )}
                 <span
                   className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold ${statusMeta(task.status).pill}`}
                 >
@@ -486,9 +495,46 @@ export function DetailDrawer({
                 <h3 className="text-base font-semibold leading-snug text-zinc-100">
                   {task.title}
                 </h3>
-                <div className="mt-1.5 flex flex-wrap gap-3 text-[11px] text-zinc-500">
-                  <span>Created {formatClock(task.created)}</span>
-                  <span>Updated {formatClock(task.updated)}</span>
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-3 text-[11px] text-zinc-500">
+                    <span>Created {formatClock(task.created)}</span>
+                    <span>Updated {formatClock(task.updated)}</span>
+                  </div>
+                  {onSetTaskPriority && (
+                    <div className="flex items-center gap-1">
+                      <span className="text-[10px] text-zinc-500">
+                        Priority
+                      </span>
+                      {[0, 1, 2, 3].map((p) => {
+                        const active = task.priority === p;
+                        const style = priorityStyle(p);
+                        return (
+                          <button
+                            key={p}
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              if (active || busy) return;
+                              setBusy(true);
+                              try {
+                                await onSetTaskPriority(task.id, p);
+                              } finally {
+                                setBusy(false);
+                              }
+                            }}
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold transition disabled:opacity-50 ${
+                              active
+                                ? style.cls
+                                : "border-zinc-800 bg-zinc-950 text-zinc-500 hover:border-zinc-700 hover:text-zinc-200"
+                            }`}
+                            title={`Set priority to P${p}`}
+                          >
+                            P{p}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 
