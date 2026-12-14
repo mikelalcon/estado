@@ -168,6 +168,11 @@ fn row(left: &str, right: &str, width: usize, style: Style) -> Line<'static> {
 
 fn task_right(plan: &Plan, t: &Task, v: &ProjectView, with_age: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if let Some(owner) = &t.owner {
+        parts.push(format!("@{owner}"));
+    } else if let Some(offer) = &t.offered_to {
+        parts.push(format!("->@{}", offer.to));
+    }
     if t.status == Status::InProgress
         && let Some(p) = plan.pct(t.id)
     {
@@ -365,6 +370,29 @@ fn task_lines(v: &ProjectView, width: usize) -> (Vec<BodyLine>, usize) {
             task_right(plan, t, v, false)
         };
         let mut line = row(&left, &right, width, style);
+        if let Some(owner) = t.owner.as_deref()
+            && !matches!(t.status, Status::Done | Status::Cancelled)
+            && let Some(info) = v.board.agents.get(owner)
+            && let Some(last_span) = line.spans.last_mut()
+        {
+            let tag = format!("@{owner}");
+            if last_span.content.contains(&tag) {
+                let text = last_span.content.as_ref().to_string();
+                if let Some(pos) = text.find(&tag) {
+                    let color = super::colors::agent_color(&info.color);
+                    let mut rebuilt = Vec::new();
+                    if pos > 0 {
+                        rebuilt.push(Span::styled(text[..pos].to_string(), style));
+                    }
+                    rebuilt.push(Span::styled(tag.clone(), Style::new().fg(color)));
+                    if pos + tag.len() < text.len() {
+                        rebuilt.push(Span::styled(text[pos + tag.len()..].to_string(), style));
+                    }
+                    line.spans.pop();
+                    line.spans.extend(rebuilt);
+                }
+            }
+        }
         if let Some(p) = t.priority
             && !matches!(t.status, Status::Done | Status::Cancelled)
         {
@@ -646,13 +674,10 @@ fn footer_text(past: bool, pending: bool, w: usize) -> String {
                 "[tab] window  [enter] open  [→] details  [m] message  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
             ),
             format!(
-                "[tab] window  [enter] open  [→] details  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
+                "[tab] window  [enter] open  [m] msg  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
             ),
             format!(
-                "[tab] window  [enter] open  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
-            ),
-            format!(
-                "[tab] window  [enter] open  [t] timeline  [p] past  [a] all  {long}  [q] quit"
+                "[enter] open  [m] msg  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"
             ),
             format!("[enter] open  [t] timeline  [p] past plans  [a] all  {long}  [q] quit"),
             format!("[enter] open  [t] timeline  [p] past  [a] all  {long}  [q] quit"),
@@ -736,7 +761,25 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
         title.push_str(" · detail");
     }
     let right = format!("{} {done}/{total}", glyphs::bar(done, total, 10));
+    let active_agents = v.board.active_agents();
+    let roster_summary = (!active_agents.is_empty()).then(|| {
+        active_agents
+            .iter()
+            .map(|a| {
+                let star = if v.board.master.as_deref() == Some(a.handle.as_str()) {
+                    "*"
+                } else {
+                    ""
+                };
+                format!("@{}{star}", a.handle)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
     let mut extra: Vec<&str> = v.presence.map(Presence::label).into_iter().collect();
+    if let Some(r) = roster_summary.as_deref() {
+        extra.push(r);
+    }
     extra.extend(v.board.about.as_deref());
     let head = match extra.is_empty() {
         false => {
@@ -772,26 +815,88 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     }
 }
 
+/// Sorted active agents for recipient selection: master first, then handle order.
+fn compose_active_agents(board: &Board) -> Vec<&crate::replay::AgentInfo> {
+    let mut active = board.active_agents();
+    active.sort_by(|a, b| {
+        let am = board.master.as_deref() == Some(a.handle.as_str());
+        let bm = board.master.as_deref() == Some(b.handle.as_str());
+        (!am, a.handle.as_str()).cmp(&(!bm, b.handle.as_str()))
+    });
+    active
+}
+
+/// Ordered recipient choices for Tab cycling: `None` (auto/master) followed by explicit handles
+/// distinct from the auto target.
+fn compose_recipient_slots(board: &Board) -> Vec<Option<String>> {
+    let active = compose_active_agents(board);
+    if active.is_empty() {
+        return vec![None];
+    }
+    let auto_handle = board
+        .master
+        .as_deref()
+        .filter(|m| active.iter().any(|a| a.handle == *m))
+        .or_else(|| active.first().map(|a| a.handle.as_str()));
+    let mut slots = vec![None];
+    for a in &active {
+        if Some(a.handle.as_str()) != auto_handle {
+            slots.push(Some(a.handle.clone()));
+        }
+    }
+    slots
+}
+
 /// The compose box: over the bottom of the screen, its keys in the footer row.
-fn render_compose(f: &mut Frame, area: Rect, c: &Compose, presence: Presence) {
+fn render_compose(f: &mut Frame, area: Rect, c: &Compose, presence: Presence, board: &Board) {
     if area.height < 4 || area.width < 10 {
         return;
     }
     let h = 6.min(area.height - 1);
     let bottom = area.y + area.height - 1;
     let r = Rect::new(area.x, bottom - h, area.width, h);
+    let active = compose_active_agents(board);
+    let can_switch = active.len() > 1 || c.to.is_some();
+    let target_label = if board.agents.is_empty() {
+        None
+    } else if let Some(explicit) = c.to.as_deref() {
+        let mode = board
+            .agents
+            .get(explicit)
+            .map(|a| if a.active { a.mode.word() } else { "offline" })
+            .unwrap_or("agent");
+        Some(format!("@{explicit} ({mode})"))
+    } else {
+        board
+            .master
+            .as_deref()
+            .and_then(|m| active.iter().find(|a| a.handle == m).copied())
+            .or_else(|| active.first().copied())
+            .map(|auto| format!("@{} ({})", auto.handle, auto.mode.word()))
+    };
+    let msg_keys = if can_switch {
+        "[enter] send  [Tab] recipient  [Esc] cancel"
+    } else {
+        "[enter] send  [Esc] cancel"
+    };
     let (title, hint, right_tag, keys) = match c.kind {
         ComposeKind::Message(None) => (
-            " Message to the agent ".to_string(),
+            match target_label {
+                Some(ref lbl) => format!(" Message to {lbl} "),
+                None => " Message to the agent ".to_string(),
+            },
             "Anything: a correction, a new focus, a question, an idea.".to_string(),
             format!(" {} ", presence.label()),
-            "[enter] send  [Esc] cancel",
+            msg_keys,
         ),
         ComposeKind::Message(Some(target)) => (
-            format!(" Message on {target} "),
+            match target_label {
+                Some(ref lbl) => format!(" Message on {target} -> {lbl} "),
+                None => format!(" Message on {target} "),
+            },
             format!("Stays in {target}'s thread; the agent replies here."),
             format!(" {} ", presence.label()),
-            "[enter] send  [Esc] cancel",
+            msg_keys,
         ),
         ComposeKind::Rename => (
             " Rename project ".to_string(),
@@ -910,6 +1015,7 @@ pub enum ComposeKind {
 pub struct Compose {
     pub kind: ComposeKind,
     pub text: String,
+    pub to: Option<String>,
 }
 
 /// Said after a reply or message when no agent runs: it waits in the log.
@@ -1479,19 +1585,9 @@ impl App {
             return;
         };
         match t {
-            // The default: take a pick the agent is at least 90% sure of, else ask again.
-            Target::Question(q) => {
-                let sure = p
-                    .questions
-                    .get(&q)
-                    .and_then(|x| x.pick.as_ref())
-                    .map(|x| x.0);
-                if sure.is_some_and(|s| s >= 90) {
-                    self.reply(q, Some(RecallHow::Accept), None);
-                } else {
-                    self.reply(q, None, None);
-                }
-            }
+            // Enter/click on a question safely opens the question card (no accidental reply write).
+            // Use `y` on the project list for quick-accept, or choose an action inside the card.
+            Target::Question(q) => self.open_details(Target::Question(q)),
             Target::Task(id) => self.open_task(id),
             Target::Decision(d) => self.open_decision(d),
             Target::Event(i) => {
@@ -1722,7 +1818,8 @@ impl App {
                         return;
                     };
                     let cmd = Cmd::Message {
-                        text: trimmed,
+                        args: vec![trimmed],
+                        to: c.to.clone(),
                         on: target,
                         from: None,
                     };
@@ -1762,17 +1859,34 @@ impl App {
 
     /// Keys while the compose box is open: they all belong to it.
     fn key_compose(&mut self, k: KeyEvent) -> bool {
-        let Some(c) = self.compose.as_mut() else {
+        let Some(kind) = self.compose.as_ref().map(|c| c.kind) else {
             return false;
         };
         match k.code {
             KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return true,
             KeyCode::Esc => self.compose = None,
+            KeyCode::Tab if matches!(kind, ComposeKind::Message(_)) => {
+                let slots = compose_recipient_slots(&self.board);
+                if let Some(c) = self.compose.as_mut() {
+                    let idx = slots.iter().position(|s| s == &c.to);
+                    let next = match idx {
+                        Some(i) => (i + 1) % slots.len(),
+                        None => 0,
+                    };
+                    c.to = slots[next].clone();
+                }
+            }
             KeyCode::Backspace => {
-                c.text.pop();
+                if let Some(c) = self.compose.as_mut() {
+                    c.text.pop();
+                }
             }
             KeyCode::Enter => self.send_message(),
-            KeyCode::Char(ch) if !k.modifiers.contains(KeyModifiers::CONTROL) => c.text.push(ch),
+            KeyCode::Char(ch) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(c) = self.compose.as_mut() {
+                    c.text.push(ch);
+                }
+            }
             _ => {}
         }
         false
@@ -1893,7 +2007,7 @@ impl App {
             }
         }
         if let Some(c) = &self.compose {
-            render_compose(f, area, c, self.presence);
+            render_compose(f, area, c, self.presence, &self.board);
         }
     }
 
@@ -1930,6 +2044,7 @@ impl App {
             self.compose = Some(Compose {
                 kind: ComposeKind::Rename,
                 text: current,
+                to: None,
             });
             return false;
         }
@@ -1943,9 +2058,21 @@ impl App {
                 _ => None,
             };
             if let Some(target) = target {
+                // Default a Task Card thread message to the task's active owner when active.
+                let default_to = match target {
+                    Some(EntityId::Task(id)) => self
+                        .board
+                        .current()
+                        .task(id)
+                        .and_then(|t| t.owner.as_deref())
+                        .filter(|owner| self.board.agents.get(*owner).is_some_and(|a| a.active))
+                        .map(String::from),
+                    _ => None,
+                };
                 self.compose = Some(Compose {
                     kind: ComposeKind::Message(target),
                     text: String::new(),
+                    to: default_to,
                 });
                 return false;
             }
@@ -2059,6 +2186,12 @@ impl App {
                 ) =>
             {
                 self.scroll = self.scroll.saturating_sub(page);
+            }
+            KeyCode::Char('y') if self.screen == Screen::Project => {
+                self.reconcile_selection();
+                if let Some(Target::Question(q)) = self.selected {
+                    self.reply(q, Some(RecallHow::Accept), None);
+                }
             }
             KeyCode::Enter if matches!(self.screen, Screen::Project | Screen::PastPlan(_)) => {
                 self.reconcile_selection();
@@ -2937,9 +3070,10 @@ pub(crate) mod tests {
         // A release with no press of ours (the press was elsewhere) does nothing.
         mouse_up(&mut app, 4, y1);
         assert_eq!(recalled(&d), 0);
-        // Down and up on the same line is a click.
+        // Down and up on the same line is a click: safely opens the question card without writing.
         click(&mut app, 4, y1);
-        assert_eq!(recalled(&d), 1);
+        assert_eq!(app.screen, Screen::Question(QId(1)));
+        assert_eq!(recalled(&d), 0);
     }
 
     #[test]
@@ -3004,12 +3138,14 @@ pub(crate) mod tests {
         let y = row_of(&app, "Keep it?");
         click(&mut app, 4, y);
         assert_eq!((app.selected, app.focus), (Some(q(1)), Pane::Questions));
-        assert_eq!(recalled(&d), 1);
-        assert_eq!(app.notice.as_deref(), Some("Q1 queued for the agent"));
+        assert_eq!(app.screen, Screen::Question(QId(1)));
+        assert_eq!(recalled(&d), 0);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::Project);
         // A click on a task selects it, focuses Tasks and opens the card; it writes nothing.
         let y = row_of(&app, "beta");
         click(&mut app, 4, y);
-        assert_eq!((app.selected, recalled(&d)), (Some(task(2)), 1));
+        assert_eq!((app.selected, recalled(&d)), (Some(task(2)), 0));
         assert_eq!(app.screen, Screen::Card(TaskId::top(2)));
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.focus, Pane::Tasks);
@@ -3158,14 +3294,21 @@ pub(crate) mod tests {
         crate::presence::touch(d.path());
         app.refresh_presence();
         press(&mut app, KeyCode::BackTab);
+        // First Enter safely opens the question card without writing anything.
         press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Question(QId(1)));
+        assert_eq!(recalled(&d), 0);
+        // Confirming inside the card sends the recall and returns to the project list.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Project);
         assert_eq!(recalled(&d), 1);
         assert_eq!(app.notice.as_deref(), Some("Q1 queued for the agent"));
         let l = screen_lines(&app);
         assert!(find(&l, "Keep it?").contains('💬'), "{l:#?}");
         assert!(!find(&l, "Drop it?").contains('💬'), "{l:#?}");
         assert_eq!(l.last().unwrap(), "Q1 queued for the agent", "{l:#?}");
-        // Enter again: already pending, nothing more written.
+        // Recalling again: already pending, nothing more written.
+        press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Enter);
         assert_eq!(recalled(&d), 1);
         // Delivered: the marker goes away.
@@ -3185,6 +3328,9 @@ pub(crate) mod tests {
         let before = log_text(&d);
         // The viewer has not reloaded yet: its screen still shows Q1 open.
         press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Question(QId(1)));
+        assert_eq!(log_text(&d), before);
+        press(&mut app, KeyCode::Enter);
         assert_eq!(log_text(&d), before);
         assert_eq!(app.notice.as_deref(), Some("Q1 is no longer open"));
         let l = screen_lines(&app);
@@ -3202,13 +3348,17 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::BackTab);
         assert_eq!(app.selected, Some(q(1)));
         let before = log_text(&d);
+        // Enter safely opens the read-only question card and writes nothing.
         press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Question(QId(1)));
+        assert_eq!(log_text(&d), before);
+        press(&mut app, KeyCode::Char('a'));
         assert_eq!(log_text(&d), before);
         assert!(app.notice.as_deref().unwrap().contains("older plan"));
-        let l = screen_lines(&app);
-        assert!(l.last().unwrap().contains("older plan"), "{l:#?}");
+        assert_eq!(app.screen, Screen::PastPlan(0));
         let y = row_of(&app, "Left open?");
         click(&mut app, 4, y);
+        assert_eq!(app.screen, Screen::Question(QId(1)));
         assert_eq!(log_text(&d), before);
     }
 
@@ -3603,24 +3753,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn enter_takes_a_sure_pick_and_otherwise_asks_again() {
+    fn enter_opens_question_safely_and_y_quick_accepts_pick() {
         let (d, mut app) = app_with(&pick_log());
         // An agent is at work, so the notices say nothing about waiting.
         crate::presence::touch(d.path());
         app.refresh_presence();
         press(&mut app, KeyCode::BackTab);
         assert_eq!(app.selected, Some(q(2)), "P0 first");
+        let before = log_text(&d);
+        // Enter safely opens the question card instead of silently firing a recall/accept.
         press(&mut app, KeyCode::Enter);
-        assert!(
-            log_text(&d).ends_with("QUESTION_RECALLED Q2\n"),
-            "60%: ask again"
-        );
+        assert_eq!(app.screen, Screen::Question(QId(2)));
+        assert_eq!(log_text(&d), before);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen, Screen::Project);
+        // Move to Q1 (95% sure) and press `y` to quick-accept from the project screen.
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.selected, Some(q(1)));
-        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('y'));
         assert!(
             log_text(&d).ends_with("QUESTION_RECALLED Q1 accept \"keep\"\n"),
-            "95%: take the pick"
+            "y quick-accepts the pick"
         );
         assert_eq!(
             app.notice.as_deref(),
@@ -3831,6 +3984,7 @@ pub(crate) mod tests {
         let (_d, mut app) = app_with(SEL_LOG);
         press(&mut app, KeyCode::BackTab);
         press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
         assert!(
             app.notice
                 .as_deref()
@@ -3838,6 +3992,38 @@ pub(crate) mod tests {
                 .ends_with("; no agent is running, the next session reads it"),
             "{:?}",
             app.notice
+        );
+    }
+
+    #[test]
+    fn compose_tab_cycles_active_agent_recipients_and_sends_directed_message() {
+        let log = format!(
+            "# estado log v1\n\
+             {T}0+00:00 AGENT_JOIN agy-fox antigravity sky push s1 \"/p\"\n\
+             {T}1+00:00 AGENT_JOIN codex-owl codex amber pull s2 \"/p\"\n\
+             {T}2+00:00 NEW_TASK 1 \"Ship feature\"\n"
+        );
+        let (d, mut app) = app_with(&log);
+        press(&mut app, KeyCode::Char('m'));
+        let l = screen_lines(&app);
+        assert!(
+            l.iter().any(|s| s.contains("Message to @agy-fox (push)")),
+            "{l:#?}"
+        );
+        assert!(l.last().unwrap().contains("[Tab] recipient"), "{l:#?}");
+        press(&mut app, KeyCode::Tab);
+        let l = screen_lines(&app);
+        assert!(
+            l.iter().any(|s| s.contains("Message to @codex-owl (pull)")),
+            "{l:#?}"
+        );
+        type_text(&mut app, "Check tests");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.compose.is_none());
+        assert!(
+            log_text(&d).ends_with("MESSAGE M1 @codex-owl \"Check tests\"\n"),
+            "{}",
+            log_text(&d)
         );
     }
 

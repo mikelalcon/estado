@@ -5,11 +5,9 @@ description: Record project progress in the estado log (tasks, subtasks, progres
 
 # estado: keep the project's progress log current
 
-The user watches this project's progress in the estado viewer instead of asking you
-"where are we?". It replays `.estado/log`, a file you append to through the `estado`
-command. So the log is how the user sees your work: tasks you don't log are invisible,
-and questions you don't log can get buried under long reports.
-The log also restores your own state after a restart or a context compaction.
+The user watches this project's progress in the estado viewer instead of asking "where are we?".
+It replays `.estado/log`, appended via `estado`: tasks or questions you don't log are invisible,
+and the log also restores your state after a restart or compaction.
 
 ## When
 
@@ -47,6 +45,7 @@ estado rename 9.1 "new title"
 estado delete 9.1 ["reason"]              created by mistake (hidden)
 estado ask [9.2] "short question" --priority P1 --pick "what you'd choose" --sure 80
           [--option "A"]... [--body "full context"] -> Q3 (--why aliases --body; max 9 options)
+estado pick Q3 ["new pick"] --sure 90     reevaluate confidence % and/or revise pick on Q3
 estado answer Q3 "summary of the answer"
 estado retire Q3 "why it no longer matters"
 estado decide [Q3] [9.1] "short decision" [--body "full reasoning"] [--alt "option: why not"]... -> D2
@@ -61,14 +60,18 @@ estado clean "reason"                     archive the plan and start fresh
 estado import FILE "how it was reconstructed"
 estado status                             compact summary; --full for everything
 estado handoff [9.1]                      Markdown brief for another agent (whole plan or one task)
-estado wait                               background only, see "Questions the user recalls"
+estado agents                             list active/recent agents, master role, claims, locks, inbox
+estado master [@agent|--take] [--note "…"] show, transfer, or take the single project master role
+estado offer 9.1 @agent ["note"]          offer/delegate a task to another agent
+estado accept 9.1                         accept an offered task (claims and starts it)
+estado lock RESOURCE ["reason"]           acquire advisory lock (`estado unlock RESOURCE` releases)
+estado msg @agent "text"                  message a peer agent (`estado inbox` delivers pending items)
+estado wait [--agent HANDLE]              background only, see "Questions the user recalls"
 ```
 
-Use literal arguments only: no `$(...)`, pipes, redirects or `&&` chains. That keeps
-every call pre-approved and cheap. Put text in double quotes; if it contains `$`,
-a backtick or `!`, use single quotes instead. Question or decision text that starts with
-`-` goes after `--` (`estado decide -- "-v stays"`).
-`-C PATH` (before the command) targets a project from another folder.
+Use literal arguments only (no `$(...)`, pipes, redirects, `&&`) to stay pre-approved. Quote text with
+`"..."` (or `'...'` if it has `$`, backticks, or `!`); text starting with `-` goes after `--`.
+Global flags before the verb: `-C PATH` targets another folder; `--as HANDLE` (or `ESTADO_AGENT`) sets your identity.
 
 ## Lifecycle
 
@@ -89,12 +92,15 @@ When a question is answered, tasks stalled on it show as ready to resume. Resume
   one line on what is being built. Run it again when your understanding changes.
 - Log the plan as soon as it exists: one `add` per task, subtasks under their parent; set
   `--priority P0..P3` (or `estado priority ID Pn`) so it is clear why work is ordered this way.
+  `DEFINED` means proposed/planned/awaiting go-ahead — whenever you produce a plan, review/audit
+  findings, or concrete next-step phases, add them with `estado add` and log any go-ahead question
+  via `estado ask` *before* replying (never leave proposed work only in chat or an artifact).
 - Log every transition when it happens, not in a batch at the end: start, progress at
   meaningful steps (a sentence, not an essay), stall, resume, done, fail, cancel.
   Run `start` before you touch a step and `done` right after it: the viewer shows what
   is in progress now and how long each step took, so a late `start` hides both.
-- Every question you ask the user goes through `estado ask` first. When they answer,
-  `estado answer`. When their reply makes a question moot, `estado retire`.
+- Every question goes through `estado ask` first. While discussing an open question, use `estado pick Q3 ["new pick"] --sure PCT` to update confidence or revise your pick.
+  When answered, `estado answer`; when moot, `estado retire`.
 - A question that blocks a task: `estado ask 9.2 "…"`, then `estado stall 9.2 Q3`.
   After the answer: `estado answer Q3 "…"`, then `estado resume 9.2`.
 - When a choice changes the plan, `estado decide` with a short title, `--body` explaining
@@ -150,16 +156,10 @@ you on its own: don't act on it from there.
 
 The log-line format belongs to the log file. In chat, write normally:
 
-- Ask questions in plain language, labeled with their id, with your pick and how sure you
-  are that it is right, e.g. "Q3: should saves be compressed? I'd compress them, 80% sure".
-  The user can then say "let's talk about Q3", or just "go ahead" when you are sure.
-  Be honest with the number: low when it hangs on the user's taste or facts you lack.
-  Log the same pick and number (`--pick`, `--sure`); add `--option` for distinct choices.
-- Give every question a priority: P0 nothing can move until it is answered, P1 it blocks
-  most of the work or a critical part, P2 important but work goes on, P3 nothing is blocked
-  (the user can step away). Say it in chat too: "Q3 (P2): …".
-- When asked how things are going, summarize in a few plain sentences. Don't paste raw
-  log lines or `estado status` output as the answer.
+- Ask questions in plain language with id, pick, and honest confidence %, e.g. "Q3 (P2): compress
+  saves? I'd compress them, 80% sure". Log the same `--pick`, `--sure`, `--priority` (P0 blocks
+  everything, P1 blocks critical work, P2 important, P3 can wait), and `--option` for distinct choices.
+- When asked how things are going, summarize in plain sentences; don't paste raw log lines or `estado status`.
 
 ## Subagents
 
@@ -173,15 +173,10 @@ estado start 9.2 · estado progress 9.2 PCT "msg" · estado ask 9.2 "question" -
 
 ## Adopting mid-session
 
-When estado starts in a session that already did work (the user asks, or the rule above
-applies late), reconstruct what you can before continuing:
+When estado starts mid-session, reconstruct what you can before continuing:
 
-1. Gather it from the conversation, plan files and `git log`: tasks and their states,
-   commits (sha and time), decisions made, questions still waiting for the user.
-2. Write it with your file tool to `.estado/backfill.txt`, one event per line in the log
-   format, with ids you number yourself (above any id already in `estado status`)
-   and timestamps where you know them
-   (git commit times are good; a line without a timestamp inherits the previous one):
+1. Gather tasks, states, commits, decisions, and open questions from chat, plans, and `git log`.
+2. Write `.estado/backfill.txt` (one event per line, ids above `estado status`, timestamps where known):
 
    ```
    2026-12-01T09:00:00+01:00 NEW_TASK 1 "Design the save format"
@@ -197,12 +192,9 @@ applies late), reconstruct what you can before continuing:
    whole file and lists every bad line by number; fix them and run it again.
    Delete `.estado/backfill.txt` once the import succeeds.
 
-Don't invent detail you don't have: leave out times you don't know, and skip tasks you
-can't place. The viewer marks imported lines as reconstructed. The full line format is
-in `references/format.md`.
+Don't invent detail you don't have; imported lines are marked reconstructed. Format: `references/format.md`.
 
 ## If `estado` is missing
 
-If the command isn't found, tell the user once: "estado isn't installed: run
-`cargo install --path <estado-skill clone>` then `estado install`". Then carry on
-without logging. Don't write the log by hand.
+Tell the user once: "estado isn't installed: run `cargo install --path <estado-skill clone>` then
+`estado install`". Then carry on without logging; don't write the log by hand.

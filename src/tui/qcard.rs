@@ -142,15 +142,34 @@ pub fn body(
     if let Some((sure, p)) = &x.pick {
         out.push(Line::raw(""));
         let head = format!("Pick: {p} · ");
+        let prev_note = if x.pick_history.len() > 1 {
+            let (_, prev_sure, prev_text) = &x.pick_history[x.pick_history.len() - 2];
+            if prev_sure != sure {
+                format!(" (was {prev_sure}%)")
+            } else if prev_text != p {
+                " (revised)".to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         let pct = format!("{sure}% sure");
-        if unicode_width::UnicodeWidthStr::width(head.as_str()) + pct.len() <= width {
-            out.push(Line::from(vec![
-                Span::raw(head),
-                Span::styled(pct, sure_style(*sure)),
-            ]));
+        if unicode_width::UnicodeWidthStr::width(head.as_str()) + pct.len() + prev_note.len()
+            <= width
+        {
+            let mut spans = vec![Span::raw(head), Span::styled(pct, sure_style(*sure))];
+            if !prev_note.is_empty() {
+                spans.push(Span::styled(prev_note, DIM));
+            }
+            out.push(Line::from(spans));
         } else {
             out.extend(wrap("Pick: ", p, width).into_iter().map(Line::raw));
-            out.push(Line::styled(pct, sure_style(*sure)));
+            let mut spans = vec![Span::styled(pct, sure_style(*sure))];
+            if !prev_note.is_empty() {
+                spans.push(Span::styled(prev_note, DIM));
+            }
+            out.push(Line::from(spans));
         }
     }
     match cursor {
@@ -237,7 +256,7 @@ fn title(x: Option<&Question>, q: QId) -> (Line<'static>, Option<Line<'static>>)
 /// plan (each item shows its own shortcut key).
 pub fn footer(x: Option<&Question>, live: bool) -> String {
     if x.is_some_and(|x| live && x.state == QState::Open) {
-        "[↑/↓] move  [enter] send  [Esc] back  [q] quit".to_string()
+        "[↑/↓] move  [enter] send  [m] msg  [Esc] back  [q] quit".to_string()
     } else {
         "[Esc] back  [q] quit".to_string()
     }
@@ -375,7 +394,7 @@ mod tests {
         assert!(buf[(3, row as u16)].modifier.contains(Modifier::REVERSED));
         assert_eq!(
             l.last().unwrap(),
-            "[↑/↓] move  [enter] send  [Esc] back  [q] quit"
+            "[↑/↓] move  [enter] send  [m] msg  [Esc] back  [q] quit"
         );
         let x = unicode_width::UnicodeWidthStr::width(&l[0][..l[0].find("P1").unwrap()]);
         assert_eq!(buf[(x as u16, 0)].fg, Color::Yellow);

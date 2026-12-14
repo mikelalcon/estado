@@ -60,6 +60,7 @@ fn codex_install() {
             .ends_with(" hook codex session-start")
     );
     assert!(codex_cmds(&v, "UserPromptSubmit")[0].ends_with(" hook codex prompt"));
+    assert!(codex_cmds(&v, "PostToolUse")[0].ends_with(" hook codex post-tool-use"));
     assert!(codex_cmds(&v, "Stop")[0].ends_with(" hook codex stop"));
     assert_eq!(
         read(h, ".codex/rules/estado.rules"),

@@ -1,8 +1,8 @@
-use estado_client::Client;
 use estado_client::servers::{
     SavedServer, check_server_name, load_servers, parse_pair_url, prepend_server_addr,
     remove_server, save_server,
 };
+use estado_client::{Client, EventsCancel};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -48,6 +48,25 @@ pub struct PairedClientInfo {
 
 struct WatcherHandle {
     stop: Arc<AtomicBool>,
+    cancel: Arc<Mutex<Option<EventsCancel>>>,
+}
+
+impl WatcherHandle {
+    fn stop_and_cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = lock(&self.cancel).take() {
+            c.cancel();
+        }
+    }
+}
+
+fn is_current_watcher(state: &SharedState, name: &str, stop: &Arc<AtomicBool>) -> bool {
+    if stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    lock(&state.watchers)
+        .get(name)
+        .is_some_and(|w| Arc::ptr_eq(&w.stop, stop))
 }
 
 struct AppState {
@@ -314,22 +333,28 @@ fn fetch_snapshot(
 
 fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option<SavedServer>) {
     let stop = Arc::new(AtomicBool::new(false));
+    let cancel_slot: Arc<Mutex<Option<EventsCancel>>> = Arc::new(Mutex::new(None));
     {
         let mut watchers = lock(&state.watchers);
         if let Some(prev) = watchers.insert(
             name.clone(),
             WatcherHandle {
                 stop: Arc::clone(&stop),
+                cancel: Arc::clone(&cancel_slot),
             },
         ) {
-            prev.stop.store(true, Ordering::Relaxed);
+            prev.stop_and_cancel();
         }
     }
     std::thread::spawn(move || {
         let mut backoff = Duration::from_secs(1);
         let mut saved = saved;
-        while !stop.load(Ordering::Relaxed) {
+        let mut had_stream_before = false;
+        while is_current_watcher(&state, &name, &stop) {
             let (client_opt, snap) = fetch_snapshot(&state.home, &name, saved.as_ref());
+            if !is_current_watcher(&state, &name, &stop) {
+                return;
+            }
             // Keep the watcher's in-memory address list up to date if mDNS discovered a new IP.
             if let (Some(s), Some(active_addr)) = (saved.as_mut(), snap.addr.as_ref())
                 && snap.online
@@ -341,6 +366,9 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
             }
             {
                 let mut clients = lock(&state.clients);
+                if !is_current_watcher(&state, &name, &stop) {
+                    return;
+                }
                 match &client_opt {
                     Some(c) => {
                         clients.insert(name.clone(), c.clone());
@@ -350,25 +378,56 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
                     }
                 }
             }
-            lock(&state.snapshots).insert(name.clone(), snap.clone());
+            {
+                let mut snapshots = lock(&state.snapshots);
+                if !is_current_watcher(&state, &name, &stop) {
+                    return;
+                }
+                snapshots.insert(name.clone(), snap.clone());
+            }
             update_tray_badge(&app, &state);
             let _ = app.emit("estado://server-update", &snap);
 
             let Some(client) = client_opt else {
                 sleep_interruptible(&stop, backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(5));
+                backoff = (backoff * 2).min(Duration::from_secs(10));
                 continue;
             };
 
-            backoff = Duration::from_secs(1);
-            if let Ok(stream) = client.events() {
-                for (ev_name, data) in stream {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
+            let mut received_hello = false;
+            if let Ok(mut stream) = client.events() {
+                *lock(&cancel_slot) = Some(stream.cancel_handle());
+                if !is_current_watcher(&state, &name, &stop) {
+                    if let Some(c) = lock(&cancel_slot).take() {
+                        c.cancel();
+                    }
+                    return;
+                }
+                while let Some((ev_name, data)) = stream.next_until(&stop) {
+                    if !is_current_watcher(&state, &name, &stop) {
+                        break;
+                    }
+                    if ev_name == "hello" {
+                        received_hello = true;
+                        backoff = Duration::from_secs(1);
+                        if had_stream_before {
+                            let _ = app.emit(
+                                "estado://project-changed",
+                                ProjectChangedEvent {
+                                    server: name.clone(),
+                                    project_id: "*".to_string(),
+                                },
+                            );
+                        }
+                        had_stream_before = true;
+                        continue;
                     }
                     if matches!(ev_name.as_str(), "changed" | "projects")
                         && let Ok(v) = client.projects()
                     {
+                        if !is_current_watcher(&state, &name, &stop) {
+                            break;
+                        }
                         let updated = ServerSnapshot {
                             name: name.clone(),
                             is_local: name == "local",
@@ -384,6 +443,9 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
                     if ev_name == "changed"
                         && let Some(pid) = data["id"].as_str().or_else(|| data["project"].as_str())
                     {
+                        if !is_current_watcher(&state, &name, &stop) {
+                            break;
+                        }
                         let _ = app.emit(
                             "estado://project-changed",
                             ProjectChangedEvent {
@@ -393,8 +455,17 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
                         );
                     }
                 }
+                *lock(&cancel_slot) = None;
             }
-            sleep_interruptible(&stop, Duration::from_secs(1));
+            if !is_current_watcher(&state, &name, &stop) {
+                return;
+            }
+            if received_hello {
+                sleep_interruptible(&stop, Duration::from_secs(1));
+            } else {
+                sleep_interruptible(&stop, backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+            }
         }
     });
 }
@@ -562,15 +633,39 @@ async fn send_message(
     project_id: String,
     text: String,
     target: Option<String>,
+    to: Option<String>,
     idempotency_key: Option<String>,
 ) -> Result<Value, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
         let client = st.client_for(&server)?;
-        client.send_message_on(
+        client.send_message_to(
             &project_id,
             &text,
             target.as_deref(),
+            to.as_deref(),
+            idempotency_key.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn set_master(
+    state: State<'_, SharedState>,
+    server: String,
+    project_id: String,
+    handle: String,
+    note: Option<String>,
+    idempotency_key: Option<String>,
+) -> Result<Value, String> {
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let client = st.client_for(&server)?;
+        client.set_master(
+            &project_id,
+            &handle,
+            note.as_deref(),
             idempotency_key.as_deref(),
         )
     })
@@ -622,10 +717,7 @@ async fn rename_project(
         let _ = app.emit("estado://server-update", &snap);
         let _ = app.emit(
             "estado://project-changed",
-            ProjectChangedEvent {
-                server,
-                project_id,
-            },
+            ProjectChangedEvent { server, project_id },
         );
         update_tray_badge(&app, &st);
         Ok(st.ordered_snapshots())
@@ -732,7 +824,7 @@ async fn remove_remote_server(
         }
         remove_server(&st.home, &name)?;
         if let Some(w) = lock(&st.watchers).remove(&name) {
-            w.stop.store(true, Ordering::Relaxed);
+            w.stop_and_cancel();
         }
         lock(&st.clients).remove(&name);
         lock(&st.snapshots).remove(&name);
@@ -888,6 +980,7 @@ pub fn run() {
             reply_question,
             reply_question_text,
             send_message,
+            set_master,
             set_task_priority,
             rename_project,
             forget_project,

@@ -95,23 +95,165 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         }
         return Ok(());
     }
-    if let Cmd::Wait = cmd {
+    let env_actor = std::env::var("ESTADO_AGENT")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let actor_owned = cli.actor.clone().or(env_actor);
+    let actor = actor_owned.as_deref();
+    if let Cmd::Agents = cmd {
+        let store = Store::new(root);
+        let board = store.board()?;
+        if board.agents.is_empty() {
+            say!("AGENTS none");
+            return Ok(());
+        }
+        let plan = board.current();
+        let mut list: Vec<&estado::replay::AgentInfo> = board.agents.values().collect();
+        list.sort_by_key(|a| {
+            (
+                !a.active,
+                board.master.as_deref() != Some(a.handle.as_str()),
+                a.handle.as_str(),
+            )
+        });
+        for a in list {
+            let role = if board.master.as_deref() == Some(a.handle.as_str()) {
+                "master"
+            } else if a.active {
+                "worker"
+            } else {
+                "left"
+            };
+            let claims: Vec<String> = plan
+                .visible_tasks()
+                .into_iter()
+                .filter(|t| t.owner.as_deref() == Some(a.handle.as_str()))
+                .map(|t| t.id.to_string())
+                .collect();
+            let locks: Vec<&str> = board
+                .locks
+                .values()
+                .filter(|l| l.owner == a.handle)
+                .map(|l| l.resource.as_str())
+                .collect();
+            let pending = board.pending_messages_for(&a.handle).len();
+            let mut line = format!(
+                "@{} [{}] ({}, {}, {})",
+                a.handle,
+                role,
+                a.tool,
+                a.color,
+                a.mode.word()
+            );
+            if !claims.is_empty() {
+                line.push_str(&format!(" claims:{}", claims.join(",")));
+            }
+            if !locks.is_empty() {
+                line.push_str(&format!(" locks:{}", locks.join(",")));
+            }
+            if pending > 0 {
+                line.push_str(&format!(" inbox:{pending}"));
+            }
+            say!("{line}");
+        }
+        return Ok(());
+    }
+    if let Cmd::Inbox { agent } = cmd {
+        let store = Store::new(root);
+        let board = store.board()?;
+        let explicit = agent.as_deref().or(actor);
+        let handle = if board.is_multi_agent() {
+            Some(commands::require_actor(&board, explicit)?)
+        } else {
+            commands::resolve_actor(&board, explicit)?
+        };
+        let delivered = estado::recall::deliver_for(&store, handle.as_deref(), &clock::now())?;
+        let post_board = store.board()?;
+        let offers: Vec<String> = match handle.as_deref() {
+            Some(me) => post_board
+                .current()
+                .visible_tasks()
+                .into_iter()
+                .filter_map(|t| {
+                    let o = t.offered_to.as_ref()?;
+                    (o.to == me).then(|| {
+                        let note = o
+                            .note
+                            .as_deref()
+                            .map(|n| format!(" — {n}"))
+                            .unwrap_or_default();
+                        format!(
+                            "OFFER task {} (\"{}\") from @{}{note} (accept with `estado accept {}`)",
+                            t.id, t.title, o.from, t.id
+                        )
+                    })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        if delivered.is_empty() && offers.is_empty() {
+            say!("INBOX EMPTY");
+        } else {
+            for l in delivered {
+                say!("{l}");
+            }
+            for o in offers {
+                say!("{o}");
+            }
+        }
+        return Ok(());
+    }
+    if let Cmd::Wait { agent, timeout } = cmd {
         let shown_root = root.clone();
+        let store = Store::new(root);
+        let b = store.board()?;
+        let explicit = agent.as_deref().or(actor);
+        let resolved_agent = match explicit {
+            Some(raw) => {
+                if b.agents.is_empty() {
+                    let clean = estado::agents::strip_at(raw.trim()).to_ascii_lowercase();
+                    if !estado::agents::is_valid_handle(&clean) {
+                        return Err(CmdError::Usage(format!("invalid agent handle {raw:?}")));
+                    }
+                    Some(clean)
+                } else {
+                    let info = b.resolve_agent(raw).map_err(CmdError::Usage)?;
+                    Some(info.handle.clone())
+                }
+            }
+            None if b.is_multi_agent() => Some(commands::require_actor(&b, None)?),
+            None => None,
+        };
+        let timeout_dur = timeout.map(std::time::Duration::from_secs);
         use estado::recall::Waited;
-        match estado::recall::wait(&Store::new(root), std::time::Duration::from_secs(1))? {
+        match estado::recall::wait_for(
+            &store,
+            resolved_agent.as_deref(),
+            std::time::Duration::from_secs(1),
+            timeout_dur,
+        )? {
             Waited::Delivered(lines) => {
                 for l in lines {
                     say!("{l}");
                 }
-                say!("{}", estado::recall::restart_line(&shown_root));
+                if timeout_dur.is_none() {
+                    say!(
+                        "{}",
+                        estado::recall::restart_line_for(&shown_root, resolved_agent.as_deref())
+                    );
+                }
             }
             Waited::AlreadyRunning => say!("{}", estado::recall::ALREADY_RUNNING),
-            Waited::Updated => say!("{}", estado::recall::updated_line(&shown_root)),
+            Waited::Updated => say!(
+                "{}",
+                estado::recall::updated_line_for(&shown_root, resolved_agent.as_deref())
+            ),
+            Waited::TimedOut => say!("TIMEOUT"),
             Waited::Orphaned => {}
         }
         return Ok(());
     }
-    let out = commands::run_write(&Store::new(root), cmd, &cwd)?;
+    let out = commands::run_write_as(&Store::new(root), cmd, &cwd, actor)?;
     say!("{}", out.stdout);
     if let Some(w) = out.warning {
         eprintln!("warning: {w}");

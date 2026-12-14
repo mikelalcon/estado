@@ -14,6 +14,7 @@ import {
   renameProject,
   replyQuestion,
   sendMessage,
+  setMaster,
   setTaskPriority,
 } from "./api";
 import { CommandPalette } from "./components/CommandPalette";
@@ -41,6 +42,7 @@ import type {
   ServerSnapshot,
 } from "./types";
 import { INBOX_PROJECT_ID } from "./types";
+import { isEditableTarget } from "./utils";
 
 interface Toast {
   id: number;
@@ -57,6 +59,7 @@ export default function App() {
     () => localStorage.getItem("estado.lastProject")
   );
   const [view, setView] = useState<ProjectView | null>(null);
+  const [inboxView, setInboxView] = useState<ProjectView | null>(null);
   const [fetchedAtMs, setFetchedAtMs] = useState<number>(() => Date.now());
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -75,11 +78,16 @@ export default function App() {
   const seenUrgentQuestions = useRef<Set<string>>(new Set());
   const initializedUrgent = useRef(false);
   const pendingDrawerRef = useRef<DrawerSelection>(null);
+  const viewReqSeqRef = useRef(0);
+  const inboxViewReqSeqRef = useRef(0);
+  const serverOnlineRef = useRef<Map<string, boolean>>(new Map());
+  const drawerRef = useRef<DrawerSelection>(drawer);
   const selectedRef = useRef<{ server: string | null; project: string | null }>(
     { server: null, project: null }
   );
 
   settingsRef.current = settings;
+  drawerRef.current = drawer;
   selectedRef.current = { server: selectedServer, project: selectedProjectId };
 
   // Apply font scale & theme CSS variables and persist whenever settings change
@@ -149,6 +157,7 @@ export default function App() {
   const loadView = useCallback(
     async (server: string, projectId: string, silent = false) => {
       if (projectId === INBOX_PROJECT_ID) return;
+      const seq = ++viewReqSeqRef.current;
       if (!silent) setLoadingView(true);
       try {
         const next = await getProjectView(server, projectId);
@@ -171,6 +180,7 @@ export default function App() {
         }
         initializedUrgent.current = true;
         if (
+          seq === viewReqSeqRef.current &&
           selectedRef.current.server === server &&
           selectedRef.current.project === projectId
         ) {
@@ -182,15 +192,35 @@ export default function App() {
           }
         }
       } catch (err) {
-        if (!silent) {
+        if (!silent && seq === viewReqSeqRef.current) {
           pushToast(String(err), "err");
         }
       } finally {
-        if (!silent) setLoadingView(false);
+        if (!silent && seq === viewReqSeqRef.current) {
+          setLoadingView(false);
+        }
       }
     },
     [pushToast]
   );
+
+  const loadInboxView = useCallback(async (server: string, projectId: string) => {
+    const seq = ++inboxViewReqSeqRef.current;
+    try {
+      const next = await getProjectView(server, projectId);
+      const curDrawer = drawerRef.current;
+      if (
+        seq === inboxViewReqSeqRef.current &&
+        selectedRef.current.server === server &&
+        curDrawer?.kind === "inbox_question" &&
+        curDrawer.projectId === projectId
+      ) {
+        setInboxView(next);
+      }
+    } catch {
+      // Fall back silently to summary question card when view fetch fails.
+    }
+  }, []);
 
   // Auto-select saved or first available project when none is selected or saved disappeared
   const pickDefaultProject = useCallback((list: ServerSnapshot[]) => {
@@ -225,7 +255,10 @@ export default function App() {
     listServers()
       .then((list) => {
         if (!active) return;
-        for (const snap of list) checkUrgentInSnapshot(snap);
+        for (const snap of list) {
+          serverOnlineRef.current.set(snap.name, snap.online);
+          checkUrgentInSnapshot(snap);
+        }
         setServers(list);
         pickDefaultProject(list);
       })
@@ -233,6 +266,8 @@ export default function App() {
 
     onServerUpdate((snap) => {
       if (!active) return;
+      const wasOnline = serverOnlineRef.current.get(snap.name);
+      serverOnlineRef.current.set(snap.name, snap.online);
       checkUrgentInSnapshot(snap);
       setServers((prev) => {
         const idx = prev.findIndex((s) => s.name === snap.name);
@@ -243,17 +278,41 @@ export default function App() {
         pickDefaultProject(next);
         return next;
       });
+      if (
+        wasOnline === false &&
+        snap.online &&
+        selectedRef.current.server === snap.name
+      ) {
+        const curProj = selectedRef.current.project;
+        if (curProj && curProj !== INBOX_PROJECT_ID) {
+          void loadView(snap.name, curProj, true);
+        }
+        const curDrawer = drawerRef.current;
+        if (curDrawer?.kind === "inbox_question") {
+          void loadInboxView(snap.name, curDrawer.projectId);
+        }
+      }
     })
       .then((fn) => unlisteners.push(fn))
       .catch(() => {});
 
     onProjectChanged((ev) => {
       if (!active) return;
+      if (selectedRef.current.server !== ev.server) return;
+      const curProj = selectedRef.current.project;
       if (
-        selectedRef.current.server === ev.server &&
-        selectedRef.current.project === ev.project_id
+        curProj &&
+        curProj !== INBOX_PROJECT_ID &&
+        (ev.project_id === "*" || curProj === ev.project_id)
       ) {
-        void loadView(ev.server, ev.project_id, true);
+        void loadView(ev.server, curProj, true);
+      }
+      const curDrawer = drawerRef.current;
+      if (
+        curDrawer?.kind === "inbox_question" &&
+        (ev.project_id === "*" || curDrawer.projectId === ev.project_id)
+      ) {
+        void loadInboxView(ev.server, curDrawer.projectId);
       }
     })
       .then((fn) => unlisteners.push(fn))
@@ -263,7 +322,7 @@ export default function App() {
       active = false;
       for (const fn of unlisteners) fn();
     };
-  }, [checkUrgentInSnapshot, loadView, pickDefaultProject]);
+  }, [checkUrgentInSnapshot, loadInboxView, loadView, pickDefaultProject]);
 
   // Fetch view and persist selection whenever selected project changes
   useEffect(() => {
@@ -274,17 +333,33 @@ export default function App() {
       setDrawer(null);
     }
     if (selectedProjectId === INBOX_PROJECT_ID) {
+      viewReqSeqRef.current += 1;
+      setLoadingView(false);
       setView(null);
       return;
     }
     void loadView(selectedServer, selectedProjectId);
   }, [selectedServer, selectedProjectId, loadView]);
 
+  // Fetch full project view on demand when inspecting a ServerInbox question
+  useEffect(() => {
+    if (drawer?.kind === "inbox_question" && selectedServer) {
+      setInboxView((cur) => (cur?.id === drawer.projectId ? cur : null));
+      void loadInboxView(selectedServer, drawer.projectId);
+    } else {
+      inboxViewReqSeqRef.current += 1;
+      setInboxView(null);
+    }
+  }, [drawer, selectedServer, loadInboxView]);
+
   const handleRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
       const list = await refreshAll();
-      for (const snap of list) checkUrgentInSnapshot(snap);
+      for (const snap of list) {
+        serverOnlineRef.current.set(snap.name, snap.online);
+        checkUrgentInSnapshot(snap);
+      }
       setServers(list);
       pickDefaultProject(list);
       if (
@@ -298,12 +373,21 @@ export default function App() {
           true
         );
       }
+      if (
+        selectedRef.current.server &&
+        drawerRef.current?.kind === "inbox_question"
+      ) {
+        await loadInboxView(
+          selectedRef.current.server,
+          drawerRef.current.projectId
+        );
+      }
     } catch (err) {
       pushToast(String(err), "err");
     } finally {
       setRefreshing(false);
     }
-  }, [checkUrgentInSnapshot, loadView, pickDefaultProject, pushToast]);
+  }, [checkUrgentInSnapshot, loadInboxView, loadView, pickDefaultProject, pushToast]);
 
   // Tray "Refresh all servers" menu item
   useEffect(() => {
@@ -371,11 +455,7 @@ export default function App() {
         else if (drawer) setDrawer(null);
         return;
       }
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA")
-      ) {
+      if (isEditableTarget(e.target)) {
         return;
       }
       if (
@@ -433,7 +513,10 @@ export default function App() {
           : `Sent reply (${how}) for ${q}`
       );
       if (selectedProjectId === INBOX_PROJECT_ID) {
-        const list = await refreshAll();
+        const [list] = await Promise.all([
+          refreshAll(),
+          loadInboxView(selectedServer, targetProject),
+        ]);
         setServers(list);
       } else {
         await loadView(selectedServer, targetProject, true);
@@ -446,26 +529,54 @@ export default function App() {
   const handleSendMessage = async (
     text: string,
     target?: string | null,
-    projectIdOverride?: string
+    projectIdOverride?: string,
+    to?: string | null
   ) => {
     const targetProject = projectIdOverride ?? selectedProjectId;
     if (!selectedServer || !targetProject || targetProject === INBOX_PROJECT_ID)
       return;
     try {
-      const res = await sendMessage(selectedServer, targetProject, text, target);
+      const res = await sendMessage(
+        selectedServer,
+        targetProject,
+        text,
+        target,
+        to
+      );
+      const toSuffix = to ? ` to @${to.replace(/^@/, "")}` : "";
       pushToast(
         res.m
           ? target
-            ? `Sent ${res.m} on ${target}`
-            : `Message ${res.m} sent`
-          : "Message sent"
+            ? `Sent ${res.m} on ${target}${toSuffix}`
+            : `Message ${res.m} sent${toSuffix}`
+          : `Message sent${toSuffix}`
       );
       if (selectedProjectId === INBOX_PROJECT_ID) {
-        const list = await refreshAll();
+        const [list] = await Promise.all([
+          refreshAll(),
+          loadInboxView(selectedServer, targetProject),
+        ]);
         setServers(list);
       } else {
         await loadView(selectedServer, targetProject, true);
       }
+    } catch (err) {
+      pushToast(String(err), "err");
+      throw err;
+    }
+  };
+
+  const handleSetMaster = async (handle: string, note?: string | null) => {
+    if (
+      !selectedServer ||
+      !selectedProjectId ||
+      selectedProjectId === INBOX_PROJECT_ID
+    )
+      return;
+    try {
+      await setMaster(selectedServer, selectedProjectId, handle, note);
+      await loadView(selectedServer, selectedProjectId, true);
+      pushToast(`Master set to @${handle.replace(/^@/, "")}`);
     } catch (err) {
       pushToast(String(err), "err");
       throw err;
@@ -616,18 +727,27 @@ export default function App() {
   );
 
   const inboxDrawerQuestion = useMemo(() => {
-    if (drawer?.kind !== "inbox_question" || !activeServerSnap) return null;
-    const proj = activeServerSnap.projects.find(
+    if (drawer?.kind !== "inbox_question") return null;
+    const proj = activeServerSnap?.projects.find(
       (p) => p.id === drawer.projectId
     );
-    const q = proj?.questions?.find((item) => item.q === drawer.q);
-    if (!proj || !q) return null;
+    const matchingView =
+      inboxView && inboxView.id === drawer.projectId ? inboxView : null;
+    const fromView = matchingView
+      ? [
+          ...matchingView.questions,
+          ...(matchingView.resolved_questions ?? []),
+        ].find((item) => item.q === drawer.q)
+      : undefined;
+    const fromSummary = proj?.questions?.find((item) => item.q === drawer.q);
+    const q = fromView ?? fromSummary;
+    if (!q) return null;
     return {
-      projectId: proj.id,
-      projectName: proj.name,
+      projectId: drawer.projectId,
+      projectName: matchingView?.name ?? proj?.name ?? drawer.projectName,
       question: q,
     };
-  }, [drawer, activeServerSnap]);
+  }, [drawer, activeServerSnap, inboxView]);
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-zinc-950 text-zinc-100">
@@ -738,6 +858,7 @@ export default function App() {
           onOpenDrawer={setDrawer}
           onQuickReply={(q, how, n) => handleReplyQuestion(q, how, n)}
           onSendMessage={handleSendMessage}
+          onSetMaster={handleSetMaster}
           onRenameProject={handleRenameProject}
           onVoiceError={(msg) => pushToast(msg, "err")}
         />
@@ -782,9 +903,10 @@ export default function App() {
         </main>
       )}
 
-      {(view || inboxDrawerQuestion) && (
+      {(view || inboxDrawerQuestion || inboxView) && (
         <DetailDrawer
           view={view}
+          inboxView={inboxView}
           inboxQuestion={inboxDrawerQuestion}
           fetchedAtMs={fetchedAtMs}
           nowMs={nowMs}

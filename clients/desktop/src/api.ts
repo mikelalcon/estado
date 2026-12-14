@@ -248,13 +248,30 @@ export async function sendMessage(
   server: string,
   projectId: string,
   text: string,
-  target?: string | null
+  target?: string | null,
+  to?: string | null
 ): Promise<{ ok: boolean; m?: string }> {
   return invoke("send_message", {
     server,
     projectId,
     text,
     target: target ?? null,
+    to: to ?? null,
+    idempotencyKey: newIdempotencyKey(),
+  });
+}
+
+export async function setMaster(
+  server: string,
+  projectId: string,
+  handle: string,
+  note?: string | null
+): Promise<{ ok: boolean; master?: string }> {
+  return invoke("set_master", {
+    server,
+    projectId,
+    handle,
+    note: note ?? null,
     idempotencyKey: newIdempotencyKey(),
   });
 }

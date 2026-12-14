@@ -54,6 +54,14 @@ spellings alike. `[x]` marks an optional argument.
 | `TASK_CONTEXT`, `SUBTASK_CONTEXT` | id "text" | a context note: what changed, why, what is left; all are kept, in order (detail mode) |
 | `TASK_EXPECT`, `SUBTASK_EXPECT` | id dur | expected working duration (e.g. `900s`, `15m`); latest wins |
 | `TASK_PRIORITY`, `SUBTASK_PRIORITY` | id P0-P3 | task priority: P0 urgent/critical, P1 high, P2 normal, P3 low (latest wins) |
+| `TASK_CLAIM`, `SUBTASK_CLAIM` | id handle | agent claimed ownership of a task or subtask |
+| `TASK_RELEASE`, `SUBTASK_RELEASE` | id handle | agent released ownership of a task or subtask |
+| `TASK_OFFER`, `SUBTASK_OFFER` | id from to ["note"] | agent offered/delegated a task or subtask to another agent |
+| `RESOURCE_LOCK` | resource handle ["reason"] | agent acquired an advisory lock on a named resource or path |
+| `RESOURCE_UNLOCK` | resource handle | agent released a resource lock |
+| `AGENT_JOIN` | handle tool color mode session ["folder"] | agent joined the project roster (`<tool>-<animal>`, color, `push`\|`pull`); first becomes master |
+| `AGENT_LEAVE` | handle ["reason"] | agent left the project roster and released its claims/locks |
+| `AGENT_MASTER` | handle ["note"] | transfer or take the single project master (coordinator) role |
 | `DETAIL_ON`, `DETAIL_OFF` | ["reason"] | detail mode on or off for the project; survives `CLEAN_TASKS` |
 | `PROJECT_ABOUT` | "text" | what the project is, one line of at most 100 characters; the latest one wins; survives `CLEAN_TASKS` |
 | `PROJECT_NAME` | "text" | the project's display name, one line of at most 40 characters; the latest one wins; survives `CLEAN_TASKS` |
@@ -61,16 +69,16 @@ spellings alike. `[x]` marks an optional argument.
 | `OPEN_QUESTION` | Qn [task] "question" | question becomes OPEN |
 | `QUESTION_ANSWERED` | Qn "summary" | question becomes ANSWERED |
 | `QUESTION_RETIRED` | Qn "why" | question becomes RETIRED (no longer relevant) |
-| `QUESTION_RECALLED` | Qn [accept\|option\|reject "text"] | the user, in the viewer, asked for this open question again, or replied: accepted the pick, chose an option ("N. text") or rejected the pick; the agent confirms in chat before `estado answer` |
+| `QUESTION_RECALLED` | Qn [accept\|option\|reject\|text "text"] | the user, in the viewer, asked for this open question again, or replied: accepted the pick, chose an option ("N. text"), rejected the pick, or sent free text; the agent confirms in chat before `estado answer` |
 | `QUESTION_DELIVERED` | Qn | the recall of Qn was handed to the agent |
 | `QUESTION_PICK` | Qn N% "text" | the asking agent's pick for open Qn and how sure it is (latest wins) |
 | `QUESTION_OPTION` | Qn "text" | a choice offered with open Qn; they add up in order, at most 9 |
 | `QUESTION_WHY` | Qn "text" | why Qn is asked (latest wins) |
 | `QUESTION_PRIORITY` | Qn P0-P3 | how urgent the answer is: P0 nothing can move, P1 blocks most or critical work, P2 important but work goes on, P3 can wait (latest wins) |
 | `DECISION` | Dn [Qn] [task] "decision and why" | a recorded decision |
-| `MESSAGE` | Mn [id] "text" ["from"] | a message from the user to the agent, optionally anchored to a task (`9`, `9.1`), question (`Q3`), or decision (`D2`) thread; kept until delivered, across `CLEAN_TASKS` (early lines had a focus/idea word after the id) |
-| `MESSAGE_DELIVERED` | Mn | the message reached the agent |
-| `MESSAGE_REPLY` | Mn "text" | the agent's answer to message Mn; they add up in order |
+| `MESSAGE` | Mn [from:@by] [@to] [id] "text" ["from"] | a message from the user or a peer agent (`from:@by`), optionally addressed to `@to` and/or anchored to a task (`9`, `9.1`), question (`Q3`), or decision (`D2`) thread; kept until delivered, across `CLEAN_TASKS` (early lines had a `focus`/`idea` word after the id) |
+| `MESSAGE_DELIVERED` | Mn [@handle] | the message reached the agent (optionally tagged with receiving `@handle`) |
+| `MESSAGE_REPLY` | Mn [@handle] "text" | an agent's answer to message Mn (optionally tagged with replying `@handle`); they add up in order |
 | `DECISION_ALT` | Dn "alternative: why not" | an alternative decision Dn did not take; they add up in order |
 | `DECISION_BODY` | Dn "text" | full background and reasoning for decision Dn (up to 16 KiB; latest wins) |
 | `SESSION` | agent session-id ["start folder"] | an agent session worked here (resume: `cd "start folder"`) |

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// What to send back.
@@ -49,6 +49,7 @@ fn method_for(parts: &[&str]) -> Option<&'static str> {
         ["v1", "projects"] | ["v1", "events"] => Some("GET"),
         ["v1", "projects", _, "log" | "view"] => Some("GET"),
         ["v1", "projects", _, "messages"] => Some("POST"),
+        ["v1", "projects", _, "master"] => Some("POST"),
         ["v1", "projects", _, "name"] => Some("POST"),
         ["v1", "projects", _, "tasks", _, "priority"] => Some("POST"),
         ["v1", "projects", _, "questions", _, "reply"] => Some("POST"),
@@ -59,37 +60,194 @@ fn method_for(parts: &[&str]) -> Option<&'static str> {
 
 /// How long a POST's answer is kept for a repeat with the same `Idempotency-Key`.
 pub const REPLAY_FOR: Duration = Duration::from_secs(600);
-/// Answers kept at most; past that, new ones are not kept.
+/// Answers kept at most; past that, the oldest entry is evicted.
 const REPLAYS_MAX: usize = 10_000;
 
 /// A kept answer: when, its status and its body.
 type Kept = (Instant, u16, Value);
+type ReplayKey = (String, String, String);
 
-/// Answers to POSTs that carried an `Idempotency-Key`, by (client, key), in memory.
-#[derive(Default)]
+enum InFlightState {
+    Pending,
+    Done(Kept),
+    Aborted,
+}
+
+type InFlightCell = Arc<(Mutex<InFlightState>, Condvar)>;
+
+enum ReplaySlot {
+    InFlight(InFlightCell),
+    Done(Kept),
+}
+
+/// Answers to POSTs that carried an `Idempotency-Key`, by (client, path, key), in memory.
 pub struct Replays {
-    m: Mutex<HashMap<(String, String), Kept>>,
+    m: Mutex<HashMap<ReplayKey, ReplaySlot>>,
+    max: usize,
+}
+
+impl Default for Replays {
+    fn default() -> Self {
+        Self {
+            m: Mutex::new(HashMap::new()),
+            max: REPLAYS_MAX,
+        }
+    }
 }
 
 impl Replays {
-    /// The answer kept for (client, key), or `f`'s, kept unless it is a server error (a
-    /// retry should run again then). Runs under the lock, so two repeats cannot both write.
-    pub fn run(&self, client: &str, key: &str, f: impl FnOnce() -> Reply) -> Reply {
-        let mut m = self.m.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        m.retain(|_, (at, ..)| now.duration_since(*at) < REPLAY_FOR);
-        let k = (client.to_string(), key.to_string());
-        if let Some((_, status, body)) = m.get(&k) {
-            return Reply::Json(*status, body.clone());
+    #[cfg(test)]
+    fn with_max(max: usize) -> Self {
+        Self {
+            m: Mutex::new(HashMap::new()),
+            max,
         }
-        let r = f();
-        if let Reply::Json(status, body) = &r
-            && *status < 500
-            && m.len() < REPLAYS_MAX
-        {
-            m.insert(k, (now, *status, body.clone()));
+    }
+
+    fn is_cacheable(status: u16) -> bool {
+        status < 500 && status != 404 && status != 409
+    }
+
+    /// The answer kept for `(client, path, key)`, or `f`'s, kept unless it is a server
+    /// error, 404, or 409 (a retry should run again then). The map lock is released before
+    /// executing `f`, while concurrent requests for the exact same key wait on a per-key
+    /// condvar and reuse the result.
+    pub fn run(&self, client: &str, path: &str, key: &str, f: impl FnOnce() -> Reply) -> Reply {
+        let k = (client.to_string(), path.to_string(), key.to_string());
+        loop {
+            let slot = {
+                let mut m = self.m.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                m.retain(|_, slot| match slot {
+                    ReplaySlot::Done((at, ..)) => now.duration_since(*at) < REPLAY_FOR,
+                    ReplaySlot::InFlight(_) => true,
+                });
+                match m.get(&k) {
+                    Some(ReplaySlot::Done((_, status, body))) => {
+                        return Reply::Json(*status, body.clone());
+                    }
+                    Some(ReplaySlot::InFlight(cell)) => Err(Arc::clone(cell)),
+                    None => {
+                        let cell = Arc::new((Mutex::new(InFlightState::Pending), Condvar::new()));
+                        m.insert(k.clone(), ReplaySlot::InFlight(Arc::clone(&cell)));
+                        Ok(cell)
+                    }
+                }
+            };
+
+            match slot {
+                Err(wait_cell) => {
+                    let (lock, cv) = &*wait_cell;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while matches!(*state, InFlightState::Pending) {
+                        state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    match &*state {
+                        InFlightState::Done((_, status, body)) => {
+                            return Reply::Json(*status, body.clone());
+                        }
+                        InFlightState::Aborted => {
+                            // Leader panicked or returned an uncached status; retry cleanly.
+                            continue;
+                        }
+                        InFlightState::Pending => unreachable!(),
+                    }
+                }
+                Ok(leader_cell) => {
+                    struct InFlightGuard<'a> {
+                        map: &'a Mutex<HashMap<ReplayKey, ReplaySlot>>,
+                        key: ReplayKey,
+                        cell: InFlightCell,
+                        finished: bool,
+                    }
+
+                    impl Drop for InFlightGuard<'_> {
+                        fn drop(&mut self) {
+                            if !self.finished {
+                                {
+                                    let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                                    if matches!(
+                                        m.get(&self.key),
+                                        Some(ReplaySlot::InFlight(c)) if Arc::ptr_eq(c, &self.cell)
+                                    ) {
+                                        m.remove(&self.key);
+                                    }
+                                }
+                                let (lock, cv) = &*self.cell;
+                                *lock.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    InFlightState::Aborted;
+                                cv.notify_all();
+                            }
+                        }
+                    }
+
+                    let mut guard = InFlightGuard {
+                        map: &self.m,
+                        key: k,
+                        cell: leader_cell,
+                        finished: false,
+                    };
+
+                    let r = f();
+                    if let Reply::Json(status, body) = &r
+                        && Self::is_cacheable(*status)
+                    {
+                        let kept = (Instant::now(), *status, body.clone());
+                        {
+                            let mut m = self.m.lock().unwrap_or_else(|e| e.into_inner());
+                            let now = kept.0;
+                            m.retain(|_, slot| match slot {
+                                ReplaySlot::Done((at, ..)) => now.duration_since(*at) < REPLAY_FOR,
+                                ReplaySlot::InFlight(_) => true,
+                            });
+                            let done_count = m
+                                .values()
+                                .filter(|slot| matches!(slot, ReplaySlot::Done(_)))
+                                .count();
+                            if done_count >= self.max
+                                && let Some(oldest) = m
+                                    .iter()
+                                    .filter_map(|(ek, slot)| match slot {
+                                        ReplaySlot::Done((at, ..)) => Some((ek.clone(), *at)),
+                                        ReplaySlot::InFlight(_) => None,
+                                    })
+                                    .min_by_key(|(_, at)| *at)
+                                    .map(|(ek, _)| ek)
+                            {
+                                m.remove(&oldest);
+                            }
+                            if self.max > 0 {
+                                m.insert(guard.key.clone(), ReplaySlot::Done(kept.clone()));
+                            } else if matches!(
+                                m.get(&guard.key),
+                                Some(ReplaySlot::InFlight(c)) if Arc::ptr_eq(c, &guard.cell)
+                            ) {
+                                m.remove(&guard.key);
+                            }
+                        }
+                        let (lock, cv) = &*guard.cell;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = InFlightState::Done(kept);
+                        cv.notify_all();
+                        guard.finished = true;
+                    } else {
+                        {
+                            let mut m = self.m.lock().unwrap_or_else(|e| e.into_inner());
+                            if matches!(
+                                m.get(&guard.key),
+                                Some(ReplaySlot::InFlight(c)) if Arc::ptr_eq(c, &guard.cell)
+                            ) {
+                                m.remove(&guard.key);
+                            }
+                        }
+                        let (lock, cv) = &*guard.cell;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = InFlightState::Aborted;
+                        cv.notify_all();
+                        guard.finished = true;
+                    }
+                    return r;
+                }
+            }
         }
-        r
     }
 }
 
@@ -113,7 +271,7 @@ pub fn route(home: &Path, req: &Request, who: &Who, replays: &Replays) -> Reply 
                 ("POST", Some(k)) if !(1..=200).contains(&k.len()) => {
                     error(400, "Idempotency-Key must be 1 to 200 characters")
                 }
-                ("POST", Some(k)) => replays.run(who.key(), k, go),
+                ("POST", Some(k)) => replays.run(who.key(), &req.path, k, go),
                 _ => go(),
             }
         }
@@ -159,6 +317,7 @@ fn project_route(
         ["questions", q, "reply"] => reply(root, q, &req.body),
         ["tasks", id, "priority"] => task_priority(root, id, &req.body),
         ["messages"] => message(root, &req.body, who),
+        ["master"] => master(root, &req.body, who),
         ["name"] => rename(root, &req.body),
         ["forget"] => forget(home, root),
         _ => error(404, format!("no such endpoint: {}", req.path)),
@@ -309,12 +468,12 @@ fn rename(root: &Path, body: &[u8]) -> Reply {
     }
 }
 
-/// `POST /v1/projects/{id}/messages` `{text, target?}`: `estado message`, from the paired
+/// `POST /v1/projects/{id}/messages` `{text, target?, to?}`: `estado message`, from the paired
 /// device's name (none for the local token). A `kind` field from older clients is ignored.
 fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
     use estado_core::ids::EntityId;
     use estado_core::store::Store;
-    use estado_core::write::write_message_on;
+    use estado_core::write::write_message_full;
     let o = match body_object(body) {
         Ok(o) => o,
         Err(r) => return r,
@@ -335,15 +494,67 @@ fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
         },
         Some(_) => return error(400, "target must be a string"),
     };
+    let to = match o.get("to") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Some(_) => return error(400, "to must be a string"),
+    };
     let from = match who {
         Who::Local => None,
         Who::Client(name) => Some(name.as_str()),
     };
     let store = Store::new(root.to_path_buf());
-    match write_reply(write_message_on(&store, text, from, target), 400) {
+    match write_reply(
+        write_message_full(&store, text, from, target, to, None),
+        400,
+    ) {
         Ok(out) => {
             let m = out.split_whitespace().next().unwrap_or("");
             Reply::Json(200, json!({ "ok": true, "m": m }))
+        }
+        Err(r) => r,
+    }
+}
+
+/// `POST /v1/projects/{id}/master` `{handle, note?}`: transfer or assign the project master role.
+fn master(root: &Path, body: &[u8], who: &Who) -> Reply {
+    use estado_core::store::Store;
+    use estado_core::write::write_master;
+    let o = match body_object(body) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let Some(handle) = o
+        .get("handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error(400, "handle must be a non-empty string");
+    };
+    let note = match o.get("note") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Some(_) => return error(400, "note must be a string"),
+    };
+    let from = match who {
+        Who::Local => None,
+        Who::Client(name) => Some(name.as_str()),
+    };
+    let store = Store::new(root.to_path_buf());
+    match write_reply(write_master(&store, handle, note, None, from), 400) {
+        Ok(out) => {
+            let resolved = out
+                .strip_prefix("MASTER @")
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or(handle);
+            Reply::Json(200, json!({ "ok": true, "master": resolved }))
         }
         Err(r) => r,
     }
@@ -685,5 +896,166 @@ mod tests {
 
         let v = crate::view::view_of_with_home(&proj, &pid, Some(h.path())).unwrap();
         assert_eq!(v["tasks"][0]["priority"], 0);
+    }
+
+    #[test]
+    fn directed_messages_and_master_endpoints_update_view() {
+        let h = tempfile::tempdir().unwrap();
+        let proj = h.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = estado_core::project::init(&proj).unwrap();
+        estado_core::registry::add(h.path(), &proj).unwrap();
+        let pid = project_id(&proj);
+        std::fs::write(
+            proj.join(".estado/log"),
+            "# estado log v1\n\
+2026-12-10T10:00:00+00:00 AGENT_JOIN agy-fox antigravity sky push sess-a \"/proj\"\n\
+2026-12-10T10:01:00+00:00 AGENT_JOIN codex-otter codex amber pull sess-x \"/proj\"\n\
+2026-12-10T10:02:00+00:00 NEW_TASK 1 \"Ship multi-agent API\"\n",
+        )
+        .unwrap();
+
+        let replays = Replays::default();
+        let post = |path: String, body: &str, who: &Who| {
+            let req = Request {
+                method: "POST".into(),
+                path,
+                query: Vec::new(),
+                token: None,
+                idempotency_key: None,
+                len: body.len(),
+                body: body.as_bytes().to_vec(),
+            };
+            route(h.path(), &req, who, &replays)
+        };
+
+        // Directed message with shorthand `@codex` and entity target `1`
+        let Reply::Json(status, res) = post(
+            format!("/v1/projects/{pid}/messages"),
+            r#"{"text":"please review","target":"1","to":"@codex"}"#,
+            &Who::Client("phone".into()),
+        ) else {
+            panic!("expected json");
+        };
+        assert_eq!(status, 200, "{res}");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["m"], "M1");
+
+        // Invalid `to` type or unknown agent returns 400
+        let Reply::Json(bad_type, _) = post(
+            format!("/v1/projects/{pid}/messages"),
+            r#"{"text":"hi","to":123}"#,
+            &Who::Local,
+        ) else {
+            panic!("expected json");
+        };
+        assert_eq!(bad_type, 400);
+
+        let Reply::Json(unknown_to, _) = post(
+            format!("/v1/projects/{pid}/messages"),
+            r#"{"text":"hi","to":"nobody"}"#,
+            &Who::Local,
+        ) else {
+            panic!("expected json");
+        };
+        assert_eq!(unknown_to, 400);
+
+        // Transfer master via shorthand with handoff note
+        let Reply::Json(m_status, m_res) = post(
+            format!("/v1/projects/{pid}/master"),
+            r#"{"handle":"@codex","note":"codex leads backend"}"#,
+            &Who::Client("phone".into()),
+        ) else {
+            panic!("expected json");
+        };
+        assert_eq!(m_status, 200, "{m_res}");
+        assert_eq!(m_res["ok"], true);
+        assert_eq!(m_res["master"], "codex-otter");
+
+        // Invalid master requests return 400
+        for bad in [
+            r#"{}"#,
+            r#"{"handle":"  "}"#,
+            r#"{"handle":"unknown-agent"}"#,
+            r#"{"handle":"codex-otter","note":42}"#,
+        ] {
+            let Reply::Json(code, _) = post(format!("/v1/projects/{pid}/master"), bad, &Who::Local)
+            else {
+                panic!("expected json");
+            };
+            assert_eq!(code, 400, "expected 400 for {bad}");
+        }
+
+        // Verify updated view JSON
+        let v = crate::view::view_of_with_home(&proj, &pid, Some(h.path())).unwrap();
+        assert_eq!(v["master"], "codex-otter");
+        assert_eq!(v["master_note"]["text"], "codex leads backend");
+        assert_eq!(v["agents"][0]["handle"], "codex-otter");
+        assert_eq!(v["agents"][0]["is_master"], true);
+
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["m"], "M1");
+        assert_eq!(msgs[0]["to"], "codex-otter");
+        assert_eq!(msgs[0]["target"], "1");
+        assert_eq!(msgs[0]["from"], "phone");
+        // Master transfer also writes demotion/promotion inbox notices
+        assert!(msgs.len() >= 3, "{msgs:?}");
+    }
+
+    #[test]
+    fn replays_runs_distinct_keys_concurrently_evicts_oldest_and_skips_uncacheable_statuses() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Distinct keys must NOT block on each other's IO.
+        let replays = Arc::new(Replays::with_max(2));
+        let barrier = Arc::new(Barrier::new(2));
+        let r1 = Arc::clone(&replays);
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            r1.run("c1", "/p1", "k1", || {
+                b1.wait();
+                Reply::Json(200, json!({"k": 1}))
+            })
+        });
+        let r2 = Arc::clone(&replays);
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            r2.run("c1", "/p2", "k1", || {
+                b2.wait();
+                Reply::Json(200, json!({"k": 2}))
+            })
+        });
+        let Reply::Json(s1, v1) = t1.join().unwrap() else {
+            panic!("json");
+        };
+        let Reply::Json(s2, v2) = t2.join().unwrap() else {
+            panic!("json");
+        };
+        assert_eq!((s1, v1["k"].as_i64()), (200, Some(1)));
+        assert_eq!((s2, v2["k"].as_i64()), (200, Some(2)));
+
+        // 2. Evicts oldest entry when exceeding max (max == 2, inserting k3 evicts one older key).
+        let _ = replays.run("c1", "/p3", "k3", || Reply::Json(200, json!({"k": 3})));
+        let calls = AtomicUsize::new(0);
+        // k3 is still cached.
+        let _ = replays.run("c1", "/p3", "k3", || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Reply::Json(200, json!({"k": 99}))
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 3. 5xx, 404, and 409 are never cached so retries execute again.
+        for code in [404u16, 409, 500] {
+            let n = AtomicUsize::new(0);
+            let k = format!("err-{code}");
+            for _ in 0..2 {
+                let _ = replays.run("c1", "/err", &k, || {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    Reply::Json(code, json!({"error": "retry"}))
+                });
+            }
+            assert_eq!(n.load(Ordering::SeqCst), 2, "status {code} must not cache");
+        }
     }
 }

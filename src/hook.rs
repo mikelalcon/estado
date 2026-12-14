@@ -23,6 +23,13 @@ impl Agent {
             Agent::Antigravity => "antigravity",
         }
     }
+
+    pub fn delivery_mode(self) -> crate::agents::DeliveryMode {
+        match self {
+            Agent::Claude | Agent::Antigravity => crate::agents::DeliveryMode::Push,
+            Agent::Codex => crate::agents::DeliveryMode::Pull,
+        }
+    }
 }
 
 impl FromStr for Agent {
@@ -41,6 +48,7 @@ impl FromStr for Agent {
 pub enum HookEvent {
     SessionStart,
     Prompt,
+    PostToolUse,
     Stop,
 }
 
@@ -50,6 +58,7 @@ impl FromStr for HookEvent {
         match s {
             "session-start" => Ok(HookEvent::SessionStart),
             "prompt" => Ok(HookEvent::Prompt),
+            "post-tool-use" => Ok(HookEvent::PostToolUse),
             "stop" => Ok(HookEvent::Stop),
             _ => Err(()),
         }
@@ -90,10 +99,27 @@ fn is_subagent_worktree(cwd: &Path) -> bool {
         .any(|w| w[0] == "worktrees" && w[2].starts_with("subagent-"))
 }
 
-fn is_antigravity_subagent(v: &serde_json::Value, cwd: &Path) -> bool {
+fn is_subagent_payload(v: &serde_json::Value, cwd: &Path) -> bool {
     v.get("isSubagent").and_then(|x| x.as_bool()) == Some(true)
-        || first_str(v, &["parentConversationId", "parent_conversation_id"]).is_some()
+        || v.get("is_subagent").and_then(|x| x.as_bool()) == Some(true)
+        || first_str(
+            v,
+            &[
+                "parentConversationId",
+                "parent_conversation_id",
+                "parentSessionId",
+                "parent_session_id",
+                "subagentId",
+                "subagent_id",
+                "agentRole",
+                "agent_role",
+            ],
+        )
+        .is_some()
         || is_subagent_worktree(cwd)
+        || std::env::var("ESTADO_SUBAGENT")
+            .ok()
+            .is_some_and(|s| !s.is_empty() && s != "0")
 }
 
 pub fn parse_input(json: &str, fallback_cwd: &Path) -> HookInput {
@@ -104,7 +130,7 @@ pub fn parse_input(json: &str, fallback_cwd: &Path) -> HookInput {
     let cwd = first_str(&v, &["cwd", "workspace", "workingDirectory"])
         .map(PathBuf::from)
         .unwrap_or_else(|| fallback_cwd.to_path_buf());
-    let is_subagent = is_antigravity_subagent(&v, &cwd);
+    let is_subagent = is_subagent_payload(&v, &cwd);
     HookInput {
         session_id: first_str(
             &v,
@@ -150,6 +176,19 @@ pub fn prompt_json(agent: Agent, context: &str) -> String {
     v.to_string()
 }
 
+/// Context for a PostToolUse hook (Codex inbox poll while active).
+pub fn post_tool_use_json(agent: Agent, context: &str) -> String {
+    let v = match agent {
+        Agent::Claude | Agent::Codex => serde_json::json!({
+            "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}
+        }),
+        Agent::Antigravity => serde_json::json!({
+            "injectSteps": [{"systemMessage": {"systemMessage": context}}]
+        }),
+    };
+    v.to_string()
+}
+
 /// Added to the session-start summary when detail mode is on.
 const DETAIL_HINT: &str = "Detail mode is on: give every task a brief with estado describe ID \"...\", and after each meaningful step record what changed, why, what's left and what to watch out for with estado context ID \"...\".";
 
@@ -157,9 +196,10 @@ const DETAIL_HINT: &str = "Detail mode is on: give every task a brief with estad
 const ABOUT_HINT: &str = "This project has no description yet. Once you know what it is, run estado about \"...\" with one line (max 100 characters) saying what is being built, and run it again when your understanding changes.";
 
 /// What the Claude session-start summary tells the agent about `estado wait`.
-fn wait_hint(root: &Path, source: Option<&str>) -> String {
+fn wait_hint(root: &Path, source: Option<&str>, handle: Option<&str>) -> String {
+    let flag = handle.map_or(String::new(), |h| format!(" --agent {h}"));
     let mut h = format!(
-        "Keep `estado -C {} wait` running in the background (Bash run_in_background). When it ends, do what it printed, then start it again. If it fails, tell the user once and don't restart it. If it says it's already running, leave it. Main session only; never in subagents.",
+        "Keep `estado -C {} wait{flag}` running in the background (Bash run_in_background). When it ends, do what it printed, then start it again. If it fails, tell the user once and don't restart it. If it says it's already running, leave it. Main session only; never in subagents.",
         crate::proc::shell_quote(&root.display().to_string())
     );
     if source == Some("compact") {
@@ -171,23 +211,36 @@ fn wait_hint(root: &Path, source: Option<&str>) -> String {
 }
 
 /// What the Antigravity session-start summary tells the agent about `estado wait`.
-fn antigravity_wait_hint(root: &Path) -> String {
+fn antigravity_wait_hint(root: &Path, handle: Option<&str>) -> String {
+    let flag = handle.map_or(String::new(), |h| format!(" --agent {h}"));
     format!(
-        "Keep `estado -C {} wait` running in the background (`run_command` with `WaitMsBeforeAsync: 500`, without `IsDaemon` or `NotificationTimeoutSeconds`). When it ends, do what it printed, then start it again. If it fails, tell the user once and don't restart it. If it says it's already running, leave it. Main session only; never in subagents.",
+        "Keep `estado -C {} wait{flag}` running in the background (`run_command` with `WaitMsBeforeAsync: 500`, without `IsDaemon` or `NotificationTimeoutSeconds`). When it ends, do what it printed, then start it again. If it fails, tell the user once and don't restart it. If it says it's already running, leave it. Main session only; never in subagents.",
         crate::proc::shell_quote(&root.display().to_string())
     )
 }
 
-/// Write this session's SESSION line (when new) and the delivery lines for
-/// pending recalls in ONE locked append; nothing to write means no lock at all.
-/// Returns the instruction lines. Errors are logged, never fatal.
+fn has_pending_for(board: &crate::replay::Board, handle: Option<&str>) -> bool {
+    let has_recalls =
+        board.takes_master_items(handle) && !board.current().pending_recalls().is_empty();
+    let has_msgs = match handle {
+        None => !board.pending_messages_unscoped().is_empty(),
+        Some(h) => !board.pending_messages_for(h).is_empty(),
+    };
+    has_recalls || has_msgs
+}
+
+/// Write this session's AGENT_JOIN / SESSION lines (when new), retire stale/cleared same-tool
+/// sessions on `SessionStart`, and deliver pending recalls/messages routed to this agent in ONE
+/// locked append; nothing to write means no lock at all.
+/// Returns `(agent_handle, instruction_lines)`. Errors are logged, never fatal.
 fn record_and_deliver(
     store: &Store,
     agent: Agent,
+    event: HookEvent,
     input: &HookInput,
     now: &jiff::ZonedDateTime,
-) -> Vec<String> {
-    // An id with spaces or quotes would render an unparseable SESSION line.
+) -> (Option<String>, Vec<String>) {
+    // An id with spaces or quotes would render an unparseable SESSION/AGENT_JOIN line.
     let valid_id = input
         .session_id
         .as_ref()
@@ -205,30 +258,160 @@ fn record_and_deliver(
         Ok(b) => b,
         Err(e) => {
             eprintln!("estado hook: cannot read the log: {e}");
-            return Vec::new();
+            return (None, Vec::new());
         }
     };
-    if new_session(&board).is_none()
-        && board.current().pending_recalls().is_empty()
-        && board.pending_messages().is_empty()
+    // Guard against undetected subagents firing `PreInvocation`/`Prompt` in the same workspace
+    // while another live main session already runs `estado wait`: never auto-join or steal messages.
+    if event == HookEvent::Prompt
+        && let Some(id) = valid_id
+        && board.agent_by_session(id).is_none()
+        && !board.agents.is_empty()
+        && crate::recall::live_waiters(store) > 0
     {
-        return Vec::new();
+        return (None, Vec::new());
+    }
+    let (existing_handle, needs_join) = match valid_id {
+        Some(id) => match board.agent_by_session(id) {
+            Some(info) if info.active => (Some(info.handle.clone()), false),
+            Some(info) => (Some(info.handle.clone()), true),
+            None => (None, true),
+        },
+        None => (None, false),
+    };
+    let is_clear = event == HookEvent::SessionStart && input.source.as_deref() == Some("clear");
+    if !needs_join
+        && !is_clear
+        && new_session(&board).is_none()
+        && !has_pending_for(&board, existing_handle.as_deref())
+    {
+        if let (Some(id), Some(h)) = (valid_id, existing_handle.as_deref()) {
+            write_agent_cache(&store.root, id, h);
+        }
+        return (existing_handle, Vec::new());
     }
     let stamp = crate::clock::stamp(now);
-    store
+    let mut retired_handles: Vec<String> = Vec::new();
+    let (handle, delivered) = store
         .transact_many(|board| {
+            let mut sim = board.clone();
             let mut lines = Vec::new();
-            if let Some(ev) = new_session(board) {
-                lines.push(crate::format::render_entry(&stamp, ev.name(), &ev.args()));
+            let push_ev = |sim: &mut crate::replay::Board, lines: &mut Vec<String>, ev: Event| {
+                let line = crate::format::render_entry(&stamp, ev.name(), &ev.args());
+                sim.push(&crate::format::parse_line(&line));
+                lines.push(line);
+            };
+
+            // On `/clear`, retire the previous active same-tool session cleanly so the new
+            // conversation does not become a second ghost agent behind a dead master.
+            if is_clear && let Some(id) = valid_id {
+                let old_handles: Vec<String> = sim
+                    .agents
+                    .values()
+                    .filter(|a| a.active && a.tool == agent.name() && a.session_id != *id)
+                    .map(|a| a.handle.clone())
+                    .collect();
+                for old_h in old_handles {
+                    retired_handles.push(old_h.clone());
+                    push_ev(
+                        &mut sim,
+                        &mut lines,
+                        Event::AgentLeave {
+                            handle: old_h,
+                            reason: Some("cleared".into()),
+                        },
+                    );
+                }
+            } else if event == HookEvent::SessionStart
+                && let Some(id) = valid_id
+                && let Some(master_h) = sim.master.clone()
+                && let Some(m) = sim.agents.get(&master_h)
+                && m.active
+                && m.tool == agent.name()
+                && m.session_id != *id
+                && !crate::recall::has_live_waiter_for(store, &master_h)
+                && now.timestamp().as_second() - m.last_seen.as_second() > ACTIVE_WINDOW_SECS
+            {
+                // Liveness failover: stale same-tool master with no live waiter is retired
+                // when a fresh session starts so restarted solo workflows never blackhole.
+                push_ev(
+                    &mut sim,
+                    &mut lines,
+                    Event::AgentLeave {
+                        handle: master_h,
+                        reason: Some("stale session".into()),
+                    },
+                );
             }
-            let (delivery, out) = crate::recall::plan_delivery(board, &stamp);
+
+            let handle = if let Some(id) = valid_id {
+                match sim.agent_by_session(id) {
+                    Some(info) if info.active => Some(info.handle.clone()),
+                    Some(info) => {
+                        let h = info.handle.clone();
+                        let color = info.color.clone();
+                        push_ev(
+                            &mut sim,
+                            &mut lines,
+                            Event::AgentJoin {
+                                handle: h.clone(),
+                                tool: agent.name().to_string(),
+                                color,
+                                mode: agent.delivery_mode(),
+                                session_id: id.clone(),
+                                folder: Some(input.cwd.display().to_string()),
+                            },
+                        );
+                        Some(h)
+                    }
+                    None => {
+                        let (h, color) = sim.allocate_agent(agent.name(), id);
+                        push_ev(
+                            &mut sim,
+                            &mut lines,
+                            Event::AgentJoin {
+                                handle: h.clone(),
+                                tool: agent.name().to_string(),
+                                color,
+                                mode: agent.delivery_mode(),
+                                session_id: id.clone(),
+                                folder: Some(input.cwd.display().to_string()),
+                            },
+                        );
+                        Some(h)
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(ev) = new_session(&sim) {
+                push_ev(&mut sim, &mut lines, ev);
+            }
+            let scope_to_handle = sim.agents.len() > 1
+                || sim.pending_messages().iter().any(|m| m.to.is_some())
+                || handle
+                    .as_deref()
+                    .is_some_and(|h| sim.master.as_deref().is_some_and(|m| m != h));
+            let delivery_agent = if scope_to_handle {
+                handle.as_deref()
+            } else {
+                None
+            };
+            let (delivery, out) = crate::recall::plan_delivery_for(&sim, &stamp, delivery_agent);
             lines.extend(delivery);
-            Ok((lines, out))
+            Ok((lines, (handle, out)))
         })
         .unwrap_or_else(|e| {
             eprintln!("estado hook: cannot update the log: {e}");
-            Vec::new()
-        })
+            (existing_handle, Vec::new())
+        });
+    for old_h in retired_handles {
+        crate::recall::stop_waiter_for_handle(store, &old_h);
+    }
+    if let (Some(id), Some(h)) = (valid_id, handle.as_deref()) {
+        write_agent_cache(&store.root, id, h);
+    }
+    (handle, delivered)
 }
 
 /// After `/clear` the old conversation's waiter is dead weight: stop the one
@@ -252,23 +435,83 @@ pub fn stop_json(agent: Agent, reason: &str) -> String {
 
 const STOP_REASON: &str = "estado: you changed files this turn but logged nothing — log progress (estado progress/done/ask …), then finish.";
 const NUDGED: &str = "nudged";
+const INBOX_DRAINED: &str = "inbox_drained";
 const ACTIVE_WINDOW_SECS: i64 = 600;
+
+static TURN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn atomic_write_turn(path: &Path, content: &str) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let seq = TURN_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+    if std::fs::write(&tmp, content).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn sanitize_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
 
 fn turn_file(root: &Path, session_id: Option<&str>) -> PathBuf {
     let name = match session_id {
-        Some(id) if !id.is_empty() => id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect(),
+        Some(id) if !id.is_empty() => sanitize_id(id),
         _ => "default".to_string(),
     };
     root.join(project::DIR).join("turn").join(name)
+}
+
+fn agent_cache_file(root: &Path, session_id: &str) -> PathBuf {
+    root.join(project::DIR)
+        .join("turn")
+        .join(format!("agent-{}", sanitize_id(session_id)))
+}
+
+fn read_agent_cache(root: &Path, session_id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(agent_cache_file(root, session_id)).ok()?;
+    let handle = text.trim();
+    crate::agents::is_valid_handle(handle).then(|| handle.to_string())
+}
+
+fn write_agent_cache(root: &Path, session_id: &str, handle: &str) {
+    let path = agent_cache_file(root, session_id);
+    if std::fs::read_to_string(&path)
+        .ok()
+        .is_some_and(|cur| cur.trim() == handle)
+    {
+        return;
+    }
+    atomic_write_turn(&path, handle);
+}
+
+/// Resolve the agent handle for `session_id` via the fast turn cache file first,
+/// falling back to `.estado/log` only on a cache miss (and populating the cache).
+fn resolve_hook_handle(root: &Path, store: &Store, session_id: Option<&str>) -> Option<String> {
+    let sid = session_id.filter(|id| crate::commands::word("session id", id).is_ok())?;
+    if let Some(h) = read_agent_cache(root, sid) {
+        return Some(h);
+    }
+    let board = store.board().ok()?;
+    let info = board.agent_by_session(sid)?;
+    write_agent_cache(root, sid, &info.handle);
+    Some(info.handle.clone())
 }
 
 /// Size of the log without the recall bookkeeping lines: those are written by
@@ -299,20 +542,24 @@ pub fn run(
     now: &jiff::ZonedDateTime,
 ) -> Option<String> {
     let root = project::find_root(&input.cwd, home)?;
-    // Antigravity invokes SessionStart/PreInvocation/Stop inside subagents too.
-    // Ignore them so subagents don't clobber RESUME, warn about the parent
-    // session, or steal pending recalls/messages meant for the main session.
-    if agent == Agent::Antigravity && input.is_subagent {
+    // Ignore subagent hooks across all agents so subagents never clobber RESUME,
+    // kill the parent session's waiter, or steal pending recalls/messages.
+    if input.is_subagent {
         return match event {
-            HookEvent::SessionStart | HookEvent::Prompt => Some("{}".to_string()),
-            HookEvent::Stop => None,
+            HookEvent::SessionStart | HookEvent::Prompt if agent == Agent::Antigravity => {
+                Some("{}".to_string())
+            }
+            _ => None,
         };
     }
     // Any hook means an agent is at work here (see presence); errors are ignored.
     crate::presence::touch(&root);
     let store = Store::new(root.clone());
+    if event == HookEvent::PostToolUse {
+        return post_tool_use(agent, input, &root, &store, now);
+    }
     if event == HookEvent::Stop {
-        return stop(agent, input, &root, &store);
+        return stop(agent, input, &root, &store, now);
     }
 
     // Warning first: it must look at the log before this session is appended.
@@ -327,20 +574,22 @@ pub fn run(
     {
         let short: String = last.id.chars().take(8).collect();
         warning = Some(format!(
-            "WARNING another session ({} {short}…) looks active here; estado supports one main session per project.",
+            "NOTE another session ({} {short}…) is active here; coordinate via `estado agents`, claims, and `@agent` messages.",
             last.agent
         ));
     }
 
+    // Only stop the previous conversation's waiter on an explicit `/clear` (never unconditionally
+    // on every Antigravity SessionStart, which can SIGTERM a sibling or parent session's waiter).
     if event == HookEvent::SessionStart
-        && ((agent == Agent::Claude && input.source.as_deref() == Some("clear"))
-            || agent == Agent::Antigravity)
+        && agent == Agent::Claude
+        && input.source.as_deref() == Some("clear")
     {
         stop_old_waiter(&store);
     }
     // Deliver before rendering and before the turn baseline: the summary then
     // shows the question as delivered, and our own write is not "progress".
-    let delivered = record_and_deliver(&store, agent, input, now);
+    let (agent_handle, delivered) = record_and_deliver(&store, agent, event, input, now);
     if let Some(h) = home
         && let Err(e) = registry::add(h, &root)
     {
@@ -360,6 +609,16 @@ pub fn run(
             if let Some(w) = warning {
                 ctx = format!("{w}\n{ctx}");
             }
+            if let Some(ref handle) = agent_handle {
+                let role = if board.master.as_deref() == Some(handle.as_str()) {
+                    "master"
+                } else {
+                    "worker"
+                };
+                ctx.push_str(&format!(
+                    "\nYou are @{handle} ({role}). Pass --as {handle} or set ESTADO_AGENT={handle} in multi-agent projects."
+                ));
+            }
             if board.about.is_none() {
                 ctx.push_str(&format!("\n{ABOUT_HINT}"));
             }
@@ -367,9 +626,15 @@ pub fn run(
                 ctx.push_str(&format!("\n{DETAIL_HINT}"));
             }
             if agent == Agent::Claude {
-                ctx.push_str(&format!("\n{}", wait_hint(&root, input.source.as_deref())));
+                ctx.push_str(&format!(
+                    "\n{}",
+                    wait_hint(&root, input.source.as_deref(), agent_handle.as_deref())
+                ));
             } else if agent == Agent::Antigravity {
-                ctx.push_str(&format!("\n{}", antigravity_wait_hint(&root)));
+                ctx.push_str(&format!(
+                    "\n{}",
+                    antigravity_wait_hint(&root, agent_handle.as_deref())
+                ));
             }
             for l in &delivered {
                 ctx.push_str(&format!("\n{l}"));
@@ -392,26 +657,44 @@ pub fn run(
                 });
                 if !keep {
                     let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
-                    if let Some(dir) = path.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    let _ = std::fs::write(&path, format!("{} {fp} {key}", log_len(&store)));
+                    atomic_write_turn(&path, &format!("{} {fp} {key}", log_len(&store)));
                 }
             } else {
                 let fp = git::turn_fingerprint(&input.cwd).unwrap_or_else(|| "-".into());
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                // A fresh baseline: also clears the "already nudged" marker.
-                let _ = std::fs::write(&path, format!("{} {fp}", log_len(&store)));
+                // A fresh baseline: also clears the "already nudged" and "inbox_drained" markers.
+                atomic_write_turn(&path, &format!("{} {fp}", log_len(&store)));
             }
             if delivered.is_empty() {
                 return (agent == Agent::Antigravity).then(|| "{}".to_string());
             }
             Some(prompt_json(agent, &delivered.join("\n")))
         }
-        HookEvent::Stop => None,
+        HookEvent::PostToolUse | HookEvent::Stop => None,
     }
+}
+
+fn post_tool_use(
+    agent: Agent,
+    input: &HookInput,
+    root: &Path,
+    store: &Store,
+    now: &jiff::ZonedDateTime,
+) -> Option<String> {
+    if crate::inbox::needs_resync(root, &store.log_path()) {
+        let _ = store.resync_inboxes();
+    }
+    let handle = resolve_hook_handle(root, store, input.session_id.as_deref());
+    if !crate::inbox::has_pending(root, handle.as_deref()) {
+        return None;
+    }
+    let delivered = crate::recall::deliver_for(store, handle.as_deref(), now).unwrap_or_else(|e| {
+        eprintln!("estado hook: cannot update the log: {e}");
+        Vec::new()
+    });
+    if delivered.is_empty() {
+        return None;
+    }
+    Some(post_tool_use_json(agent, &delivered.join("\n")))
 }
 
 fn turn_key(input: &HookInput) -> String {
@@ -420,13 +703,12 @@ fn turn_key(input: &HookInput) -> String {
         .map_or_else(|| "-".to_string(), |n| n.to_string())
 }
 
-fn stop(agent: Agent, input: &HookInput, root: &Path, store: &Store) -> Option<String> {
-    if agent == Agent::Antigravity {
-        return stop_antigravity(input, root, store);
-    }
-    if input.continuing {
-        return None;
-    }
+fn unlogged_edit_nudge(
+    agent: Agent,
+    input: &HookInput,
+    root: &Path,
+    store: &Store,
+) -> Option<String> {
     let path = turn_file(root, input.session_id.as_deref());
     let text = std::fs::read_to_string(&path).ok()?;
     let mut parts = text.trim().splitn(3, ' ');
@@ -442,8 +724,64 @@ fn stop(agent: Agent, input: &HookInput, root: &Path, store: &Store) -> Option<S
     }
     // Self-limiting whatever the agent's loop-guard field says: the next
     // prompt hook writes a fresh baseline and re-arms the nudge.
-    let _ = std::fs::write(&path, format!("{len} {fp} {NUDGED}"));
+    atomic_write_turn(&path, &format!("{len} {fp} {NUDGED}"));
     Some(stop_json(agent, STOP_REASON))
+}
+
+fn stop(
+    agent: Agent,
+    input: &HookInput,
+    root: &Path,
+    store: &Store,
+    now: &jiff::ZonedDateTime,
+) -> Option<String> {
+    if agent == Agent::Antigravity {
+        return stop_antigravity(input, root, store);
+    }
+    if !input.continuing
+        && let Some(nudge) = unlogged_edit_nudge(agent, input, root, store)
+    {
+        return Some(nudge);
+    }
+    if agent == Agent::Codex {
+        // Guard against infinite Stop continuation loops while still allowing a single inbox
+        // drain after an unlogged-edit continuation turn.
+        let path = turn_file(root, input.session_id.as_deref());
+        let turn_text = std::fs::read_to_string(&path).unwrap_or_default();
+        let already_drained = turn_text.split_whitespace().any(|t| t == INBOX_DRAINED);
+        if input.continuing && already_drained {
+            return None;
+        }
+        if crate::inbox::needs_resync(root, &store.log_path()) {
+            let _ = store.resync_inboxes();
+        }
+        let handle = resolve_hook_handle(root, store, input.session_id.as_deref());
+        if crate::inbox::has_pending(root, handle.as_deref()) {
+            let delivered = crate::recall::deliver_for(store, handle.as_deref(), now)
+                .unwrap_or_else(|e| {
+                    eprintln!("estado hook: cannot update the log: {e}");
+                    Vec::new()
+                });
+            if !delivered.is_empty() {
+                if !already_drained {
+                    let next_text = if turn_text.trim().is_empty() {
+                        format!("0 - {INBOX_DRAINED}")
+                    } else {
+                        format!("{} {INBOX_DRAINED}", turn_text.trim())
+                    };
+                    atomic_write_turn(&path, &next_text);
+                }
+                return Some(stop_json(
+                    Agent::Codex,
+                    &format!(
+                        "estado inbox — handle these before going idle:\n{}",
+                        delivered.join("\n")
+                    ),
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn stop_antigravity(input: &HookInput, root: &Path, store: &Store) -> Option<String> {
@@ -484,6 +822,6 @@ fn stop_antigravity(input: &HookInput, root: &Path, store: &Store) -> Option<Str
         return None;
     }
     // Keep the turn file marked nudged while forcing continuation.
-    let _ = std::fs::write(&path, format!("{len} {fp} {key} {NUDGED}"));
+    atomic_write_turn(&path, &format!("{len} {fp} {key} {NUDGED}"));
     Some(stop_json(Agent::Antigravity, STOP_REASON))
 }

@@ -403,6 +403,25 @@ pub fn lines_with(
     for l in wrap("", &sentence, width) {
         sec.push(Line::styled(l, BOLD));
     }
+    if let Some(owner) = &task.owner {
+        for l in wrap("Owner: ", &format!("@{owner}"), width) {
+            sec.push(Line::styled(l, Style::new().fg(Color::Cyan)));
+        }
+    }
+    if let Some(offer) = &task.offered_to {
+        let note = offer
+            .note
+            .as_deref()
+            .map(|n| format!(" — {n}"))
+            .unwrap_or_default();
+        for l in wrap(
+            "Offered: ",
+            &format!("@{} -> @{}{note}", offer.from, offer.to),
+            width,
+        ) {
+            sec.push(Line::styled(l, Style::new().fg(AMBER)));
+        }
+    }
     sections.push(sec);
 
     // Time.
@@ -606,7 +625,7 @@ pub fn lines_with(
     out
 }
 
-const FOOTER: &str = "[j/k] scroll  [Esc/←] back  [q] quit";
+const FOOTER: &str = "[j/k] scroll  [m] msg  [Esc/←] back  [q] quit";
 
 /// The box and the footer row under it.
 fn split(area: Rect) -> (Rect, Rect) {

@@ -6,7 +6,8 @@ use estado_core::ids::TaskId;
 use estado_core::presence::Presence;
 use estado_core::replay::{Board, Plan, Status, Task};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -17,6 +18,12 @@ pub const MAX_LINES: usize = 5000;
 pub const RECENT: usize = 20;
 /// Per-task history entries in `/view`.
 const TASK_HISTORY_MAX: usize = 50;
+/// Maximum inactive historical agents included in `/view` (all active agents are always kept).
+const MAX_INACTIVE_AGENTS: usize = 20;
+/// Maximum delivered messages included in `/view` (all undelivered messages are always kept).
+const MAX_DELIVERED_MESSAGES: usize = 200;
+/// Maximum resolved questions included in `/view`.
+const MAX_RESOLVED_QUESTIONS: usize = 100;
 
 #[derive(Clone)]
 pub struct CachedLog {
@@ -50,20 +57,38 @@ pub fn load_cached_board(root: &Path) -> std::io::Result<CachedLog> {
             return Ok(hit.clone());
         }
     }
-    let bytes = std::fs::read(&path)?;
-    let log_lines = complete_lines(&bytes).len();
+    let mut file = std::fs::File::open(&path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    // Capture post-read metadata from the same file descriptor so a concurrent append
+    // during read doesn't get paired with a stale pre-read mtime/size.
+    let post_mtime = file
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .or(mtime);
+    // Drop any trailing torn line lacking `\n` before parsing.
+    let complete_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let complete = &bytes[..complete_end];
+    let log_lines = complete_lines(complete).len();
     let board = Arc::new(estado_core::replay::replay(
-        &estado_core::format::parse_all(&String::from_utf8_lossy(&bytes)),
+        &estado_core::format::parse_all(&String::from_utf8_lossy(complete)),
     ));
     let entry = CachedLog {
         board,
         log_lines,
         size: bytes.len(),
-        log_id: log_id(&bytes),
-        mtime,
+        log_id: log_id(complete),
+        mtime: post_mtime,
     };
     let mut cache = board_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.insert(path, entry.clone());
+    let should_insert = match cache.get(&path) {
+        None => true,
+        Some(prev) => prev.log_id != entry.log_id || entry.size >= prev.size,
+    };
+    if should_insert {
+        cache.insert(path, entry.clone());
+    }
     Ok(entry)
 }
 
@@ -152,80 +177,102 @@ fn ts(t: jiff::Timestamp) -> String {
     t.to_string()
 }
 
-fn task_durations(plan: &Plan, id: TaskId, now: jiff::Timestamp) -> (u64, u64) {
-    let mut working: i64 = 0;
-    let mut waiting: i64 = 0;
-    let mut phase: Option<(bool, jiff::Timestamp)> = None;
-    let acc =
-        |p: Option<(bool, jiff::Timestamp)>, at: jiff::Timestamp, w: &mut i64, wt: &mut i64| {
-            if let Some((is_work, since)) = p {
-                let dt = (at.as_second() - since.as_second()).max(0);
-                if is_work {
-                    *w += dt;
-                } else {
-                    *wt += dt;
-                }
+#[derive(Default)]
+struct TaskTimelineIndex {
+    working: i64,
+    waiting: i64,
+    phase: Option<(bool, jiff::Timestamp)>,
+    /// Up to `TASK_HISTORY_MAX` most recent entries (newest at the back, reversed on read).
+    history: VecDeque<Value>,
+}
+
+impl TaskTimelineIndex {
+    fn acc(&mut self, at: jiff::Timestamp) {
+        if let Some((is_work, since)) = self.phase {
+            let dt = (at.as_second() - since.as_second()).max(0);
+            if is_work {
+                self.working += dt;
+            } else {
+                self.waiting += dt;
             }
-        };
-    for it in &plan.timeline {
-        let (Some(at), Some(ev)) = (it.at, it.event.as_ref()) else {
-            continue;
-        };
-        if estado_core::summary::event_task(ev) != Some(id) {
-            continue;
-        }
-        match ev {
-            Event::Start { .. } | Event::Resume { .. } => {
-                acc(phase, at, &mut working, &mut waiting);
-                phase = Some((true, at));
-            }
-            Event::Progress { .. } => {
-                if !matches!(phase, Some((true, _))) {
-                    acc(phase, at, &mut working, &mut waiting);
-                    phase = Some((true, at));
-                }
-            }
-            Event::Stall { .. } => {
-                acc(phase, at, &mut working, &mut waiting);
-                phase = Some((false, at));
-            }
-            Event::Done { .. } | Event::Fail { .. } | Event::Cancel { .. } => {
-                acc(phase, at, &mut working, &mut waiting);
-                phase = None;
-            }
-            _ => {}
         }
     }
-    acc(phase, now, &mut working, &mut waiting);
-    (working.max(0) as u64, waiting.max(0) as u64)
-}
 
-fn task_history(plan: &Plan, id: TaskId) -> Vec<Value> {
-    use estado_core::summary::{event_task, phrase};
-    plan.timeline
-        .iter()
-        .rev()
-        .filter_map(|it| {
-            let ev = it.event.as_ref()?;
-            if event_task(ev) != Some(id) {
-                return None;
+    fn durations(&self, now: jiff::Timestamp) -> (u64, u64) {
+        let mut working = self.working;
+        let mut waiting = self.waiting;
+        if let Some((is_work, since)) = self.phase {
+            let dt = (now.as_second() - since.as_second()).max(0);
+            if is_work {
+                working += dt;
+            } else {
+                waiting += dt;
             }
-            Some(json!({
-                "at": it.at.map(ts),
-                "text": phrase(ev)?,
-                "reconstructed": it.reconstructed,
-            }))
-        })
-        .take(TASK_HISTORY_MAX)
-        .collect()
+        }
+        (working.max(0) as u64, waiting.max(0) as u64)
+    }
+
+    fn history_newest_first(&self) -> Vec<Value> {
+        self.history.iter().rev().cloned().collect()
+    }
 }
 
-fn task(plan: &Plan, t: &Task, now: jiff::Timestamp) -> Value {
+/// Pre-compute per-task durations and bounded history in a single O(E) pass over `plan.timeline`.
+fn build_task_timeline_index(plan: &Plan) -> HashMap<TaskId, TaskTimelineIndex> {
+    use estado_core::summary::{event_task, phrase};
+    let mut index: HashMap<TaskId, TaskTimelineIndex> = HashMap::new();
+    for it in &plan.timeline {
+        let Some(ev) = it.event.as_ref() else {
+            continue;
+        };
+        let Some(id) = event_task(ev) else {
+            continue;
+        };
+        let entry = index.entry(id).or_default();
+        if let Some(at) = it.at {
+            match ev {
+                Event::Start { .. } | Event::Resume { .. } => {
+                    entry.acc(at);
+                    entry.phase = Some((true, at));
+                }
+                Event::Progress { .. } => {
+                    if !matches!(entry.phase, Some((true, _))) {
+                        entry.acc(at);
+                        entry.phase = Some((true, at));
+                    }
+                }
+                Event::Stall { .. } => {
+                    entry.acc(at);
+                    entry.phase = Some((false, at));
+                }
+                Event::Done { .. } | Event::Fail { .. } | Event::Cancel { .. } => {
+                    entry.acc(at);
+                    entry.phase = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(text) = phrase(ev) {
+            if entry.history.len() == TASK_HISTORY_MAX {
+                entry.history.pop_front();
+            }
+            entry.history.push_back(json!({
+                "at": it.at.map(ts),
+                "text": text,
+                "reconstructed": it.reconstructed,
+            }));
+        }
+    }
+    index
+}
+
+fn task(plan: &Plan, t: &Task, now: jiff::Timestamp, stats: Option<&TaskTimelineIndex>) -> Value {
     let stall = t.stall.as_ref().map(|s| match s {
         Stall::Question(q) => json!({ "question": q.to_string() }),
         Stall::Text(r) => json!({ "reason": r }),
     });
-    let (working_secs, waiting_secs) = task_durations(plan, t.id, now);
+    let (working_secs, waiting_secs) = stats.map_or((0, 0), |s| s.durations(now));
+    let history = stats.map_or_else(Vec::new, TaskTimelineIndex::history_newest_first);
     let context: Vec<Value> = t
         .context
         .iter()
@@ -248,9 +295,16 @@ fn task(plan: &Plan, t: &Task, now: jiff::Timestamp) -> Value {
         "pr": t.pr,
         "description": t.description,
         "context": context,
-        "history": task_history(plan, t.id),
+        "history": history,
         "expect_secs": t.expect_secs,
         "priority": t.priority,
+        "owner": t.owner,
+        "offered_to": t.offered_to.as_ref().map(|o| json!({
+            "from": o.from,
+            "to": o.to,
+            "note": o.note,
+            "at": ts(o.at),
+        })),
         "active_since": t.active_since.map(ts),
         "working_secs": working_secs,
         "waiting_secs": waiting_secs,
@@ -271,6 +325,11 @@ pub(crate) fn question_json(q: &estado_core::replay::Question) -> Value {
         .iter()
         .map(|(at, k, t)| json!({ "at": ts(*at), "how": k.word(), "text": t }))
         .collect();
+    let pick_history: Vec<Value> = q
+        .pick_history
+        .iter()
+        .map(|(at, sure, text)| json!({ "at": ts(*at), "sure": sure, "text": text }))
+        .collect();
     json!({
         "q": q.q.to_string(),
         "task": q.task.map(|t| t.to_string()),
@@ -281,6 +340,7 @@ pub(crate) fn question_json(q: &estado_core::replay::Question) -> Value {
         "asked": ts(q.asked),
         "pick": q.pick.as_ref().map(|(_, p)| p),
         "sure": q.pick.as_ref().map(|(s, _)| s),
+        "pick_history": pick_history,
         "options": q.options,
         "why": q.why,
         "priority": q.priority,
@@ -361,10 +421,11 @@ pub fn view_with_home(
     let name = board.name.as_deref().unwrap_or(name);
     let plan = board.current();
     let (done, total) = plan.counts();
+    let task_index = build_task_timeline_index(plan);
     let tasks: Vec<Value> = plan
         .visible_tasks()
         .iter()
-        .map(|t| task(plan, t, now))
+        .map(|t| task(plan, t, now, task_index.get(&t.id)))
         .collect();
     let questions: Vec<Value> = plan
         .open_questions()
@@ -373,8 +434,9 @@ pub fn view_with_home(
         .collect();
     let resolved_questions: Vec<Value> = plan
         .resolved_questions()
-        .iter()
-        .map(|q| question_json(q))
+        .into_iter()
+        .take(MAX_RESOLVED_QUESTIONS)
+        .map(question_json)
         .collect();
     let decisions: Vec<Value> = plan
         .decisions
@@ -391,18 +453,98 @@ pub fn view_with_home(
             })
         })
         .collect();
+    // Single-pass O(M) pending inbox counts + bounded delivered message history (always keep all undelivered).
+    let mut direct_pending: HashMap<&str, usize> = HashMap::new();
+    let mut unaddressed_pending: usize = 0;
+    let mut delivered_total: usize = 0;
+    for m in board.messages.values() {
+        if m.delivered {
+            delivered_total += 1;
+        } else {
+            match m.to.as_deref() {
+                Some(to) => *direct_pending.entry(to).or_insert(0) += 1,
+                None => unaddressed_pending += 1,
+            }
+        }
+    }
+    let skip_delivered = delivered_total.saturating_sub(MAX_DELIVERED_MESSAGES);
+    let mut delivered_seen: usize = 0;
     let messages: Vec<Value> = board
         .messages
         .values()
+        .filter(|m| {
+            if !m.delivered {
+                true
+            } else {
+                let keep = delivered_seen >= skip_delivered;
+                delivered_seen += 1;
+                keep
+            }
+        })
         .map(|m| {
             json!({
                 "m": m.m.to_string(),
                 "target": m.target.map(|t| t.to_string()),
+                "to": m.to,
+                "by": m.by,
                 "text": m.text,
                 "from": m.from,
                 "at": ts(m.at),
                 "delivered": m.delivered,
-                "replies": m.replies.iter().map(|(at, t)| json!({ "at": ts(*at), "text": t })).collect::<Vec<_>>(),
+                "delivered_by": m.delivered_by,
+                "replies": m.replies.iter().map(|r| json!({ "at": ts(r.at), "by": r.by, "text": r.text })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let mut active_agents: Vec<&estado_core::replay::AgentInfo> =
+        board.agents.values().filter(|a| a.active).collect();
+    active_agents.sort_by(|a, b| {
+        let a_master = board.master.as_deref() == Some(a.handle.as_str());
+        let b_master = board.master.as_deref() == Some(b.handle.as_str());
+        (!a_master, a.handle.as_str()).cmp(&(!b_master, b.handle.as_str()))
+    });
+    let mut inactive_agents: Vec<&estado_core::replay::AgentInfo> =
+        board.agents.values().filter(|a| !a.active).collect();
+    inactive_agents.sort_by(|a, b| {
+        std::cmp::Reverse(a.last_seen)
+            .cmp(&std::cmp::Reverse(b.last_seen))
+            .then_with(|| a.handle.as_str().cmp(b.handle.as_str()))
+    });
+    inactive_agents.truncate(MAX_INACTIVE_AGENTS);
+    let agents: Vec<Value> = active_agents
+        .into_iter()
+        .chain(inactive_agents)
+        .map(|a| {
+            let direct = direct_pending.get(a.handle.as_str()).copied().unwrap_or(0);
+            let pending_inbox = direct
+                + if board.takes_master_items(Some(&a.handle)) {
+                    unaddressed_pending
+                } else {
+                    0
+                };
+            json!({
+                "handle": a.handle,
+                "tool": a.tool,
+                "color": a.color,
+                "mode": a.mode.word(),
+                "active": a.active,
+                "is_master": board.master.as_deref() == Some(a.handle.as_str()),
+                "session_id": a.session_id,
+                "folder": a.folder,
+                "last_seen": ts(a.last_seen),
+                "pending_inbox": pending_inbox,
+            })
+        })
+        .collect();
+    let locks: Vec<Value> = board
+        .locks
+        .values()
+        .map(|l| {
+            json!({
+                "resource": l.resource,
+                "owner": l.owner,
+                "reason": l.reason,
+                "at": ts(l.at),
             })
         })
         .collect();
@@ -420,6 +562,10 @@ pub fn view_with_home(
         "resolved_questions": resolved_questions,
         "decisions": decisions,
         "messages": messages,
+        "master": board.master,
+        "master_note": board.master_note.as_ref().map(|(at, text)| json!({ "at": ts(*at), "text": text })),
+        "agents": agents,
+        "locks": locks,
         "recent": recent(plan, RECENT),
         "sessions": sessions_json(plan, home),
     })
@@ -596,5 +742,173 @@ mod tests {
             "expected cache invalidation"
         );
         assert_eq!(third.board.current().counts(), (1, 1));
+    }
+
+    #[test]
+    fn view_exposes_multi_agent_state_sorted_and_complete() {
+        let log = "\
+2026-12-10T10:00:00+00:00 AGENT_JOIN claude-fox claude emerald push sess-c \"/proj\"
+2026-12-10T10:01:00+00:00 AGENT_JOIN agy-owl antigravity sky push sess-a \"/proj\"
+2026-12-10T10:02:00+00:00 AGENT_JOIN codex-otter codex amber pull sess-x \"/proj\"
+2026-12-10T10:03:00+00:00 AGENT_LEAVE agy-owl \"done for now\"
+2026-12-10T10:04:00+00:00 AGENT_MASTER codex-otter \"taking over coordination\"
+2026-12-10T10:05:00+00:00 NEW_TASK 1 \"Wire API\"
+2026-12-10T10:06:00+00:00 TASK_CLAIM 1 claude-fox
+2026-12-10T10:07:00+00:00 TASK_OFFER 1 claude-fox codex-otter \"review types\"
+2026-12-10T10:08:00+00:00 RESOURCE_LOCK Cargo.toml claude-fox \"updating deps\"
+2026-12-10T10:09:00+00:00 MESSAGE M1 @claude-fox from:@codex-otter 1 \"check view.rs\"
+2026-12-10T10:10:00+00:00 MESSAGE_DELIVERED M1 @claude-fox
+2026-12-10T10:11:00+00:00 MESSAGE_REPLY M1 @claude-fox \"on it\"
+2026-12-10T10:12:00+00:00 MESSAGE M2 \"general update\" \"pixel\"
+2026-12-10T10:13:00+00:00 MESSAGE M3 @claude-fox \"ping\" \"pixel\"
+";
+        let board = replay(&parse_all(log));
+        let now: jiff::Timestamp = "2026-12-10T10:15:00Z".parse().unwrap();
+        let v = view_with_home(
+            "abc",
+            "proj",
+            &board,
+            Presence::Active,
+            14,
+            log.len(),
+            None,
+            now,
+        );
+
+        // Master and master_note
+        assert_eq!(v["master"], "codex-otter");
+        assert_eq!(
+            v["master_note"],
+            json!({
+                "at": "2026-12-10T10:04:00Z",
+                "text": "taking over coordination",
+            })
+        );
+
+        // Agents sorted: active first, master first, then handle.
+        // Active: codex-otter (master), claude-fox (worker). Inactive: agy-owl.
+        let agents = v["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 3);
+        assert_eq!(agents[0]["handle"], "codex-otter");
+        assert_eq!(agents[0]["tool"], "codex");
+        assert_eq!(agents[0]["color"], "amber");
+        assert_eq!(agents[0]["mode"], "pull");
+        assert_eq!(agents[0]["active"], true);
+        assert_eq!(agents[0]["is_master"], true);
+        assert_eq!(agents[0]["session_id"], "sess-x");
+        assert_eq!(agents[0]["folder"], "/proj");
+        // Updated by MESSAGE M1 from:@codex-otter at 10:09:00Z
+        assert_eq!(agents[0]["last_seen"], "2026-12-10T10:09:00Z");
+        // M2 is unaddressed -> routes to master codex-otter
+        assert_eq!(agents[0]["pending_inbox"], 1);
+
+        assert_eq!(agents[1]["handle"], "claude-fox");
+        assert_eq!(agents[1]["active"], true);
+        assert_eq!(agents[1]["is_master"], false);
+        // M3 is addressed to claude-fox (M1 was already delivered)
+        assert_eq!(agents[1]["pending_inbox"], 1);
+
+        assert_eq!(agents[2]["handle"], "agy-owl");
+        assert_eq!(agents[2]["active"], false);
+        assert_eq!(agents[2]["is_master"], false);
+        assert_eq!(agents[2]["pending_inbox"], 0);
+
+        // Locks
+        let locks = v["locks"].as_array().unwrap();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(
+            locks[0],
+            json!({
+                "resource": "Cargo.toml",
+                "owner": "claude-fox",
+                "reason": "updating deps",
+                "at": "2026-12-10T10:08:00Z",
+            })
+        );
+
+        // Task owner and offered_to
+        let t = &v["tasks"][0];
+        assert_eq!(t["owner"], "claude-fox");
+        assert_eq!(
+            t["offered_to"],
+            json!({
+                "from": "claude-fox",
+                "to": "codex-otter",
+                "note": "review types",
+                "at": "2026-12-10T10:07:00Z",
+            })
+        );
+
+        // Message routing & delivery metadata
+        let m1 = &v["messages"][0];
+        assert_eq!(m1["m"], "M1");
+        assert_eq!(m1["to"], "claude-fox");
+        assert_eq!(m1["by"], "codex-otter");
+        assert_eq!(m1["delivered"], true);
+        assert_eq!(m1["delivered_by"], "claude-fox");
+        assert_eq!(m1["replies"][0]["by"], "claude-fox");
+        assert_eq!(m1["replies"][0]["text"], "on it");
+
+        let m2 = &v["messages"][1];
+        assert_eq!(m2["to"], Value::Null);
+        assert_eq!(m2["by"], Value::Null);
+        assert_eq!(m2["delivered_by"], Value::Null);
+    }
+
+    #[test]
+    fn view_bounds_historical_agents_messages_and_resolved_questions() {
+        let mut log = String::from("# estado log v1\n");
+        // 1 active agent + 25 inactive agents -> should return 1 + 20 = 21.
+        log.push_str("2026-12-10T10:00:00Z AGENT_JOIN agy-active antigravity sky push s0 \"/p\"\n");
+        for i in 1..=25 {
+            log.push_str(&format!(
+                "2026-12-10T10:{i:02}:00Z AGENT_JOIN codex-old{i} codex amber pull s{i} \"/p\"\n\
+                 2026-12-10T10:{i:02}:30Z AGENT_LEAVE codex-old{i}\n"
+            ));
+        }
+        // 205 delivered messages + 2 undelivered (1 early, 1 late) -> should keep 200 delivered + both undelivered = 202.
+        log.push_str("2026-12-10T11:00:00Z MESSAGE M1 \"early undelivered\"\n");
+        for i in 2..=206 {
+            log.push_str(&format!(
+                "2026-12-10T11:01:00Z MESSAGE M{i} \"msg {i}\"\n\
+                 2026-12-10T11:01:01Z MESSAGE_DELIVERED M{i}\n"
+            ));
+        }
+        log.push_str("2026-12-10T11:02:00Z MESSAGE M207 \"late undelivered\"\n");
+        // 110 resolved questions -> should cap at 100.
+        for i in 1..=110 {
+            log.push_str(&format!(
+                "2026-12-10T12:00:00Z OPEN_QUESTION Q{i} \"q {i}?\"\n\
+                 2026-12-10T12:01:00Z QUESTION_ANSWERED Q{i} \"yes\"\n"
+            ));
+        }
+        let b = replay(&parse_all(&log));
+        let v = view("id", "proj", &b, Presence::Active, 100, log.len());
+        assert_eq!(
+            v["agents"].as_array().unwrap().len(),
+            1 + MAX_INACTIVE_AGENTS
+        );
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), MAX_DELIVERED_MESSAGES + 2);
+        assert_eq!(msgs[0]["m"], "M1", "early undelivered message must be kept");
+        assert_eq!(msgs.last().unwrap()["m"], "M207");
+        assert_eq!(
+            v["resolved_questions"].as_array().unwrap().len(),
+            MAX_RESOLVED_QUESTIONS
+        );
+    }
+
+    #[test]
+    fn load_cached_board_ignores_trailing_torn_line() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".estado")).unwrap();
+        let p = d.path().join(".estado/log");
+        std::fs::write(
+            &p,
+            "# estado log v1\n2026-12-10T10:00:00Z NEW_TASK 1 \"Complete\"\n2026-12-10T10:01:00Z NEW_TASK 2 \"Torn",
+        )
+        .unwrap();
+        let cached = load_cached_board(d.path()).unwrap();
+        assert_eq!(cached.board.current().tasks.len(), 1);
     }
 }

@@ -10,10 +10,11 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Folder holding the server's certificate, local credentials and paired clients.
 pub fn server_dir(home: &Path) -> PathBuf {
@@ -40,6 +41,8 @@ const LAN_CONNECT: Duration = Duration::from_secs(2);
 const READ: Duration = Duration::from_secs(15);
 /// Longer than the server's 15 s keep-alive pings.
 const EVENTS_READ: Duration = Duration::from_secs(40);
+/// Poll interval when waiting on SSE events with a cancellation flag.
+const EVENTS_POLL: Duration = Duration::from_secs(2);
 /// Upper bound on a single HTTP response body (16 MiB).
 const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 
@@ -191,6 +194,7 @@ impl Client {
         body: Option<&Value>,
         headers: &[(&str, &str)],
     ) -> Result<(), String> {
+        validate_request_parts(method, path, &self.token, headers)?;
         let body = body.map(|b| b.to_string()).unwrap_or_default();
         let extra: String = headers
             .iter()
@@ -240,10 +244,14 @@ impl Client {
         let mut tls = self.connect_with_timeout(connect_timeout, READ)?;
         self.send(&mut tls, method, path, body, headers)?;
         let mut raw = Vec::new();
+        let mut saw_unexpected_eof = false;
         match (&mut tls).take(MAX_RESPONSE + 1).read_to_end(&mut raw) {
             Ok(_) => {}
-            // Some servers close without close_notify; what arrived is still the answer.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
+            // Some servers close TLS without close_notify; only accept if headers are complete,
+            // Content-Length (if present) is satisfied, and the body parses cleanly.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
+                saw_unexpected_eof = true;
+            }
             Err(e) => return Err(format!("{}: {e}", self.addr)),
         }
         if raw.len() as u64 > MAX_RESPONSE {
@@ -252,15 +260,7 @@ impl Client {
                 self.addr
             ));
         }
-        let mut headers = [httparse::EMPTY_HEADER; 32];
-        let mut resp = httparse::Response::new(&mut headers);
-        let n = match resp.parse(&raw) {
-            Ok(httparse::Status::Complete(n)) => n,
-            _ => return Err(format!("{}: not an HTTP answer", self.addr)),
-        };
-        let code = resp.code.unwrap_or(0);
-        let v = serde_json::from_slice(&raw[n..]).unwrap_or(Value::Null);
-        Ok((code, v))
+        parse_http_response(&self.addr, &raw, saw_unexpected_eof)
     }
 
     /// Send `request` as is (after the handshake) and return whatever comes back before
@@ -511,10 +511,27 @@ impl Client {
         target: Option<&str>,
         idempotency_key: Option<&str>,
     ) -> Result<Value, String> {
-        let body = match target {
-            Some(t) => serde_json::json!({ "text": text, "target": t }),
-            None => serde_json::json!({ "text": text }),
-        };
+        self.send_message_to(id, text, target, None, idempotency_key)
+    }
+
+    /// `POST /v1/projects/{id}/messages` with an optional entity target and optional `@agent` recipient.
+    pub fn send_message_to(
+        &self,
+        id: &str,
+        text: &str,
+        target: Option<&str>,
+        to: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("text".into(), serde_json::json!(text));
+        if let Some(t) = target {
+            obj.insert("target".into(), serde_json::json!(t));
+        }
+        if let Some(recipient) = to {
+            obj.insert("to".into(), serde_json::json!(recipient));
+        }
+        let body = Value::Object(obj);
         let mut headers = Vec::new();
         if let Some(k) = idempotency_key {
             headers.push(("Idempotency-Key", k));
@@ -522,6 +539,37 @@ impl Client {
         let (code, v) = self.request_with(
             "POST",
             &format!("/v1/projects/{id}/messages"),
+            Some(&body),
+            &headers,
+        )?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
+    /// `POST /v1/projects/{id}/master`: assign or transfer the project master role to an agent.
+    pub fn set_master(
+        &self,
+        id: &str,
+        handle: &str,
+        note: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("handle".into(), serde_json::json!(handle));
+        if let Some(n) = note {
+            obj.insert("note".into(), serde_json::json!(n));
+        }
+        let body = Value::Object(obj);
+        let mut headers = Vec::new();
+        if let Some(k) = idempotency_key {
+            headers.push(("Idempotency-Key", k));
+        }
+        let (code, v) = self.request_with(
+            "POST",
+            &format!("/v1/projects/{id}/master"),
             Some(&body),
             &headers,
         )?;
@@ -614,8 +662,41 @@ impl Client {
             let _ = r.read_to_string(&mut rest);
             return Err(format!("{} {}", status.trim(), rest.trim()));
         }
-        Ok(Events { r })
+        let shutdown_sock = r.get_ref().sock.try_clone().ok();
+        Ok(Events {
+            r,
+            shutdown_sock,
+            line_buf: Vec::new(),
+        })
     }
+}
+
+fn validate_request_parts(
+    method: &str,
+    path: &str,
+    token: &str,
+    headers: &[(&str, &str)],
+) -> Result<(), String> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(format!("invalid HTTP method {method:?}"));
+    }
+    if !path.starts_with('/') || !path.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!("invalid HTTP request path {path:?}"));
+    }
+    if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err("invalid Authorization token".into());
+    }
+    for (k, v) in headers {
+        if k.is_empty() || !k.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b':') {
+            return Err(format!("invalid HTTP header name {k:?}"));
+        }
+        if v.bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(format!("invalid HTTP header value for {k:?}"));
+        }
+    }
+    Ok(())
 }
 
 enum ConnectErr {
@@ -641,6 +722,66 @@ pub fn partition_lan_first(addrs: &[String]) -> (Vec<String>, Vec<String>) {
     (lan, other)
 }
 
+fn parse_http_response(
+    addr: &str,
+    raw: &[u8],
+    saw_unexpected_eof: bool,
+) -> Result<(u16, Value), String> {
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut resp = httparse::Response::new(&mut headers);
+    let n = match resp.parse(raw) {
+        Ok(httparse::Status::Complete(n)) => n,
+        _ => return Err(format!("{addr}: not an HTTP answer")),
+    };
+    let mut content_length: Option<usize> = None;
+    for h in resp.headers.iter() {
+        if h.name.eq_ignore_ascii_case("content-length") {
+            let s = std::str::from_utf8(h.value)
+                .map_err(|_| format!("{addr}: invalid Content-Length header"))?
+                .trim();
+            let len = s
+                .parse::<usize>()
+                .map_err(|_| format!("{addr}: invalid Content-Length header: {s:?}"))?;
+            if let Some(prev) = content_length
+                && prev != len
+            {
+                return Err(format!("{addr}: conflicting Content-Length headers"));
+            }
+            content_length = Some(len);
+        }
+    }
+    let code = resp.code.unwrap_or(0);
+    let body = &raw[n..];
+    if let Some(cl) = content_length
+        && body.len() < cl
+    {
+        return Err(format!(
+            "{addr}: truncated HTTP response (got {} of {cl} bytes)",
+            body.len()
+        ));
+    }
+    let body = match content_length {
+        Some(cl) => &body[..cl],
+        None => body,
+    };
+    if body.is_empty() {
+        if saw_unexpected_eof && content_length.is_none() && code != 204 {
+            return Err(format!("{addr}: unexpected EOF in HTTP response"));
+        }
+        return Ok((code, Value::Null));
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(v) => Ok((code, v)),
+        Err(e) => {
+            if (200..300).contains(&code) || saw_unexpected_eof {
+                Err(format!("{addr}: invalid JSON response: {e}"))
+            } else {
+                Ok((code, Value::Null))
+            }
+        }
+    }
+}
+
 fn api_error(code: u16, v: &Value) -> String {
     v["error"]
         .as_str()
@@ -648,23 +789,81 @@ fn api_error(code: u16, v: &Value) -> String {
         .unwrap_or_else(|| format!("server returned HTTP {code}"))
 }
 
+/// Handle that interrupts an active `Events` SSE stream by shutting down its socket.
+#[derive(Clone)]
+pub struct EventsCancel {
+    sock: Option<Arc<TcpStream>>,
+}
+
+impl EventsCancel {
+    pub fn cancel(&self) {
+        if let Some(s) = &self.sock {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 /// Server-sent events, one `(name, data)` per item; ends when the stream closes.
 pub struct Events {
     r: BufReader<Tls>,
+    shutdown_sock: Option<TcpStream>,
+    line_buf: Vec<u8>,
 }
 
-impl Iterator for Events {
-    type Item = (String, Value);
+impl Events {
+    /// Return a clonable cancellation handle that can immediately wake a blocked SSE read.
+    pub fn cancel_handle(&self) -> EventsCancel {
+        EventsCancel {
+            sock: self
+                .shutdown_sock
+                .as_ref()
+                .and_then(|s| s.try_clone().ok())
+                .map(Arc::new),
+        }
+    }
 
-    fn next(&mut self) -> Option<(String, Value)> {
+    /// Read the next SSE event while checking `stop` every `EVENTS_POLL` seconds, timing out
+    /// only after `EVENTS_READ` without bytes.
+    pub fn next_until(&mut self, stop: &AtomicBool) -> Option<(String, Value)> {
+        let _ = self.r.get_ref().sock.set_read_timeout(Some(EVENTS_POLL));
+        self.next_with_stop(Some(stop))
+    }
+
+    fn next_with_stop(&mut self, stop: Option<&AtomicBool>) -> Option<(String, Value)> {
         let (mut name, mut data) = (String::new(), String::new());
+        let mut last_activity = Instant::now();
         loop {
-            let mut l = String::new();
-            match self.r.read_line(&mut l) {
-                Ok(0) | Err(_) => return None,
-                Ok(_) => {}
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return None;
             }
-            let l = l.trim_end_matches(['\r', '\n']);
+            match self.r.read_until(b'\n', &mut self.line_buf) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    last_activity = Instant::now();
+                }
+                Err(e)
+                    if stop.is_some()
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                        || last_activity.elapsed() >= EVENTS_READ
+                    {
+                        return None;
+                    }
+                    continue;
+                }
+                Err(_) => return None,
+            }
+            // Only process a complete line ending in '\n'.
+            if self.line_buf.last() != Some(&b'\n') {
+                return None;
+            }
+            let raw = std::mem::take(&mut self.line_buf);
+            let s = String::from_utf8_lossy(&raw);
+            let l = s.trim_end_matches(['\r', '\n']);
             if l.is_empty() {
                 if !name.is_empty() || !data.is_empty() {
                     let v = serde_json::from_str(&data).unwrap_or(Value::Null);
@@ -676,6 +875,14 @@ impl Iterator for Events {
                 data.push_str(d.trim_start());
             }
         }
+    }
+}
+
+impl Iterator for Events {
+    type Item = (String, Value);
+
+    fn next(&mut self) -> Option<(String, Value)> {
+        self.next_with_stop(None)
     }
 }
 
@@ -701,5 +908,55 @@ mod tests {
             vec!["192.168.1.20:37823", "10.0.0.5:37823", "127.0.0.1:37823",]
         );
         assert_eq!(other, vec!["100.64.0.9:37823"]);
+    }
+
+    #[test]
+    fn parse_http_response_checks_content_length_eof_and_json() {
+        let ok_raw = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        let (code, val) = parse_http_response("127.0.0.1:1", ok_raw, false).unwrap();
+        assert_eq!((code, val["ok"].as_bool()), (200, Some(true)));
+
+        // Truncated Content-Length must fail.
+        let trunc = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\":true}";
+        assert!(parse_http_response("127.0.0.1:1", trunc, true).is_err());
+
+        // Conflicting Content-Length must fail.
+        let conflict =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nContent-Length: 12\r\n\r\n{\"ok\":true}";
+        assert!(parse_http_response("127.0.0.1:1", conflict, false).is_err());
+
+        // Malformed JSON on 200 must fail (never silently return Value::Null).
+        let bad_json = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n{\"ok\":";
+        assert!(parse_http_response("127.0.0.1:1", bad_json, false).is_err());
+
+        // Non-JSON plain-text error body on 502 without unexpected EOF falls back to Value::Null.
+        let gateway = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\nBad Gateway";
+        let (code, val) = parse_http_response("127.0.0.1:1", gateway, false).unwrap();
+        assert_eq!((code, val), (502, Value::Null));
+    }
+
+    #[test]
+    fn validate_request_parts_blocks_header_and_request_line_injection() {
+        assert!(
+            validate_request_parts(
+                "GET",
+                "/v1/projects",
+                "tok123",
+                &[("Idempotency-Key", "k1")]
+            )
+            .is_ok()
+        );
+        assert!(validate_request_parts("GET\r\n", "/v1/projects", "tok123", &[]).is_err());
+        assert!(validate_request_parts("GET", "/v1/projects HTTP/1.1", "tok123", &[]).is_err());
+        assert!(validate_request_parts("GET", "/v1/projects\r\nX:1", "tok123", &[]).is_err());
+        assert!(validate_request_parts("GET", "/v1/projects", "tok\r\nX:1", &[]).is_err());
+        assert!(validate_request_parts("GET", "/v1/projects", "tok 123", &[]).is_err());
+        assert!(
+            validate_request_parts("GET", "/v1/projects", "tok123", &[("Bad:Name", "v")]).is_err()
+        );
+        assert!(
+            validate_request_parts("GET", "/v1/projects", "tok123", &[("X-Test", "a\r\nb")])
+                .is_err()
+        );
     }
 }

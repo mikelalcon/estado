@@ -7,8 +7,12 @@ use crate::ids::{DId, QId, TaskId};
 use crate::replay::Board;
 use crate::store::{CmdError, Store};
 pub use crate::write::{
-    MAX_ABOUT, MAX_CHOICE, MAX_NAME, MAX_OPTIONS, MAX_TEXT, Outcome, RecallAction, check, word,
-    write_message, write_message_on, write_name, write_recall, write_task_priority,
+    MAX_ABOUT, MAX_CHOICE, MAX_NAME, MAX_OPTIONS, MAX_TEXT, Outcome, RecallAction, check,
+    checked_append_lines, guard_task_owner, require_actor, resolve_actor, word, write_accept_task,
+    write_agent_join, write_agent_leave, write_lock, write_master, write_master_take,
+    write_message, write_message_full, write_message_on, write_name, write_offer_task,
+    write_offer_task_force, write_pick, write_recall, write_release_task, write_start_task,
+    write_task_priority, write_unlock,
 };
 use std::path::Path;
 
@@ -39,6 +43,15 @@ fn word_to_q(s: &str) -> Result<QId, CmdError> {
 }
 
 pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdError> {
+    run_write_as(store, cmd, cwd, None)
+}
+
+pub fn run_write_as(
+    store: &Store,
+    cmd: &Cmd,
+    cwd: &Path,
+    actor: Option<&str>,
+) -> Result<Outcome, CmdError> {
     match cmd {
         Cmd::Add {
             first,
@@ -78,10 +91,80 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             })
         }
         Cmd::Priority { id, priority } => write_task_priority(store, *id, *priority),
-        Cmd::Start { id, expect } => {
-            transition_with_expect(store, *id, "IN_PROGRESS", expect.as_deref(), |id| {
-                Event::Start { id }
-            })
+        Cmd::Start { id, expect, force } => {
+            write_start_task(store, *id, expect.as_deref(), actor, *force)
+        }
+        Cmd::Release { id, force } => write_release_task(store, *id, actor, *force),
+        Cmd::Offer {
+            id,
+            to,
+            note,
+            force,
+        } => write_offer_task_force(store, *id, to, note.as_deref(), actor, *force),
+        Cmd::Accept { id, force } => write_accept_task(store, *id, actor, *force),
+        Cmd::Lock {
+            resource,
+            reason,
+            force,
+        } => write_lock(store, resource, reason.as_deref(), actor, *force),
+        Cmd::Unlock { resource, force } => write_unlock(store, resource, actor, *force),
+        Cmd::Join {
+            tool,
+            session,
+            mode,
+            handle,
+        } => {
+            let parsed_mode = match mode.as_deref() {
+                Some(m) => Some(crate::agents::DeliveryMode::parse(m).ok_or_else(|| {
+                    CmdError::Usage(format!("invalid mode {m:?}: expected push or pull"))
+                })?),
+                None => None,
+            };
+            let sid = session.clone().unwrap_or_else(|| {
+                let ts = crate::clock::now().timestamp().as_second();
+                format!("cli-{}-{ts}", std::process::id())
+            });
+            let folder = cwd.display().to_string();
+            let (assigned, color, is_master) = write_agent_join(
+                store,
+                tool,
+                &sid,
+                parsed_mode,
+                Some(&folder),
+                handle.as_deref(),
+            )?;
+            let role = if is_master { "master" } else { "worker" };
+            Ok(ok(format!("{assigned} ({role}, {color})"), None))
+        }
+        Cmd::Leave { handle, reason } => {
+            write_agent_leave(store, handle.as_deref(), actor, reason.as_deref())
+        }
+        Cmd::Master { target, take, note } => {
+            if !*take && target.is_none() {
+                let b = store.board()?;
+                let out = match b.master.as_deref() {
+                    Some(m) => match &b.master_note {
+                        Some((_, n)) => format!("MASTER @{m} (note: {n})"),
+                        None => format!("MASTER @{m}"),
+                    },
+                    None => "MASTER none".to_string(),
+                };
+                return Ok(ok(out, None));
+            }
+            if *take && target.is_some() {
+                return usage("pass either a target handle or --take, not both");
+            }
+            if *take {
+                write_master_take(store, actor, note.as_deref())
+            } else {
+                write_master(
+                    store,
+                    target.as_deref().expect("checked"),
+                    note.as_deref(),
+                    actor,
+                    None,
+                )
+            }
         }
         Cmd::Progress {
             id,
@@ -89,56 +172,111 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             msg,
             slow,
             expect,
+            force,
         } => {
             let pct = parse_pct(pct)?;
-            transition_with_expect(store, *id, "IN_PROGRESS", expect.as_deref(), |id| {
-                Event::Progress {
-                    id,
+            let expect_secs = match expect.as_deref() {
+                Some(raw) => Some(crate::event::parse_duration_secs(raw).ok_or_else(|| {
+                    CmdError::Usage(format!(
+                        "invalid duration {raw:?}: use e.g. 30s, 15m, 1h30m (1s to 7d)"
+                    ))
+                })?),
+                None => None,
+            };
+            store.transact_many_stamped(|b, stamp| {
+                let mut evs = vec![Event::Progress {
+                    id: *id,
                     pct,
                     msg: msg.clone(),
                     slow: slow.clone(),
+                }];
+                if let Some(secs) = expect_secs {
+                    evs.push(Event::Expect { id: *id, secs });
                 }
+                evs.extend(guard_task_owner(b, *id, actor, *force, "progress", true)?);
+                let (lines, w) = checked_append_lines(b, stamp, evs)?;
+                Ok((lines, ok(format!("{id} IN_PROGRESS"), w)))
             })
         }
-        Cmd::Stall { id, on } => {
+        Cmd::Stall { id, on, force } => {
             let q = on.parse::<QId>().ok();
-            store.transact(|b| {
+            store.transact_many_stamped(|b, stamp| {
                 let on = match q {
                     Some(q) => Stall::Question(q),
                     None => Stall::Text(on.clone()),
                 };
-                let ev = Event::Stall { id: *id, on };
-                let w = check(b, &ev)?;
-                Ok((ev, ok(format!("{id} STALLED"), w)))
+                let mut evs = vec![Event::Stall { id: *id, on }];
+                evs.extend(guard_task_owner(b, *id, actor, *force, "stall", false)?);
+                let (lines, w) = checked_append_lines(b, stamp, evs)?;
+                Ok((lines, ok(format!("{id} STALLED"), w)))
             })
         }
-        Cmd::Resume { id, msg } => transition(store, *id, "IN_PROGRESS", |id| Event::Resume {
-            id,
-            msg: msg.clone(),
+        Cmd::Resume { id, msg, force } => store.transact_many_stamped(|b, stamp| {
+            let mut evs = vec![Event::Resume {
+                id: *id,
+                msg: msg.clone(),
+            }];
+            evs.extend(guard_task_owner(b, *id, actor, *force, "resume", true)?);
+            let (lines, w) = checked_append_lines(b, stamp, evs)?;
+            Ok((lines, ok(format!("{id} IN_PROGRESS"), w)))
         }),
-        Cmd::Done { id, msg, body } => {
-            transition_with_body(store, *id, "DONE", body.as_deref(), |id| Event::Done {
+        Cmd::Done {
+            id,
+            msg,
+            body,
+            force,
+        } => guarded_with_body(
+            store,
+            *id,
+            "DONE",
+            "done",
+            body.as_deref(),
+            actor,
+            *force,
+            |id| Event::Done {
                 id,
                 msg: msg.clone(),
-            })
-        }
-        Cmd::Fail { id, reason, body } => {
-            transition_with_body(store, *id, "FAILED", body.as_deref(), |id| Event::Fail {
+            },
+        ),
+        Cmd::Fail {
+            id,
+            reason,
+            body,
+            force,
+        } => guarded_with_body(
+            store,
+            *id,
+            "FAILED",
+            "fail",
+            body.as_deref(),
+            actor,
+            *force,
+            |id| Event::Fail {
                 id,
                 reason: reason.clone(),
-            })
-        }
-        Cmd::Cancel { id, reason } => transition(store, *id, "CANCELLED", |id| Event::Cancel {
-            id,
-            reason: reason.clone(),
+            },
+        ),
+        Cmd::Cancel { id, reason, force } => store.transact_many_stamped(|b, stamp| {
+            let mut evs = vec![Event::Cancel {
+                id: *id,
+                reason: reason.clone(),
+            }];
+            evs.extend(guard_task_owner(b, *id, actor, *force, "cancel", false)?);
+            let (lines, w) = checked_append_lines(b, stamp, evs)?;
+            Ok((lines, ok(format!("{id} CANCELLED"), w)))
         }),
         Cmd::Rename { id, title } => transition(store, *id, "RENAMED", |id| Event::Rename {
             id,
             title: title.clone(),
         }),
-        Cmd::Delete { id, reason } => transition(store, *id, "DELETED", |id| Event::Delete {
-            id,
-            reason: reason.clone(),
+        Cmd::Delete { id, reason, force } => store.transact_many_stamped(|b, stamp| {
+            let mut evs = vec![Event::Delete {
+                id: *id,
+                reason: reason.clone(),
+            }];
+            evs.extend(guard_task_owner(b, *id, actor, *force, "delete", false)?);
+            let (lines, w) = checked_append_lines(b, stamp, evs)?;
+            Ok((lines, ok(format!("{id} DELETED"), w)))
         }),
         Cmd::Committed { id, sha } => {
             let sha = match sha {
@@ -209,10 +347,30 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 None,
             ))
         }
-        Cmd::Message { text, on, from } => write_message_on(store, text, from.as_deref(), *on),
+        Cmd::Message { args, to, on, from } => {
+            let (pos_to, text) = match args.as_slice() {
+                [t] => (None, t.as_str()),
+                [a, t] => {
+                    if to.is_some() {
+                        return usage("pass either positional @agent or --to, not both");
+                    }
+                    (Some(a.as_str()), t.as_str())
+                }
+                _ => return usage("usage: estado msg [@agent] \"text\""),
+            };
+            let recipient = to.as_deref().or(pos_to);
+            // Stamp `by` ONLY when no human `--from` client is set AND an explicit `--as` /
+            // `ESTADO_AGENT` identity was provided — never guess `by` from the sole active agent
+            // (which would turn a human CLI command into a self-message), and always honor `--as`
+            // even when messaging the master (`recipient.is_none()`).
+            let sender_by = if from.is_some() { None } else { actor };
+            write_message_full(store, text, from.as_deref(), *on, recipient, sender_by)
+        }
         Cmd::Reply { m, text } => store.transact(|b| {
+            let by = resolve_actor(b, actor)?;
             let ev = Event::MessageReply {
                 m: *m,
+                by,
                 text: text.clone(),
             };
             check(b, &ev)?;
@@ -293,6 +451,12 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 Ok((lines, ok(q.to_string(), None)))
             })
         }
+        Cmd::Pick {
+            q,
+            text,
+            pick,
+            sure,
+        } => write_pick(store, *q, text.as_deref().or(pick.as_deref()), *sure),
         Cmd::Answer { q, summary } => store.transact(|b| {
             let ev = Event::Answer {
                 q: *q,
@@ -393,58 +557,28 @@ fn transition(
     })
 }
 
-fn transition_with_body(
+#[allow(clippy::too_many_arguments)]
+fn guarded_with_body(
     store: &Store,
     id: TaskId,
     label: &str,
+    verb: &str,
     body: Option<&str>,
+    actor: Option<&str>,
+    force: bool,
     make: impl FnOnce(TaskId) -> Event,
 ) -> Result<Outcome, CmdError> {
-    let Some(body_text) = body.filter(|s| !s.trim().is_empty()) else {
-        return transition(store, id, label, make);
-    };
     let primary = make(id);
-    let stamp = crate::clock::stamp(&crate::clock::now());
-    store.transact_many(|b: &Board| {
-        let mut sim = b.clone();
-        let w = check(&sim, &primary)?;
-        let l1 = crate::format::render_entry(&stamp, primary.name(), &primary.args());
-        sim.push(&crate::format::parse_line(&l1));
-        let ctx = Event::Context {
-            id,
-            text: body_text.to_string(),
-        };
-        check(&sim, &ctx)?;
-        let l2 = crate::format::render_entry(&stamp, ctx.name(), &ctx.args());
-        Ok((vec![l1, l2], ok(format!("{id} {label}"), w)))
-    })
-}
-
-fn transition_with_expect(
-    store: &Store,
-    id: TaskId,
-    label: &str,
-    expect: Option<&str>,
-    make: impl FnOnce(TaskId) -> Event,
-) -> Result<Outcome, CmdError> {
-    let Some(raw) = expect else {
-        return transition(store, id, label, make);
-    };
-    let secs = crate::event::parse_duration_secs(raw).ok_or_else(|| {
-        CmdError::Usage(format!(
-            "invalid duration {raw:?}: use e.g. 30s, 15m, 1h30m (1s to 7d)"
-        ))
-    })?;
-    let primary = make(id);
-    let stamp = crate::clock::stamp(&crate::clock::now());
-    store.transact_many(|b: &Board| {
-        let mut sim = b.clone();
-        let w = check(&sim, &primary)?;
-        let l1 = crate::format::render_entry(&stamp, primary.name(), &primary.args());
-        sim.push(&crate::format::parse_line(&l1));
-        let exp = Event::Expect { id, secs };
-        check(&sim, &exp)?;
-        let l2 = crate::format::render_entry(&stamp, exp.name(), &exp.args());
-        Ok((vec![l1, l2], ok(format!("{id} {label}"), w)))
+    store.transact_many_stamped(|b, stamp| {
+        let mut evs = vec![primary];
+        if let Some(body_text) = body.filter(|s| !s.trim().is_empty()) {
+            evs.push(Event::Context {
+                id,
+                text: body_text.to_string(),
+            });
+        }
+        evs.extend(guard_task_owner(b, id, actor, force, verb, false)?);
+        let (lines, w) = checked_append_lines(b, stamp, evs)?;
+        Ok((lines, ok(format!("{id} {label}"), w)))
     })
 }

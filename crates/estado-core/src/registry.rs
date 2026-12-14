@@ -1,6 +1,10 @@
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -8,8 +12,56 @@ pub fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn dir(home: &Path) -> PathBuf {
+    home.join(".estado")
+}
+
 fn file(home: &Path) -> PathBuf {
-    home.join(".estado").join("projects")
+    dir(home).join("projects")
+}
+
+fn lock_file(home: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir(home))?;
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir(home).join("projects.lock"))?;
+    let start = Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(TryLockError::WouldBlock) => {
+                if start.elapsed() >= Duration::from_secs(5) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "projects registry is locked",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn write_atomic(home: &Path, content: &str) -> io::Result<()> {
+    let d = dir(home);
+    fs::create_dir_all(&d)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = d.join(format!(".projects.tmp-{}-{seq}", std::process::id()));
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = f.write_all(content.as_bytes()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, file(home)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn list(home: &Path) -> Vec<PathBuf> {
@@ -25,20 +77,22 @@ pub fn list(home: &Path) -> Vec<PathBuf> {
 
 /// Returns true if the project was newly registered.
 pub fn add(home: &Path, root: &Path) -> io::Result<bool> {
-    use std::io::Write;
-    if list(home).iter().any(|p| p == root) {
+    let _lock = lock_file(home)?;
+    let mut all = list(home);
+    if all.iter().any(|p| p == root) {
         return Ok(false);
     }
-    fs::create_dir_all(home.join(".estado"))?;
-    let mut f = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(file(home))?;
-    f.write_all(format!("{}\n", root.display()).as_bytes())?;
+    all.push(root.to_path_buf());
+    let mut out = String::new();
+    for p in all {
+        out.push_str(&format!("{}\n", p.display()));
+    }
+    write_atomic(home, &out)?;
     Ok(true)
 }
 
 pub fn forget(home: &Path, root: &Path) -> io::Result<()> {
+    let _lock = lock_file(home)?;
     let all = list(home);
     if !all.iter().any(|p| p == root) {
         return Ok(());
@@ -47,7 +101,7 @@ pub fn forget(home: &Path, root: &Path) -> io::Result<()> {
     for p in all.iter().filter(|p| *p != root) {
         out.push_str(&format!("{}\n", p.display()));
     }
-    fs::write(file(home), out)
+    write_atomic(home, &out)
 }
 
 #[cfg(test)]

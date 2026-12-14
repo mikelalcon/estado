@@ -52,6 +52,23 @@ impl Store {
     pub fn read(&self) -> Result<Vec<LogLine>, CmdError> {
         let p = self.log_path();
         match fs::read(&p) {
+            Ok(b) => {
+                // Withhold an incomplete trailing line lacking `\n` during concurrent lock-free reads.
+                let slice = match b.iter().rposition(|&c| c == b'\n') {
+                    Some(end) => &b[..=end],
+                    None => &b[..],
+                };
+                Ok(parse_all(&String::from_utf8_lossy(slice)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(CmdError::Io(format!("cannot read {}: {e}", p.display()))),
+        }
+    }
+
+    /// Read the full file (used while holding `.estado/lock` where partial writes cannot occur).
+    fn read_locked(&self) -> Result<Vec<LogLine>, CmdError> {
+        let p = self.log_path();
+        match fs::read(&p) {
             Ok(b) => Ok(parse_all(&String::from_utf8_lossy(&b))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(CmdError::Io(format!("cannot read {}: {e}", p.display()))),
@@ -66,7 +83,10 @@ impl Store {
         &self,
         f: impl FnOnce(&Board) -> Result<(Event, T), CmdError>,
     ) -> Result<T, CmdError> {
-        self.transact_at(&crate::clock::now(), f)
+        self.transact_many_stamped(|board, stamp| {
+            let (ev, out) = f(board)?;
+            Ok((vec![render_entry(stamp, ev.name(), &ev.args())], out))
+        })
     }
 
     pub fn transact_at<T>(
@@ -96,6 +116,21 @@ impl Store {
         })
     }
 
+    /// Under the lock, capture a monotonic timestamp AFTER acquiring `.estado/lock`, let `f`
+    /// inspect the board and render lines with that stamp, and append all of them in ONE write.
+    pub fn transact_many_stamped<T>(
+        &self,
+        f: impl FnOnce(&Board, &str) -> Result<(Vec<String>, T), CmdError>,
+    ) -> Result<T, CmdError> {
+        let lock = self.lock()?;
+        let board = replay(&self.read_locked()?);
+        let stamp = crate::clock::stamp(&crate::clock::now());
+        let (lines, out) = f(&board, &stamp)?;
+        self.commit_locked(board, lines)?;
+        drop(lock);
+        Ok(out)
+    }
+
     /// Under the lock, let `f` look at the board and return already-rendered
     /// lines; all of them are appended in ONE write.
     pub fn transact_many<T>(
@@ -103,10 +138,25 @@ impl Store {
         f: impl FnOnce(&Board) -> Result<(Vec<String>, T), CmdError>,
     ) -> Result<T, CmdError> {
         let lock = self.lock()?;
-        let board = self.board()?;
+        let board = replay(&self.read_locked()?);
         let (lines, out) = f(&board)?;
+        self.commit_locked(board, lines)?;
+        drop(lock);
+        Ok(out)
+    }
+
+    /// Re-sync `.estado/inbox/*` from `.estado/log` under `.estado/lock` (crash self-healing).
+    pub fn resync_inboxes(&self) -> Result<(), CmdError> {
+        let _lock = self.lock()?;
+        let board = replay(&self.read_locked()?);
+        let log_len = fs::metadata(self.log_path()).map(|m| m.len()).unwrap_or(0);
+        crate::inbox::sync_from_board_len(&self.root, &board, log_len);
+        Ok(())
+    }
+
+    fn commit_locked(&self, board: Board, lines: Vec<String>) -> Result<(), CmdError> {
         if lines.is_empty() {
-            return Ok(out);
+            return Ok(());
         }
         let p = self.log_path();
         let io = |e: std::io::Error| CmdError::Io(format!("cannot write {}: {e}", p.display()));
@@ -137,8 +187,14 @@ impl Store {
             data.push('\n');
         }
         file.write_all(data.as_bytes()).map_err(io)?;
-        drop(lock);
-        Ok(out)
+        let new_len = file.metadata().map_err(io)?.len();
+        // Keep derived per-agent inbox files atomically synchronized under the same project lock.
+        let mut next_board = board;
+        for line in &lines {
+            next_board.push(&crate::format::parse_line(line));
+        }
+        crate::inbox::sync_from_board_len(&self.root, &next_board, new_len);
+        Ok(())
     }
 
     fn lock(&self) -> Result<File, CmdError> {

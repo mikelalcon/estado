@@ -78,6 +78,20 @@ fn task_block(plan: &Plan, t: &Task, detail: bool, tz: &jiff::tz::TimeZone, out:
     out.push(String::new());
 
     let mut facts = Vec::new();
+    if let Some(o) = &t.owner {
+        facts.push(format!("- Claimed by: @{o}"));
+    }
+    if let Some(offer) = &t.offered_to {
+        let note = offer
+            .note
+            .as_deref()
+            .map(|n| format!(" ({})", quote(n)))
+            .unwrap_or_default();
+        facts.push(format!(
+            "- Offered by @{} to @{}{note}",
+            offer.from, offer.to
+        ));
+    }
     if let Some(m) = &t.msg {
         let mark = recon(
             plan,
@@ -209,6 +223,44 @@ fn render_in(
         );
     }
     out.push(String::new());
+    let active_agents = board.active_agents();
+    if !active_agents.is_empty() || !board.locks.is_empty() {
+        out.push("## Agents & Locks".to_string());
+        out.push(String::new());
+        for a in active_agents {
+            let role = if board.master.as_deref() == Some(a.handle.as_str()) {
+                "master"
+            } else {
+                "worker"
+            };
+            out.push(format!(
+                "- @{} ({role}, {}, {}, {})",
+                a.handle,
+                a.tool,
+                a.color,
+                a.mode.word()
+            ));
+        }
+        if let Some((at, note)) = &board.master_note {
+            out.push(format!(
+                "- Master handoff note ({}): {}",
+                when(*at, tz),
+                quote(note)
+            ));
+        }
+        for l in board.locks.values() {
+            let reason = l
+                .reason
+                .as_deref()
+                .map(|r| format!(" — {}", quote(r)))
+                .unwrap_or_default();
+            out.push(format!(
+                "- Lock `{}` held by @{}{reason}",
+                l.resource, l.owner
+            ));
+        }
+        out.push(String::new());
+    }
     if let Some(p) = id.and_then(|i| i.parent()).and_then(|p| plan.task(p)) {
         out.push(format!(
             "This task is part of {} {}.",

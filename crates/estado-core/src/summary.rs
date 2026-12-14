@@ -97,7 +97,10 @@ pub fn event_task(ev: &Event) -> Option<TaskId> {
         | Described { id, .. }
         | Context { id, .. }
         | Expect { id, .. }
-        | TaskPriority { id, .. } => Some(*id),
+        | TaskPriority { id, .. }
+        | TaskClaim { id, .. }
+        | TaskRelease { id, .. }
+        | TaskOffer { id, .. } => Some(*id),
         Ask { task, .. } | Decide { task, .. } => *task,
         Message {
             target: Some(EntityId::Task(id)),
@@ -170,16 +173,70 @@ pub fn phrase(e: &Event) -> Option<String> {
             crate::event::format_duration(*secs)
         ),
         TaskPriority { p, .. } => format!("priority P{p}"),
+        TaskClaim { handle, .. } => format!("claimed by @{handle}"),
+        TaskRelease { handle, .. } => format!("released by @{handle}"),
+        TaskOffer { from, to, note, .. } => {
+            format!("@{from} offered to @{to}{}", opt(": ", note))
+        }
+        ResourceLock {
+            resource,
+            handle,
+            reason,
+        } => format!("@{handle} locked {resource}{}", opt(": ", reason)),
+        ResourceUnlock { resource, handle } => format!("@{handle} unlocked {resource}"),
+        AgentJoin {
+            handle, tool, mode, ..
+        } => format!("@{handle} joined ({tool}, {})", mode.word()),
+        AgentLeave { handle, reason } => format!("@{handle} left{}", opt(": ", reason)),
+        AgentMaster { handle, note } => format!("@{handle} is master{}", opt(": ", note)),
         Message {
             target: Some(t),
+            by: Some(by),
+            to,
             text,
             ..
-        } => format!("you ({t}): {text}"),
+        } => {
+            let dst = to.as_deref().map_or(String::new(), |h| format!(" -> @{h}"));
+            format!("@{by}{dst} ({t}): {text}")
+        }
         Message {
-            target: None, text, ..
-        } => format!("you: {text}"),
-        MessageDelivered { m } => format!("{m} reached the agent"),
-        MessageReply { m, text } => format!("agent replied to {m}: {text}"),
+            target: None,
+            by: Some(by),
+            to,
+            text,
+            ..
+        } => {
+            let dst = to.as_deref().map_or(String::new(), |h| format!(" -> @{h}"));
+            format!("@{by}{dst}: {text}")
+        }
+        Message {
+            target: Some(t),
+            by: None,
+            to,
+            text,
+            ..
+        } => {
+            let dst = to.as_deref().map_or(String::new(), |h| format!(" -> @{h}"));
+            format!("you{dst} ({t}): {text}")
+        }
+        Message {
+            target: None,
+            by: None,
+            to,
+            text,
+            ..
+        } => {
+            let dst = to.as_deref().map_or(String::new(), |h| format!(" -> @{h}"));
+            format!("you{dst}: {text}")
+        }
+        MessageDelivered { m, by: Some(h) } => format!("{m} reached @{h}"),
+        MessageDelivered { m, by: None } => format!("{m} reached the agent"),
+        MessageReply {
+            m,
+            by: Some(h),
+            text,
+        } => format!("@{h} replied to {m}: {text}"),
+        MessageReply { m, by: None, text } => format!("agent replied to {m}: {text}"),
         DetailOn { .. } => "detail mode on".into(),
         DetailOff { .. } => "detail mode off".into(),
         About { text } => format!("project description: {text}"),

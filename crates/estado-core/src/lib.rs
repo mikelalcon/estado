@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod clock;
 pub mod event;
 pub mod format;
@@ -5,6 +6,7 @@ pub mod git;
 pub mod handoff;
 pub mod ids;
 pub mod import;
+pub mod inbox;
 pub mod presence;
 pub mod proc;
 pub mod project;

@@ -235,3 +235,100 @@ fn the_longest_option_can_still_be_chosen_and_stray_numbers_are_refused() {
         .code(2)
         .stderr(predicates::str::contains("Q2 has no options"));
 }
+
+#[test]
+fn pick_updates_confidence_and_recommendation_with_history() {
+    let (_d, root, home) = project();
+    ok(
+        &root,
+        &home,
+        &[
+            "ask",
+            "Which store?",
+            "--pick",
+            "sqlite",
+            "--sure",
+            "70",
+            "--option",
+            "sqlite",
+            "--option",
+            "postgres",
+        ],
+    );
+    ok(&root, &home, &["ask", "No initial pick?"]);
+
+    // Updating only --sure preserves the existing pick text.
+    assert_eq!(
+        ok(&root, &home, &["pick", "Q1", "--sure", "90%"]),
+        "Q1 PICK 90%"
+    );
+    let b = estado::store::Store::new(root.clone()).board().unwrap();
+    let q1 = &b.current().questions[&estado::ids::QId(1)];
+    assert_eq!(q1.pick, Some((90, "sqlite".to_string())));
+    assert_eq!(q1.pick_history.len(), 2);
+
+    // Repeating the same pick and certainty is a no-op (no duplicate log line).
+    let before = log(&root).len();
+    assert_eq!(
+        ok(&root, &home, &["pick", "Q1", "--sure", "90"]),
+        "Q1 PICK 90%"
+    );
+    assert_eq!(log(&root).len(), before);
+
+    // Revising both pick text and confidence (positional form).
+    assert_eq!(
+        ok(&root, &home, &["pick", "Q1", "postgres", "--sure", "85"]),
+        "Q1 PICK 85%"
+    );
+    // Revising pick text only keeps existing certainty (flag form).
+    assert_eq!(
+        ok(&root, &home, &["pick", "Q1", "--pick", "postgres + wal"]),
+        "Q1 PICK 85%"
+    );
+
+    let b = estado::store::Store::new(root.clone()).board().unwrap();
+    let q1 = &b.current().questions[&estado::ids::QId(1)];
+    assert_eq!(q1.pick, Some((85, "postgres + wal".to_string())));
+    assert_eq!(q1.pick_history.len(), 4);
+    assert_eq!(q1.pick_history[0].1, 70);
+    assert_eq!(q1.pick_history[1].1, 90);
+    assert_eq!(q1.pick_history[2].1, 85);
+    assert_eq!(q1.pick_history[2].2, "postgres");
+    assert_eq!(q1.pick_history[3].2, "postgres + wal");
+
+    // Setting a pick for the first time on Q2 requires both text and --sure.
+    run(&root, &home, &["pick", "Q2"])
+        .code(2)
+        .stderr(predicates::str::contains("provide a new pick"));
+    run(&root, &home, &["pick", "Q2", "--sure", "60"])
+        .code(2)
+        .stderr(predicates::str::contains("no pick yet"));
+    run(&root, &home, &["pick", "Q2", "option A"])
+        .code(2)
+        .stderr(predicates::str::contains("no confidence yet"));
+    assert_eq!(
+        ok(&root, &home, &["pick", "Q2", "option A", "--sure", "65"]),
+        "Q2 PICK 65%"
+    );
+
+    // Closed questions cannot have their pick updated.
+    ok(&root, &home, &["answer", "Q1", "postgres + wal"]);
+    run(&root, &home, &["pick", "Q1", "--sure", "99"])
+        .code(2)
+        .stderr(predicates::str::contains("ANSWERED"));
+
+    // Messaging an open question tells the agent it can reevaluate with `estado pick`.
+    ok(
+        &root,
+        &home,
+        &["message", "--on", "Q2", "Yes, option A fits"],
+    );
+    let stdin = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+    let o = estado(&root, &home)
+        .args(["hook", "claude", "prompt"])
+        .write_stdin(stdin)
+        .output()
+        .unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(out.contains("estado pick Q2"), "{out}");
+}

@@ -21,6 +21,12 @@ export interface QuestionReplyHistoryItem {
   text: string;
 }
 
+export interface QuestionPickHistoryItem {
+  at: string;
+  sure: number;
+  text: string;
+}
+
 export interface QuestionView {
   q: string;
   task: string | null;
@@ -31,6 +37,7 @@ export interface QuestionView {
   asked: string;
   pick: string | null;
   sure: number | null;
+  pick_history?: QuestionPickHistoryItem[];
   options: string[];
   why: string | null;
   priority: number | null;
@@ -80,6 +87,38 @@ export interface TaskHistoryEvent {
   reconstructed: boolean;
 }
 
+export interface TaskOfferView {
+  from: string;
+  to: string;
+  note: string | null;
+  at: string;
+}
+
+export interface AgentView {
+  handle: string;
+  tool: string;
+  color: string;
+  mode: "push" | "pull";
+  active: boolean;
+  is_master: boolean;
+  session_id: string;
+  folder: string | null;
+  last_seen: string;
+  pending_inbox: number;
+}
+
+export interface ResourceLockView {
+  resource: string;
+  owner: string;
+  reason: string | null;
+  at: string;
+}
+
+export interface MasterNoteView {
+  at: string;
+  text: string;
+}
+
 export interface TaskView {
   id: string;
   parent: string | null;
@@ -102,6 +141,8 @@ export interface TaskView {
   active_since?: string | null;
   working_secs?: number;
   waiting_secs?: number;
+  owner?: string | null;
+  offered_to?: TaskOfferView | null;
   created: string;
   updated: string;
 }
@@ -119,11 +160,15 @@ export interface DecisionView {
 export interface MessageReply {
   at: string;
   text: string;
+  by?: string | null;
 }
 
 export interface MessageView {
   m: string;
   target?: string | null;
+  to?: string | null;
+  by?: string | null;
+  delivered_by?: string | null;
   text: string;
   from: string | null;
   at: string;
@@ -169,6 +214,10 @@ export interface ProjectView {
   messages: MessageView[];
   recent: RecentEvent[];
   sessions?: SessionView[];
+  master?: string | null;
+  master_note?: MasterNoteView | null;
+  agents?: AgentView[];
+  locks?: ResourceLockView[];
 }
 
 export interface ProjectChangedEvent {

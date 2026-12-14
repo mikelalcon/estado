@@ -968,3 +968,69 @@ fn reply_with_free_text_writes_and_validates() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn multi_agent_view_directed_message_and_master_over_https() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "Ship API"]);
+    ok(
+        &root,
+        &home,
+        &[
+            "join",
+            "antigravity",
+            "--session",
+            "sess-a",
+            "--handle",
+            "agy-fox",
+        ],
+    );
+    ok(
+        &root,
+        &home,
+        &[
+            "join",
+            "codex",
+            "--session",
+            "sess-x",
+            "--handle",
+            "codex-otter",
+        ],
+    );
+    let s = Server::start(&home);
+    let client = s.local();
+    let pid = id(&root);
+
+    // Send a directed message via Client::send_message_to
+    let msg_res = client
+        .send_message_to(
+            &pid,
+            "please handle the schema",
+            Some("1"),
+            Some("codex-otter"),
+            Some("k-msg-to-1"),
+        )
+        .unwrap();
+    assert_eq!(msg_res["ok"], true);
+    assert_eq!(msg_res["m"], "M1");
+
+    // Transfer master via Client::set_master
+    let master_res = client
+        .set_master(&pid, "@codex", Some("taking lead"), Some("k-master-1"))
+        .unwrap();
+    assert_eq!(master_res["ok"], true);
+    assert_eq!(master_res["master"], "codex-otter");
+
+    // Verify /view reflects all multi-agent fields
+    let view = client.project_view(&pid).unwrap();
+    assert_eq!(view["master"], "codex-otter");
+    assert_eq!(view["master_note"]["text"], "taking lead");
+    assert_eq!(view["agents"][0]["handle"], "codex-otter");
+    assert_eq!(view["agents"][0]["is_master"], true);
+    assert_eq!(view["agents"][0]["mode"], "pull");
+    assert_eq!(view["agents"][1]["handle"], "agy-fox");
+    assert_eq!(view["agents"][1]["is_master"], false);
+    assert_eq!(view["messages"][0]["m"], "M1");
+    assert_eq!(view["messages"][0]["to"], "codex-otter");
+    assert_eq!(view["messages"][0]["target"], "1");
+}

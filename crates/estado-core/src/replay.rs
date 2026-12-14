@@ -1,7 +1,8 @@
 //! Replay parsed log lines into a `Board`: plans, tasks, questions, decisions, sessions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::agents::{DeliveryMode, allocate_handle_and_color, resolve_handle};
 use crate::event::{Event, ReplyKind, Stall};
 use crate::format::{LogLine, render_entry};
 use crate::ids::{DId, EntityId, MId, QId, TaskId};
@@ -16,6 +17,46 @@ pub enum Status {
     Done,
     Failed,
     Cancelled,
+}
+
+/// A pending task delegation offer from one agent to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskOffer {
+    pub from: String,
+    pub to: String,
+    pub note: Option<String>,
+    pub at: Ts,
+}
+
+/// An agent registered in the project roster (`AGENT_JOIN` / `AGENT_LEAVE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInfo {
+    pub handle: String,
+    pub tool: String,
+    pub color: String,
+    pub mode: DeliveryMode,
+    pub session_id: String,
+    pub folder: Option<String>,
+    pub active: bool,
+    pub joined_at: Ts,
+    pub last_seen: Ts,
+}
+
+/// An advisory lock held by an agent on a named resource or path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceLock {
+    pub resource: String,
+    pub owner: String,
+    pub reason: Option<String>,
+    pub at: Ts,
+}
+
+/// One reply to a message, optionally tagged with the replying agent handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageReplyEntry {
+    pub at: Ts,
+    pub by: Option<String>,
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +81,10 @@ pub struct Task {
     pub expect_secs: Option<u64>,
     /// Priority: 0 (P0: urgent/critical) to 3 (P3: low); latest `TASK_PRIORITY` wins.
     pub priority: Option<u8>,
+    /// Handle of the agent currently owning/claiming this task (cleared on done/cancel/delete/release).
+    pub owner: Option<String>,
+    /// Pending delegation offer for this task (cleared on claim/done/cancel/delete).
+    pub offered_to: Option<TaskOffer>,
     /// Timestamp when the task last entered `IN_PROGRESS` (None when not in progress).
     pub active_since: Option<Ts>,
     pub created: Ts,
@@ -66,6 +111,8 @@ pub struct Question {
     pub reply: Option<(crate::event::ReplyKind, String)>,
     /// The asking agent's pick and how sure it is, 0-100 (latest `QUESTION_PICK`).
     pub pick: Option<(u8, String)>,
+    /// Every pick/confidence update on this question, in order.
+    pub pick_history: Vec<(Ts, u8, String)>,
     /// Choices offered with the question, in order.
     pub options: Vec<String>,
     /// Why it is asked (latest `QUESTION_WHY`).
@@ -122,18 +169,23 @@ pub struct Plan {
     pub timeline: Vec<TimelineItem>,
 }
 
-/// A message from the user to the agent.
+/// A message from the user (or another agent) to an agent.
 #[derive(Clone, Debug)]
 pub struct Message {
     pub m: MId,
     /// Optional entity this conversation thread is anchored to (task, question, decision).
     pub target: Option<EntityId>,
+    /// Optional target agent handle (`None` routes to the current master).
+    pub to: Option<String>,
+    /// Optional sender agent handle (`Some(...)` = agent-to-agent, `None` = human).
+    pub by: Option<String>,
     pub text: String,
     pub from: Option<String>,
     pub at: Ts,
     pub delivered: bool,
-    /// The agent's answers, in order.
-    pub replies: Vec<(Ts, String)>,
+    pub delivered_by: Option<String>,
+    /// The agents' answers, in order.
+    pub replies: Vec<MessageReplyEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -146,8 +198,16 @@ pub struct Board {
     pub about: Option<String>,
     /// The project's display name (latest `PROJECT_NAME`); survives `CLEAN_TASKS`.
     pub name: Option<String>,
-    /// Messages from the user to the agent, by id; they survive `CLEAN_TASKS`.
+    /// Messages from the user or peer agents, by id; they survive `CLEAN_TASKS`.
     pub messages: BTreeMap<MId, Message>,
+    /// Registered agents in this project, by handle; survives `CLEAN_TASKS`.
+    pub agents: BTreeMap<String, AgentInfo>,
+    /// Handle of the current master (coordinator) agent; survives `CLEAN_TASKS`.
+    pub master: Option<String>,
+    /// Latest master handoff note, if any.
+    pub master_note: Option<(Ts, String)>,
+    /// Active advisory resource locks, by resource name; survives `CLEAN_TASKS`.
+    pub locks: BTreeMap<String, ResourceLock>,
     max_m: u32,
     max_task: u32,
     max_sub: HashMap<u32, u32>,
@@ -324,6 +384,80 @@ impl Board {
         self.messages.values().filter(|m| !m.delivered).collect()
     }
 
+    /// True when `handle` should receive master-routed items (unaddressed messages & recalls).
+    pub fn takes_master_items(&self, handle: Option<&str>) -> bool {
+        match handle {
+            None => true,
+            Some(h) => self.master.as_deref() == Some(h) || self.master.is_none(),
+        }
+    }
+
+    /// Pending messages intended for `handle` (explicitly addressed to it, or unaddressed when
+    /// `handle` is the current master — or when no master is registered yet).
+    pub fn pending_messages_for(&self, handle: &str) -> Vec<&Message> {
+        let is_master = self.takes_master_items(Some(handle));
+        self.messages
+            .values()
+            .filter(|m| !m.delivered)
+            .filter(|m| match m.to.as_deref() {
+                Some(to) => to == handle,
+                None => is_master,
+            })
+            .collect()
+    }
+
+    /// Pending messages for an unscoped caller (`handle == None`): when agents are registered,
+    /// never steal messages explicitly addressed to a specific `@peer`.
+    pub fn pending_messages_unscoped(&self) -> Vec<&Message> {
+        let protect_targeted = !self.agents.is_empty();
+        self.messages
+            .values()
+            .filter(|m| !m.delivered)
+            .filter(|m| !protect_targeted || m.to.is_none())
+            .collect()
+    }
+
+    /// Active agents in handle order.
+    pub fn active_agents(&self) -> Vec<&AgentInfo> {
+        self.agents.values().filter(|a| a.active).collect()
+    }
+
+    /// True once 2 or more active agents are participating in this project.
+    pub fn is_multi_agent(&self) -> bool {
+        self.agents.values().filter(|a| a.active).count() >= 2
+    }
+
+    /// The current master agent, if any.
+    pub fn master_agent(&self) -> Option<&AgentInfo> {
+        self.master.as_deref().and_then(|h| self.agents.get(h))
+    }
+
+    /// Find an agent registered for a specific session id.
+    pub fn agent_by_session(&self, session_id: &str) -> Option<&AgentInfo> {
+        self.agents
+            .values()
+            .filter(|a| a.session_id == session_id)
+            .max_by_key(|a| (a.active, a.last_seen))
+    }
+
+    /// Resolve a handle or `@tool` shorthand against the roster.
+    pub fn resolve_agent(&self, query: &str) -> Result<&AgentInfo, String> {
+        let handle = resolve_handle(&self.agents, |a| a.active, |a| a.tool.as_str(), query)?;
+        Ok(&self.agents[handle])
+    }
+
+    /// Allocate a fresh collision-free `<tool>-<animal>` handle and color for a new session.
+    pub fn allocate_agent(&self, tool: &str, session_id: &str) -> (String, String) {
+        let used_handles: BTreeSet<String> = self.agents.keys().cloned().collect();
+        let used_colors: BTreeSet<String> = self
+            .agents
+            .values()
+            .filter(|a| a.active)
+            .map(|a| a.color.clone())
+            .collect();
+        allocate_handle_and_color(tool, session_id, &used_handles, &used_colors)
+    }
+
     pub fn alloc_d(&self) -> DId {
         DId(self.max_d + 1)
     }
@@ -386,6 +520,8 @@ impl Plan {
                             context: vec![],
                             expect_secs: None,
                             priority: None,
+                            owner: None,
+                            offered_to: None,
                             active_since: None,
                             created: at,
                             updated: at,
@@ -422,6 +558,8 @@ impl Plan {
             Event::Done { id, msg } => self.with_task(*id, at, |t| {
                 t.set_status(Status::Done);
                 t.active_since = None;
+                t.owner = None;
+                t.offered_to = None;
                 if msg.is_some() {
                     t.msg = msg.clone();
                 }
@@ -429,14 +567,21 @@ impl Plan {
             Event::Fail { id, reason } => self.with_task(*id, at, |t| {
                 t.set_status(Status::Failed);
                 t.active_since = None;
+                t.owner = None;
                 t.msg = Some(reason.clone());
             }),
             Event::Cancel { id, reason } => self.with_task(*id, at, |t| {
                 t.set_status(Status::Cancelled);
                 t.active_since = None;
+                t.owner = None;
+                t.offered_to = None;
                 t.msg = Some(reason.clone());
             }),
-            Event::Delete { id, .. } => self.with_task(*id, at, |t| t.deleted = true),
+            Event::Delete { id, .. } => self.with_task(*id, at, |t| {
+                t.deleted = true;
+                t.owner = None;
+                t.offered_to = None;
+            }),
             Event::Committed { id, sha } => {
                 self.with_task(*id, at, |t| t.commits.push(sha.clone()))
             }
@@ -453,13 +598,35 @@ impl Plan {
             }
             Event::Expect { id, secs } => self.with_task(*id, at, |t| t.expect_secs = Some(*secs)),
             Event::TaskPriority { id, p } => self.with_task(*id, at, |t| t.priority = Some(*p)),
+            Event::TaskClaim { id, handle } => self.with_task(*id, at, |t| {
+                t.owner = Some(handle.clone());
+                t.offered_to = None;
+            }),
+            Event::TaskRelease { id, handle } => self.with_task(*id, at, |t| {
+                if t.owner.as_deref() == Some(handle.as_str()) {
+                    t.owner = None;
+                }
+            }),
+            Event::TaskOffer { id, from, to, note } => self.with_task(*id, at, |t| {
+                t.offered_to = Some(TaskOffer {
+                    from: from.clone(),
+                    to: to.clone(),
+                    note: note.clone(),
+                    at,
+                });
+            }),
             Event::DetailOn { .. }
             | Event::DetailOff { .. }
             | Event::About { .. }
             | Event::ProjectName { .. }
             | Event::Message { .. }
             | Event::MessageDelivered { .. }
-            | Event::MessageReply { .. } => {}
+            | Event::MessageReply { .. }
+            | Event::AgentJoin { .. }
+            | Event::AgentLeave { .. }
+            | Event::AgentMaster { .. }
+            | Event::ResourceLock { .. }
+            | Event::ResourceUnlock { .. } => {}
             Event::Clean { .. } => {}
             Event::Ask { q, task, text } => {
                 if self.questions.contains_key(q) {
@@ -476,6 +643,7 @@ impl Plan {
                         recall_pending: false,
                         reply: None,
                         pick: None,
+                        pick_history: Vec::new(),
                         options: Vec::new(),
                         why: None,
                         priority: None,
@@ -492,6 +660,7 @@ impl Plan {
             Event::Pick { q, sure, text } => {
                 if let Some(x) = self.questions.get_mut(q) {
                     x.pick = Some((*sure, text.clone()));
+                    x.pick_history.push((at, *sure, text.clone()));
                 }
             }
             Event::QOption { q, text } => {
@@ -603,6 +772,10 @@ impl Board {
             about: None,
             name: None,
             messages: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            master: None,
+            master_note: None,
+            locks: BTreeMap::new(),
             max_m: 0,
             max_task: 0,
             max_sub: HashMap::new(),
@@ -668,28 +841,161 @@ impl Board {
             Some(Event::Message {
                 m,
                 target,
+                to,
+                by,
                 text,
                 from,
             }) => {
                 self.max_m = self.max_m.max(m.0);
+                if let Some(h) = by.as_deref()
+                    && let Some(a) = self.agents.get_mut(h)
+                {
+                    a.last_seen = entry.at;
+                }
                 self.messages.entry(m).or_insert(Message {
                     m,
                     target,
+                    to,
+                    by,
                     text,
                     from,
                     at: entry.at,
                     delivered: false,
+                    delivered_by: None,
                     replies: Vec::new(),
                 });
             }
-            Some(Event::MessageReply { m, text }) => {
+            Some(Event::MessageReply { m, by, text }) => {
+                if let Some(h) = by.as_deref()
+                    && let Some(a) = self.agents.get_mut(h)
+                {
+                    a.last_seen = entry.at;
+                }
                 if let Some(x) = self.messages.get_mut(&m) {
-                    x.replies.push((entry.at, text));
+                    x.replies.push(MessageReplyEntry {
+                        at: entry.at,
+                        by,
+                        text,
+                    });
                 }
             }
-            Some(Event::MessageDelivered { m }) => {
+            Some(Event::MessageDelivered { m, by }) => {
+                if let Some(h) = by.as_deref()
+                    && let Some(a) = self.agents.get_mut(h)
+                {
+                    a.last_seen = entry.at;
+                }
                 if let Some(x) = self.messages.get_mut(&m) {
                     x.delivered = true;
+                    x.delivered_by = by;
+                }
+            }
+            Some(Event::AgentJoin {
+                handle,
+                tool,
+                color,
+                mode,
+                session_id,
+                folder,
+            }) => {
+                let first_active = self.master.is_none();
+                self.agents
+                    .entry(handle.clone())
+                    .and_modify(|a| {
+                        a.tool = tool.clone();
+                        a.color = color.clone();
+                        a.mode = mode;
+                        a.session_id = session_id.clone();
+                        if folder.is_some() {
+                            a.folder = folder.clone();
+                        }
+                        a.active = true;
+                        a.last_seen = entry.at;
+                    })
+                    .or_insert(AgentInfo {
+                        handle: handle.clone(),
+                        tool,
+                        color,
+                        mode,
+                        session_id,
+                        folder,
+                        active: true,
+                        joined_at: entry.at,
+                        last_seen: entry.at,
+                    });
+                if first_active {
+                    self.master = Some(handle);
+                }
+            }
+            Some(Event::AgentLeave { handle, .. }) => {
+                if let Some(a) = self.agents.get_mut(&handle) {
+                    a.active = false;
+                    a.last_seen = entry.at;
+                }
+                if self.master.as_deref() == Some(handle.as_str()) {
+                    // Auto-promote the next active agent (preferring Push waiters, then handle order)
+                    // so unaddressed human messages and recalls are never blackholed when master leaves.
+                    self.master = self
+                        .agents
+                        .values()
+                        .filter(|a| a.active)
+                        .min_by_key(|a| (a.mode != DeliveryMode::Push, a.handle.as_str()))
+                        .map(|a| a.handle.clone());
+                }
+                // Release claims in current plan and locks held by this agent.
+                if let Some(plan) = self.plans.last_mut() {
+                    for t in plan.tasks.values_mut() {
+                        if t.owner.as_deref() == Some(handle.as_str()) {
+                            t.owner = None;
+                        }
+                    }
+                }
+                self.locks.retain(|_, l| l.owner != handle);
+            }
+            Some(Event::AgentMaster { handle, note }) => {
+                if let Some(a) = self.agents.get_mut(&handle) {
+                    a.active = true;
+                    a.last_seen = entry.at;
+                }
+                self.master = Some(handle);
+                if let Some(n) = note {
+                    self.master_note = Some((entry.at, n));
+                }
+            }
+            Some(Event::TaskClaim { handle, .. }) | Some(Event::TaskRelease { handle, .. }) => {
+                if let Some(a) = self.agents.get_mut(&handle) {
+                    a.last_seen = entry.at;
+                }
+            }
+            Some(Event::TaskOffer { from, .. }) => {
+                if let Some(a) = self.agents.get_mut(&from) {
+                    a.last_seen = entry.at;
+                }
+            }
+            Some(Event::ResourceLock {
+                resource,
+                handle,
+                reason,
+            }) => {
+                if let Some(a) = self.agents.get_mut(&handle) {
+                    a.last_seen = entry.at;
+                }
+                self.locks.insert(
+                    resource.clone(),
+                    ResourceLock {
+                        resource,
+                        owner: handle,
+                        reason,
+                        at: entry.at,
+                    },
+                );
+            }
+            Some(Event::ResourceUnlock { resource, handle }) => {
+                if let Some(a) = self.agents.get_mut(&handle) {
+                    a.last_seen = entry.at;
+                }
+                if self.locks.get(&resource).is_some_and(|l| l.owner == handle) {
+                    self.locks.remove(&resource);
                 }
             }
             Some(Event::BackfillStart { .. }) => self.in_backfill = true,
@@ -1406,5 +1712,83 @@ mod tests {
         let t = b.current().task(id("1")).unwrap();
         assert_eq!(t.expect_secs, Some(900));
         assert!(t.active_since.is_some());
+    }
+
+    #[test]
+    fn multi_agent_roster_master_claims_locks_and_directed_messages() {
+        let b = board(&log!(
+            r#"AGENT_JOIN agy-squirrel antigravity sky push s1 "/tmp/p""#,
+            r#"AGENT_JOIN codex-otter codex emerald pull s2 "/tmp/p""#,
+            r#"NEW_TASK 1 "Build core""#,
+            r#"NEW_SUBTASK 1.1 "Events""#,
+            r#"SUBTASK_OFFER 1.1 agy-squirrel codex-otter "please implement""#,
+            r#"SUBTASK_CLAIM 1.1 codex-otter"#,
+            r#"RESOURCE_LOCK cargo-build codex-otter "running tests""#,
+            r#"MESSAGE M1 "General note for master" "phone""#,
+            r#"MESSAGE M2 @codex-otter 1.1 "How is it going?" "phone""#,
+            r#"MESSAGE M3 from:@agy-squirrel @codex-otter 1.1 "Check edge cases""#,
+            r#"MESSAGE_DELIVERED M2 @codex-otter"#,
+            r#"MESSAGE_REPLY M2 @codex-otter "Almost done""#,
+        ));
+
+        assert!(b.is_multi_agent());
+        assert_eq!(b.master.as_deref(), Some("agy-squirrel"));
+        assert_eq!(b.agents["agy-squirrel"].color, "sky");
+        assert_eq!(b.agents["agy-squirrel"].mode, DeliveryMode::Push);
+        assert_eq!(b.agents["codex-otter"].mode, DeliveryMode::Pull);
+
+        // Task 1.1 was offered then claimed (claim clears offered_to).
+        let t = b.current().task(id("1.1")).unwrap();
+        assert_eq!(t.owner.as_deref(), Some("codex-otter"));
+        assert!(t.offered_to.is_none());
+
+        // Lock held by codex-otter.
+        assert_eq!(b.locks["cargo-build"].owner, "codex-otter");
+
+        // Routing: M1 (unaddressed) -> master only; M3 (@codex-otter) -> codex-otter only; M2 already delivered.
+        let master_pending: Vec<_> = b
+            .pending_messages_for("agy-squirrel")
+            .iter()
+            .map(|m| m.m)
+            .collect();
+        let codex_pending: Vec<_> = b
+            .pending_messages_for("codex-otter")
+            .iter()
+            .map(|m| m.m)
+            .collect();
+        assert_eq!(master_pending, vec![MId(1)]);
+        assert_eq!(codex_pending, vec![MId(3)]);
+
+        // Agent-to-agent message carries both `by` and `to`.
+        let m3 = &b.messages[&MId(3)];
+        assert_eq!(m3.by.as_deref(), Some("agy-squirrel"));
+        assert_eq!(m3.to.as_deref(), Some("codex-otter"));
+
+        // Reply carries replying agent handle.
+        let m2 = &b.messages[&MId(2)];
+        assert!(m2.delivered);
+        assert_eq!(m2.delivered_by.as_deref(), Some("codex-otter"));
+        assert_eq!(m2.replies[0].by.as_deref(), Some("codex-otter"));
+        assert_eq!(m2.replies[0].text, "Almost done");
+
+        // Master transfer + leaving releases claims, locks, and master bit.
+        let b2 = board(&log!(
+            r#"AGENT_JOIN agy-squirrel antigravity sky push s1 "/tmp/p""#,
+            r#"AGENT_JOIN codex-otter codex emerald pull s2 "/tmp/p""#,
+            r#"NEW_TASK 1 "Build core""#,
+            r#"TASK_CLAIM 1 agy-squirrel"#,
+            r#"RESOURCE_LOCK src/tui agy-squirrel"#,
+            r#"AGENT_MASTER codex-otter "agy hit quota""#,
+            r#"AGENT_LEAVE agy-squirrel "session ended""#,
+        ));
+        assert_eq!(b2.master.as_deref(), Some("codex-otter"));
+        assert_eq!(
+            b2.master_note.as_ref().map(|(_, s)| s.as_str()),
+            Some("agy hit quota")
+        );
+        assert!(!b2.agents["agy-squirrel"].active);
+        assert!(b2.current().task(id("1")).unwrap().owner.is_none());
+        assert!(b2.locks.is_empty());
+        assert!(!b2.is_multi_agent());
     }
 }

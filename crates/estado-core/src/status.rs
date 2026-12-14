@@ -100,7 +100,11 @@ fn timeline_items(plan: &Plan, n: usize, now: jiff::Timestamp) -> Vec<String> {
 
 fn stalled_line(plan: &Plan, t: &Task, full: bool) -> String {
     let prio = t.priority.map_or(String::new(), |p| format!(" P{p}"));
-    let mut s = format!("STALLED {}{prio} {}", t.id, qs(&t.title, full));
+    let owner = t
+        .owner
+        .as_deref()
+        .map_or(String::new(), |o| format!(" @{o}"));
+    let mut s = format!("STALLED {}{prio}{owner} {}", t.id, qs(&t.title, full));
     match &t.stall {
         Some(Stall::Question(q)) => {
             let state = plan.questions.get(q).map(|x| &x.state);
@@ -122,7 +126,11 @@ fn stalled_line(plan: &Plan, t: &Task, full: bool) -> String {
 
 fn in_progress_line(plan: &Plan, t: &Task, full: bool) -> String {
     let prio = t.priority.map_or(String::new(), |p| format!(" P{p}"));
-    let mut s = format!("IN_PROGRESS {}{prio} {}", t.id, qs(&t.title, full));
+    let owner = t
+        .owner
+        .as_deref()
+        .map_or(String::new(), |o| format!(" @{o}"));
+    let mut s = format!("IN_PROGRESS {}{prio}{owner} {}", t.id, qs(&t.title, full));
     if let Some(p) = plan.pct(t.id) {
         s.push_str(&format!(" {p}%"));
     }
@@ -174,6 +182,38 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     if board.detail {
         head.push("DETAIL ON".to_string());
     }
+    let active_agents = board.active_agents();
+    if !active_agents.is_empty() {
+        let roster: Vec<String> = active_agents
+            .iter()
+            .map(|a| {
+                let role = if board.master.as_deref() == Some(a.handle.as_str()) {
+                    "*"
+                } else {
+                    ""
+                };
+                format!("@{}{role}({},{})", a.handle, a.color, a.mode.word())
+            })
+            .collect();
+        head.push(format!("AGENTS {}", roster.join(" · ")));
+    }
+    if !board.locks.is_empty() {
+        let locks: Vec<String> = board
+            .locks
+            .values()
+            .map(|l| {
+                format!(
+                    "{}@{}{}",
+                    l.resource,
+                    l.owner,
+                    l.reason
+                        .as_deref()
+                        .map_or(String::new(), |r| format!("({})", qs(r, opts.full)))
+                )
+            })
+            .collect();
+        head.push(format!("LOCKS {}", locks.join(" · ")));
+    }
 
     let questions: Vec<String> = plan
         .open_questions()
@@ -199,11 +239,21 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
     head.extend(questions);
     head.extend(board.pending_messages().into_iter().map(|m| {
         let on = m.target.map_or(String::new(), |t| format!(" on {t}"));
+        let to =
+            m.to.as_deref()
+                .map_or(String::new(), |h| format!(" -> @{h}"));
+        let by =
+            m.by.as_deref()
+                .map_or(String::new(), |h| format!(" by @{h}"));
         let from = m
             .from
             .as_ref()
             .map_or(String::new(), |f| format!(" from {f}"));
-        format!("MESSAGE {}{on} {}{from} WAITING", m.m, quote(&m.text))
+        format!(
+            "MESSAGE {}{to}{on} {}{by}{from} WAITING",
+            m.m,
+            quote(&m.text)
+        )
     }));
 
     let tasks = plan.visible_tasks();

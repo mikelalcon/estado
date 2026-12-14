@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowRightLeft,
   ArrowUpRight,
   Check,
   CheckCircle2,
@@ -10,6 +11,7 @@ import {
   Globe,
   HelpCircle,
   History,
+  Lock,
   MessageCircleReply,
   RotateCcw,
   Scale,
@@ -26,18 +28,22 @@ import type {
 } from "../types";
 import {
   expectBadge,
+  findAgent,
   formatClock,
   formatDurationSecs,
+  isEditableTarget,
   liveWorkingSecs,
   messageTarget,
+  normalizeHandle,
   priorityStyle,
   statusMeta,
   surenessStyle,
 } from "../utils";
-import { EntityComposer, EntityThreadView } from "./EntityThread";
+import { AgentBadge, EntityComposer, EntityThreadView } from "./EntityThread";
 
 interface DetailDrawerProps {
   view: ProjectView | null;
+  inboxView?: ProjectView | null;
   inboxQuestion: {
     projectId: string;
     projectName: string;
@@ -59,7 +65,8 @@ interface DetailDrawerProps {
   onSendMessage?: (
     text: string,
     target?: string | null,
-    projectIdOverride?: string
+    projectIdOverride?: string,
+    to?: string | null
   ) => Promise<void>;
   onSetTaskPriority?: (taskId: string, priority: number) => Promise<void>;
   onVoiceError?: (msg: string) => void;
@@ -67,6 +74,7 @@ interface DetailDrawerProps {
 
 export function DetailDrawer({
   view,
+  inboxView = null,
   inboxQuestion,
   fetchedAtMs,
   nowMs,
@@ -81,6 +89,25 @@ export function DetailDrawer({
   onVoiceError,
 }: DetailDrawerProps) {
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const [threadScrollSignal, setThreadScrollSignal] = useState(0);
+
+  const selectionKey = !selection
+    ? ""
+    : selection.kind === "task"
+      ? `task:${selection.id}`
+      : selection.kind === "question"
+        ? `question:${selection.q}`
+        : selection.kind === "decision"
+          ? `decision:${selection.d}`
+          : `inbox:${selection.projectId}:${selection.q}`;
+
+  useEffect(() => {
+    if (bodyScrollRef.current) {
+      bodyScrollRef.current.scrollTop = 0;
+    }
+  }, [selectionKey]);
 
   const allQuestions = useMemo(
     () => [...(view?.questions ?? []), ...(view?.resolved_questions ?? [])],
@@ -88,6 +115,18 @@ export function DetailDrawer({
   );
 
   const isInboxQuestion = selection?.kind === "inbox_question";
+  const questionProjectId = isInboxQuestion
+    ? inboxQuestion?.projectId ?? selection.projectId
+    : undefined;
+  const questionProjectName = isInboxQuestion
+    ? inboxQuestion?.projectName ?? selection.projectName
+    : undefined;
+  const effectiveQuestionView = isInboxQuestion
+    ? inboxView && inboxView.id === questionProjectId
+      ? inboxView
+      : null
+    : view;
+
   const question: QuestionView | null = isInboxQuestion
     ? inboxQuestion?.question ?? null
     : selection?.kind === "question" && view
@@ -95,12 +134,6 @@ export function DetailDrawer({
       : null;
   const questionState = question?.state ?? "open";
   const isQuestionOpen = questionState === "open";
-  const questionProjectId = isInboxQuestion
-    ? inboxQuestion?.projectId
-    : undefined;
-  const questionProjectName = isInboxQuestion
-    ? inboxQuestion?.projectName
-    : undefined;
 
   const task =
     selection?.kind === "task" && view
@@ -116,10 +149,14 @@ export function DetailDrawer({
     how: "ask" | "accept" | "reject" | "option",
     n?: number
   ) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await onReplyQuestion(qId, how, n, questionProjectId);
+      setThreadScrollSignal((v) => v + 1);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -128,11 +165,8 @@ export function DetailDrawer({
   useEffect(() => {
     if (!question || !isQuestionOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA")
-      ) {
+      if (busyRef.current) return;
+      if (isEditableTarget(e.target)) {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -254,7 +288,10 @@ export function DetailDrawer({
                 </button>
               </div>
 
-              <div className="flex-1 space-y-5 overflow-y-auto p-5">
+              <div
+                ref={bodyScrollRef}
+                className="flex-1 space-y-5 overflow-y-auto p-5"
+              >
                 <div>
                   <p className="text-base font-medium leading-snug text-zinc-100">
                     {question.text}
@@ -276,25 +313,55 @@ export function DetailDrawer({
                   </div>
                 )}
 
-                {question.pick && (
-                  <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-emerald-300">
-                        Agent recommendation
-                      </span>
-                      {question.sure !== null && (
-                        <span
-                          className={`font-mono font-semibold ${surenessStyle(question.sure)}`}
-                        >
-                          {question.sure}% sure
-                        </span>
-                      )}
+                {question.pick && (() => {
+                  const hist = question.pick_history ?? [];
+                  const prevPick = hist.length > 1 ? hist[hist.length - 2] : null;
+                  const delta =
+                    prevPick && question.sure !== null
+                      ? question.sure - prevPick.sure
+                      : 0;
+                  const revisedText = prevPick && prevPick.text !== question.pick;
+                  return (
+                    <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-3.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-emerald-300">
+                            Agent recommendation
+                          </span>
+                          {revisedText && (
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] text-emerald-300">
+                              revised
+                            </span>
+                          )}
+                        </div>
+                        {question.sure !== null && (
+                          <div className="flex items-center gap-1.5 font-mono">
+                            {prevPick && delta !== 0 && (
+                              <span
+                                title={`Previously ${prevPick.sure}%`}
+                                className={`rounded px-1 py-0.2 text-[10px] font-semibold ${
+                                  delta > 0
+                                    ? "bg-emerald-500/15 text-emerald-300"
+                                    : "bg-amber-500/15 text-amber-300"
+                                }`}
+                              >
+                                {delta > 0 ? `+${delta}%` : `${delta}%`}
+                              </span>
+                            )}
+                            <span
+                              className={`font-semibold ${surenessStyle(question.sure)}`}
+                            >
+                              {question.sure}% sure
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      <p className="mt-1.5 text-sm font-medium text-zinc-100">
+                        {question.pick}
+                      </p>
                     </div>
-                    <p className="mt-1.5 text-sm font-medium text-zinc-100">
-                      {question.pick}
-                    </p>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {!isQuestionOpen && question.resolution && (
                   <div
@@ -396,13 +463,18 @@ export function DetailDrawer({
                 )}
 
                 {/* Question conversation thread (messages + replies + history) */}
-                {!isInboxQuestion && view && (
+                {effectiveQuestionView ? (
                   <EntityThreadView
+                    threadKey={`q:${questionProjectId ?? effectiveQuestionView.id}:${question.q}`}
+                    scrollSignal={threadScrollSignal}
                     title="Conversation"
-                    messages={view.messages.filter(
+                    agents={effectiveQuestionView.agents}
+                    master={effectiveQuestionView.master}
+                    messages={effectiveQuestionView.messages.filter(
                       (m) => messageTarget(m) === question.q
                     )}
                     questionReplies={question.reply_history}
+                    questionPickHistory={question.pick_history}
                     questionResolution={
                       !isQuestionOpen && question.resolution
                         ? {
@@ -418,7 +490,11 @@ export function DetailDrawer({
                         : "No thread messages yet. Write below to reopen or continue this conversation."
                     }
                   />
-                )}
+                ) : isInboxQuestion ? (
+                  <div className="rounded-xl border border-dashed border-zinc-800 px-3.5 py-3 text-xs text-zinc-500">
+                    Loading conversation thread…
+                  </div>
+                ) : null}
               </div>
 
               {/* Pinned question thread composer (open AND resolved questions) */}
@@ -442,10 +518,13 @@ export function DetailDrawer({
                   }
                   voicePrompt={`${question.q}: ${question.text}`}
                   settings={settings}
+                  agents={effectiveQuestionView?.agents}
+                  master={effectiveQuestionView?.master}
                   disabled={busy}
-                  onSend={(text) =>
-                    onSendMessage(text, question.q, questionProjectId)
-                  }
+                  onSend={async (text, to) => {
+                    await onSendMessage(text, question.q, questionProjectId, to);
+                    setThreadScrollSignal((v) => v + 1);
+                  }}
                   onVoiceError={onVoiceError}
                 />
               )}
@@ -456,7 +535,7 @@ export function DetailDrawer({
         {selection.kind === "task" && task && view && (
           <>
             <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-sm font-semibold text-zinc-300">
                   {task.id}
                 </span>
@@ -472,6 +551,13 @@ export function DetailDrawer({
                 >
                   {statusMeta(task.status).label}
                 </span>
+                {task.owner && (
+                  <AgentBadge
+                    handle={task.owner}
+                    agents={view.agents}
+                    master={view.master}
+                  />
+                )}
                 {exp && (
                   <span
                     title={exp.title}
@@ -490,7 +576,10 @@ export function DetailDrawer({
               </button>
             </div>
 
-            <div className="flex-1 space-y-5 overflow-y-auto p-5">
+            <div
+              ref={bodyScrollRef}
+              className="flex-1 space-y-5 overflow-y-auto p-5"
+            >
               <div>
                 <h3 className="text-base font-semibold leading-snug text-zinc-100">
                   {task.title}
@@ -514,11 +603,13 @@ export function DetailDrawer({
                             type="button"
                             disabled={busy}
                             onClick={async () => {
-                              if (active || busy) return;
+                              if (active || busyRef.current) return;
+                              busyRef.current = true;
                               setBusy(true);
                               try {
                                 await onSetTaskPriority(task.id, p);
                               } finally {
+                                busyRef.current = false;
                                 setBusy(false);
                               }
                             }}
@@ -537,6 +628,85 @@ export function DetailDrawer({
                   )}
                 </div>
               </div>
+
+              {(task.owner || task.offered_to) && (() => {
+                const ownerAgent = findAgent(view.agents, task.owner);
+                const ownerNorm = task.owner ? normalizeHandle(task.owner) : null;
+                const ownerLocks = ownerNorm
+                  ? (view.locks ?? []).filter(
+                      (l) => normalizeHandle(l.owner) === ownerNorm
+                    )
+                  : [];
+                return (
+                  <div className="space-y-2">
+                    {task.owner && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-medium text-zinc-500">
+                            Claimed by
+                          </span>
+                          <AgentBadge
+                            handle={task.owner}
+                            agents={view.agents}
+                            master={view.master}
+                          />
+                          {ownerAgent && (
+                            <span className="text-[10px] text-zinc-500">
+                              {ownerAgent.tool} · {ownerAgent.mode}
+                              {!ownerAgent.active ? " · offline" : ""}
+                            </span>
+                          )}
+                        </div>
+                        {ownerLocks.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {ownerLocks.map((l) => (
+                              <span
+                                key={l.resource}
+                                title={l.reason ?? `Lock held by @${ownerNorm}`}
+                                className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.2 font-mono text-[10px] text-amber-300"
+                              >
+                                <Lock className="h-2.5 w-2.5" />
+                                {l.resource}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {task.offered_to && (
+                      <div className="rounded-xl border border-amber-500/30 bg-amber-500/[0.07] p-3 text-xs">
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <ArrowRightLeft className="h-3 w-3 text-amber-400" />
+                            <span className="font-semibold text-amber-200">
+                              Handoff offered
+                            </span>
+                            <AgentBadge
+                              handle={task.offered_to.from}
+                              agents={view.agents}
+                              master={view.master}
+                            />
+                            <AgentBadge
+                              handle={task.offered_to.to}
+                              agents={view.agents}
+                              master={view.master}
+                              prefix="→"
+                            />
+                          </div>
+                          <span className="text-zinc-500">
+                            {formatClock(task.offered_to.at)}
+                          </span>
+                        </div>
+                        {task.offered_to.note && (
+                          <p className="mt-1.5 whitespace-pre-wrap text-xs leading-snug text-zinc-200">
+                            {task.offered_to.note}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {task.description && (
                 <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3.5">
@@ -785,7 +955,11 @@ export function DetailDrawer({
 
               {/* Task-linked conversation thread */}
               <EntityThreadView
+                threadKey={`t:${view.id}:${task.id}`}
+                scrollSignal={threadScrollSignal}
                 title="Task Thread"
+                agents={view.agents}
+                master={view.master}
                 messages={view.messages.filter(
                   (m) => messageTarget(m) === task.id
                 )}
@@ -834,8 +1008,18 @@ export function DetailDrawer({
                 placeholder={`Message about task ${task.id}...`}
                 voicePrompt={`Task ${task.id}: ${task.title}`}
                 settings={settings}
+                agents={view.agents}
+                master={view.master}
+                defaultTo={
+                  findAgent(view.agents, task.owner)?.active
+                    ? findAgent(view.agents, task.owner)?.handle ?? null
+                    : null
+                }
                 disabled={busy}
-                onSend={(text) => onSendMessage(text, task.id)}
+                onSend={async (text, to) => {
+                  await onSendMessage(text, task.id, undefined, to);
+                  setThreadScrollSignal((v) => v + 1);
+                }}
                 onVoiceError={onVoiceError}
               />
             )}
@@ -885,7 +1069,10 @@ export function DetailDrawer({
               </button>
             </div>
 
-            <div className="flex-1 space-y-5 overflow-y-auto p-5">
+            <div
+              ref={bodyScrollRef}
+              className="flex-1 space-y-5 overflow-y-auto p-5"
+            >
               <div>
                 <div className="mb-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
                   Decision
@@ -931,7 +1118,11 @@ export function DetailDrawer({
               {/* Decision-linked conversation thread */}
               {view && (
                 <EntityThreadView
+                  threadKey={`d:${view.id}:${decision.d}`}
+                  scrollSignal={threadScrollSignal}
                   title="Decision Thread"
+                  agents={view.agents}
+                  master={view.master}
                   messages={view.messages.filter(
                     (m) => messageTarget(m) === decision.d
                   )}
@@ -952,8 +1143,13 @@ export function DetailDrawer({
                 placeholder={`Message about decision ${decision.d}...`}
                 voicePrompt={`Decision ${decision.d}: ${decision.text}`}
                 settings={settings}
+                agents={view.agents}
+                master={view.master}
                 disabled={busy}
-                onSend={(text) => onSendMessage(text, decision.d)}
+                onSend={async (text, to) => {
+                  await onSendMessage(text, decision.d, undefined, to);
+                  setThreadScrollSignal((v) => v + 1);
+                }}
                 onVoiceError={onVoiceError}
               />
             )}

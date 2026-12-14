@@ -35,6 +35,11 @@ pub fn event_color(ev: &Event) -> Option<Color> {
         | Priority { .. } => Color::Magenta,
         Decide { .. } | DecisionAlt { .. } | DecisionBody { .. } => Color::LightMagenta,
         Message { .. } | MessageDelivered { .. } | MessageReply { .. } => Color::LightCyan,
+        AgentJoin { .. } | AgentMaster { .. } | TaskClaim { .. } | TaskOffer { .. } => {
+            Color::LightGreen
+        }
+        ResourceLock { .. } => Color::Yellow,
+        AgentLeave { .. } | TaskRelease { .. } | ResourceUnlock { .. } => Color::DarkGray,
         Committed { .. } | NoCommit { .. } | Pushed { .. } | Pr { .. } => Color::LightBlue,
         Session { .. }
         | DetailOn { .. }
@@ -75,6 +80,21 @@ pub fn priority_style(p: u8) -> Style {
         1 => Style::new().fg(Color::Yellow),
         2 => Style::new(),
         _ => Style::new().fg(Color::DarkGray),
+    }
+}
+
+/// Terminal color for a persisted agent color token (`sky`, `emerald`, `amber`, ...).
+pub fn agent_color(name: &str) -> Color {
+    match name {
+        "sky" => Color::LightBlue,
+        "emerald" => Color::Green,
+        "amber" => Color::Yellow,
+        "violet" => Color::Magenta,
+        "rose" => Color::LightRed,
+        "cyan" => Color::Cyan,
+        "orange" => Color::LightYellow,
+        "lime" => Color::LightGreen,
+        _ => Color::Cyan,
     }
 }
 

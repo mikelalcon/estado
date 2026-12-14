@@ -1,5 +1,6 @@
 //! Typed events: the meaning of a parsed log entry.
 
+use crate::agents::{DeliveryMode, is_valid_color, is_valid_handle};
 use crate::format::{Entry, Token};
 use crate::ids::{DId, EntityId, MId, QId, TaskId};
 
@@ -160,11 +161,15 @@ pub enum Event {
         q: QId,
         p: u8,
     },
-    /// A message from the user to the agent (survives `CLEAN_TASKS` until delivered).
+    /// A message from the user (or another agent) to an agent (survives `CLEAN_TASKS` until delivered).
     Message {
         m: MId,
         /// Optional entity thread this message belongs to (task, question, or decision).
         target: Option<EntityId>,
+        /// Optional recipient agent handle (`@codex-otter`); `None` routes to the current master.
+        to: Option<String>,
+        /// Optional sender agent handle when sent agent-to-agent (`from:@agy-squirrel`); `None` = human.
+        by: Option<String>,
         text: String,
         /// The client it came from, when not the local viewer.
         from: Option<String>,
@@ -172,11 +177,62 @@ pub enum Event {
     /// The message reached the agent.
     MessageDelivered {
         m: MId,
+        /// Optional handle of the agent that received it.
+        by: Option<String>,
     },
-    /// The agent's answer to a message (they add up, in order).
+    /// An agent's answer to a message (they add up, in order).
     MessageReply {
         m: MId,
+        /// Optional handle of the replying agent (`@agy-squirrel`).
+        by: Option<String>,
         text: String,
+    },
+    /// An agent joined or updated its registration in the project roster.
+    AgentJoin {
+        handle: String,
+        tool: String,
+        color: String,
+        mode: DeliveryMode,
+        session_id: String,
+        folder: Option<String>,
+    },
+    /// An agent left the project roster (releases its claims/locks).
+    AgentLeave {
+        handle: String,
+        reason: Option<String>,
+    },
+    /// Transfer or claim the project's single master (coordinator) role.
+    AgentMaster {
+        handle: String,
+        note: Option<String>,
+    },
+    /// An agent claimed ownership of a task or subtask.
+    TaskClaim {
+        id: TaskId,
+        handle: String,
+    },
+    /// An agent released ownership of a task or subtask.
+    TaskRelease {
+        id: TaskId,
+        handle: String,
+    },
+    /// One agent offered/delegated a task or subtask to another agent.
+    TaskOffer {
+        id: TaskId,
+        from: String,
+        to: String,
+        note: Option<String>,
+    },
+    /// An agent acquired an advisory lock on a named resource or path.
+    ResourceLock {
+        resource: String,
+        handle: String,
+        reason: Option<String>,
+    },
+    /// An agent released a resource lock.
+    ResourceUnlock {
+        resource: String,
+        handle: String,
     },
     /// One line on what the project is (latest wins); survives `CLEAN_TASKS`.
     About {
@@ -233,6 +289,17 @@ pub const EVENT_NAMES: &[&str] = &[
     "SUBTASK_EXPECT",
     "TASK_PRIORITY",
     "SUBTASK_PRIORITY",
+    "TASK_CLAIM",
+    "SUBTASK_CLAIM",
+    "TASK_RELEASE",
+    "SUBTASK_RELEASE",
+    "TASK_OFFER",
+    "SUBTASK_OFFER",
+    "RESOURCE_LOCK",
+    "RESOURCE_UNLOCK",
+    "AGENT_JOIN",
+    "AGENT_LEAVE",
+    "AGENT_MASTER",
     "DETAIL_ON",
     "DETAIL_OFF",
     "PROJECT_ABOUT",
@@ -295,6 +362,14 @@ impl Event {
             Event::Context { id, .. } => pick(id, "TASK_CONTEXT", "SUBTASK_CONTEXT"),
             Event::Expect { id, .. } => pick(id, "TASK_EXPECT", "SUBTASK_EXPECT"),
             Event::TaskPriority { id, .. } => pick(id, "TASK_PRIORITY", "SUBTASK_PRIORITY"),
+            Event::TaskClaim { id, .. } => pick(id, "TASK_CLAIM", "SUBTASK_CLAIM"),
+            Event::TaskRelease { id, .. } => pick(id, "TASK_RELEASE", "SUBTASK_RELEASE"),
+            Event::TaskOffer { id, .. } => pick(id, "TASK_OFFER", "SUBTASK_OFFER"),
+            Event::ResourceLock { .. } => "RESOURCE_LOCK",
+            Event::ResourceUnlock { .. } => "RESOURCE_UNLOCK",
+            Event::AgentJoin { .. } => "AGENT_JOIN",
+            Event::AgentLeave { .. } => "AGENT_LEAVE",
+            Event::AgentMaster { .. } => "AGENT_MASTER",
             Event::DetailOn { .. } => "DETAIL_ON",
             Event::DetailOff { .. } => "DETAIL_OFF",
             Event::About { .. } => "PROJECT_ABOUT",
@@ -406,10 +481,18 @@ impl Event {
             Event::Message {
                 m,
                 target,
+                to,
+                by,
                 text: t,
                 from,
             } => {
                 let mut v = vec![word(m)];
+                if let Some(by) = by {
+                    v.push(word(format!("from:@{by}")));
+                }
+                if let Some(to) = to {
+                    v.push(word(format!("@{to}")));
+                }
                 if let Some(target) = target {
                     v.push(word(target));
                 }
@@ -417,8 +500,67 @@ impl Event {
                 opt_text(&mut v, from);
                 v
             }
-            Event::MessageDelivered { m } => vec![word(m)],
-            Event::MessageReply { m, text: t } => vec![word(m), text(t)],
+            Event::MessageDelivered { m, by } => {
+                let mut v = vec![word(m)];
+                if let Some(by) = by {
+                    v.push(word(format!("@{by}")));
+                }
+                v
+            }
+            Event::MessageReply { m, by, text: t } => {
+                let mut v = vec![word(m)];
+                if let Some(by) = by {
+                    v.push(word(format!("@{by}")));
+                }
+                v.push(text(t));
+                v
+            }
+            Event::AgentJoin {
+                handle,
+                tool,
+                color,
+                mode,
+                session_id,
+                folder,
+            } => {
+                let mut v = vec![
+                    word(handle),
+                    word(tool),
+                    word(color),
+                    word(mode.word()),
+                    word(session_id),
+                ];
+                opt_text(&mut v, folder);
+                v
+            }
+            Event::AgentLeave { handle, reason } => {
+                let mut v = vec![word(handle)];
+                opt_text(&mut v, reason);
+                v
+            }
+            Event::AgentMaster { handle, note } => {
+                let mut v = vec![word(handle)];
+                opt_text(&mut v, note);
+                v
+            }
+            Event::TaskClaim { id, handle } | Event::TaskRelease { id, handle } => {
+                vec![word(id), word(handle)]
+            }
+            Event::TaskOffer { id, from, to, note } => {
+                let mut v = vec![word(id), word(from), word(to)];
+                opt_text(&mut v, note);
+                v
+            }
+            Event::ResourceLock {
+                resource,
+                handle,
+                reason,
+            } => {
+                let mut v = vec![word(resource), word(handle)];
+                opt_text(&mut v, reason);
+                v
+            }
+            Event::ResourceUnlock { resource, handle } => vec![word(resource), word(handle)],
             Event::Decide {
                 d,
                 q,
@@ -450,173 +592,288 @@ impl Event {
         // Both spellings mean the same: fold SUBTASK into TASK.
         let name = e.event.replacen("SUBTASK", "TASK", 1);
         let mut a = Args(&e.args);
-        let ev = match name.as_str() {
-            "NEW_TASK" => Event::NewTask {
-                id: a.id()?,
-                title: a.text()?,
-            },
-            "UPDATE_TASK" => Event::Rename {
-                id: a.id()?,
-                title: a.text()?,
-            },
-            "TASK_STARTED" => Event::Start { id: a.id()? },
-            "TASK_PROGRESS" => Event::Progress {
-                id: a.id()?,
-                pct: a.pct()?,
-                msg: a.text()?,
-                slow: a.opt_text(),
-            },
-            "TASK_STALLED" => {
-                let id = a.id()?;
-                let on = match a.q() {
-                    Some(q) => Stall::Question(q),
-                    None => Stall::Text(a.text()?),
-                };
-                Event::Stall { id, on }
-            }
-            "TASK_RESUMED" => Event::Resume {
-                id: a.id()?,
-                msg: a.opt_text(),
-            },
-            "TASK_DONE" => Event::Done {
-                id: a.id()?,
-                msg: a.opt_text(),
-            },
-            "TASK_FAILED" => Event::Fail {
-                id: a.id()?,
-                reason: a.text()?,
-            },
-            "TASK_CANCELLED" => Event::Cancel {
-                id: a.id()?,
-                reason: a.text()?,
-            },
-            "DELETE_TASK" => Event::Delete {
-                id: a.id()?,
-                reason: a.opt_text(),
-            },
-            "TASK_COMMITTED" => Event::Committed {
-                id: a.id()?,
-                sha: a.word()?,
-            },
-            "TASK_NO_COMMIT" => Event::NoCommit {
-                id: a.id()?,
-                reason: a.opt_text(),
-            },
-            "TASK_PUSHED" => Event::Pushed {
-                id: a.id()?,
-                target: a.word()?,
-            },
-            "TASK_PR" => Event::Pr {
-                id: a.id()?,
-                pr: a.word()?,
-            },
-            "TASK_DESCRIBED" => Event::Described {
-                id: a.id()?,
-                text: a.text()?,
-            },
-            "TASK_CONTEXT" => Event::Context {
-                id: a.id()?,
-                text: a.text()?,
-            },
-            "TASK_EXPECT" => Event::Expect {
-                id: a.id()?,
-                secs: parse_duration_secs(&a.word()?)?,
-            },
-            "TASK_PRIORITY" => Event::TaskPriority {
-                id: a.id()?,
-                p: parse_priority(&a.word()?)?,
-            },
-            "DETAIL_ON" => Event::DetailOn {
-                reason: a.opt_text(),
-            },
-            "DETAIL_OFF" => Event::DetailOff {
-                reason: a.opt_text(),
-            },
-            "PROJECT_ABOUT" => Event::About { text: a.text()? },
-            "PROJECT_NAME" => Event::ProjectName { text: a.text()? },
-            "CLEAN_TASKS" => Event::Clean {
-                reason: a.opt_text(),
-            },
-            "OPEN_QUESTION" => Event::Ask {
-                q: a.q()?,
-                task: a.id(),
-                text: a.text()?,
-            },
-            "QUESTION_ANSWERED" => Event::Answer {
-                q: a.q()?,
-                summary: a.text()?,
-            },
-            "QUESTION_RETIRED" => Event::Retire {
-                q: a.q()?,
-                why: a.text()?,
-            },
-            "QUESTION_RECALLED" => Event::Recalled {
-                q: a.q()?,
-                reply: match a.word() {
-                    Some(k) => Some((ReplyKind::parse(&k)?, a.text()?)),
-                    None => None,
+        let ev =
+            match name.as_str() {
+                "NEW_TASK" => Event::NewTask {
+                    id: a.id()?,
+                    title: a.text()?,
                 },
-            },
-            "QUESTION_DELIVERED" => Event::Delivered { q: a.q()? },
-            "QUESTION_PICK" => Event::Pick {
-                q: a.q()?,
-                sure: a.pct()?,
-                text: a.text()?,
-            },
-            "QUESTION_OPTION" => Event::QOption {
-                q: a.q()?,
-                text: a.text()?,
-            },
-            "QUESTION_WHY" => Event::Why {
-                q: a.q()?,
-                text: a.text()?,
-            },
-            "MESSAGE" => {
-                let m = a.word_as()?;
-                // Optional entity target (task, question, or decision id) before the text;
-                // early lines carried a label (focus, idea) which does not parse as EntityId and is dropped.
-                let target = a.word().and_then(|w| w.parse::<EntityId>().ok());
-                Event::Message {
-                    m,
-                    target,
-                    text: a.text()?,
-                    from: a.opt_text(),
+                "UPDATE_TASK" => Event::Rename {
+                    id: a.id()?,
+                    title: a.text()?,
+                },
+                "TASK_STARTED" => Event::Start { id: a.id()? },
+                "TASK_PROGRESS" => Event::Progress {
+                    id: a.id()?,
+                    pct: a.pct()?,
+                    msg: a.text()?,
+                    slow: a.opt_text(),
+                },
+                "TASK_STALLED" => {
+                    let id = a.id()?;
+                    let on = match a.q() {
+                        Some(q) => Stall::Question(q),
+                        None => Stall::Text(a.text()?),
+                    };
+                    Event::Stall { id, on }
                 }
-            }
-            "MESSAGE_DELIVERED" => Event::MessageDelivered { m: a.word_as()? },
-            "MESSAGE_REPLY" => Event::MessageReply {
-                m: a.word_as()?,
-                text: a.text()?,
-            },
-            "DECISION_ALT" => Event::DecisionAlt {
-                d: a.d()?,
-                text: a.text()?,
-            },
-            "DECISION_BODY" => Event::DecisionBody {
-                d: a.d()?,
-                text: a.text()?,
-            },
-            "QUESTION_PRIORITY" => Event::Priority {
-                q: a.q()?,
-                p: parse_priority(&a.word()?)?,
-            },
-            "DECISION" => Event::Decide {
-                d: a.d()?,
-                q: a.q(),
-                task: a.id(),
-                text: a.text()?,
-            },
-            "SESSION" => Event::Session {
-                agent: a.word()?,
-                id: a.word()?,
-                folder: a.opt_text(),
-            },
-            "BACKFILL_START" => Event::BackfillStart { note: a.text()? },
-            "BACKFILL_END" => Event::BackfillEnd {
-                count: a.word_as()?,
-            },
-            _ => return None,
-        };
+                "TASK_RESUMED" => Event::Resume {
+                    id: a.id()?,
+                    msg: a.opt_text(),
+                },
+                "TASK_DONE" => Event::Done {
+                    id: a.id()?,
+                    msg: a.opt_text(),
+                },
+                "TASK_FAILED" => Event::Fail {
+                    id: a.id()?,
+                    reason: a.text()?,
+                },
+                "TASK_CANCELLED" => Event::Cancel {
+                    id: a.id()?,
+                    reason: a.text()?,
+                },
+                "DELETE_TASK" => Event::Delete {
+                    id: a.id()?,
+                    reason: a.opt_text(),
+                },
+                "TASK_COMMITTED" => Event::Committed {
+                    id: a.id()?,
+                    sha: a.word()?,
+                },
+                "TASK_NO_COMMIT" => Event::NoCommit {
+                    id: a.id()?,
+                    reason: a.opt_text(),
+                },
+                "TASK_PUSHED" => Event::Pushed {
+                    id: a.id()?,
+                    target: a.word()?,
+                },
+                "TASK_PR" => Event::Pr {
+                    id: a.id()?,
+                    pr: a.word()?,
+                },
+                "TASK_DESCRIBED" => Event::Described {
+                    id: a.id()?,
+                    text: a.text()?,
+                },
+                "TASK_CONTEXT" => Event::Context {
+                    id: a.id()?,
+                    text: a.text()?,
+                },
+                "TASK_EXPECT" => Event::Expect {
+                    id: a.id()?,
+                    secs: parse_duration_secs(&a.word()?)?,
+                },
+                "TASK_PRIORITY" => Event::TaskPriority {
+                    id: a.id()?,
+                    p: parse_priority(&a.word()?)?,
+                },
+                "TASK_CLAIM" => {
+                    let id = a.id()?;
+                    let handle = a.word()?;
+                    is_valid_handle(&handle).then_some(Event::TaskClaim { id, handle })?
+                }
+                "TASK_RELEASE" => {
+                    let id = a.id()?;
+                    let handle = a.word()?;
+                    is_valid_handle(&handle).then_some(Event::TaskRelease { id, handle })?
+                }
+                "TASK_OFFER" => {
+                    let id = a.id()?;
+                    let from = a.word()?;
+                    let to = a.word()?;
+                    let note = a.opt_text();
+                    (is_valid_handle(&from) && is_valid_handle(&to))
+                        .then_some(Event::TaskOffer { id, from, to, note })?
+                }
+                "RESOURCE_LOCK" => {
+                    let resource = a.word()?;
+                    let handle = a.word()?;
+                    let reason = a.opt_text();
+                    (!resource.is_empty() && is_valid_handle(&handle)).then_some(
+                        Event::ResourceLock {
+                            resource,
+                            handle,
+                            reason,
+                        },
+                    )?
+                }
+                "RESOURCE_UNLOCK" => {
+                    let resource = a.word()?;
+                    let handle = a.word()?;
+                    (!resource.is_empty() && is_valid_handle(&handle))
+                        .then_some(Event::ResourceUnlock { resource, handle })?
+                }
+                "AGENT_JOIN" => {
+                    let handle = a.word()?;
+                    let tool = a.word()?;
+                    let color = a.word()?;
+                    let mode = DeliveryMode::parse(&a.word()?)?;
+                    let session_id = a.word()?;
+                    let folder = a.opt_text();
+                    (is_valid_handle(&handle) && is_valid_color(&color)).then_some(
+                        Event::AgentJoin {
+                            handle,
+                            tool,
+                            color,
+                            mode,
+                            session_id,
+                            folder,
+                        },
+                    )?
+                }
+                "AGENT_LEAVE" => {
+                    let handle = a.word()?;
+                    let reason = a.opt_text();
+                    is_valid_handle(&handle).then_some(Event::AgentLeave { handle, reason })?
+                }
+                "AGENT_MASTER" => {
+                    let handle = a.word()?;
+                    let note = a.opt_text();
+                    is_valid_handle(&handle).then_some(Event::AgentMaster { handle, note })?
+                }
+                "DETAIL_ON" => Event::DetailOn {
+                    reason: a.opt_text(),
+                },
+                "DETAIL_OFF" => Event::DetailOff {
+                    reason: a.opt_text(),
+                },
+                "PROJECT_ABOUT" => Event::About { text: a.text()? },
+                "PROJECT_NAME" => Event::ProjectName { text: a.text()? },
+                "CLEAN_TASKS" => Event::Clean {
+                    reason: a.opt_text(),
+                },
+                "OPEN_QUESTION" => Event::Ask {
+                    q: a.q()?,
+                    task: a.id(),
+                    text: a.text()?,
+                },
+                "QUESTION_ANSWERED" => Event::Answer {
+                    q: a.q()?,
+                    summary: a.text()?,
+                },
+                "QUESTION_RETIRED" => Event::Retire {
+                    q: a.q()?,
+                    why: a.text()?,
+                },
+                "QUESTION_RECALLED" => Event::Recalled {
+                    q: a.q()?,
+                    reply: match a.word() {
+                        Some(k) => Some((ReplyKind::parse(&k)?, a.text()?)),
+                        None => None,
+                    },
+                },
+                "QUESTION_DELIVERED" => Event::Delivered { q: a.q()? },
+                "QUESTION_PICK" => Event::Pick {
+                    q: a.q()?,
+                    sure: a.pct()?,
+                    text: a.text()?,
+                },
+                "QUESTION_OPTION" => Event::QOption {
+                    q: a.q()?,
+                    text: a.text()?,
+                },
+                "QUESTION_WHY" => Event::Why {
+                    q: a.q()?,
+                    text: a.text()?,
+                },
+                "MESSAGE" => {
+                    let m = a.word_as()?;
+                    // Optional routing/entity words before the text:
+                    // - `from:@handle` = sending agent (agent-to-agent)
+                    // - `@handle` = recipient agent
+                    // - `EntityId` = task, question, or decision anchor
+                    // - early lines carried a legacy label (`focus` or `idea`) which is ignored.
+                    let mut target = None;
+                    let mut to = None;
+                    let mut by = None;
+                    while let Some(w) = a.word() {
+                        if let Some(h) = w.strip_prefix("from:@") {
+                            if by.is_some() || !is_valid_handle(h) {
+                                return None;
+                            }
+                            by = Some(h.to_string());
+                        } else if let Some(h) = w.strip_prefix('@') {
+                            if to.is_some() || !is_valid_handle(h) {
+                                return None;
+                            }
+                            to = Some(h.to_string());
+                        } else if let Ok(ent) = w.parse::<EntityId>() {
+                            if target.is_some() {
+                                return None;
+                            }
+                            target = Some(ent);
+                        } else if matches!(w.as_str(), "focus" | "idea") {
+                            // Legacy label from early log versions.
+                        } else {
+                            return None;
+                        }
+                    }
+                    Event::Message {
+                        m,
+                        target,
+                        to,
+                        by,
+                        text: a.text()?,
+                        from: a.opt_text(),
+                    }
+                }
+                "MESSAGE_DELIVERED" => {
+                    let m = a.word_as()?;
+                    let by = match a.word() {
+                        Some(w) => {
+                            let h = w.strip_prefix('@')?;
+                            Some(is_valid_handle(h).then(|| h.to_string())?)
+                        }
+                        None => None,
+                    };
+                    Event::MessageDelivered { m, by }
+                }
+                "MESSAGE_REPLY" => {
+                    let m = a.word_as()?;
+                    let by = match a.word() {
+                        Some(w) => {
+                            let h = w.strip_prefix('@')?;
+                            Some(is_valid_handle(h).then(|| h.to_string())?)
+                        }
+                        None => None,
+                    };
+                    Event::MessageReply {
+                        m,
+                        by,
+                        text: a.text()?,
+                    }
+                }
+                "DECISION_ALT" => Event::DecisionAlt {
+                    d: a.d()?,
+                    text: a.text()?,
+                },
+                "DECISION_BODY" => Event::DecisionBody {
+                    d: a.d()?,
+                    text: a.text()?,
+                },
+                "QUESTION_PRIORITY" => Event::Priority {
+                    q: a.q()?,
+                    p: parse_priority(&a.word()?)?,
+                },
+                "DECISION" => Event::Decide {
+                    d: a.d()?,
+                    q: a.q(),
+                    task: a.id(),
+                    text: a.text()?,
+                },
+                "SESSION" => Event::Session {
+                    agent: a.word()?,
+                    id: a.word()?,
+                    folder: a.opt_text(),
+                },
+                "BACKFILL_START" => Event::BackfillStart { note: a.text()? },
+                "BACKFILL_END" => Event::BackfillEnd {
+                    count: a.word_as()?,
+                },
+                _ => return None,
+            };
         a.0.is_empty().then_some(ev)
     }
 }

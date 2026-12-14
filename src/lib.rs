@@ -7,7 +7,7 @@ pub mod tui;
 
 pub use estado_client as client;
 pub use estado_core::{
-    clock, event, format, git, handoff, ids, import, presence, proc, project, recall, registry,
-    replay, status, store, summary, write,
+    agents, clock, event, format, git, handoff, ids, import, inbox, presence, proc, project,
+    recall, registry, replay, status, store, summary, write,
 };
 pub use estado_server as server;

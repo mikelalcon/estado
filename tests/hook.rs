@@ -161,7 +161,7 @@ fn second_session_warning() {
         .unwrap()
         .to_string();
     assert!(ctx.contains("another session (claude s1"), "{ctx}");
-    assert!(ctx.starts_with("WARNING another session"), "{ctx}");
+    assert!(ctx.starts_with("NOTE another session"), "{ctx}");
 
     let (_d2, root2, home2) = project();
     let s = |id: &str| format!(r#"{{"session_id":"{id}","cwd":"{}"}}"#, root2.display());
@@ -552,8 +552,9 @@ fn session_start_delivers_and_only_supported_agents_mention_wait() {
         // Delivered first, then rendered: the summary does not still say RECALLED.
         assert!(!out.contains("RECALLED"), "{agent}: {out}");
         assert_eq!(delivered(&root), 1);
-        let has_claude_wait = out.contains("wait` running") && out.contains("run_in_background");
-        let has_agy_wait = out.contains("wait` running") && out.contains("WaitMsBeforeAsync");
+        let has_claude_wait =
+            out.contains(" wait --agent claude-") && out.contains("run_in_background");
+        let has_agy_wait = out.contains(" wait --agent agy-") && out.contains("WaitMsBeforeAsync");
         assert_eq!(has_claude_wait, agent == "claude", "{agent}: {out}");
         assert_eq!(has_agy_wait, agent == "antigravity", "{agent}: {out}");
         if agent == "codex" {
@@ -584,7 +585,10 @@ fn claude_hint_says_what_to_do_when_wait_fails_or_is_running() {
         .unwrap()
         .to_string();
     assert!(
-        ctx.contains(&format!("`estado -C {} wait`", root.display())),
+        ctx.contains(&format!(
+            "`estado -C {} wait --agent claude-",
+            root.display()
+        )),
         "{ctx}"
     );
     assert!(
@@ -951,4 +955,323 @@ fn antigravity_subagent_hooks_do_not_clobber_session_or_steal_recalls() {
         Q1_LINE
     );
     assert_eq!(delivered(&root), 1);
+}
+
+fn agent_joins(root: &Path) -> Vec<String> {
+    log(root)
+        .into_iter()
+        .filter(|l| l.contains(" AGENT_JOIN "))
+        .collect()
+}
+
+fn handle_for_session(root: &Path, session_id: &str) -> String {
+    let store = estado::store::Store::new(root.to_path_buf());
+    store
+        .board()
+        .unwrap()
+        .agent_by_session(session_id)
+        .expect("agent registered")
+        .handle
+        .clone()
+}
+
+#[test]
+fn session_start_auto_registers_agents_first_master_second_worker() {
+    let (_d, root, home) = project();
+    let claude_in = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+    let (code, out1) = hook(&root, &home, "claude", "session-start", &claude_in);
+    assert_eq!(code, 0);
+    let claude_handle = handle_for_session(&root, "s1");
+    assert!(claude_handle.starts_with("claude-"), "{claude_handle}");
+    let ctx1 = json(&out1)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        ctx1.contains(&format!(
+            "You are @{claude_handle} (master). Pass --as {claude_handle} or set ESTADO_AGENT={claude_handle}"
+        )),
+        "{ctx1}"
+    );
+    assert!(
+        ctx1.contains(&format!("wait --agent {claude_handle}`")),
+        "{ctx1}"
+    );
+
+    // Repeating session-start for the same session is idempotent.
+    hook(&root, &home, "claude", "session-start", &claude_in);
+    assert_eq!(agent_joins(&root).len(), 1);
+
+    // Queue an unaddressed human message (routes to master, NOT to a joining worker).
+    ok(&root, &home, &["message", "Master-only directive"]);
+
+    let codex_in = format!(r#"{{"session_id":"c1","cwd":"{}"}}"#, root.display());
+    let (code, out2) = hook(&root, &home, "codex", "session-start", &codex_in);
+    assert_eq!(code, 0);
+    let codex_handle = handle_for_session(&root, "c1");
+    assert!(codex_handle.starts_with("codex-"), "{codex_handle}");
+    let ctx2 = json(&out2)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        ctx2.contains(&format!(
+            "You are @{codex_handle} (worker). Pass --as {codex_handle} or set ESTADO_AGENT={codex_handle}"
+        )),
+        "{ctx2}"
+    );
+    assert!(
+        !ctx2.contains("The user sent you a message"),
+        "worker must not deliver master's message: {ctx2}"
+    );
+    assert!(
+        ctx2.contains("MESSAGE M1 \"Master-only directive\" WAITING"),
+        "{ctx2}"
+    );
+    assert!(
+        !log(&root).iter().any(|l| l.contains("MESSAGE_DELIVERED")),
+        "worker must not mark master's message delivered"
+    );
+
+    // Verify delivery modes in the log (claude = push, codex = pull).
+    let joins = agent_joins(&root);
+    assert_eq!(joins.len(), 2, "{joins:?}");
+    assert!(joins[0].contains(" push s1 "), "{joins:?}");
+    assert!(joins[1].contains(" pull c1 "), "{joins:?}");
+
+    // Master still receives the unaddressed message on its next prompt.
+    let (_, master_out) = hook(&root, &home, "claude", "prompt", &claude_in);
+    assert!(master_out.contains("Master-only directive"), "{master_out}");
+}
+
+#[test]
+fn codex_post_tool_use_fast_path_and_inbox_delivery() {
+    let (_d, root, home) = project();
+    let claude_in = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+    let codex_in = format!(r#"{{"session_id":"c1","cwd":"{}"}}"#, root.display());
+    hook(&root, &home, "claude", "session-start", &claude_in);
+    hook(&root, &home, "codex", "session-start", &codex_in);
+    let claude_handle = handle_for_session(&root, "s1");
+    let codex_handle = handle_for_session(&root, "c1");
+    assert!(root.join(".estado/turn/agent-c1").is_file());
+
+    // Empty inbox: PostToolUse returns empty silently without touching the lock.
+    {
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".estado/lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        assert_eq!(
+            hook(&root, &home, "codex", "post-tool-use", &codex_in),
+            (0, String::new())
+        );
+    }
+
+    // Unaddressed message routes to master; Codex PostToolUse stays silent.
+    ok(&root, &home, &["message", "For master only"]);
+    assert_eq!(
+        hook(&root, &home, "codex", "post-tool-use", &codex_in),
+        (0, String::new())
+    );
+
+    // Targeted message to Codex arrives on PostToolUse and is delivered once.
+    ok(
+        &root,
+        &home,
+        &[
+            "--as",
+            &claude_handle,
+            "msg",
+            &format!("@{codex_handle}"),
+            "Check parser edge cases",
+        ],
+    );
+    let (code, out) = hook(&root, &home, "codex", "post-tool-use", &codex_in);
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    let ctx = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        ctx.contains(&format!("Peer agent @{claude_handle}")),
+        "{ctx}"
+    );
+    assert!(ctx.contains("Check parser edge cases"), "{ctx}");
+    assert_eq!(
+        hook(&root, &home, "codex", "post-tool-use", &codex_in),
+        (0, String::new())
+    );
+
+    // Cache miss recovery: removing the cache file still resolves handle and repopulates cache.
+    std::fs::remove_file(root.join(".estado/turn/agent-c1")).unwrap();
+    ok(
+        &root,
+        &home,
+        &["msg", &format!("@{codex_handle}"), "Second ping"],
+    );
+    let (code, out) = hook(&root, &home, "codex", "post-tool-use", &codex_in);
+    assert_eq!(code, 0);
+    assert!(out.contains("Second ping"), "{out}");
+    assert!(root.join(".estado/turn/agent-c1").is_file());
+}
+
+#[test]
+fn codex_stop_drains_inbox_and_respects_stop_hook_active() {
+    let (_d, root, home) = project();
+    let codex_in =
+        |extra: &str| format!(r#"{{"session_id":"c1","cwd":"{}"{extra}}}"#, root.display());
+    hook(&root, &home, "codex", "session-start", &codex_in(""));
+    let codex_handle = handle_for_session(&root, "c1");
+
+    // Empty inbox -> quiet stop.
+    assert_eq!(
+        hook(&root, &home, "codex", "stop", &codex_in("")),
+        (0, String::new())
+    );
+
+    ok(
+        &root,
+        &home,
+        &["msg", &format!("@{codex_handle}"), "Run cargo clippy"],
+    );
+
+    // Even when stop_hook_active is true, Codex Stop drains the inbox ONCE per turn
+    // so messages arriving during a continuation turn are not dropped.
+    let (code, out) = hook(
+        &root,
+        &home,
+        "codex",
+        "stop",
+        &codex_in(r#","stop_hook_active":true"#),
+    );
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(v["decision"], "block");
+    let reason = v["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("estado inbox — handle these before going idle:\n"),
+        "{reason}"
+    );
+    assert!(reason.contains("Run cargo clippy"), "{reason}");
+    assert!(!estado::inbox::has_pending(&root, Some(&codex_handle)));
+
+    // A second stop_hook_active: true in the same turn must NOT block again (no loop),
+    // even if another message arrived in the meantime.
+    ok(
+        &root,
+        &home,
+        &["msg", &format!("@{codex_handle}"), "Second ping"],
+    );
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "codex",
+            "stop",
+            &codex_in(r#","stop_hook_active":true"#)
+        ),
+        (0, String::new())
+    );
+    assert!(estado::inbox::has_pending(&root, Some(&codex_handle)));
+
+    // A normal stop (stop_hook_active: false) drains the newly arrived message.
+    let (code, out) = hook(
+        &root,
+        &home,
+        "codex",
+        "stop",
+        &codex_in(r#","stop_hook_active":false"#),
+    );
+    assert_eq!(code, 0);
+    let v = json(&out);
+    assert_eq!(v["decision"], "block");
+    assert!(
+        v["reason"].as_str().unwrap().contains("Second ping"),
+        "{out}"
+    );
+    assert!(!estado::inbox::has_pending(&root, Some(&codex_handle)));
+
+    // Subsequent stop is quiet (no loop).
+    assert_eq!(
+        hook(
+            &root,
+            &home,
+            "codex",
+            "stop",
+            &codex_in(r#","stop_hook_active":false"#)
+        ),
+        (0, String::new())
+    );
+}
+
+#[test]
+fn clear_retires_old_session_and_auto_promotes_peer_master() {
+    let (_d, root, home) = project();
+    let s1 = format!(r#"{{"session_id":"s1","cwd":"{}"}}"#, root.display());
+    let s2 = format!(r#"{{"session_id":"s2","cwd":"{}"}}"#, root.display());
+    hook(&root, &home, "claude", "session-start", &s1);
+    hook(&root, &home, "codex", "session-start", &s2);
+    let h1 = handle_for_session(&root, "s1");
+    let h2 = handle_for_session(&root, "s2");
+    let board = estado::store::Store::new(root.clone()).board().unwrap();
+    assert_eq!(board.master.as_deref(), Some(h1.as_str()));
+
+    // Claude /clear starts a fresh session s3: s1 must be retired via AGENT_LEAVE
+    // and the remaining active agent (h2) takes over master.
+    let s3 = format!(
+        r#"{{"session_id":"s3","source":"clear","cwd":"{}"}}"#,
+        root.display()
+    );
+    hook(&root, &home, "claude", "session-start", &s3);
+    let board = estado::store::Store::new(root.clone()).board().unwrap();
+    assert!(
+        !board.agents[&h1].active,
+        "old session must leave on /clear"
+    );
+    assert_eq!(
+        board.master.as_deref(),
+        Some(h2.as_str()),
+        "peer must be auto-promoted when old master leaves on /clear"
+    );
+}
+
+#[test]
+fn subagent_markers_skip_registration_and_delivery() {
+    let (_d, root, home) = project();
+    let main_in = format!(r#"{{"session_id":"main-1","cwd":"{}"}}"#, root.display());
+    hook(&root, &home, "antigravity", "session-start", &main_in);
+    let main_handle = handle_for_session(&root, "main-1");
+    ok(&root, &home, &["msg", "For main only"]);
+
+    // Subagent payloads with isSubagent, parentConversationId, or agentRole must be ignored.
+    for payload in [
+        format!(
+            r#"{{"session_id":"sub-1","isSubagent":true,"cwd":"{}"}}"#,
+            root.display()
+        ),
+        format!(
+            r#"{{"session_id":"sub-2","parentConversationId":"main-1","cwd":"{}"}}"#,
+            root.display()
+        ),
+        format!(
+            r#"{{"session_id":"sub-3","agentRole":"Researcher","cwd":"{}"}}"#,
+            root.display()
+        ),
+    ] {
+        let (code, out) = hook(&root, &home, "antigravity", "session-start", &payload);
+        assert_eq!(code, 0);
+        assert!(out.is_empty() || out == "{}", "{out}");
+        let (code, out) = hook(&root, &home, "antigravity", "prompt", &payload);
+        assert_eq!(code, 0);
+        assert!(out.is_empty() || out == "{}", "{out}");
+    }
+
+    let board = estado::store::Store::new(root.clone()).board().unwrap();
+    assert_eq!(board.active_agents().len(), 1);
+    assert!(board.active_agents()[0].handle == main_handle);
+    assert_eq!(board.pending_messages_for(&main_handle).len(), 1);
 }

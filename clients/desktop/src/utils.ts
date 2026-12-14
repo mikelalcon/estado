@@ -1,5 +1,6 @@
 import type { TimeFormat } from "./settings";
 import type {
+  AgentView,
   DrawerSelection,
   MessageView,
   Presence,
@@ -321,4 +322,127 @@ export function countThreadTurns(messages: MessageView[]): Map<string, number> {
     counts.set(t, (counts.get(t) ?? 0) + 1 + m.replies.length);
   }
   return counts;
+}
+
+export interface AgentColorStyle {
+  badge: string;
+  text: string;
+  dot: string;
+  border: string;
+}
+
+/** Map persisted agent color tokens to Tailwind badge/text/dot/border classes. */
+export function agentColorStyle(color?: string | null): AgentColorStyle {
+  switch (color) {
+    case "sky":
+      return {
+        badge: "border-sky-500/35 bg-sky-500/15 text-sky-300",
+        text: "text-sky-300",
+        dot: "bg-sky-400",
+        border: "border-sky-500/25",
+      };
+    case "emerald":
+      return {
+        badge: "border-emerald-500/35 bg-emerald-500/15 text-emerald-300",
+        text: "text-emerald-300",
+        dot: "bg-emerald-400",
+        border: "border-emerald-500/25",
+      };
+    case "amber":
+      return {
+        badge: "border-amber-500/35 bg-amber-500/15 text-amber-300",
+        text: "text-amber-300",
+        dot: "bg-amber-400",
+        border: "border-amber-500/25",
+      };
+    case "violet":
+      return {
+        badge: "border-violet-500/35 bg-violet-500/15 text-violet-300",
+        text: "text-violet-300",
+        dot: "bg-violet-400",
+        border: "border-violet-500/25",
+      };
+    case "rose":
+      return {
+        badge: "border-rose-500/35 bg-rose-500/15 text-rose-300",
+        text: "text-rose-300",
+        dot: "bg-rose-400",
+        border: "border-rose-500/25",
+      };
+    case "cyan":
+      return {
+        badge: "border-cyan-500/35 bg-cyan-500/15 text-cyan-300",
+        text: "text-cyan-300",
+        dot: "bg-cyan-400",
+        border: "border-cyan-500/25",
+      };
+    case "orange":
+      return {
+        badge: "border-orange-500/35 bg-orange-500/15 text-orange-300",
+        text: "text-orange-300",
+        dot: "bg-orange-400",
+        border: "border-orange-500/25",
+      };
+    case "lime":
+      return {
+        badge: "border-lime-500/35 bg-lime-500/15 text-lime-300",
+        text: "text-lime-300",
+        dot: "bg-lime-400",
+        border: "border-lime-500/25",
+      };
+    default:
+      return {
+        badge: "border-zinc-700/80 bg-zinc-800/80 text-zinc-300",
+        text: "text-emerald-300",
+        dot: "bg-zinc-400",
+        border: "border-zinc-700/70",
+      };
+  }
+}
+
+/** Strip any leading `@` from an agent handle. */
+export function normalizeHandle(handle: string): string {
+  return handle.replace(/^@/, "");
+}
+
+/** Look up an agent record by handle (tolerates optional leading `@`). */
+export function findAgent(
+  agents: AgentView[] | undefined,
+  handle: string | null | undefined
+): AgentView | undefined {
+  if (!agents || !handle) return undefined;
+  const norm = normalizeHandle(handle);
+  return agents.find((a) => a.handle === norm);
+}
+
+/** Return true when a keyboard event target is an editable form control or contentEditable region. */
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
+/** Resolve the effective target agent given an explicit selection, agents list, and master. */
+export function resolveRecipientAgent(
+  agents: AgentView[] | undefined,
+  master: string | null | undefined,
+  selected: string | null | undefined,
+  allowOfflineExplicit = true
+): AgentView | undefined {
+  if (!agents || agents.length === 0) return undefined;
+  if (selected) {
+    const explicit = findAgent(agents, selected);
+    if (explicit && (allowOfflineExplicit || explicit.active)) return explicit;
+  }
+  const active = agents.filter((a) => a.active);
+  if (active.length === 0) return undefined;
+  if (master) {
+    const m = active.find((a) => a.handle === normalizeHandle(master));
+    if (m) return m;
+  }
+  return active.find((a) => a.is_master) ?? active[0];
 }

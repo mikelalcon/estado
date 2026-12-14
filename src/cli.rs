@@ -14,6 +14,9 @@ pub struct Cli {
     /// Project folder (any folder inside the project works)
     #[arg(short = 'C', global = true, value_name = "PATH")]
     pub project: Option<PathBuf>,
+    /// Acting agent handle (e.g. agy-squirrel, codex-otter); also read from ESTADO_AGENT
+    #[arg(long = "as", global = true, value_name = "HANDLE")]
+    pub actor: Option<String>,
     /// Connect the viewer to a saved remote server (from `estado connect`)
     #[arg(long, value_name = "NAME")]
     pub server: Option<String>,
@@ -120,6 +123,93 @@ pub enum Cmd {
         /// Optional expected duration (e.g. 5m, 30m, 1h30m)
         #[arg(long, value_name = "DUR")]
         expect: Option<String>,
+        /// Reassign claim if owned by or offered to another agent (notifies previous owner's inbox)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Release your claim on a task or subtask
+    Release {
+        id: TaskId,
+        /// Release even if owned by another agent
+        #[arg(long)]
+        force: bool,
+    },
+    /// Offer/delegate a task or subtask to another agent
+    Offer {
+        id: TaskId,
+        /// Target agent handle or `@tool` shorthand (e.g. @codex-otter, @codex)
+        to: String,
+        /// Optional handoff note
+        #[arg(allow_hyphen_values = true)]
+        note: Option<String>,
+        /// Offer even if claimed by another agent
+        #[arg(long)]
+        force: bool,
+    },
+    /// Accept an offered task or subtask (claims and starts it atomically)
+    Accept {
+        id: TaskId,
+        /// Accept even if offered to or owned by another agent
+        #[arg(long)]
+        force: bool,
+    },
+    /// Acquire an advisory lock on a named resource or path
+    Lock {
+        resource: String,
+        /// Optional reason for holding the lock
+        #[arg(allow_hyphen_values = true)]
+        reason: Option<String>,
+        /// Take over an existing lock held by another agent (notifies previous holder's inbox)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Release an advisory lock on a named resource or path
+    Unlock {
+        resource: String,
+        /// Unlock even if held by another agent
+        #[arg(long)]
+        force: bool,
+    },
+    /// List active and recent agents, master role, claims, locks, and inbox counts
+    Agents,
+    /// Register an agent session in the project roster (prints assigned <tool>-<animal> handle)
+    Join {
+        /// Tool name (e.g. claude, codex, antigravity)
+        tool: String,
+        /// Session id (defaults to a generated id)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Delivery mode: push (background waiter) or pull (hook/prompt)
+        #[arg(long, value_name = "push|pull")]
+        mode: Option<String>,
+        /// Optional custom handle instead of generated <tool>-<animal>
+        #[arg(long, value_name = "HANDLE")]
+        handle: Option<String>,
+    },
+    /// Leave the project roster and release your claims and locks
+    Leave {
+        /// Agent handle to mark inactive (defaults to acting agent)
+        handle: Option<String>,
+        /// Optional reason
+        #[arg(long, allow_hyphen_values = true)]
+        reason: Option<String>,
+    },
+    /// Show, transfer, or unilaterally take (`--take`) the single project master role
+    Master {
+        /// Target agent handle or `@tool` shorthand (omit to show current master or with `--take`)
+        target: Option<String>,
+        /// Unilaterally take the master role for the acting agent (e.g. after old master hits quota)
+        #[arg(long)]
+        take: bool,
+        /// Optional handoff context note stored in estado for the new master
+        #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// Deliver and print pending recalls/messages in this agent's inbox
+    Inbox {
+        /// Agent handle (defaults to `--as` / ESTADO_AGENT / sole active agent)
+        #[arg(long, value_name = "HANDLE")]
+        agent: Option<String>,
     },
     /// PCT is 40 or 40%
     Progress {
@@ -133,17 +223,26 @@ pub enum Cmd {
         /// Optional expected duration (e.g. 5m, 30m, 1h30m)
         #[arg(long, value_name = "DUR")]
         expect: Option<String>,
+        /// Override another agent's claim on this task
+        #[arg(long)]
+        force: bool,
     },
     /// Stall on an open question (QID) or a free-text reason
     Stall {
         id: TaskId,
         #[arg(allow_hyphen_values = true, value_name = "QID|REASON")]
         on: String,
+        /// Override another agent's claim on this task
+        #[arg(long)]
+        force: bool,
     },
     Resume {
         id: TaskId,
         #[arg(allow_hyphen_values = true)]
         msg: Option<String>,
+        /// Override another agent's claim on this task
+        #[arg(long)]
+        force: bool,
     },
     Done {
         id: TaskId,
@@ -152,6 +251,9 @@ pub enum Cmd {
         /// Detailed wrap-up context (what changed, why, how to verify)
         #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
         body: Option<String>,
+        /// Override another agent's claim on this task
+        #[arg(long)]
+        force: bool,
     },
     Fail {
         id: TaskId,
@@ -160,11 +262,17 @@ pub enum Cmd {
         /// Detailed failure context (root cause, diagnostics, next steps)
         #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
         body: Option<String>,
+        /// Override another agent's claim on this task
+        #[arg(long)]
+        force: bool,
     },
     Cancel {
         id: TaskId,
         #[arg(allow_hyphen_values = true)]
         reason: String,
+        /// Override another agent's claim on this task
+        #[arg(long)]
+        force: bool,
     },
     Rename {
         id: TaskId,
@@ -175,6 +283,9 @@ pub enum Cmd {
         id: TaskId,
         #[arg(allow_hyphen_values = true)]
         reason: Option<String>,
+        /// Override another agent's claim on this task
+        #[arg(long)]
+        force: bool,
     },
     /// Default SHA: current HEAD
     Committed {
@@ -208,10 +319,15 @@ pub enum Cmd {
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
-    /// Send the agent a message; it reads it when it has a chance, or in its next session
+    /// Send a message to the master agent or to a specific `@agent`
+    #[command(alias = "msg")]
     Message {
-        /// Text starting with `-` goes after `--`
-        text: String,
+        /// Either `"text"` (to master) or `@agent "text"` (directed message)
+        #[arg(num_args = 1..=2, value_name = "[@AGENT] TEXT")]
+        args: Vec<String>,
+        /// Recipient agent handle (alternative to positional `@agent`)
+        #[arg(long, value_name = "HANDLE")]
+        to: Option<String>,
         /// Optional task, question, or decision id to anchor this conversation thread to
         #[arg(long, value_name = "ID")]
         on: Option<EntityId>,
@@ -269,6 +385,19 @@ pub enum Cmd {
         #[arg(long, value_parser = parse_priority_arg)]
         priority: Option<u8>,
     },
+    /// Update an open question's recommended pick and/or confidence %
+    Pick {
+        q: QId,
+        /// New recommended pick (optional when only updating --sure on an existing pick)
+        #[arg(allow_hyphen_values = true, value_name = "PICK")]
+        text: Option<String>,
+        /// Alternate flag form for the new recommended pick
+        #[arg(long, allow_hyphen_values = true, conflicts_with = "text")]
+        pick: Option<String>,
+        /// How sure you are that the pick is right: 0-100 (a trailing % is fine)
+        #[arg(long, value_parser = parse_sure)]
+        sure: Option<u8>,
+    },
     Answer {
         q: QId,
         #[arg(allow_hyphen_values = true)]
@@ -287,8 +416,15 @@ pub enum Cmd {
         /// The option number, with `option`
         n: Option<u8>,
     },
-    /// Block until the user recalls a question in the viewer; print what to ask
-    Wait,
+    /// Block until a recall or message arrives for this agent; print what to act on
+    Wait {
+        /// Agent handle to wait for (e.g. agy-squirrel, codex-otter); defaults to ESTADO_AGENT or master/all
+        #[arg(long, value_name = "HANDLE")]
+        agent: Option<String>,
+        /// Optional timeout in seconds (useful for foreground standby mode)
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+    },
     /// Record a decision; prints the new id
     Decide {
         /// Text starting with `-` goes after `--`, so the flags after it still parse.
