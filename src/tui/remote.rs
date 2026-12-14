@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::cli::RecallHow;
 use crate::format::parse_all;
-use crate::ids::QId;
+use crate::ids::{EntityId, QId};
 use crate::presence::Presence;
 use crate::replay::{Board, replay};
 use crate::summary::ProjectSummary;
@@ -206,6 +206,14 @@ impl RemoteProject {
         format!("{}/{}", self.server, self.name)
     }
 
+    pub fn display_name_for(&self, board: &Board) -> String {
+        format!(
+            "{}/{}",
+            self.server,
+            board.name.as_deref().unwrap_or(&self.name)
+        )
+    }
+
     pub fn reply(&self, q: QId, how: Option<RecallHow>, n: Option<u8>) -> Result<(), String> {
         let how_str = match how {
             None => "ask",
@@ -220,11 +228,30 @@ impl RemoteProject {
     }
 
     pub fn send_message(&self, text: &str) -> Result<String, String> {
+        self.send_message_on(text, None)
+    }
+
+    pub fn send_message_on(
+        &self,
+        text: &str,
+        target: Option<EntityId>,
+    ) -> Result<String, String> {
         let key = idempotency_key("msg");
-        let v = self
-            .client
-            .send_message(&self.project_id, text, Some(&key))?;
+        let target_str = target.map(|t| t.to_string());
+        let v = self.client.send_message_on(
+            &self.project_id,
+            text,
+            target_str.as_deref(),
+            Some(&key),
+        )?;
         Ok(v["m"].as_str().unwrap_or("M?").to_string())
+    }
+
+    pub fn rename_project(&self, name: &str) -> Result<(), String> {
+        let key = idempotency_key("name");
+        self.client
+            .rename_project(&self.project_id, name, Some(&key))
+            .map(|_| ())
     }
 }
 

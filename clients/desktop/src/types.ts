@@ -8,7 +8,15 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 
+export type QuestionState = "open" | "answered" | "retired";
+
 export interface QuestionReplyState {
+  how: string;
+  text: string;
+}
+
+export interface QuestionReplyHistoryItem {
+  at: string;
   how: string;
   text: string;
 }
@@ -17,6 +25,9 @@ export interface QuestionView {
   q: string;
   task: string | null;
   text: string;
+  state?: QuestionState;
+  resolution?: string | null;
+  resolved_at?: string | null;
   asked: string;
   pick: string | null;
   sure: number | null;
@@ -25,6 +36,7 @@ export interface QuestionView {
   priority: number | null;
   recall_pending: boolean;
   reply: QuestionReplyState | null;
+  reply_history?: QuestionReplyHistoryItem[];
 }
 
 export interface ProjectSummary {
@@ -110,6 +122,7 @@ export interface MessageReply {
 
 export interface MessageView {
   m: string;
+  target?: string | null;
   text: string;
   from: string | null;
   at: string;
@@ -150,6 +163,7 @@ export interface ProjectView {
   };
   tasks: TaskView[];
   questions: QuestionView[];
+  resolved_questions?: QuestionView[];
   decisions: DecisionView[];
   messages: MessageView[];
   recent: RecentEvent[];

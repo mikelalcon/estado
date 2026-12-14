@@ -79,7 +79,7 @@ fn run(cli: &Cli) -> Result<(), CmdError> {
         let now = clock::now().timestamp();
         sayn!(
             "{}",
-            handoff::render(&board, &project::name(&root), *id, now)
+            handoff::render(&board, &board.display_name(&root), *id, now)
         );
         return Ok(());
     }
@@ -127,7 +127,7 @@ fn print_status(root: &Path, full: bool, home: Option<PathBuf>) -> Result<(), Cm
         git_repo: git::is_repo(root),
     };
     let board = Store::new(root.to_path_buf()).board()?;
-    sayn!("{}", status::render(&board, &project::name(root), &opts));
+    sayn!("{}", status::render(&board, &board.display_name(root), &opts));
     Ok(())
 }
 

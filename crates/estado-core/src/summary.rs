@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::event::Event;
 use crate::format::parse_all;
-use crate::ids::{QId, TaskId};
+use crate::ids::{EntityId, QId, TaskId};
 use crate::presence::Presence;
 use crate::replay::{Status, replay};
 
@@ -59,6 +59,7 @@ pub fn summarize(root: &Path) -> ProjectSummary {
         }
     }
     s.last = board.last_at;
+    s.name = board.display_name(root);
     s.about = board.about.clone();
     s.presence = Some(crate::presence::of(root, std::time::SystemTime::now()));
     s
@@ -97,6 +98,10 @@ pub fn event_task(ev: &Event) -> Option<TaskId> {
         | Context { id, .. }
         | Expect { id, .. } => Some(*id),
         Ask { task, .. } | Decide { task, .. } => *task,
+        Message {
+            target: Some(EntityId::Task(id)),
+            ..
+        } => Some(*id),
         _ => None,
     }
 }
@@ -108,6 +113,10 @@ pub fn event_question(ev: &Event) -> Option<QId> {
         | Event::Retire { q, .. }
         | Event::Recalled { q, .. }
         | Event::Delivered { q } => Some(*q),
+        Event::Message {
+            target: Some(EntityId::Question(q)),
+            ..
+        } => Some(*q),
         _ => None,
     }
 }
@@ -159,12 +168,20 @@ pub fn phrase(e: &Event) -> Option<String> {
             "expected duration ~{}",
             crate::event::format_duration(*secs)
         ),
-        Message { text, .. } => format!("you: {text}"),
+        Message {
+            target: Some(t),
+            text,
+            ..
+        } => format!("you ({t}): {text}"),
+        Message {
+            target: None, text, ..
+        } => format!("you: {text}"),
         MessageDelivered { m } => format!("{m} reached the agent"),
         MessageReply { m, text } => format!("agent replied to {m}: {text}"),
         DetailOn { .. } => "detail mode on".into(),
         DetailOff { .. } => "detail mode off".into(),
         About { text } => format!("project description: {text}"),
+        ProjectName { text } => format!("project name: {text}"),
         _ => return None,
     })
 }

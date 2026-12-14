@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::event::{Event, Stall};
+use crate::event::{Event, ReplyKind, Stall};
 use crate::format::{LogLine, render_entry};
-use crate::ids::{DId, MId, QId, TaskId};
+use crate::ids::{DId, EntityId, MId, QId, TaskId};
 
 type Ts = jiff::Timestamp;
 
@@ -70,6 +70,10 @@ pub struct Question {
     pub why: Option<String>,
     /// 0 (P0, nothing can move) to 3 (P3, can wait); latest `QUESTION_PRIORITY`.
     pub priority: Option<u8>,
+    /// When the question was answered or retired.
+    pub resolved_at: Option<Ts>,
+    /// Every viewer reply sent on this question, in order.
+    pub reply_history: Vec<(Ts, ReplyKind, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +124,8 @@ pub struct Plan {
 #[derive(Clone, Debug)]
 pub struct Message {
     pub m: MId,
+    /// Optional entity this conversation thread is anchored to (task, question, decision).
+    pub target: Option<EntityId>,
     pub text: String,
     pub from: Option<String>,
     pub at: Ts,
@@ -136,6 +142,8 @@ pub struct Board {
     pub detail: bool,
     /// What the project is, in one line (latest `PROJECT_ABOUT`); survives `CLEAN_TASKS`.
     pub about: Option<String>,
+    /// The project's display name (latest `PROJECT_NAME`); survives `CLEAN_TASKS`.
+    pub name: Option<String>,
     /// Messages from the user to the agent, by id; they survive `CLEAN_TASKS`.
     pub messages: BTreeMap<MId, Message>,
     max_m: u32,
@@ -262,6 +270,22 @@ impl Plan {
             .collect();
         open.sort_by_key(|q| (q.priority.unwrap_or(4), q.q));
         open
+    }
+
+    /// Answered and retired questions, newest resolved first, then newest id first.
+    pub fn resolved_questions(&self) -> Vec<&Question> {
+        let mut resolved: Vec<&Question> = self
+            .questions
+            .values()
+            .filter(|q| q.state != QState::Open)
+            .collect();
+        resolved.sort_by_key(|q| {
+            (
+                std::cmp::Reverse(q.resolved_at.unwrap_or(q.asked)),
+                std::cmp::Reverse(q.q),
+            )
+        });
+        resolved
     }
 
     /// Open questions whose recall is still waiting for delivery, in id order.
@@ -428,6 +452,7 @@ impl Plan {
             Event::DetailOn { .. }
             | Event::DetailOff { .. }
             | Event::About { .. }
+            | Event::ProjectName { .. }
             | Event::Message { .. }
             | Event::MessageDelivered { .. }
             | Event::MessageReply { .. } => {}
@@ -450,6 +475,8 @@ impl Plan {
                         options: Vec::new(),
                         why: None,
                         priority: None,
+                        resolved_at: None,
+                        reply_history: Vec::new(),
                     },
                 );
             }
@@ -476,6 +503,7 @@ impl Plan {
             Event::Answer { q, summary } => {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.state = QState::Answered(summary.clone());
+                    question.resolved_at = Some(at);
                     question.recall_pending = false;
                     question.reply = None;
                 }
@@ -483,6 +511,7 @@ impl Plan {
             Event::Retire { q, why } => {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.state = QState::Retired(why.clone());
+                    question.resolved_at = Some(at);
                     question.recall_pending = false;
                     question.reply = None;
                 }
@@ -491,6 +520,9 @@ impl Plan {
                 if let Some(question) = self.questions.get_mut(q) {
                     question.recall_pending = true;
                     question.reply = reply.clone();
+                    if let Some((kind, text)) = reply {
+                        question.reply_history.push((at, *kind, text.clone()));
+                    }
                 }
             }
             Event::Delivered { q } => {
@@ -565,6 +597,7 @@ impl Board {
             last_at: None,
             detail: false,
             about: None,
+            name: None,
             messages: BTreeMap::new(),
             max_m: 0,
             max_task: 0,
@@ -627,10 +660,17 @@ impl Board {
             Some(Event::DetailOn { .. }) => self.detail = true,
             Some(Event::DetailOff { .. }) => self.detail = false,
             Some(Event::About { text }) => self.about = Some(text),
-            Some(Event::Message { m, text, from }) => {
+            Some(Event::ProjectName { text }) => self.name = Some(text),
+            Some(Event::Message {
+                m,
+                target,
+                text,
+                from,
+            }) => {
                 self.max_m = self.max_m.max(m.0);
                 self.messages.entry(m).or_insert(Message {
                     m,
+                    target,
                     text,
                     from,
                     at: entry.at,
@@ -659,6 +699,21 @@ impl Board {
             }
             _ => {}
         }
+    }
+
+    /// The project's display name: latest `PROJECT_NAME`, else the folder name.
+    pub fn display_name(&self, root: &std::path::Path) -> String {
+        self.name
+            .clone()
+            .unwrap_or_else(|| crate::project::name(root))
+    }
+
+    /// Messages anchored to a specific entity (task, question, or decision), in id order.
+    pub fn messages_for(&self, target: EntityId) -> Vec<&Message> {
+        self.messages
+            .values()
+            .filter(|m| m.target == Some(target))
+            .collect()
     }
 }
 

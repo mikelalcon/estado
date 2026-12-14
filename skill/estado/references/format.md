@@ -55,6 +55,7 @@ spellings alike. `[x]` marks an optional argument.
 | `TASK_EXPECT`, `SUBTASK_EXPECT` | id dur | expected working duration (e.g. `900s`, `15m`); latest wins |
 | `DETAIL_ON`, `DETAIL_OFF` | ["reason"] | detail mode on or off for the project; survives `CLEAN_TASKS` |
 | `PROJECT_ABOUT` | "text" | what the project is, one line of at most 100 characters; the latest one wins; survives `CLEAN_TASKS` |
+| `PROJECT_NAME` | "text" | the project's display name, one line of at most 40 characters; the latest one wins; survives `CLEAN_TASKS` |
 | `CLEAN_TASKS` | ["reason"] | start a new plan; the current plan is archived |
 | `OPEN_QUESTION` | Qn [task] "question" | question becomes OPEN |
 | `QUESTION_ANSWERED` | Qn "summary" | question becomes ANSWERED |
@@ -66,7 +67,7 @@ spellings alike. `[x]` marks an optional argument.
 | `QUESTION_WHY` | Qn "text" | why Qn is asked (latest wins) |
 | `QUESTION_PRIORITY` | Qn P0-P3 | how urgent the answer is: P0 nothing can move, P1 blocks most or critical work, P2 important but work goes on, P3 can wait (latest wins) |
 | `DECISION` | Dn [Qn] [task] "decision and why" | a recorded decision |
-| `MESSAGE` | Mn "text" ["from"] | a message from the user to the agent; kept until delivered, across `CLEAN_TASKS` (early lines had a focus/idea word after the id) |
+| `MESSAGE` | Mn [id] "text" ["from"] | a message from the user to the agent, optionally anchored to a task (`9`, `9.1`), question (`Q3`), or decision (`D2`) thread; kept until delivered, across `CLEAN_TASKS` (early lines had a focus/idea word after the id) |
 | `MESSAGE_DELIVERED` | Mn | the message reached the agent |
 | `MESSAGE_REPLY` | Mn "text" | the agent's answer to message Mn; they add up in order |
 | `DECISION_ALT` | Dn "alternative: why not" | an alternative decision Dn did not take; they add up in order |

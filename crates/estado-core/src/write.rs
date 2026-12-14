@@ -1,7 +1,7 @@
 //! Core event validation and client-safe write verbs (messages and question replies).
 
 use crate::event::{Event, ReplyKind, Stall};
-use crate::ids::{QId, TaskId};
+use crate::ids::{EntityId, QId, TaskId};
 use crate::replay::{Board, Plan, QState, Status};
 use crate::store::{CmdError, Store};
 
@@ -87,6 +87,9 @@ pub const MAX_TEXT: usize = 16 * 1024;
 
 /// Longest project description, in characters: it has to fit one screen row.
 pub const MAX_ABOUT: usize = 100;
+
+/// Longest project display name, in characters.
+pub const MAX_NAME: usize = 40;
 
 /// Longest pick or option, in characters.
 pub const MAX_CHOICE: usize = 200;
@@ -222,7 +225,22 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             None
         }
-        Event::Message { text, from, .. } => {
+        Event::Message {
+            target, text, from, ..
+        } => {
+            if let Some(t) = target {
+                match t {
+                    EntityId::Task(id) => {
+                        live(plan, *id)?;
+                    }
+                    EntityId::Question(q) => known_question(plan, *q)?,
+                    EntityId::Decision(d) => {
+                        if !plan.decisions.iter().any(|x| x.d == *d) {
+                            return usage(format!("unknown decision {d} in the current plan"));
+                        }
+                    }
+                }
+            }
             if text.trim().is_empty() {
                 return usage("the message is empty");
             }
@@ -320,6 +338,21 @@ pub fn check(board: &Board, ev: &Event) -> Result<Option<String>, CmdError> {
             }
             None
         }
+        Event::ProjectName { text } => {
+            let n = text.chars().count();
+            if text.trim().is_empty() {
+                return usage("the project name is empty");
+            }
+            if text.contains(char::is_control) {
+                return usage("the project name must be one line: no line breaks or tabs");
+            }
+            if n > MAX_NAME {
+                return usage(format!(
+                    "the project name is too long: {n} characters, max {MAX_NAME}"
+                ));
+            }
+            None
+        }
         Event::Clean { .. }
         | Event::DetailOn { .. }
         | Event::DetailOff { .. }
@@ -336,18 +369,44 @@ pub fn word(what: &str, s: &str) -> Result<String, CmdError> {
     Ok(s.to_string())
 }
 
-/// Write a user message (`MESSAGE Mn ...`), used by both the CLI/TUI and `estado-server`.
+/// Write a user message (`MESSAGE Mn [TARGET] ...`), used by both the CLI/TUI and `estado-server`.
 pub fn write_message(store: &Store, text: &str, from: Option<&str>) -> Result<Outcome, CmdError> {
+    write_message_on(store, text, from, None)
+}
+
+/// Write a user message optionally anchored to an entity thread (`task`, `question`, or `decision`).
+pub fn write_message_on(
+    store: &Store,
+    text: &str,
+    from: Option<&str>,
+    target: Option<EntityId>,
+) -> Result<Outcome, CmdError> {
     store.transact(|b| {
         let m = b.alloc_m();
         let ev = Event::Message {
             m,
+            target,
             text: text.to_string(),
             from: from.map(String::from),
         };
         check(b, &ev)?;
         Ok((ev, ok(format!("{m} SENT"), None)))
     })
+}
+
+/// Set the project's display name (`PROJECT_NAME "..."`), idempotent when unchanged.
+/// Used by both CLI/TUI and `estado-server`.
+pub fn write_name(store: &Store, text: &str) -> Result<Outcome, CmdError> {
+    let now = crate::clock::now();
+    let text = text.trim();
+    store.transact_opt_at(&now, |b| {
+        let ev = Event::ProjectName {
+            text: text.to_string(),
+        };
+        check(b, &ev)?;
+        Ok((b.name.as_deref() != Some(text)).then_some(ev))
+    })?;
+    Ok(ok("NAME SET".to_string(), None))
 }
 
 /// Write a question recall/reply (`QUESTION_RECALLED Qn ...`), idempotent when the same

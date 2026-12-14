@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowUpRight,
   Check,
+  CheckCircle2,
   Clock,
   FileText,
   GitCommitHorizontal,
@@ -10,18 +11,14 @@ import {
   HelpCircle,
   History,
   MessageCircleReply,
-  MessageSquare,
-  Mic,
   RotateCcw,
   Scale,
-  Send,
   Timer,
   Turtle,
   X,
   XCircle,
 } from "lucide-react";
-import { startVoiceInput } from "../api";
-import { isSendKey, type AppSettings } from "../settings";
+import type { AppSettings } from "../settings";
 import type {
   DrawerSelection,
   ProjectView,
@@ -32,10 +29,12 @@ import {
   formatClock,
   formatDurationSecs,
   liveWorkingSecs,
+  messageTarget,
   priorityStyle,
   statusMeta,
   surenessStyle,
 } from "../utils";
+import { EntityComposer, EntityThreadView } from "./EntityThread";
 
 interface DetailDrawerProps {
   view: ProjectView | null;
@@ -57,12 +56,11 @@ interface DetailDrawerProps {
     n?: number,
     projectIdOverride?: string
   ) => Promise<void>;
-  onReplyQuestionText: (
-    q: string,
+  onSendMessage?: (
     text: string,
+    target?: string | null,
     projectIdOverride?: string
   ) => Promise<void>;
-  onSendMessage?: (text: string) => Promise<void>;
   onVoiceError?: (msg: string) => void;
 }
 
@@ -77,23 +75,24 @@ export function DetailDrawer({
   onSelect,
   onJumpToProject,
   onReplyQuestion,
-  onReplyQuestionText,
   onSendMessage,
   onVoiceError,
 }: DetailDrawerProps) {
   const [busy, setBusy] = useState(false);
-  const [customReply, setCustomReply] = useState("");
-  const [taskNote, setTaskNote] = useState("");
-  const [listening, setListening] = useState(false);
-  const replyInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const taskNoteRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const allQuestions = useMemo(
+    () => [...(view?.questions ?? []), ...(view?.resolved_questions ?? [])],
+    [view]
+  );
 
   const isInboxQuestion = selection?.kind === "inbox_question";
   const question: QuestionView | null = isInboxQuestion
     ? inboxQuestion?.question ?? null
     : selection?.kind === "question" && view
-      ? view.questions.find((q) => q.q === selection.q) ?? null
+      ? allQuestions.find((q) => q.q === selection.q) ?? null
       : null;
+  const questionState = question?.state ?? "open";
+  const isQuestionOpen = questionState === "open";
   const questionProjectId = isInboxQuestion
     ? inboxQuestion?.projectId
     : undefined;
@@ -123,81 +122,9 @@ export function DetailDrawer({
     }
   };
 
-  const sendCustomReply = async (qId: string) => {
-    const trimmed = customReply.trim();
-    if (!trimmed || busy) return;
-    setBusy(true);
-    try {
-      await onReplyQuestionText(qId, trimmed, questionProjectId);
-      setCustomReply("");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleVoiceReply = async (prompt: string) => {
-    if (listening || busy) return;
-    setListening(true);
-    try {
-      const res = await startVoiceInput(prompt, replyInputRef.current);
-      if (res.kind === "text") {
-        setCustomReply((prev) =>
-          prev.trim() ? `${prev.trim()} ${res.text}` : res.text
-        );
-        replyInputRef.current?.focus();
-      }
-    } catch (err) {
-      onVoiceError?.(String(err));
-    } finally {
-      setListening(false);
-    }
-  };
-
-  const sendTaskNote = async (taskId: string) => {
-    const trimmed = taskNote.trim();
-    if (!trimmed || busy || !onSendMessage) return;
-    setBusy(true);
-    try {
-      await onSendMessage(`[Task ${taskId}] ${trimmed}`);
-      setTaskNote("");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleVoiceTaskNote = async (taskId: string, title: string) => {
-    if (listening || busy) return;
-    setListening(true);
-    try {
-      const res = await startVoiceInput(
-        `Task ${taskId}: ${title}`,
-        taskNoteRef.current
-      );
-      if (res.kind === "text") {
-        setTaskNote((prev) =>
-          prev.trim() ? `${prev.trim()} ${res.text}` : res.text
-        );
-        taskNoteRef.current?.focus();
-      }
-    } catch (err) {
-      onVoiceError?.(String(err));
-    } finally {
-      setListening(false);
-    }
-  };
-
-  // Clear drafts when switching items
+  // Keyboard shortcuts while an OPEN Question Card is open (1-9, y, n, a)
   useEffect(() => {
-    setCustomReply("");
-  }, [question?.q]);
-
-  useEffect(() => {
-    setTaskNote("");
-  }, [task?.id]);
-
-  // Keyboard shortcuts while a Question Card is open (1-9, y, n, a)
-  useEffect(() => {
-    if (!question) return;
+    if (!question || !isQuestionOpen) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -226,7 +153,7 @@ export function DetailDrawer({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [question, questionProjectId]);
+  }, [question, isQuestionOpen, questionProjectId]);
 
   if (!selection) return null;
 
@@ -262,15 +189,33 @@ export function DetailDrawer({
             <>
               <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
                 <div className="flex flex-wrap items-center gap-2">
-                  <HelpCircle className="h-4 w-4 text-amber-400" />
+                  {questionState === "answered" ? (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                  ) : questionState === "retired" ? (
+                    <XCircle className="h-4 w-4 text-zinc-400" />
+                  ) : (
+                    <HelpCircle className="h-4 w-4 text-amber-400" />
+                  )}
                   <span className="font-mono text-sm font-semibold text-amber-200">
                     {question.q}
                   </span>
-                  <span
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${priorityStyle(question.priority).cls}`}
-                  >
-                    {priorityStyle(question.priority).label}
-                  </span>
+                  {isQuestionOpen ? (
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${priorityStyle(question.priority).cls}`}
+                    >
+                      {priorityStyle(question.priority).label}
+                    </span>
+                  ) : (
+                    <span
+                      className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                        questionState === "answered"
+                          ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                          : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      {questionState}
+                    </span>
+                  )}
                   {questionProjectName && questionProjectId && onJumpToProject && (
                     <button
                       onClick={() => {
@@ -349,7 +294,39 @@ export function DetailDrawer({
                   </div>
                 )}
 
-                {question.recall_pending && (
+                {!isQuestionOpen && question.resolution && (
+                  <div
+                    className={`rounded-xl border p-3.5 ${
+                      questionState === "answered"
+                        ? "border-emerald-500/30 bg-emerald-500/[0.07]"
+                        : "border-zinc-700/80 bg-zinc-950/70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs">
+                      <span
+                        className={`font-semibold ${
+                          questionState === "answered"
+                            ? "text-emerald-300"
+                            : "text-zinc-300"
+                        }`}
+                      >
+                        {questionState === "answered"
+                          ? "Recorded answer"
+                          : "Retired"}
+                      </span>
+                      {question.resolved_at && (
+                        <span className="text-[10px] text-zinc-500">
+                          {formatClock(question.resolved_at)}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-zinc-100">
+                      {question.resolution}
+                    </p>
+                  </div>
+                )}
+
+                {isQuestionOpen && question.recall_pending && (
                   <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2.5 text-xs text-sky-200">
                     {question.reply
                       ? `Reply queued (${question.reply.how}: ${question.reply.text}) — sent to the agent.`
@@ -357,7 +334,7 @@ export function DetailDrawer({
                   </div>
                 )}
 
-                {question.options.length > 0 && (
+                {isQuestionOpen && question.options.length > 0 && (
                   <div>
                     <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
                       Choose an option (keys 1–{question.options.length})
@@ -382,90 +359,94 @@ export function DetailDrawer({
                   </div>
                 )}
 
-                {/* Custom voice or text answer */}
-                <div className="space-y-2 border-t border-zinc-800 pt-4">
-                  <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-zinc-400 uppercase">
-                    <span>Answer in your own words</span>
-                    <span className="font-normal normal-case text-zinc-500">
-                      Voice or text
-                    </span>
-                  </div>
-                  <div className="flex items-end gap-1.5">
-                    <textarea
-                      ref={replyInputRef}
-                      rows={2}
-                      value={customReply}
-                      onChange={(e) => setCustomReply(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (isSendKey(e, settings.sendShortcut)) {
-                          e.preventDefault();
-                          void sendCustomReply(question.q);
-                        }
-                      }}
-                      placeholder={
-                        settings.sendShortcut === "mod_enter"
-                          ? "Tap the mic or type (⌘/Ctrl+Enter to send)..."
-                          : "Tap the mic to speak, or type your answer..."
-                      }
-                      className="min-h-[44px] max-h-32 flex-1 resize-none rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
-                    />
+                {/* Quick action buttons (open questions only) */}
+                {isQuestionOpen && (
+                  <div className="space-y-2 border-t border-zinc-800 pt-4">
+                    {question.pick && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          disabled={busy}
+                          onClick={() => void sendReply(question.q, "accept")}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          <span>Accept pick (y)</span>
+                        </button>
+                        <button
+                          disabled={busy}
+                          onClick={() => void sendReply(question.q, "reject")}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          <span>Reject pick (n)</span>
+                        </button>
+                      </div>
+                    )}
                     <button
-                      type="button"
-                      disabled={busy || listening}
-                      onClick={() => void handleVoiceReply(question.text)}
-                      title="Dictate answer by voice"
-                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-50 ${
-                        listening
-                          ? "animate-pulse border-rose-500/50 bg-rose-500/20 text-rose-300"
-                          : "border-zinc-700/80 bg-zinc-800 text-zinc-200 hover:border-sky-500/50 hover:text-sky-300"
-                      }`}
+                      disabled={busy}
+                      onClick={() => void sendReply(question.q, "ask")}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-700/80 bg-zinc-800/80 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
                     >
-                      <Mic className="h-4 w-4" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy || !customReply.trim()}
-                      onClick={() => void sendCustomReply(question.q)}
-                      title="Send answer"
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-500 text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      <Send className="h-4 w-4" />
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Ask again in agent chat (a)</span>
                     </button>
                   </div>
-                </div>
+                )}
 
-                {/* Action buttons */}
-                <div className="space-y-2 border-t border-zinc-800 pt-4">
-                  {question.pick && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        disabled={busy}
-                        onClick={() => void sendReply(question.q, "accept")}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                        <span>Accept pick (y)</span>
-                      </button>
-                      <button
-                        disabled={busy}
-                        onClick={() => void sendReply(question.q, "reject")}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
-                      >
-                        <XCircle className="h-3.5 w-3.5" />
-                        <span>Reject pick (n)</span>
-                      </button>
-                    </div>
-                  )}
-                  <button
-                    disabled={busy}
-                    onClick={() => void sendReply(question.q, "ask")}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-700/80 bg-zinc-800/80 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    <span>Ask again in agent chat (a)</span>
-                  </button>
-                </div>
+                {/* Question conversation thread (messages + replies + history) */}
+                {!isInboxQuestion && view && (
+                  <EntityThreadView
+                    title="Conversation"
+                    messages={view.messages.filter(
+                      (m) => messageTarget(m) === question.q
+                    )}
+                    questionReplies={question.reply_history}
+                    questionResolution={
+                      !isQuestionOpen && question.resolution
+                        ? {
+                            state: questionState,
+                            text: question.resolution,
+                            at: question.resolved_at ?? null,
+                          }
+                        : null
+                    }
+                    emptyHint={
+                      isQuestionOpen
+                        ? "Discuss or answer in your own words below — the agent's replies stay in this thread."
+                        : "No thread messages yet. Write below to reopen or continue this conversation."
+                    }
+                  />
+                )}
               </div>
+
+              {/* Pinned question thread composer (open AND resolved questions) */}
+              {onSendMessage && (
+                <EntityComposer
+                  entityKey={`q:${questionProjectId ?? view?.id ?? ""}:${question.q}`}
+                  label={
+                    <>
+                      {isQuestionOpen
+                        ? "Discuss or answer in thread on "
+                        : "Continue conversation on "}
+                      <span className="font-mono text-zinc-200">
+                        {question.q}
+                      </span>
+                    </>
+                  }
+                  placeholder={
+                    isQuestionOpen
+                      ? `Reply or ask about ${question.q}...`
+                      : `Follow up on ${question.q}...`
+                  }
+                  voicePrompt={`${question.q}: ${question.text}`}
+                  settings={settings}
+                  disabled={busy}
+                  onSend={(text) =>
+                    onSendMessage(text, question.q, questionProjectId)
+                  }
+                  onVoiceError={onVoiceError}
+                />
+              )}
             </>
           )}
 
@@ -676,30 +657,56 @@ export function DetailDrawer({
                 </div>
               )}
 
-              {/* Linked open questions & decisions */}
-              {view.questions.filter((q) => q.task === task.id).length > 0 && (
+              {/* Linked questions (open + resolved) & decisions */}
+              {allQuestions.filter((q) => q.task === task.id).length > 0 && (
                 <div>
                   <div className="mb-2 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
-                    Open Questions
+                    Questions
                   </div>
                   <div className="space-y-1.5">
-                    {view.questions
+                    {allQuestions
                       .filter((q) => q.task === task.id)
-                      .map((q) => (
-                        <button
-                          key={q.q}
-                          onClick={() =>
-                            onSelect({ kind: "question", q: q.q })
-                          }
-                          className="flex w-full items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-left text-xs text-zinc-200 hover:border-amber-400/50"
-                        >
-                          <MessageCircleReply className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                          <span className="font-mono font-semibold text-amber-200">
-                            {q.q}
-                          </span>
-                          <span className="truncate">{q.text}</span>
-                        </button>
-                      ))}
+                      .map((q) => {
+                        const st = q.state ?? "open";
+                        return (
+                          <button
+                            key={q.q}
+                            onClick={() =>
+                              onSelect({ kind: "question", q: q.q })
+                            }
+                            className={`flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs text-zinc-200 ${
+                              st === "open"
+                                ? "border-amber-500/25 bg-amber-500/5 hover:border-amber-400/50"
+                                : "border-zinc-800 bg-zinc-950/60 hover:border-zinc-700"
+                            }`}
+                          >
+                            <MessageCircleReply
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                st === "open"
+                                  ? "text-amber-400"
+                                  : st === "answered"
+                                    ? "text-emerald-400"
+                                    : "text-zinc-500"
+                              }`}
+                            />
+                            <span className="font-mono font-semibold text-amber-200">
+                              {q.q}
+                            </span>
+                            {st !== "open" && (
+                              <span
+                                className={`shrink-0 rounded px-1 py-0.2 font-mono text-[9px] uppercase ${
+                                  st === "answered"
+                                    ? "bg-emerald-500/15 text-emerald-300"
+                                    : "bg-zinc-800 text-zinc-400"
+                                }`}
+                              >
+                                {st}
+                              </span>
+                            )}
+                            <span className="truncate">{q.text}</span>
+                          </button>
+                        );
+                      })}
                   </div>
                 </div>
               )}
@@ -730,73 +737,13 @@ export function DetailDrawer({
                 </div>
               )}
 
-              {/* Task-linked messages & replies */}
-              {(() => {
-                const prefix = `[Task ${task.id}]`;
-                const linked = view.messages.filter((m) =>
-                  m.text.startsWith(prefix)
-                );
-                if (linked.length === 0) return null;
-                return (
-                  <div>
-                    <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-zinc-500 uppercase">
-                      <MessageSquare className="h-3 w-3 text-sky-400" />
-                      <span>Task Discussion ({linked.length})</span>
-                    </div>
-                    <div className="space-y-2">
-                      {linked.map((m) => (
-                        <div
-                          key={m.m}
-                          className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2 text-[10px]">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-mono font-semibold text-sky-300">
-                                {m.m}
-                              </span>
-                              <span
-                                className={`rounded px-1 py-0.2 ${
-                                  m.delivered
-                                    ? "bg-emerald-500/10 text-emerald-300"
-                                    : "bg-amber-500/15 text-amber-300"
-                                }`}
-                              >
-                                {m.delivered ? "delivered" : "waiting"}
-                              </span>
-                            </div>
-                            <span className="text-zinc-500">
-                              {formatClock(m.at)}
-                            </span>
-                          </div>
-                          <p className="mt-1 whitespace-pre-wrap leading-snug text-zinc-100">
-                            {m.text.slice(prefix.length).trim()}
-                          </p>
-                          {m.replies.length > 0 && (
-                            <div className="mt-2 space-y-1.5 border-t border-zinc-800/80 pt-2">
-                              {m.replies.map((r, i) => (
-                                <div
-                                  key={i}
-                                  className="rounded-lg bg-zinc-900/90 px-2.5 py-1.5 text-[11px] text-zinc-300"
-                                >
-                                  <div className="mb-0.5 flex items-center justify-between text-[10px] text-zinc-500">
-                                    <span className="font-medium text-emerald-300">
-                                      Agent
-                                    </span>
-                                    <span>{formatClock(r.at)}</span>
-                                  </div>
-                                  <p className="whitespace-pre-wrap leading-snug">
-                                    {r.text}
-                                  </p>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })()}
+              {/* Task-linked conversation thread */}
+              <EntityThreadView
+                title="Task Thread"
+                messages={view.messages.filter(
+                  (m) => messageTarget(m) === task.id
+                )}
+              />
 
               {/* Task history timeline */}
               {task.history && task.history.length > 0 && (
@@ -828,61 +775,23 @@ export function DetailDrawer({
               )}
             </div>
 
-            {/* Pinned task-scoped question / correction composer */}
+            {/* Pinned task thread composer */}
             {onSendMessage && (
-              <div className="shrink-0 border-t border-zinc-800 bg-zinc-900/95 p-3">
-                <div className="mb-1.5 flex items-center justify-between text-[10px] text-zinc-400">
-                  <span className="font-medium">
-                    Ask, clarify, or correct on task{" "}
+              <EntityComposer
+                entityKey={`t:${view.id}:${task.id}`}
+                label={
+                  <>
+                    Reply or note in thread on task{" "}
                     <span className="font-mono text-zinc-200">{task.id}</span>
-                  </span>
-                  <span className="text-zinc-500">Voice or text</span>
-                </div>
-                <div className="flex items-end gap-1.5">
-                  <textarea
-                    ref={taskNoteRef}
-                    rows={1}
-                    value={taskNote}
-                    onChange={(e) => setTaskNote(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (isSendKey(e, settings.sendShortcut)) {
-                        e.preventDefault();
-                        void sendTaskNote(task.id);
-                      }
-                    }}
-                    placeholder={
-                      settings.sendShortcut === "mod_enter"
-                        ? `Question or note about task ${task.id} (⌘/Ctrl+Enter to send)...`
-                        : `Question or note about task ${task.id}...`
-                    }
-                    className="min-h-[36px] max-h-24 flex-1 resize-none rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 placeholder-zinc-500 outline-none transition focus:border-sky-500/70"
-                  />
-                  <button
-                    type="button"
-                    disabled={busy || listening}
-                    onClick={() =>
-                      void handleVoiceTaskNote(task.id, task.title)
-                    }
-                    title={`Dictate note about task ${task.id}`}
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition disabled:opacity-50 ${
-                      listening
-                        ? "animate-pulse border-rose-500/50 bg-rose-500/20 text-rose-300"
-                        : "border-zinc-700/80 bg-zinc-800 text-zinc-200 hover:border-sky-500/50 hover:text-sky-300"
-                    }`}
-                  >
-                    <Mic className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy || !taskNote.trim()}
-                    onClick={() => void sendTaskNote(task.id)}
-                    title={`Send about task ${task.id}`}
-                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-500 text-zinc-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
+                  </>
+                }
+                placeholder={`Message about task ${task.id}...`}
+                voicePrompt={`Task ${task.id}: ${task.title}`}
+                settings={settings}
+                disabled={busy}
+                onSend={(text) => onSendMessage(text, task.id)}
+                onVoiceError={onVoiceError}
+              />
             )}
           </>
         )}
@@ -906,11 +815,21 @@ export function DetailDrawer({
                     task {decision.task}
                   </button>
                 )}
-                {decision.q && (
-                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">
-                    {decision.q}
-                  </span>
-                )}
+                {decision.q &&
+                  (allQuestions.some((q) => q.q === decision.q) ? (
+                    <button
+                      onClick={() =>
+                        onSelect({ kind: "question", q: decision.q! })
+                      }
+                      className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-amber-200 hover:bg-zinc-700"
+                    >
+                      {decision.q}
+                    </button>
+                  ) : (
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-400">
+                      {decision.q}
+                    </span>
+                  ))}
               </div>
               <button
                 onClick={onClose}
@@ -962,7 +881,36 @@ export function DetailDrawer({
                   </div>
                 </div>
               )}
+
+              {/* Decision-linked conversation thread */}
+              {view && (
+                <EntityThreadView
+                  title="Decision Thread"
+                  messages={view.messages.filter(
+                    (m) => messageTarget(m) === decision.d
+                  )}
+                />
+              )}
             </div>
+
+            {/* Pinned decision thread composer */}
+            {onSendMessage && view && (
+              <EntityComposer
+                entityKey={`d:${view.id}:${decision.d}`}
+                label={
+                  <>
+                    Discuss or revisit decision{" "}
+                    <span className="font-mono text-zinc-200">{decision.d}</span>
+                  </>
+                }
+                placeholder={`Message about decision ${decision.d}...`}
+                voicePrompt={`Decision ${decision.d}: ${decision.text}`}
+                settings={settings}
+                disabled={busy}
+                onSend={(text) => onSendMessage(text, decision.d)}
+                onVoiceError={onVoiceError}
+              />
+            )}
           </>
         )}
 

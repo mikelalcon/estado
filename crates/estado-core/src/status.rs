@@ -159,6 +159,7 @@ fn push_group(out: &mut Vec<String>, lines: Vec<String>, cap: bool) {
 }
 
 pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
+    let name = board.name.as_deref().unwrap_or(name);
     let plan = board.current();
     let (done, total) = plan.counts();
     let mut head = vec![format!(
@@ -195,11 +196,14 @@ pub fn render(board: &Board, name: &str, opts: &StatusOpts) -> String {
         .collect();
     head.extend(questions);
     head.extend(board.pending_messages().into_iter().map(|m| {
+        let on = m
+            .target
+            .map_or(String::new(), |t| format!(" on {t}"));
         let from = m
             .from
             .as_ref()
             .map_or(String::new(), |f| format!(" from {f}"));
-        format!("MESSAGE {} {}{from} WAITING", m.m, quote(&m.text))
+        format!("MESSAGE {}{on} {}{from} WAITING", m.m, quote(&m.text))
     }));
 
     let tasks = plan.visible_tasks();

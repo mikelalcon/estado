@@ -356,7 +356,7 @@ pub fn run(
                 home: home.map(Path::to_path_buf),
                 git_repo: git::is_repo(&root),
             };
-            let mut ctx = status::render(&board, &project::name(&root), &opts);
+            let mut ctx = status::render(&board, &board.display_name(&root), &opts);
             if let Some(w) = warning {
                 ctx = format!("{w}\n{ctx}");
             }

@@ -30,6 +30,7 @@ At session start you may get an estado summary injected by a hook. If not, run
 ```
 estado init [--detail]                    start the log in the current folder
 estado about "what is being built"        one line, max 100 characters (latest wins)
+estado name ["display name"]              show or set the project's display name (max 40 characters)
 estado reply M3 "answer"                  answer the user's message M3
 estado add "short title" [--body "context"] new task            -> 9
 estado add 9 "short title" [--body "…"]   new subtask of 9    -> 9.1

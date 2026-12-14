@@ -1,7 +1,7 @@
 //! Typed events: the meaning of a parsed log entry.
 
 use crate::format::{Entry, Token};
-use crate::ids::{DId, MId, QId, TaskId};
+use crate::ids::{DId, EntityId, MId, QId, TaskId};
 
 /// Why a task is stalled: waiting for a question, or a free-text reason.
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +158,8 @@ pub enum Event {
     /// A message from the user to the agent (survives `CLEAN_TASKS` until delivered).
     Message {
         m: MId,
+        /// Optional entity thread this message belongs to (task, question, or decision).
+        target: Option<EntityId>,
         text: String,
         /// The client it came from, when not the local viewer.
         from: Option<String>,
@@ -173,6 +175,10 @@ pub enum Event {
     },
     /// One line on what the project is (latest wins); survives `CLEAN_TASKS`.
     About {
+        text: String,
+    },
+    /// Project display name (latest wins); survives `CLEAN_TASKS`.
+    ProjectName {
         text: String,
     },
     /// Written by `estado import` only: history after this line is reconstructed.
@@ -223,6 +229,7 @@ pub const EVENT_NAMES: &[&str] = &[
     "DETAIL_ON",
     "DETAIL_OFF",
     "PROJECT_ABOUT",
+    "PROJECT_NAME",
     "CLEAN_TASKS",
     "OPEN_QUESTION",
     "QUESTION_ANSWERED",
@@ -283,6 +290,7 @@ impl Event {
             Event::DetailOn { .. } => "DETAIL_ON",
             Event::DetailOff { .. } => "DETAIL_OFF",
             Event::About { .. } => "PROJECT_ABOUT",
+            Event::ProjectName { .. } => "PROJECT_NAME",
             Event::Clean { .. } => "CLEAN_TASKS",
             Event::Ask { .. } => "OPEN_QUESTION",
             Event::Answer { .. } => "QUESTION_ANSWERED",
@@ -324,7 +332,7 @@ impl Event {
                 opt_text(&mut v, reason);
                 v
             }
-            Event::About { text: t } => vec![text(t)],
+            Event::About { text: t } | Event::ProjectName { text: t } => vec![text(t)],
             Event::Start { id } => vec![word(id)],
             Event::Progress { id, pct, msg, slow } => {
                 let mut v = vec![word(id), word(format!("{pct}%")), text(msg)];
@@ -386,8 +394,17 @@ impl Event {
             Event::DecisionAlt { d, text: t } | Event::DecisionBody { d, text: t } => {
                 vec![word(d), text(t)]
             }
-            Event::Message { m, text: t, from } => {
-                let mut v = vec![word(m), text(t)];
+            Event::Message {
+                m,
+                target,
+                text: t,
+                from,
+            } => {
+                let mut v = vec![word(m)];
+                if let Some(target) = target {
+                    v.push(word(target));
+                }
+                v.push(text(t));
                 opt_text(&mut v, from);
                 v
             }
@@ -503,6 +520,7 @@ impl Event {
                 reason: a.opt_text(),
             },
             "PROJECT_ABOUT" => Event::About { text: a.text()? },
+            "PROJECT_NAME" => Event::ProjectName { text: a.text()? },
             "CLEAN_TASKS" => Event::Clean {
                 reason: a.opt_text(),
             },
@@ -542,10 +560,12 @@ impl Event {
             },
             "MESSAGE" => {
                 let m = a.word_as()?;
-                // Early lines carried a label (focus, idea) before the text; it is dropped.
-                let _label = a.word();
+                // Optional entity target (task, question, or decision id) before the text;
+                // early lines carried a label (focus, idea) which does not parse as EntityId and is dropped.
+                let target = a.word().and_then(|w| w.parse::<EntityId>().ok());
                 Event::Message {
                     m,
+                    target,
                     text: a.text()?,
                     from: a.opt_text(),
                 }

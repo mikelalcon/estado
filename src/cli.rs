@@ -1,6 +1,6 @@
 //! Command-line surface (spec 6.1).
 
-use crate::ids::{QId, TaskId};
+use crate::ids::{EntityId, QId, TaskId};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -203,6 +203,9 @@ pub enum Cmd {
     Message {
         /// Text starting with `-` goes after `--`
         text: String,
+        /// Optional task, question, or decision id to anchor this conversation thread to
+        #[arg(long, value_name = "ID")]
+        on: Option<EntityId>,
         /// The client it comes from (a single word)
         #[arg(long)]
         from: Option<String>,
@@ -217,6 +220,11 @@ pub enum Cmd {
     About {
         #[arg(allow_hyphen_values = true)]
         text: String,
+    },
+    /// Show or set the project's display name (max 40 characters; latest wins)
+    Name {
+        #[arg(allow_hyphen_values = true)]
+        text: Option<String>,
     },
     /// Turn detail mode on or off for this project
     Detail {

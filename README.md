@@ -242,7 +242,8 @@ The agent runs these itself. You can too. `add`, `ask` and `decide` print the ne
 ```
 estado init                               start the log in the current folder
 estado about "what is being built"        the project's one-line description (max 100 characters)
-estado message "text"                     write to the agent: a correction, a new focus, a question, an idea
+estado name ["display name"]              show or set the project's display name (max 40 characters)
+estado message [--on ID] "text"           write to the agent (general, or threaded on a task, question, or decision)
 estado reply M3 "text"                    the agent's answer to message M3 (shown in the viewer)
 estado add "title"                        new task            -> 9
 estado add 9 "title"                      new subtask of 9    -> 9.1

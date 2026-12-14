@@ -561,12 +561,57 @@ async fn send_message(
     server: String,
     project_id: String,
     text: String,
+    target: Option<String>,
     idempotency_key: Option<String>,
 ) -> Result<Value, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
         let client = st.client_for(&server)?;
-        client.send_message(&project_id, &text, idempotency_key.as_deref())
+        client.send_message_on(
+            &project_id,
+            &text,
+            target.as_deref(),
+            idempotency_key.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn rename_project(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    server: String,
+    project_id: String,
+    name: String,
+    idempotency_key: Option<String>,
+) -> Result<Vec<ServerSnapshot>, String> {
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let client = st.client_for(&server)?;
+        client.rename_project(&project_id, &name, idempotency_key.as_deref())?;
+        let saved = if server == "local" {
+            None
+        } else {
+            load_servers(&st.home)
+                .into_iter()
+                .find(|s| s.name == server)
+        };
+        let (client_opt, snap) = fetch_snapshot(&st.home, &server, saved.as_ref());
+        if let Some(c) = client_opt {
+            lock(&st.clients).insert(server.clone(), c);
+        }
+        lock(&st.snapshots).insert(server.clone(), snap.clone());
+        let _ = app.emit("estado://server-update", &snap);
+        let _ = app.emit(
+            "estado://project-changed",
+            ProjectChangedEvent {
+                server,
+                project_id,
+            },
+        );
+        update_tray_badge(&app, &st);
+        Ok(st.ordered_snapshots())
     })
     .await
 }
@@ -826,6 +871,7 @@ pub fn run() {
             reply_question,
             reply_question_text,
             send_message,
+            rename_project,
             forget_project,
             add_server,
             remove_remote_server,

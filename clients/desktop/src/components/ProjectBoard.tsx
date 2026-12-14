@@ -18,6 +18,7 @@ import {
   Menu,
   MessageSquare,
   Mic,
+  Pencil,
   RefreshCw,
   Rows3,
   Scale,
@@ -26,21 +27,28 @@ import {
   Terminal,
   Timer,
   Turtle,
+  X,
+  XCircle,
 } from "lucide-react";
 import { startVoiceInput } from "../api";
 import { isSendKey, type AppSettings } from "../settings";
 import type { DrawerSelection, ProjectView, TaskView } from "../types";
 import {
   buildTaskTree,
+  countThreadTurns,
+  drawerForTarget,
   expectBadge,
   formatClock,
   formatTimestamp,
   liveWorkingSecs,
+  messageBody,
+  messageTarget,
   presenceMeta,
   priorityStyle,
   sortQuestions,
   statusMeta,
   surenessStyle,
+  targetLabel,
 } from "../utils";
 
 interface ProjectBoardProps {
@@ -64,6 +72,7 @@ interface ProjectBoardProps {
     n?: number
   ) => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
+  onRenameProject: (name: string) => Promise<void>;
   onVoiceError?: (msg: string) => void;
 }
 
@@ -84,6 +93,7 @@ export function ProjectBoard({
   onOpenDrawer,
   onQuickReply,
   onSendMessage,
+  onRenameProject,
   onVoiceError,
 }: ProjectBoardProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -93,6 +103,14 @@ export function ProjectBoard({
     settings.defaultSideTab
   );
   const [mobilePane, setMobilePane] = useState<"board" | "side">("board");
+  const [questionFilter, setQuestionFilter] = useState<
+    "active" | "all" | "resolved"
+  >("active");
+  const [messageScope, setMessageScope] = useState<"general" | "all">("general");
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState(view.name);
+  const [renaming, setRenaming] = useState(false);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [listening, setListening] = useState(false);
@@ -106,6 +124,40 @@ export function ProjectBoard({
   useEffect(() => {
     setRightTab(settings.defaultSideTab);
   }, [settings.defaultSideTab]);
+
+  useEffect(() => {
+    setEditingName(false);
+    setNameDraft(view.name);
+    setQuestionFilter("active");
+  }, [view.id]);
+
+  useEffect(() => {
+    if (editingName) {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
+    }
+  }, [editingName]);
+
+  const startRename = () => {
+    setNameDraft(view.name);
+    setEditingName(true);
+  };
+
+  const commitRename = async () => {
+    const trimmed = nameDraft.trim();
+    if (!trimmed || renaming) return;
+    if (trimmed === view.name) {
+      setEditingName(false);
+      return;
+    }
+    setRenaming(true);
+    try {
+      await onRenameProject(trimmed);
+      setEditingName(false);
+    } finally {
+      setRenaming(false);
+    }
+  };
 
   const changeTaskOrder = (next: "newest" | "active" | "oldest") => {
     onUpdateSettings({ defaultTaskOrder: next });
@@ -126,6 +178,32 @@ export function ProjectBoard({
     () => sortQuestions(view.questions),
     [view.questions]
   );
+
+  const resolvedQuestions = useMemo(
+    () => view.resolved_questions ?? [],
+    [view.resolved_questions]
+  );
+
+  const displayedQuestions = useMemo(() => {
+    if (questionFilter === "active") return sortedQuestions;
+    if (questionFilter === "resolved") return resolvedQuestions;
+    return [...sortedQuestions, ...resolvedQuestions];
+  }, [questionFilter, sortedQuestions, resolvedQuestions]);
+
+  const threadCounts = useMemo(
+    () => countThreadTurns(view.messages),
+    [view.messages]
+  );
+
+  const generalMessages = useMemo(
+    () => view.messages.filter((m) => messageTarget(m) === null),
+    [view.messages]
+  );
+
+  const threadedMessageCount = view.messages.length - generalMessages.length;
+
+  const visibleMessages =
+    messageScope === "all" ? view.messages : generalMessages;
 
   const taskFilter = settings.taskFilter;
 
@@ -302,9 +380,68 @@ export function ProjectBoard({
             <span className="rounded bg-zinc-800/90 px-1.5 py-0.2 font-mono text-[10px] text-zinc-400">
               {serverName}
             </span>
-            <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-100">
-              {view.name}
-            </h1>
+            {editingName ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void commitRename();
+                }}
+                className="flex items-center gap-1"
+              >
+                <input
+                  ref={nameInputRef}
+                  type="text"
+                  maxLength={40}
+                  disabled={renaming}
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setEditingName(false);
+                      setNameDraft(view.name);
+                    }
+                  }}
+                  aria-label="Project display name"
+                  className="w-44 rounded border border-sky-500/60 bg-zinc-950 px-1.5 py-0.5 text-sm font-semibold text-zinc-100 outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={renaming || !nameDraft.trim()}
+                  title="Save project name"
+                  className="rounded bg-sky-500 p-1 text-zinc-950 hover:bg-sky-400 disabled:opacity-40"
+                >
+                  <Check className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  disabled={renaming}
+                  onClick={() => {
+                    setEditingName(false);
+                    setNameDraft(view.name);
+                  }}
+                  title="Cancel rename"
+                  className="rounded border border-zinc-700 bg-zinc-900 p-1 text-zinc-400 hover:text-zinc-100"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </form>
+            ) : (
+              <div className="group/title flex min-w-0 items-center gap-1">
+                <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-100">
+                  {view.name}
+                </h1>
+                <button
+                  type="button"
+                  onClick={startRename}
+                  title="Rename project display name"
+                  aria-label="Rename project"
+                  className="rounded p-0.5 text-zinc-500 opacity-70 transition hover:bg-zinc-800 hover:text-zinc-100 group-hover/title:opacity-100"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+              </div>
+            )}
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.2 text-[10px] font-medium ${pres.badge}`}
             >
@@ -458,112 +595,233 @@ export function ProjectBoard({
             compact ? "p-3" : "p-5"
           }`}
         >
-          {/* Open Questions Band */}
-          {sortedQuestions.length > 0 && (
+          {/* Questions Band (Active by default, toggleable to All / Resolved) */}
+          {(sortedQuestions.length > 0 || resolvedQuestions.length > 0) && (
             <section className={compact ? "mb-3.5" : "mb-6"}>
-              <div className="mb-1.5 flex items-center justify-between">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
-                  <HelpCircle className="h-3.5 w-3.5 text-amber-400" />
-                  <h2 className="text-[11px] font-semibold tracking-wider text-amber-200 uppercase">
-                    Open Questions ({sortedQuestions.length})
+                  <HelpCircle
+                    className={`h-3.5 w-3.5 ${
+                      sortedQuestions.length > 0
+                        ? "text-amber-400"
+                        : "text-zinc-500"
+                    }`}
+                  />
+                  <h2
+                    className={`text-[11px] font-semibold tracking-wider uppercase ${
+                      sortedQuestions.length > 0
+                        ? "text-amber-200"
+                        : "text-zinc-400"
+                    }`}
+                  >
+                    {questionFilter === "active"
+                      ? `Open Questions (${sortedQuestions.length})`
+                      : questionFilter === "resolved"
+                        ? `Resolved Questions (${resolvedQuestions.length})`
+                        : `Questions (${sortedQuestions.length + resolvedQuestions.length})`}
                   </h2>
                 </div>
-                <span className="text-[10px] text-zinc-500">
-                  Click for options &amp; why
-                </span>
+                {resolvedQuestions.length > 0 ? (
+                  <div className="flex items-center gap-0.5 rounded-md border border-zinc-800/80 bg-zinc-900/70 p-0.5 text-[10px]">
+                    {(
+                      [
+                        {
+                          id: "active",
+                          label: `Active (${sortedQuestions.length})`,
+                        },
+                        {
+                          id: "resolved",
+                          label: `Resolved (${resolvedQuestions.length})`,
+                        },
+                        {
+                          id: "all",
+                          label: `All (${sortedQuestions.length + resolvedQuestions.length})`,
+                        },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        onClick={() => setQuestionFilter(opt.id)}
+                        className={`rounded px-1.5 py-0.5 font-medium transition ${
+                          questionFilter === opt.id
+                            ? "bg-zinc-800 text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="text-[10px] text-zinc-500">
+                    Click for options, context &amp; thread
+                  </span>
+                )}
               </div>
 
-              <div className="divide-y divide-amber-500/15 overflow-hidden rounded-lg border border-amber-500/25 bg-amber-500/[0.04]">
-                {sortedQuestions.map((q) => {
-                  const prio = priorityStyle(q.priority);
-                  const sureCls = surenessStyle(q.sure);
-                  const isBusy = busyQ === q.q;
-                  return (
-                    <div
-                      key={q.q}
-                      onClick={() => onOpenDrawer({ kind: "question", q: q.q })}
-                      className={`group flex cursor-pointer items-center justify-between gap-2.5 transition hover:bg-amber-500/[0.08] ${
-                        compact ? "px-2.5 py-1.5" : "px-3.5 py-2.5"
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`rounded border px-1 py-0.2 font-mono text-[10px] font-semibold ${prio.cls}`}
-                          >
-                            {prio.label}
-                          </span>
-                          <span className="font-mono text-[11px] font-semibold text-amber-200">
-                            {q.q}
-                          </span>
-                          {q.task && (
-                            <span className="rounded bg-zinc-800/90 px-1 py-0.2 font-mono text-[10px] text-zinc-400">
-                              {q.task}
-                            </span>
-                          )}
-                          <span className="min-w-0 truncate text-xs font-medium text-zinc-100">
-                            {q.text}
-                          </span>
-                          {q.why && (
-                            <span
-                              title="Has detailed context — click to read"
-                              className="inline-flex shrink-0 items-center text-zinc-500"
-                            >
-                              <FileText className="h-3 w-3" />
-                            </span>
-                          )}
-                          {q.recall_pending && (
-                            <span className="rounded bg-sky-500/20 px-1.5 py-0.2 text-[10px] font-medium text-sky-300">
-                              {q.reply ? `sent (${q.reply.how})` : "recalled"}
-                            </span>
-                          )}
-                        </div>
-                        {q.pick && (
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                            <span className="text-zinc-500">pick:</span>
-                            <span className="truncate text-zinc-300">
-                              {q.pick}
-                            </span>
-                            {q.sure !== null && (
+              {displayedQuestions.length > 0 && (
+                <div className="divide-y divide-amber-500/15 overflow-hidden rounded-lg border border-amber-500/25 bg-amber-500/[0.04]">
+                  {displayedQuestions.map((q) => {
+                    const st = q.state ?? "open";
+                    const isOpen = st === "open";
+                    const prio = priorityStyle(q.priority);
+                    const sureCls = surenessStyle(q.sure);
+                    const isBusy = busyQ === q.q;
+                    const qTurns = threadCounts.get(q.q) ?? 0;
+                    return (
+                      <div
+                        key={q.q}
+                        onClick={() =>
+                          onOpenDrawer({ kind: "question", q: q.q })
+                        }
+                        className={`group flex cursor-pointer items-center justify-between gap-2.5 transition ${
+                          isOpen
+                            ? "hover:bg-amber-500/[0.08]"
+                            : "bg-zinc-900/60 hover:bg-zinc-800/60"
+                        } ${compact ? "px-2.5 py-1.5" : "px-3.5 py-2.5"}`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {isOpen ? (
                               <span
-                                className={`font-mono text-[10px] font-semibold ${sureCls}`}
+                                className={`rounded border px-1 py-0.2 font-mono text-[10px] font-semibold ${prio.cls}`}
                               >
-                                {q.sure}%
+                                {prio.label}
+                              </span>
+                            ) : (
+                              <span
+                                className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.2 font-mono text-[10px] font-semibold uppercase ${
+                                  st === "answered"
+                                    ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                                    : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                                }`}
+                              >
+                                {st === "answered" ? (
+                                  <CheckCircle2 className="h-2.5 w-2.5" />
+                                ) : (
+                                  <XCircle className="h-2.5 w-2.5" />
+                                )}
+                                {st}
                               </span>
                             )}
-                            <span className="text-[10px] text-zinc-600">
-                              · {formatTimestamp(q.asked, settings.timeFormat, nowMs)}
+                            <span
+                              className={`font-mono text-[11px] font-semibold ${
+                                isOpen ? "text-amber-200" : "text-zinc-300"
+                              }`}
+                            >
+                              {q.q}
                             </span>
+                            {q.task && (
+                              <span className="rounded bg-zinc-800/90 px-1 py-0.2 font-mono text-[10px] text-zinc-400">
+                                {q.task}
+                              </span>
+                            )}
+                            <span
+                              className={`min-w-0 truncate text-xs font-medium ${
+                                isOpen ? "text-zinc-100" : "text-zinc-300"
+                              }`}
+                            >
+                              {q.text}
+                            </span>
+                            {q.why && (
+                              <span
+                                title="Has detailed context — click to read"
+                                className="inline-flex shrink-0 items-center text-zinc-500"
+                              >
+                                <FileText className="h-3 w-3" />
+                              </span>
+                            )}
+                            {qTurns > 0 && (
+                              <span
+                                title={`${qTurns} message${qTurns === 1 ? "" : "s"} in thread`}
+                                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-500/15 px-1.5 py-0.2 font-mono text-[10px] text-sky-300"
+                              >
+                                <MessageSquare className="h-2.5 w-2.5" />
+                                {qTurns}
+                              </span>
+                            )}
+                            {isOpen && q.recall_pending && (
+                              <span className="rounded bg-sky-500/20 px-1.5 py-0.2 text-[10px] font-medium text-sky-300">
+                                {q.reply
+                                  ? `sent (${q.reply.how})`
+                                  : "recalled"}
+                              </span>
+                            )}
+                          </div>
+                          {isOpen && q.pick && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="text-zinc-500">pick:</span>
+                              <span className="truncate text-zinc-300">
+                                {q.pick}
+                              </span>
+                              {q.sure !== null && (
+                                <span
+                                  className={`font-mono text-[10px] font-semibold ${sureCls}`}
+                                >
+                                  {q.sure}%
+                                </span>
+                              )}
+                              <span className="text-[10px] text-zinc-600">
+                                ·{" "}
+                                {formatTimestamp(
+                                  q.asked,
+                                  settings.timeFormat,
+                                  nowMs
+                                )}
+                              </span>
+                            </div>
+                          )}
+                          {!isOpen && q.resolution && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="text-zinc-500">
+                                {st === "answered" ? "answer:" : "reason:"}
+                              </span>
+                              <span className="truncate text-zinc-300">
+                                {q.resolution}
+                              </span>
+                              {q.resolved_at && (
+                                <span className="text-[10px] text-zinc-600">
+                                  ·{" "}
+                                  {formatTimestamp(
+                                    q.resolved_at,
+                                    settings.timeFormat,
+                                    nowMs
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {isOpen && (
+                          <div
+                            className="flex shrink-0 items-center gap-1"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {q.pick && (
+                              <button
+                                disabled={isBusy}
+                                onClick={() => handleQuickReply(q.q, "accept")}
+                                className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-500/30 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                              >
+                                <Check className="h-3 w-3" />
+                                <span>Accept</span>
+                              </button>
+                            )}
+                            <button
+                              disabled={isBusy}
+                              onClick={() => handleQuickReply(q.q, "ask")}
+                              className="rounded bg-zinc-800/90 px-2 py-1 text-[11px] font-medium text-zinc-300 ring-1 ring-zinc-700/80 transition hover:bg-zinc-700 hover:text-white disabled:opacity-50"
+                            >
+                              Ask
+                            </button>
                           </div>
                         )}
                       </div>
-
-                      <div
-                        className="flex shrink-0 items-center gap-1"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {q.pick && (
-                          <button
-                            disabled={isBusy}
-                            onClick={() => handleQuickReply(q.q, "accept")}
-                            className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300 ring-1 ring-emerald-500/30 transition hover:bg-emerald-500/25 disabled:opacity-50"
-                          >
-                            <Check className="h-3 w-3" />
-                            <span>Accept</span>
-                          </button>
-                        )}
-                        <button
-                          disabled={isBusy}
-                          onClick={() => handleQuickReply(q.q, "ask")}
-                          className="rounded bg-zinc-800/90 px-2 py-1 text-[11px] font-medium text-zinc-300 ring-1 ring-zinc-700/80 transition hover:bg-zinc-700 hover:text-white disabled:opacity-50"
-                        >
-                          Ask
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           )}
 
@@ -616,6 +874,7 @@ export function ProjectBoard({
                           else taskRowRefs.current.delete(task.id);
                         }}
                         task={task}
+                        threadCount={threadCounts.get(task.id) ?? 0}
                         fetchedAtMs={fetchedAtMs}
                         nowMs={nowMs}
                         compact={compact}
@@ -639,6 +898,7 @@ export function ProjectBoard({
                                 else taskRowRefs.current.delete(child.id);
                               }}
                               task={child}
+                              threadCount={threadCounts.get(child.id) ?? 0}
                               fetchedAtMs={fetchedAtMs}
                               nowMs={nowMs}
                               compact={compact}
@@ -677,7 +937,7 @@ export function ProjectBoard({
                 {
                   id: "messages",
                   label: "Messages",
-                  count: view.messages.length,
+                  count: generalMessages.length,
                   icon: MessageSquare,
                 },
                 {
@@ -722,65 +982,108 @@ export function ProjectBoard({
           <div className="flex-1 overflow-y-auto p-2.5">
             {rightTab === "messages" && (
               <div className="space-y-2">
-                {view.messages.length === 0 ? (
+                {threadedMessageCount > 0 && (
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="text-zinc-500">Scope</span>
+                    <div className="flex items-center gap-0.5 rounded-md border border-zinc-800/80 bg-zinc-900/70 p-0.5">
+                      <button
+                        onClick={() => setMessageScope("general")}
+                        className={`rounded px-1.5 py-0.5 font-medium transition ${
+                          messageScope === "general"
+                            ? "bg-zinc-800 text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        General ({generalMessages.length})
+                      </button>
+                      <button
+                        onClick={() => setMessageScope("all")}
+                        className={`rounded px-1.5 py-0.5 font-medium transition ${
+                          messageScope === "all"
+                            ? "bg-zinc-800 text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        All ({view.messages.length})
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {visibleMessages.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-zinc-800 p-4 text-center text-[11px] text-zinc-500">
-                    No messages yet. Send a focus note, question, or idea below.
+                    {threadedMessageCount > 0
+                      ? `No general messages (${threadedMessageCount} in entity threads).`
+                      : "No messages yet. Send a focus note, question, or idea below."}
                   </div>
                 ) : (
-                  view.messages.map((m) => (
-                    <div
-                      key={m.m}
-                      className="rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2"
-                    >
-                      <div className="flex items-center justify-between gap-1.5 text-[10px]">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono font-semibold text-sky-300">
-                            {m.m}
-                          </span>
-                          {m.from && (
-                            <span className="rounded bg-zinc-800 px-1 py-0.2 text-zinc-400">
-                              {m.from}
+                  visibleMessages.map((m) => {
+                    const target = messageTarget(m);
+                    return (
+                      <div
+                        key={m.m}
+                        className="rounded-lg border border-zinc-800/80 bg-zinc-900/60 p-2"
+                      >
+                        <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-semibold text-sky-300">
+                              {m.m}
                             </span>
-                          )}
-                          <span
-                            className={`rounded px-1 py-0.2 ${
-                              m.delivered
-                                ? "bg-emerald-500/10 text-emerald-300"
-                                : "bg-amber-500/15 text-amber-300"
-                            }`}
-                          >
-                            {m.delivered ? "delivered" : "waiting"}
+                            {target && (
+                              <button
+                                onClick={() =>
+                                  onOpenDrawer(drawerForTarget(target))
+                                }
+                                title={`Open ${targetLabel(target)} thread`}
+                                className="rounded bg-sky-500/15 px-1.5 py-0.2 font-mono text-sky-300 hover:bg-sky-500/25"
+                              >
+                                {targetLabel(target)}
+                              </button>
+                            )}
+                            {m.from && (
+                              <span className="rounded bg-zinc-800 px-1 py-0.2 text-zinc-400">
+                                {m.from}
+                              </span>
+                            )}
+                            <span
+                              className={`rounded px-1 py-0.2 ${
+                                m.delivered
+                                  ? "bg-emerald-500/10 text-emerald-300"
+                                  : "bg-amber-500/15 text-amber-300"
+                              }`}
+                            >
+                              {m.delivered ? "delivered" : "waiting"}
+                            </span>
+                          </div>
+                          <span className="text-zinc-500">
+                            {formatClock(m.at)}
                           </span>
                         </div>
-                        <span className="text-zinc-500">
-                          {formatClock(m.at)}
-                        </span>
-                      </div>
-                      <p className="mt-1 whitespace-pre-wrap text-[11px] leading-snug text-zinc-100">
-                        {m.text}
-                      </p>
-                      {m.replies.length > 0 && (
-                        <div className="mt-1.5 space-y-1.5 border-t border-zinc-800/80 pt-1.5">
-                          {m.replies.map((r, i) => (
-                            <div
-                              key={i}
-                              className="rounded bg-zinc-950/80 px-2 py-1.5 text-[11px] text-zinc-300 ring-1 ring-zinc-800/70"
-                            >
-                              <div className="mb-0.5 flex items-center justify-between text-[10px] text-zinc-500">
-                                <span className="font-medium text-emerald-300">
-                                  Agent
-                                </span>
-                                <span>{formatClock(r.at)}</span>
+                        <p className="mt-1 whitespace-pre-wrap text-[11px] leading-snug text-zinc-100">
+                          {messageBody(m)}
+                        </p>
+                        {m.replies.length > 0 && (
+                          <div className="mt-1.5 space-y-1.5 border-t border-zinc-800/80 pt-1.5">
+                            {m.replies.map((r, i) => (
+                              <div
+                                key={i}
+                                className="rounded bg-zinc-950/80 px-2 py-1.5 text-[11px] text-zinc-300 ring-1 ring-zinc-800/70"
+                              >
+                                <div className="mb-0.5 flex items-center justify-between text-[10px] text-zinc-500">
+                                  <span className="font-medium text-emerald-300">
+                                    Agent
+                                  </span>
+                                  <span>{formatClock(r.at)}</span>
+                                </div>
+                                <p className="whitespace-pre-wrap leading-snug">
+                                  {r.text}
+                                </p>
                               </div>
-                              <p className="whitespace-pre-wrap leading-snug">
-                                {r.text}
-                              </p>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
                 )}
                 <div ref={messagesEndRef} />
               </div>
@@ -821,6 +1124,15 @@ export function ProjectBoard({
                               className="inline-flex items-center text-zinc-500"
                             >
                               <FileText className="h-2.5 w-2.5" />
+                            </span>
+                          )}
+                          {(threadCounts.get(d.d) ?? 0) > 0 && (
+                            <span
+                              title={`${threadCounts.get(d.d)} in thread`}
+                              className="inline-flex items-center gap-0.5 rounded bg-sky-500/15 px-1 py-0.2 font-mono text-sky-300"
+                            >
+                              <MessageSquare className="h-2.5 w-2.5" />
+                              {threadCounts.get(d.d)}
                             </span>
                           )}
                         </div>
@@ -1022,6 +1334,7 @@ export function ProjectBoard({
 interface TaskRowProps {
   refCb: (el: HTMLDivElement | null) => void;
   task: TaskView;
+  threadCount: number;
   fetchedAtMs: number;
   nowMs: number;
   compact: boolean;
@@ -1037,6 +1350,7 @@ interface TaskRowProps {
 function TaskRow({
   refCb,
   task,
+  threadCount,
   fetchedAtMs,
   nowMs,
   compact,
@@ -1111,6 +1425,15 @@ function TaskRow({
               className="inline-flex shrink-0 items-center text-zinc-500"
             >
               <FileText className="h-3 w-3" />
+            </span>
+          )}
+          {threadCount > 0 && (
+            <span
+              title={`${threadCount} message${threadCount === 1 ? "" : "s"} in thread`}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded bg-sky-500/15 px-1 py-0.2 font-mono text-[10px] text-sky-300"
+            >
+              <MessageSquare className="h-2.5 w-2.5" />
+              {threadCount}
             </span>
           )}
           {task.ready_to_resume && (

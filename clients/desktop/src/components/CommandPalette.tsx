@@ -97,16 +97,28 @@ export function CommandPalette({
       }
     }
 
-    // 3. Current project's open questions, tasks, and decisions
+    // 3. Current project's questions (open + resolved), tasks, and decisions
     if (view && selectedServer) {
-      for (const q of view.questions) {
+      for (const q of [...view.questions, ...(view.resolved_questions ?? [])]) {
+        const st = q.state ?? "open";
+        const stateLabel =
+          st === "open"
+            ? "open question"
+            : st === "answered"
+              ? "answered question"
+              : "retired question";
         list.push({
           key: `q:${view.id}:${q.q}`,
           kind: "question",
           title: `${q.q} ${q.text}`,
-          subtitle: `${view.name} · open question${q.task ? ` · task ${q.task}` : ""}`,
-          badge: q.priority !== null ? `P${q.priority}` : "Q",
-          searchText: `${q.q} ${q.text} ${q.pick ?? ""} ${q.task ?? ""} ${view.name}`.toLowerCase(),
+          subtitle: `${view.name} · ${stateLabel}${q.task ? ` · task ${q.task}` : ""}`,
+          badge:
+            st === "open"
+              ? q.priority !== null
+                ? `P${q.priority}`
+                : "Q"
+              : st,
+          searchText: `${q.q} ${q.text} ${q.pick ?? ""} ${q.resolution ?? ""} ${q.task ?? ""} ${st} ${view.name}`.toLowerCase(),
           action: () =>
             onSelectTarget(selectedServer, view.id, {
               kind: "question",

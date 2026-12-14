@@ -139,6 +139,42 @@ impl fmt::Display for DId {
     }
 }
 
+/// An entity a message thread can be anchored to: a task (`9`, `9.1`),
+/// a question (`Q3`), or a decision (`D2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EntityId {
+    Task(TaskId),
+    Question(QId),
+    Decision(DId),
+}
+
+impl FromStr for EntityId {
+    type Err = ParseIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Ok(q) = s.parse::<QId>() {
+            return Ok(EntityId::Question(q));
+        }
+        if let Ok(d) = s.parse::<DId>() {
+            return Ok(EntityId::Decision(d));
+        }
+        if let Ok(t) = s.parse::<TaskId>() {
+            return Ok(EntityId::Task(t));
+        }
+        Err(ParseIdError(s.to_string()))
+    }
+}
+
+impl fmt::Display for EntityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EntityId::Task(t) => write!(f, "{t}"),
+            EntityId::Question(q) => write!(f, "{q}"),
+            EntityId::Decision(d) => write!(f, "{d}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

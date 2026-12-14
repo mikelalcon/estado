@@ -174,6 +174,7 @@ fn render_in(
     now: Ts,
     tz: &jiff::tz::TimeZone,
 ) -> String {
+    let project = board.name.as_deref().unwrap_or(project);
     let plan = board.current();
     let id = id.filter(|i| plan.task(*i).is_some());
     let in_scope = |t: TaskId| match id {

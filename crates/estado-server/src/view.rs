@@ -259,10 +259,24 @@ fn task(plan: &Plan, t: &Task, now: jiff::Timestamp) -> Value {
 }
 
 pub(crate) fn question_json(q: &estado_core::replay::Question) -> Value {
+    use estado_core::replay::QState;
+    let (state, resolution) = match &q.state {
+        QState::Open => ("open", None),
+        QState::Answered(a) => ("answered", Some(a.as_str())),
+        QState::Retired(r) => ("retired", Some(r.as_str())),
+    };
+    let reply_history: Vec<Value> = q
+        .reply_history
+        .iter()
+        .map(|(at, k, t)| json!({ "at": ts(*at), "how": k.word(), "text": t }))
+        .collect();
     json!({
         "q": q.q.to_string(),
         "task": q.task.map(|t| t.to_string()),
         "text": q.text,
+        "state": state,
+        "resolution": resolution,
+        "resolved_at": q.resolved_at.map(ts),
         "asked": ts(q.asked),
         "pick": q.pick.as_ref().map(|(_, p)| p),
         "sure": q.pick.as_ref().map(|(s, _)| s),
@@ -271,6 +285,7 @@ pub(crate) fn question_json(q: &estado_core::replay::Question) -> Value {
         "priority": q.priority,
         "recall_pending": q.recall_pending,
         "reply": q.reply.as_ref().map(|(k, t)| json!({ "how": k.word(), "text": t })),
+        "reply_history": reply_history,
     })
 }
 
@@ -342,6 +357,7 @@ pub fn view_with_home(
     home: Option<&Path>,
     now: jiff::Timestamp,
 ) -> Value {
+    let name = board.name.as_deref().unwrap_or(name);
     let plan = board.current();
     let (done, total) = plan.counts();
     let tasks: Vec<Value> = plan
@@ -351,6 +367,11 @@ pub fn view_with_home(
         .collect();
     let questions: Vec<Value> = plan
         .open_questions()
+        .iter()
+        .map(|q| question_json(q))
+        .collect();
+    let resolved_questions: Vec<Value> = plan
+        .resolved_questions()
         .iter()
         .map(|q| question_json(q))
         .collect();
@@ -375,6 +396,7 @@ pub fn view_with_home(
         .map(|m| {
             json!({
                 "m": m.m.to_string(),
+                "target": m.target.map(|t| t.to_string()),
                 "text": m.text,
                 "from": m.from,
                 "at": ts(m.at),
@@ -394,6 +416,7 @@ pub fn view_with_home(
         "counts": { "done": done, "total": total },
         "tasks": tasks,
         "questions": questions,
+        "resolved_questions": resolved_questions,
         "decisions": decisions,
         "messages": messages,
         "recent": recent(plan, RECENT),
@@ -415,7 +438,7 @@ pub fn view_of_with_home(
     let presence = estado_core::presence::of(root, std::time::SystemTime::now());
     let mut v = view_with_home(
         id,
-        &estado_core::project::name(root),
+        &cached.board.display_name(root),
         &cached.board,
         presence,
         cached.log_lines,

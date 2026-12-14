@@ -11,8 +11,8 @@ import {
   onTrayRefresh,
   refreshAll,
   removeRemoteServer,
+  renameProject,
   replyQuestion,
-  replyQuestionText,
   sendMessage,
 } from "./api";
 import { CommandPalette } from "./components/CommandPalette";
@@ -442,17 +442,23 @@ export default function App() {
     }
   };
 
-  const handleReplyQuestionText = async (
-    q: string,
+  const handleSendMessage = async (
     text: string,
+    target?: string | null,
     projectIdOverride?: string
   ) => {
     const targetProject = projectIdOverride ?? selectedProjectId;
     if (!selectedServer || !targetProject || targetProject === INBOX_PROJECT_ID)
       return;
     try {
-      await replyQuestionText(selectedServer, targetProject, q, text);
-      pushToast(`Sent answer for ${q}`);
+      const res = await sendMessage(selectedServer, targetProject, text, target);
+      pushToast(
+        res.m
+          ? target
+            ? `Sent ${res.m} on ${target}`
+            : `Message ${res.m} sent`
+          : "Message sent"
+      );
       if (selectedProjectId === INBOX_PROJECT_ID) {
         const list = await refreshAll();
         setServers(list);
@@ -461,10 +467,11 @@ export default function App() {
       }
     } catch (err) {
       pushToast(String(err), "err");
+      throw err;
     }
   };
 
-  const handleSendMessage = async (text: string) => {
+  const handleRenameProject = async (name: string) => {
     if (
       !selectedServer ||
       !selectedProjectId ||
@@ -472,9 +479,10 @@ export default function App() {
     )
       return;
     try {
-      const res = await sendMessage(selectedServer, selectedProjectId, text);
-      pushToast(res.m ? `Message ${res.m} sent` : "Message sent");
+      const list = await renameProject(selectedServer, selectedProjectId, name);
+      setServers(list);
       await loadView(selectedServer, selectedProjectId, true);
+      pushToast(`Renamed project to "${name.trim()}"`);
     } catch (err) {
       pushToast(String(err), "err");
       throw err;
@@ -712,6 +720,7 @@ export default function App() {
           onOpenDrawer={setDrawer}
           onQuickReply={(q, how, n) => handleReplyQuestion(q, how, n)}
           onSendMessage={handleSendMessage}
+          onRenameProject={handleRenameProject}
           onVoiceError={(msg) => pushToast(msg, "err")}
         />
       ) : (
@@ -767,7 +776,6 @@ export default function App() {
           onSelect={setDrawer}
           onJumpToProject={(pid) => setSelectedProjectId(pid)}
           onReplyQuestion={handleReplyQuestion}
-          onReplyQuestionText={handleReplyQuestionText}
           onSendMessage={handleSendMessage}
           onVoiceError={(msg) => pushToast(msg, "err")}
         />

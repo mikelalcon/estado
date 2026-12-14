@@ -1,5 +1,12 @@
 import type { TimeFormat } from "./settings";
-import type { Presence, QuestionView, TaskStatus, TaskView } from "./types";
+import type {
+  DrawerSelection,
+  MessageView,
+  Presence,
+  QuestionView,
+  TaskStatus,
+  TaskView,
+} from "./types";
 
 export function formatAgo(iso: string | null, nowMs = Date.now()): string {
   if (!iso) return "";
@@ -275,4 +282,43 @@ export function sortQuestions(questions: QuestionView[]): QuestionView[] {
     if (pa !== pb) return pa - pb;
     return a.q.localeCompare(b.q, undefined, { numeric: true });
   });
+}
+
+const LEGACY_TASK_PREFIX = /^\[Task\s+(\d+(?:\.\d+)?)\]\s*/;
+
+/** Entity id (`9.1`, `Q3`, `D2`) a message belongs to, or null for general project messages. */
+export function messageTarget(m: MessageView): string | null {
+  if (m.target) return m.target;
+  const match = LEGACY_TASK_PREFIX.exec(m.text);
+  return match ? match[1] : null;
+}
+
+/** Message body with any legacy `[Task X]` prefix stripped. */
+export function messageBody(m: MessageView): string {
+  if (m.target) return m.text;
+  return m.text.replace(LEGACY_TASK_PREFIX, "");
+}
+
+/** Label for an entity target pill (`Task 9.1`, `Q3`, `D2`). */
+export function targetLabel(target: string): string {
+  if (target.startsWith("Q") || target.startsWith("D")) return target;
+  return `Task ${target}`;
+}
+
+/** Map an entity target string (`9.1`, `Q3`, `D2`) to a DetailDrawer selection. */
+export function drawerForTarget(target: string): DrawerSelection {
+  if (target.startsWith("Q")) return { kind: "question", q: target };
+  if (target.startsWith("D")) return { kind: "decision", d: target };
+  return { kind: "task", id: target };
+}
+
+/** Count messages + agent replies in a thread for each entity target. */
+export function countThreadTurns(messages: MessageView[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const m of messages) {
+    const t = messageTarget(m);
+    if (!t) continue;
+    counts.set(t, (counts.get(t) ?? 0) + 1 + m.replies.length);
+  }
+  return counts;
 }

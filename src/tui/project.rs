@@ -26,11 +26,11 @@ use super::{card, dcard, plans, qcard, recent, timeline};
 use crate::cli::{Cmd, RecallHow};
 use crate::commands;
 use crate::event::Stall;
-use crate::ids::{DId, QId, TaskId};
+use crate::ids::{DId, EntityId, QId, TaskId};
 use crate::presence::Presence;
 use crate::replay::{Board, Plan, Status, Task};
 use crate::store::{CmdError, Store};
-use crate::{clock, git, project, registry, status};
+use crate::{clock, git, registry, status};
 
 /// Ages shown on screen are redrawn at least this often.
 const AGE_EVERY: Duration = Duration::from_secs(60);
@@ -759,7 +759,7 @@ pub fn render_project(f: &mut Frame, area: Rect, v: &ProjectView) {
     }
 }
 
-/// The compose box: over the bottom of the project screen, its keys in the footer row.
+/// The compose box: over the bottom of the screen, its keys in the footer row.
 fn render_compose(f: &mut Frame, area: Rect, c: &Compose, presence: Presence) {
     if area.height < 4 || area.width < 10 {
         return;
@@ -767,18 +767,32 @@ fn render_compose(f: &mut Frame, area: Rect, c: &Compose, presence: Presence) {
     let h = 6.min(area.height - 1);
     let bottom = area.y + area.height - 1;
     let r = Rect::new(area.x, bottom - h, area.width, h);
-    let lines = vec![
-        Line::styled(
-            "Anything: a correction, a new focus, a question, an idea.",
-            DIM,
+    let (title, hint, right_tag, keys) = match c.kind {
+        ComposeKind::Message(None) => (
+            " Message to the agent ".to_string(),
+            "Anything: a correction, a new focus, a question, an idea.".to_string(),
+            format!(" {} ", presence.label()),
+            "[enter] send  [Esc] cancel",
         ),
-        Line::raw(format!("{}▏", c.text)),
-    ];
+        ComposeKind::Message(Some(target)) => (
+            format!(" Message on {target} "),
+            format!("Stays in {target}'s thread; the agent replies here."),
+            format!(" {} ", presence.label()),
+            "[enter] send  [Esc] cancel",
+        ),
+        ComposeKind::Rename => (
+            " Rename project ".to_string(),
+            "Display name (max 40 characters; folder and path stay unchanged).".to_string(),
+            format!(" {}/40 ", c.text.chars().count()),
+            "[enter] save  [Esc] cancel",
+        ),
+    };
+    let lines = vec![Line::styled(hint, DIM), Line::raw(format!("{}▏", c.text))];
     let block = Block::bordered()
         .border_type(BorderType::Thick)
         .padding(ratatui::widgets::Padding::horizontal(1))
-        .title(Line::styled(" Message to the agent ", HEAD))
-        .title(Line::styled(format!(" {} ", presence.label()), DIM).right_aligned());
+        .title(Line::styled(title, HEAD))
+        .title(Line::styled(right_tag, DIM).right_aligned());
     f.render_widget(Clear, r);
     f.render_widget(
         Paragraph::new(lines)
@@ -786,7 +800,6 @@ fn render_compose(f: &mut Frame, area: Rect, c: &Compose, presence: Presence) {
             .block(block),
         r,
     );
-    let keys = "[enter] send  [Esc] cancel";
     let foot = Rect::new(area.x, bottom, area.width, 1);
     f.render_widget(Clear, foot);
     f.render_widget(
@@ -872,9 +885,17 @@ struct App {
     watchers: Option<RemoteWatchers>,
 }
 
-/// A message to the agent being written in the compose box.
+/// What the compose box is editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposeKind {
+    Message(Option<EntityId>),
+    Rename,
+}
+
+/// Text being written in the compose box (a message to the agent or a project rename).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Compose {
+    pub kind: ComposeKind,
     pub text: String,
 }
 
@@ -941,7 +962,7 @@ impl App {
             .board()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.remote = None;
-        self.name = project::name(&root);
+        self.name = board.display_name(&root);
         self.git_repo = git::is_repo(&root);
         self.board = board;
         self.stamp = log_stamp(&store.log_path());
@@ -981,9 +1002,9 @@ impl App {
             presence,
         )
         .map_err(std::io::Error::other)?;
-        self.name = rp.display_name();
         self.git_repo = false;
         self.board = rp.board();
+        self.name = rp.display_name_for(&self.board);
         self.stamp = None;
         self.delivery.clear();
         self.cache.clear();
@@ -1184,6 +1205,7 @@ impl App {
                 if synced {
                     if let Some(rp) = &self.remote {
                         self.board = rp.board();
+                        self.name = rp.display_name_for(&self.board);
                     }
                     self.refresh_delivery();
                     self.reconcile_selection();
@@ -1248,6 +1270,7 @@ impl App {
         if let Some(rp) = self.remote.as_mut() {
             if rp.sync().is_ok() {
                 self.board = rp.board();
+                self.name = rp.display_name_for(&self.board);
             }
             self.presence = rp.presence;
             self.refresh_delivery();
@@ -1257,6 +1280,9 @@ impl App {
         self.stamp = log_stamp(&store.log_path());
         if let Ok(b) = store.board() {
             self.board = b;
+            if let Some(root) = &self.root {
+                self.name = self.board.display_name(root);
+            }
         }
         self.refresh_delivery();
         self.refresh_presence();
@@ -1642,7 +1668,7 @@ impl App {
         self.reconcile_selection();
     }
 
-    /// Send the compose box's message through the same write path as `estado message`.
+    /// Submit the compose box (send a message or rename the project).
     fn send_message(&mut self) {
         let Some(c) = self.compose.clone() else {
             return;
@@ -1651,38 +1677,66 @@ impl App {
             return;
         }
         let trimmed = c.text.trim().to_string();
-        let res: Result<String, CmdError> = if let Some(rp) = &self.remote {
-            rp.send_message(&trimmed).map_err(CmdError::Io)
-        } else {
-            let (Some(store), Some(root)) = (&self.store, &self.root) else {
-                return;
-            };
-            let cmd = Cmd::Message {
-                text: trimmed,
-                from: None,
-            };
-            commands::run_write(store, &cmd, root).map(|out| {
-                out.stdout
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-            })
-        };
-        let notice = match res {
-            Ok(m) => {
-                self.compose = None;
-                self.reload_board();
-                if self.presence == Presence::Absent {
-                    format!("{m} saved; {NO_AGENT}")
+        match c.kind {
+            ComposeKind::Rename => {
+                let res: Result<(), CmdError> = if let Some(rp) = &self.remote {
+                    rp.rename_project(&trimmed).map_err(CmdError::Io)
                 } else {
-                    format!("{m} sent; the agent reads it when it has a chance")
-                }
+                    let (Some(store), Some(root)) = (&self.store, &self.root) else {
+                        return;
+                    };
+                    let cmd = Cmd::Name {
+                        text: Some(trimmed.clone()),
+                    };
+                    commands::run_write(store, &cmd, root).map(|_| ())
+                };
+                let notice = match res {
+                    Ok(()) => {
+                        self.compose = None;
+                        self.reload_board();
+                        format!("renamed project to \"{trimmed}\"")
+                    }
+                    Err(CmdError::Usage(m)) => m,
+                    Err(CmdError::Io(m)) => format!("could not rename project: {m}"),
+                };
+                self.notice = Some(notice);
             }
-            Err(CmdError::Usage(m)) => m,
-            Err(CmdError::Io(m)) => format!("could not write the log: {m}"),
-        };
-        self.notice = Some(notice);
+            ComposeKind::Message(target) => {
+                let res: Result<String, CmdError> = if let Some(rp) = &self.remote {
+                    rp.send_message_on(&trimmed, target).map_err(CmdError::Io)
+                } else {
+                    let (Some(store), Some(root)) = (&self.store, &self.root) else {
+                        return;
+                    };
+                    let cmd = Cmd::Message {
+                        text: trimmed,
+                        on: target,
+                        from: None,
+                    };
+                    commands::run_write(store, &cmd, root).map(|out| {
+                        out.stdout
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                };
+                let notice = match res {
+                    Ok(m) => {
+                        self.compose = None;
+                        self.reload_board();
+                        if self.presence == Presence::Absent {
+                            format!("{m} saved; {NO_AGENT}")
+                        } else {
+                            format!("{m} sent; the agent reads it when it has a chance")
+                        }
+                    }
+                    Err(CmdError::Usage(m)) => m,
+                    Err(CmdError::Io(m)) => format!("could not write the log: {m}"),
+                };
+                self.notice = Some(notice);
+            }
+        }
     }
 
     /// Pasted text: into the compose box as one line; ignored anywhere else.
@@ -1792,9 +1846,6 @@ impl App {
             ),
             Screen::Project => {
                 render_project(f, area, &self.view(self.last_plan()));
-                if let Some(c) = &self.compose {
-                    render_compose(f, area, c, self.presence);
-                }
             }
             Screen::PastPlan(i) => render_project(f, area, &self.view(i)),
             Screen::Timeline(i) => {
@@ -1828,6 +1879,9 @@ impl App {
                 }
             }
         }
+        if let Some(c) = &self.compose {
+            render_compose(f, area, c, self.presence);
+        }
     }
 
     fn go(&mut self, screen: Screen) {
@@ -1852,11 +1906,36 @@ impl App {
         if self.screen == Screen::All {
             return self.key_all(k);
         }
-        if self.screen == Screen::Project && k.code == KeyCode::Char('m') {
+        if self.screen == Screen::Project && k.code == KeyCode::Char('r') {
+            let current = self.board.name.clone().unwrap_or_else(|| {
+                if let Some(rp) = &self.remote {
+                    rp.name.clone()
+                } else {
+                    self.name.clone()
+                }
+            });
             self.compose = Some(Compose {
-                text: String::new(),
+                kind: ComposeKind::Rename,
+                text: current,
             });
             return false;
+        }
+        if k.code == KeyCode::Char('m') {
+            let live_card = self.card_from.is_none_or(|f| f.plan == self.last_plan());
+            let target = match self.screen {
+                Screen::Project => Some(None),
+                Screen::Card(id) if live_card => Some(Some(EntityId::Task(id))),
+                Screen::Question(q) if live_card => Some(Some(EntityId::Question(q))),
+                Screen::Decision(d) if live_card => Some(Some(EntityId::Decision(d))),
+                _ => None,
+            };
+            if let Some(target) = target {
+                self.compose = Some(Compose {
+                    kind: ComposeKind::Message(target),
+                    text: String::new(),
+                });
+                return false;
+            }
         }
         let max = match self.screen {
             Screen::Project | Screen::PastPlan(_) => 0,
@@ -3280,6 +3359,49 @@ pub(crate) mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let l = lines(t.backend().buffer());
         assert!(l[0].contains('…') && l[0].ends_with("0/1"), "{l:#?}");
+    }
+
+    #[test]
+    fn title_row_uses_display_name_and_updates_on_reload() {
+        let log = "# estado log v1\n\
+2026-12-10T10:00:00+00:00 NEW_TASK 1 \"alpha\"\n\
+2026-12-10T10:01:00+00:00 PROJECT_NAME \"PF rewrite\"\n";
+        let (d, mut app) = app_with(log);
+        let mut t = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let l = lines(t.backend().buffer());
+        assert!(l[0].starts_with("estado · PF rewrite"), "{l:#?}");
+
+        // Appending a newer PROJECT_NAME updates the title on reload.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.path().join(".estado/log"))
+            .unwrap();
+        use std::io::Write;
+        writeln!(f, "2026-12-10T10:02:00+00:00 PROJECT_NAME \"PF v2\"").unwrap();
+        app.reload_board();
+        t.draw(|f| app.draw(f)).unwrap();
+        let l = lines(t.backend().buffer());
+        assert!(l[0].starts_with("estado · PF v2"), "{l:#?}");
+    }
+
+    #[test]
+    fn r_key_renames_the_project_inline() {
+        let (d, mut app) = app_with(SEL_LOG);
+        press(&mut app, KeyCode::Char('r'));
+        assert!(matches!(
+            app.compose,
+            Some(Compose {
+                kind: ComposeKind::Rename,
+                ..
+            })
+        ));
+        // Replace the pre-filled folder name with "PF rewrite".
+        app.compose.as_mut().unwrap().text = "PF rewrite".to_string();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.compose.is_none());
+        assert_eq!(app.name, "PF rewrite");
+        assert!(log_text(&d).contains("PROJECT_NAME \"PF rewrite\""));
     }
 
     #[test]

@@ -49,6 +49,7 @@ mod tests {
             "estado context",
             "estado detail",
             "estado about",
+            "estado name",
             "estado wait",
         ] {
             assert!(SKILL_MD.contains(v), "{v}");

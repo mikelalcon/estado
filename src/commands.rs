@@ -7,8 +7,8 @@ use crate::ids::{DId, QId, TaskId};
 use crate::replay::Board;
 use crate::store::{CmdError, Store};
 pub use crate::write::{
-    MAX_ABOUT, MAX_CHOICE, MAX_OPTIONS, MAX_TEXT, Outcome, RecallAction, check, word,
-    write_message, write_recall,
+    MAX_ABOUT, MAX_CHOICE, MAX_NAME, MAX_OPTIONS, MAX_TEXT, Outcome, RecallAction, check, word,
+    write_message, write_message_on, write_name, write_recall,
 };
 use std::path::Path;
 
@@ -204,7 +204,9 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
                 None,
             ))
         }
-        Cmd::Message { text, from } => write_message(store, text, from.as_deref()),
+        Cmd::Message { text, on, from } => {
+            write_message_on(store, text, from.as_deref(), *on)
+        }
         Cmd::Reply { m, text } => store.transact(|b| {
             let ev = Event::MessageReply {
                 m: *m,
@@ -226,6 +228,15 @@ pub fn run_write(store: &Store, cmd: &Cmd, cwd: &Path) -> Result<Outcome, CmdErr
             })?;
             Ok(ok("ABOUT SET".to_string(), None))
         }
+        Cmd::Name { text: None } => {
+            let board = store.board()?;
+            let out = match board.name {
+                Some(n) => format!("{n} (set)"),
+                None => format!("{} (from folder)", crate::project::name(&store.root)),
+            };
+            Ok(ok(out, None))
+        }
+        Cmd::Name { text: Some(text) } => write_name(store, text),
         Cmd::Clean { reason } => store.transact(|b| {
             let next = b.current().number + 1;
             Ok((

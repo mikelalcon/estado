@@ -82,10 +82,54 @@ pub fn plan_delivery(board: &crate::replay::Board, stamp: &str) -> (Vec<String>,
             .as_ref()
             .map_or(String::new(), |f| format!(" (from {f})"));
         let text = &m.text;
-        out.push(format!(
-            "The user sent you a message from the estado viewer: \"{text}\"{from}. Read it like a message in your chat: finish what you are doing right now, then act on it (it may correct you, refocus you, ask something or suggest work to plan), and answer with estado reply {} \"...\" in a sentence or two.",
-            m.m
-        ));
+        let mid = m.m;
+        let line = match m.target {
+            None => format!(
+                "The user sent you a message from the estado viewer: \"{text}\"{from}. Read it like a message in your chat: finish what you are doing right now, then act on it (it may correct you, refocus you, ask something or suggest work to plan), and answer with estado reply {mid} \"...\" in a sentence or two."
+            ),
+            Some(crate::ids::EntityId::Task(id)) => {
+                let title = plan
+                    .tasks
+                    .get(&id)
+                    .map(|t| format!(" (\"{}\")", t.title))
+                    .unwrap_or_default();
+                format!(
+                    "On task {id}{title}, the user wrote ({mid}{from}): \"{text}\". Read it like a message in your chat: finish what you are doing right now, act on it, and reply in this thread with estado reply {mid} \"...\" in a sentence or two."
+                )
+            }
+            Some(crate::ids::EntityId::Decision(d)) => {
+                let dtext = plan
+                    .decisions
+                    .iter()
+                    .find(|x| x.d == d)
+                    .map(|x| format!(" (\"{}\")", x.text))
+                    .unwrap_or_default();
+                format!(
+                    "On decision {d}{dtext}, the user wrote ({mid}{from}): \"{text}\". Read it like a message in your chat: finish what you are doing right now, act on it, and reply in this thread with estado reply {mid} \"...\" in a sentence or two."
+                )
+            }
+            Some(crate::ids::EntityId::Question(q)) => match plan.questions.get(&q) {
+                Some(x) if x.state == crate::replay::QState::Open => format!(
+                    "On open question {q} (\"{}\"), the user wrote ({mid}{from}): \"{text}\". Reply in this thread with estado reply {mid} \"...\" in a sentence or two. If this answers {q}, also record it with estado answer {q} \"...\".",
+                    x.text
+                ),
+                Some(x) => {
+                    let state = match &x.state {
+                        crate::replay::QState::Answered(a) => format!(", answered \"{a}\""),
+                        crate::replay::QState::Retired(r) => format!(", retired \"{r}\""),
+                        crate::replay::QState::Open => String::new(),
+                    };
+                    format!(
+                        "On question {q} (\"{}\"{state}), the user followed up ({mid}{from}): \"{text}\". Read it like a message in your chat: finish what you are doing right now, act on it, and reply in this thread with estado reply {mid} \"...\" in a sentence or two.",
+                        x.text
+                    )
+                }
+                None => format!(
+                    "On question {q}, the user wrote ({mid}{from}): \"{text}\". Reply in this thread with estado reply {mid} \"...\" in a sentence or two."
+                ),
+            },
+        };
+        out.push(line);
     }
     (lines, out)
 }

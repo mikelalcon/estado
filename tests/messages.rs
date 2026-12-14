@@ -145,3 +145,73 @@ fn reply_to_unknown_message_or_blank_exits_2() {
     ok(&root, &home, &["message", "x"]);
     run(&root, &home, &["reply", "M1", " "]).code(2);
 }
+
+#[test]
+fn threaded_messages_anchor_to_task_question_and_decision() {
+    let (_d, root, home) = project();
+    ok(&root, &home, &["add", "Chunk format"]);
+    ok(&root, &home, &["ask", "1", "zstd or lz4?"]);
+    ok(&root, &home, &["decide", "Q1", "1", "use zstd"]);
+
+    // Task thread
+    assert_eq!(
+        ok(&root, &home, &["message", "--on", "1", "Check header size"]),
+        "M1 SENT"
+    );
+    assert_eq!(
+        log(&root).last().unwrap(),
+        &format!("{T} MESSAGE M1 1 \"Check header size\"")
+    );
+    let s = ok(&root, &home, &["status"]);
+    assert!(s.contains("MESSAGE M1 on 1 \"Check header size\" WAITING"), "{s}");
+    let out = hook(&root, &home, "prompt", "s1");
+    assert!(
+        out.contains("On task 1 (\\\"Chunk format\\\"), the user wrote (M1)")
+            && out.contains("estado reply M1"),
+        "{out}"
+    );
+
+    // Open question thread
+    assert_eq!(
+        ok(&root, &home, &["message", "--on", "Q1", "How big is lz4?"]),
+        "M2 SENT"
+    );
+    let out = hook(&root, &home, "prompt", "s1");
+    assert!(
+        out.contains("On open question Q1 (\\\"zstd or lz4?\\\"), the user wrote (M2)")
+            && out.contains("estado answer Q1"),
+        "{out}"
+    );
+
+    // Answer Q1, then continue the thread on answered Q1!
+    ok(&root, &home, &["answer", "Q1", "zstd"]);
+    assert_eq!(
+        ok(&root, &home, &["message", "--on", "Q1", "Make level configurable?"]),
+        "M3 SENT"
+    );
+    let out = hook(&root, &home, "prompt", "s1");
+    assert!(
+        out.contains("On question Q1 (\\\"zstd or lz4?\\\", answered \\\"zstd\\\"), the user followed up (M3)")
+            && out.contains("estado reply M3"),
+        "{out}"
+    );
+
+    // Decision thread
+    assert_eq!(
+        ok(&root, &home, &["message", "--on", "D1", "Any migration impact?"]),
+        "M4 SENT"
+    );
+    let out = hook(&root, &home, "prompt", "s1");
+    assert!(
+        out.contains("On decision D1 (\\\"use zstd\\\"), the user wrote (M4)")
+            && out.contains("estado reply M4"),
+        "{out}"
+    );
+
+    // Unknown entity target exits 2 and writes nothing.
+    let n = log(&root).len();
+    run(&root, &home, &["message", "--on", "99", "hi"]).code(2);
+    run(&root, &home, &["message", "--on", "Q9", "hi"]).code(2);
+    run(&root, &home, &["message", "--on", "D9", "hi"]).code(2);
+    assert_eq!(log(&root).len(), n);
+}

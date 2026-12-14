@@ -500,7 +500,21 @@ impl Client {
         text: &str,
         idempotency_key: Option<&str>,
     ) -> Result<Value, String> {
-        let body = serde_json::json!({ "text": text });
+        self.send_message_on(id, text, None, idempotency_key)
+    }
+
+    /// `POST /v1/projects/{id}/messages` with an optional entity target (`9.1`, `Q3`, `D2`).
+    pub fn send_message_on(
+        &self,
+        id: &str,
+        text: &str,
+        target: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = match target {
+            Some(t) => serde_json::json!({ "text": text, "target": t }),
+            None => serde_json::json!({ "text": text }),
+        };
         let mut headers = Vec::new();
         if let Some(k) = idempotency_key {
             headers.push(("Idempotency-Key", k));
@@ -508,6 +522,31 @@ impl Client {
         let (code, v) = self.request_with(
             "POST",
             &format!("/v1/projects/{id}/messages"),
+            Some(&body),
+            &headers,
+        )?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
+    /// `POST /v1/projects/{id}/name`: set a project's display name.
+    pub fn rename_project(
+        &self,
+        id: &str,
+        name: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = serde_json::json!({ "name": name });
+        let mut headers = Vec::new();
+        if let Some(k) = idempotency_key {
+            headers.push(("Idempotency-Key", k));
+        }
+        let (code, v) = self.request_with(
+            "POST",
+            &format!("/v1/projects/{id}/name"),
             Some(&body),
             &headers,
         )?;

@@ -49,6 +49,7 @@ fn method_for(parts: &[&str]) -> Option<&'static str> {
         ["v1", "projects"] | ["v1", "events"] => Some("GET"),
         ["v1", "projects", _, "log" | "view"] => Some("GET"),
         ["v1", "projects", _, "messages"] => Some("POST"),
+        ["v1", "projects", _, "name"] => Some("POST"),
         ["v1", "projects", _, "questions", _, "reply"] => Some("POST"),
         ["v1", "projects", _, "forget"] => Some("POST"),
         _ => None,
@@ -156,6 +157,7 @@ fn project_route(
         },
         ["questions", q, "reply"] => reply(root, q, &req.body),
         ["messages"] => message(root, &req.body, who),
+        ["name"] => rename(root, &req.body),
         ["forget"] => forget(home, root),
         _ => error(404, format!("no such endpoint: {}", req.path)),
     }
@@ -256,11 +258,30 @@ fn forget(home: &Path, root: &Path) -> Reply {
     }
 }
 
-/// `POST /v1/projects/{id}/messages` `{text}`: `estado message`, from the paired device's
-/// name (none for the local token). A `kind` field from older clients is ignored.
-fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
+/// `POST /v1/projects/{id}/name` `{name}`: `estado name`.
+fn rename(root: &Path, body: &[u8]) -> Reply {
     use estado_core::store::Store;
-    use estado_core::write::write_message;
+    use estado_core::write::write_name;
+    let o = match body_object(body) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let Some(name) = o.get("name").and_then(Value::as_str) else {
+        return error(400, "name must be a string");
+    };
+    let store = Store::new(root.to_path_buf());
+    match write_reply(write_name(&store, name), 400) {
+        Ok(_) => Reply::Json(200, json!({ "ok": true, "name": name.trim() })),
+        Err(r) => r,
+    }
+}
+
+/// `POST /v1/projects/{id}/messages` `{text, target?}`: `estado message`, from the paired
+/// device's name (none for the local token). A `kind` field from older clients is ignored.
+fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
+    use estado_core::ids::EntityId;
+    use estado_core::store::Store;
+    use estado_core::write::write_message_on;
     let o = match body_object(body) {
         Ok(o) => o,
         Err(r) => return r,
@@ -268,12 +289,25 @@ fn message(root: &Path, body: &[u8], who: &Who) -> Reply {
     let Some(text) = o.get("text").and_then(Value::as_str) else {
         return error(400, "text must be a string");
     };
+    let target = match o.get("target") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.parse::<EntityId>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return error(
+                    400,
+                    format!("target must be a task, question, or decision id, got {s:?}"),
+                );
+            }
+        },
+        Some(_) => return error(400, "target must be a string"),
+    };
     let from = match who {
         Who::Local => None,
         Who::Client(name) => Some(name.as_str()),
     };
     let store = Store::new(root.to_path_buf());
-    match write_reply(write_message(&store, text, from), 400) {
+    match write_reply(write_message_on(&store, text, from, target), 400) {
         Ok(out) => {
             let m = out.split_whitespace().next().unwrap_or("");
             Reply::Json(200, json!({ "ok": true, "m": m }))
@@ -305,10 +339,10 @@ pub fn projects(home: &Path) -> Value {
     let mut rows: Vec<(ProjectSummary, Vec<Value>)> = estado_core::registry::list(home)
         .into_iter()
         .map(|root| {
-            let name = estado_core::project::name(&root);
             match super::view::load_cached_board(&root) {
                 Ok(cached) => {
                     let board = &cached.board;
+                    let name = board.display_name(&root);
                     let plan = board.current();
                     let open_qs = plan.open_questions();
                     let (done, total) = plan.counts();
@@ -342,22 +376,25 @@ pub fn projects(home: &Path) -> Value {
                     };
                     (s, q_json)
                 }
-                Err(_) => (
-                    ProjectSummary {
-                        root,
-                        name,
-                        open_q: 0,
-                        done: 0,
-                        total: 0,
-                        active: 0,
-                        stalled: 0,
-                        last: None,
-                        missing: true,
-                        about: None,
-                        presence: None,
-                    },
-                    Vec::new(),
-                ),
+                Err(_) => {
+                    let name = estado_core::project::name(&root);
+                    (
+                        ProjectSummary {
+                            root,
+                            name,
+                            open_q: 0,
+                            done: 0,
+                            total: 0,
+                            active: 0,
+                            stalled: 0,
+                            last: None,
+                            missing: true,
+                            about: None,
+                            presence: None,
+                        },
+                        Vec::new(),
+                    )
+                }
             }
         })
         .collect();
@@ -452,5 +489,135 @@ mod tests {
         assert!(find(h.path(), &pid).is_none());
         // Project log on disk must remain untouched.
         assert!(proj.join(".estado/log").exists());
+    }
+
+    #[test]
+    fn projects_and_view_use_display_name_while_keeping_path_identity() {
+        let h = tempfile::tempdir().unwrap();
+        let proj = h.path().join("pf-rewrite-scratchpad");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = estado_core::project::init(&proj).unwrap();
+        estado_core::registry::add(h.path(), &proj).unwrap();
+        let pid = project_id(&proj);
+
+        // Before setting a display name, both endpoints return the folder name.
+        let list = projects(h.path());
+        assert_eq!(list["projects"][0]["id"], pid);
+        assert_eq!(list["projects"][0]["name"], "pf-rewrite-scratchpad");
+        assert_eq!(list["projects"][0]["path"], proj.display().to_string());
+        let v = crate::view::view_of_with_home(&proj, &pid, Some(h.path())).unwrap();
+        assert_eq!(v["name"], "pf-rewrite-scratchpad");
+
+        // After appending PROJECT_NAME, both endpoints return the display name,
+        // while id and path remain unchanged.
+        std::fs::write(
+            proj.join(".estado/log"),
+            "# estado log v1\n2026-12-10T15:12:03+00:00 PROJECT_NAME \"PF rewrite\"\n",
+        )
+        .unwrap();
+        let list = projects(h.path());
+        assert_eq!(list["projects"][0]["id"], pid);
+        assert_eq!(list["projects"][0]["name"], "PF rewrite");
+        assert_eq!(list["projects"][0]["path"], proj.display().to_string());
+        let v = crate::view::view_of_with_home(&proj, &pid, Some(h.path())).unwrap();
+        assert_eq!(v["name"], "PF rewrite");
+    }
+
+    #[test]
+    fn rename_endpoint_updates_project_name_and_validates() {
+        let h = tempfile::tempdir().unwrap();
+        let proj = h.path().join("pf-scratch");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = estado_core::project::init(&proj).unwrap();
+        estado_core::registry::add(h.path(), &proj).unwrap();
+        let pid = project_id(&proj);
+        let replays = Replays::default();
+
+        let post = |body: &str| {
+            let req = Request {
+                method: "POST".into(),
+                path: format!("/v1/projects/{pid}/name"),
+                query: Vec::new(),
+                token: None,
+                idempotency_key: None,
+                len: body.len(),
+                body: body.as_bytes().to_vec(),
+            };
+            route(h.path(), &req, &Who::Local, &replays)
+        };
+
+        let Reply::Json(status, body) = post(r#"{"name":"PF rewrite"}"#) else {
+            panic!("expected json");
+        };
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["name"], "PF rewrite");
+
+        let v = crate::view::view_of_with_home(&proj, &pid, Some(h.path())).unwrap();
+        assert_eq!(v["name"], "PF rewrite");
+
+        let Reply::Json(bad_status, _) = post(r#"{"name":"   "}"#) else {
+            panic!("expected json");
+        };
+        assert_eq!(bad_status, 400);
+    }
+
+    #[test]
+    fn threaded_messages_and_resolved_questions_appear_in_view() {
+        let h = tempfile::tempdir().unwrap();
+        let proj = h.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = estado_core::project::init(&proj).unwrap();
+        estado_core::registry::add(h.path(), &proj).unwrap();
+        let pid = project_id(&proj);
+        std::fs::write(
+            proj.join(".estado/log"),
+            "# estado log v1\n\
+2026-12-10T10:00:00+00:00 NEW_TASK 1 \"Build cache\"\n\
+2026-12-10T10:01:00+00:00 OPEN_QUESTION Q1 1 \"zstd or lz4?\"\n\
+2026-12-10T10:02:00+00:00 QUESTION_RECALLED Q1 accept \"zstd\"\n\
+2026-12-10T10:03:00+00:00 QUESTION_ANSWERED Q1 \"zstd\"\n\
+2026-12-10T10:04:00+00:00 OPEN_QUESTION Q2 1 \"TTL?\"\n\
+2026-12-10T10:05:00+00:00 DECISION D1 Q1 1 \"use zstd\"\n",
+        )
+        .unwrap();
+
+        let replays = Replays::default();
+        let body = r#"{"text":"Can we tune level?","target":"Q1"}"#;
+        let req = Request {
+            method: "POST".into(),
+            path: format!("/v1/projects/{pid}/messages"),
+            query: Vec::new(),
+            token: None,
+            idempotency_key: None,
+            len: body.len(),
+            body: body.as_bytes().to_vec(),
+        };
+        let Reply::Json(status, res) =
+            route(h.path(), &req, &Who::Client("phone".into()), &replays)
+        else {
+            panic!("expected json");
+        };
+        assert_eq!(status, 200);
+        assert_eq!(res["m"], "M1");
+
+        let v = crate::view::view_of_with_home(&proj, &pid, Some(h.path())).unwrap();
+        // Open questions stay in `questions`; answered/retired go in `resolved_questions`.
+        assert_eq!(v["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(v["questions"][0]["q"], "Q2");
+        assert_eq!(v["questions"][0]["state"], "open");
+
+        let resolved = v["resolved_questions"].as_array().unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0]["q"], "Q1");
+        assert_eq!(resolved[0]["state"], "answered");
+        assert_eq!(resolved[0]["resolution"], "zstd");
+        assert_eq!(resolved[0]["reply_history"][0]["how"], "accept");
+        assert_eq!(resolved[0]["reply_history"][0]["text"], "zstd");
+
+        // Threaded message carries its entity target.
+        assert_eq!(v["messages"][0]["m"], "M1");
+        assert_eq!(v["messages"][0]["target"], "Q1");
+        assert_eq!(v["messages"][0]["text"], "Can we tune level?");
     }
 }

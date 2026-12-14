@@ -247,12 +247,27 @@ export async function replyQuestionText(
 export async function sendMessage(
   server: string,
   projectId: string,
-  text: string
+  text: string,
+  target?: string | null
 ): Promise<{ ok: boolean; m?: string }> {
   return invoke("send_message", {
     server,
     projectId,
     text,
+    target: target ?? null,
+    idempotencyKey: newIdempotencyKey(),
+  });
+}
+
+export async function renameProject(
+  server: string,
+  projectId: string,
+  name: string
+): Promise<ServerSnapshot[]> {
+  return invoke<ServerSnapshot[]>("rename_project", {
+    server,
+    projectId,
+    name,
     idempotencyKey: newIdempotencyKey(),
   });
 }

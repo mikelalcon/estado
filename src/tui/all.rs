@@ -245,6 +245,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn display_name_overrides_folder_name_in_all_projects() {
+        let d = tempfile::tempdir().unwrap();
+        let named = "2026-12-10T15:20:00+00:00 PROJECT_NAME \"PF rewrite\"\n";
+        let b = project(
+            d.path(),
+            "pf-rewrite-scratchpad",
+            Some(&format!("{B}{named}")),
+        );
+        let c = project(d.path(), "C", Some(C));
+        let mut rows = vec![summarize(&b), summarize(&c)];
+        sort(&mut rows);
+        assert_eq!(rows[0].name, "PF rewrite");
+        assert_eq!(rows[1].name, "C");
+        let now: jiff::Timestamp = "2026-12-10T15:30:00Z".parse().unwrap();
+        let mut t = Terminal::new(TestBackend::new(80, 6)).unwrap();
+        t.draw(|f| render_all(f, f.area(), &rows, 0, now)).unwrap();
+        let l = super::super::project::tests::lines(t.backend().buffer());
+        assert!(l[1].starts_with("PF rewrite "), "{l:#?}");
+        assert!(l[2].starts_with("C "), "{l:#?}");
+    }
+
+    #[test]
     fn selection_keeps_two_line_entries_in_view() {
         let d = tempfile::tempdir().unwrap();
         let rows: Vec<_> = (0..6)
