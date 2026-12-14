@@ -543,8 +543,8 @@ fn view_inner(
                 } else {
                     0
                 };
-            let listening = a.active
-                && root.is_some_and(|r| estado_core::presence::listening_for(r, &a.handle));
+            let listening =
+                root.is_some_and(|r| estado_core::presence::listening_for_agent(r, board, a));
             json!({
                 "handle": a.handle,
                 "tool": a.tool,

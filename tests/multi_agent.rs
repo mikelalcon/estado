@@ -318,3 +318,99 @@ fn owner_guards_msg_attribution_and_scoped_delivery() {
     assert!(codex_inbox.contains("human note"), "{codex_inbox}");
     assert!(codex_inbox.contains("peer note"), "{codex_inbox}");
 }
+
+#[test]
+fn solo_wait_and_unscoped_waiter_report_master_listening_after_idle() {
+    use estado::presence::{Presence, listening_for, listening_for_agent, of_board};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime};
+
+    // Case 1: Unscoped waiter started BEFORE agent joined still counts as Listening for push master.
+    let (_d1, root1, home1) = project();
+    let mut w1 = Command::new(assert_cmd::cargo::cargo_bin("estado"))
+        .args(["-C", root1.to_str().unwrap(), "wait"])
+        .env("HOME", &home1)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !estado::presence::has_unscoped_waiter(&root1) {
+        assert!(
+            Instant::now() < deadline,
+            "unscoped waiter did not register"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ok(
+        &root1,
+        &home1,
+        &[
+            "join",
+            "antigravity",
+            "--handle",
+            "agy-fox",
+            "--mode",
+            "push",
+        ],
+    );
+    let board1 = estado::store::Store::new(root1.clone()).board().unwrap();
+    let future = SystemTime::now() + Duration::from_secs(20 * 60);
+    assert_eq!(of_board(&root1, &board1, future), Presence::Listening);
+    assert!(listening_for_agent(
+        &root1,
+        &board1,
+        &board1.agents["agy-fox"]
+    ));
+
+    // If master transfers to a pull agent, the unscoped push waiter must NOT falsely make pull master Listening.
+    ok(
+        &root1,
+        &home1,
+        &["join", "codex", "--handle", "codex-owl", "--mode", "pull"],
+    );
+    ok(&root1, &home1, &["master", "codex-owl"]);
+    let board1_pull = estado::store::Store::new(root1.clone()).board().unwrap();
+    assert_eq!(of_board(&root1, &board1_pull, future), Presence::Absent);
+    assert!(!listening_for_agent(
+        &root1,
+        &board1_pull,
+        &board1_pull.agents["codex-owl"]
+    ));
+    let _ = w1.kill();
+    let _ = w1.wait();
+
+    // Case 2: Explicit `--agent agy-fox` tags `<pid>-<handle>` directly and sets `listening_for`.
+    let (_d2, root2, home2) = project();
+    ok(
+        &root2,
+        &home2,
+        &[
+            "join",
+            "antigravity",
+            "--handle",
+            "agy-fox",
+            "--mode",
+            "push",
+        ],
+    );
+    let mut w2 = Command::new(assert_cmd::cargo::cargo_bin("estado"))
+        .args(["-C", root2.to_str().unwrap(), "wait", "--agent", "agy-fox"])
+        .env("HOME", &home2)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !listening_for(&root2, "agy-fox") {
+        assert!(
+            Instant::now() < deadline,
+            "scoped waiter did not tag agy-fox"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let board2 = estado::store::Store::new(root2.clone()).board().unwrap();
+    assert_eq!(of_board(&root2, &board2, future), Presence::Listening);
+    let _ = w2.kill();
+    let _ = w2.wait();
+}

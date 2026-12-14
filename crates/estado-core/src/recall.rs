@@ -321,6 +321,27 @@ pub fn has_live_waiter_for(store: &Store, handle: &str) -> bool {
     })
 }
 
+fn is_unscoped_waiter_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// True if a live unscoped `estado wait` process (registered as `.estado/wait/<pid>` without a
+/// `-<handle>` suffix) is currently running for this project.
+pub fn has_live_unscoped_waiter(store: &Store) -> bool {
+    let Ok(entries) = std::fs::read_dir(wait_dir(store)) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        is_unscoped_waiter_name(&name)
+            && std::fs::read_to_string(e.path())
+                .ok()
+                .and_then(|t| live_pid(&t))
+                .is_some()
+    })
+}
+
 /// Stop any waiter registered specifically for `handle` (without touching sibling sessions).
 pub fn stop_waiter_for_handle(store: &Store, handle: &str) {
     let dir = wait_dir(store);

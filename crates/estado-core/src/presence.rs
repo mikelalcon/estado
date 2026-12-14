@@ -49,6 +49,30 @@ pub fn listening_for(root: &Path, handle: &str) -> bool {
     crate::recall::has_live_waiter_for(&store, handle)
 }
 
+/// True if a live unscoped project-level `estado wait` process is running for `root`.
+pub fn has_unscoped_waiter(root: &Path) -> bool {
+    let store = crate::store::Store::new(root.to_path_buf());
+    crate::recall::has_live_unscoped_waiter(&store)
+}
+
+/// True if `agent` is currently backed by a live `estado wait` listener — either a handle-scoped
+/// waiter (`<pid>-<handle>`) or, for an active push master, an unscoped project waiter (`<pid>`).
+pub fn listening_for_agent(
+    root: &Path,
+    board: &crate::replay::Board,
+    agent: &crate::replay::AgentInfo,
+) -> bool {
+    if !agent.active {
+        return false;
+    }
+    if listening_for(root, &agent.handle) {
+        return true;
+    }
+    board.master.as_deref() == Some(agent.handle.as_str())
+        && agent.mode == crate::agents::DeliveryMode::Push
+        && has_unscoped_waiter(root)
+}
+
 fn recently_active(root: &Path, now: SystemTime) -> bool {
     std::fs::metadata(active_file(root))
         .and_then(|m| m.modified())
@@ -71,16 +95,19 @@ pub fn of(root: &Path, now: SystemTime) -> Presence {
 /// Master-aware project presence at `now`.
 ///
 /// When agents are registered in `board`, project-wide `Presence::Listening` requires the
-/// current active `master` itself to have a live waiter (so a pull master without a waiter
-/// or an offline master is not reported as listening solely because a non-master worker has
-/// a waiter). When `board.agents` is empty, falls back to `of(root, now)`.
+/// current active `master` itself to have a live waiter (either handle-scoped `<pid>-<handle>`,
+/// or an unscoped `<pid>` waiter when the master is a `push` agent — or when no master is
+/// registered yet). A `pull` master without a waiter is never reported as `Listening` solely
+/// because a non-master worker has a scoped waiter. When `board.agents` is empty, falls back
+/// to `of(root, now)`.
 pub fn of_board(root: &Path, board: &crate::replay::Board, now: SystemTime) -> Presence {
     if board.agents.is_empty() {
         return of(root, now);
     }
     if board
         .master_agent()
-        .is_some_and(|m| m.active && listening_for(root, &m.handle))
+        .is_some_and(|m| listening_for_agent(root, board, m))
+        || (board.master.is_none() && has_unscoped_waiter(root))
     {
         return Presence::Listening;
     }
