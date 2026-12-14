@@ -586,10 +586,25 @@ async fn add_server(
             .or(parsed.name)
             .unwrap_or_else(|| "remote".to_string());
         let name = check_server_name(&raw_name)?;
-        let (client, v) = Client::connect_any(&parsed.addrs, &parsed.fingerprint, &parsed.token)?;
+        let (client, v, discovered) =
+            Client::connect_or_discover(&parsed.addrs, &parsed.fingerprint, &parsed.token)?;
+        let (lan, other) = estado_client::partition_lan_first(&parsed.addrs);
+        let mut ordered_addrs = Vec::new();
+        if let Some(new_addr) = discovered {
+            ordered_addrs.push(new_addr);
+        }
+        if !ordered_addrs.contains(&client.addr) {
+            ordered_addrs.insert(0, client.addr.clone());
+        }
+        for a in lan.into_iter().chain(other) {
+            if !ordered_addrs.contains(&a) {
+                ordered_addrs.push(a);
+            }
+        }
+        ordered_addrs.truncate(8);
         let saved = SavedServer {
             name: name.clone(),
-            addrs: parsed.addrs,
+            addrs: ordered_addrs,
             fingerprint: parsed.fingerprint,
             token: parsed.token,
         };

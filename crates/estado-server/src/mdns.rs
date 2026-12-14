@@ -14,11 +14,13 @@ pub struct Advertiser {
     ips: Vec<Ipv4Addr>,
 }
 
+/// Only advertise RFC 1918 LAN IPv4 addresses on mDNS — never loopback or Tailscale/CGNAT
+/// (`100.64/10`), since Tailscale IPs are stable overlay addresses that do not use LAN multicast.
 fn lan_ipv4s(bound: &[SocketAddr]) -> Vec<Ipv4Addr> {
     let mut ips: Vec<Ipv4Addr> = bound
         .iter()
         .filter_map(|a| match a.ip() {
-            IpAddr::V4(v4) if !v4.is_loopback() => Some(v4),
+            IpAddr::V4(v4) if crate::net::is_lan(v4) => Some(v4),
             _ => None,
         })
         .collect();
@@ -79,5 +81,30 @@ impl Drop for Advertiser {
         if let Some(d) = self.daemon.take() {
             let _ = d.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_ipv4s_excludes_loopback_and_tailscale() {
+        let bound: Vec<SocketAddr> = [
+            "127.0.0.1:37823",
+            "100.64.0.9:37823",
+            "192.168.1.20:37823",
+            "10.0.1.5:37823",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        assert_eq!(
+            lan_ipv4s(&bound),
+            vec![
+                "10.0.1.5".parse::<Ipv4Addr>().unwrap(),
+                "192.168.1.20".parse::<Ipv4Addr>().unwrap(),
+            ]
+        );
     }
 }

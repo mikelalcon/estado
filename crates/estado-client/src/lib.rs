@@ -35,6 +35,8 @@ pub fn same(a: &str, b: &str) -> bool {
 }
 
 const CONNECT: Duration = Duration::from_secs(5);
+/// Shorter connect timeout for LAN probes when fallback addresses (e.g. Tailscale) exist.
+const LAN_CONNECT: Duration = Duration::from_secs(2);
 const READ: Duration = Duration::from_secs(15);
 /// Longer than the server's 15 s keep-alive pings.
 const EVENTS_READ: Duration = Duration::from_secs(40);
@@ -139,6 +141,14 @@ impl Client {
     }
 
     fn connect(&self, read: Duration) -> Result<Tls, String> {
+        self.connect_with_timeout(CONNECT, read)
+    }
+
+    fn connect_with_timeout(
+        &self,
+        connect_timeout: Duration,
+        read: Duration,
+    ) -> Result<Tls, String> {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -155,7 +165,8 @@ impl Client {
             .map_err(|e| format!("{}: {e}", self.addr))?
             .next()
             .ok_or_else(|| format!("{}: no address", self.addr))?;
-        let tcp = TcpStream::connect_timeout(&sa, CONNECT).map_err(|e| format!("{sa}: {e}"))?;
+        let tcp =
+            TcpStream::connect_timeout(&sa, connect_timeout).map_err(|e| format!("{sa}: {e}"))?;
         tcp.set_read_timeout(Some(read))
             .map_err(|e| e.to_string())?;
         tcp.set_write_timeout(Some(READ))
@@ -215,7 +226,18 @@ impl Client {
         body: Option<&Value>,
         headers: &[(&str, &str)],
     ) -> Result<(u16, Value), String> {
-        let mut tls = self.connect(READ)?;
+        self.request_with_timeout(method, path, body, headers, CONNECT)
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+        connect_timeout: Duration,
+    ) -> Result<(u16, Value), String> {
+        let mut tls = self.connect_with_timeout(connect_timeout, READ)?;
         self.send(&mut tls, method, path, body, headers)?;
         let mut raw = Vec::new();
         match (&mut tls).take(MAX_RESPONSE + 1).read_to_end(&mut raw) {
@@ -264,47 +286,124 @@ impl Client {
         self.request("POST", path, Some(body))
     }
 
-    /// Try each address in order until one responds to `GET /v1/projects`.
+    fn try_projects(&self, connect_timeout: Duration) -> Result<Value, ConnectErr> {
+        match self.request_with_timeout("GET", "/v1/projects", None, &[], connect_timeout) {
+            Ok((200, v)) => Ok(v),
+            Ok((code @ (401 | 403), v)) => Err(ConnectErr::Fatal(format!(
+                "{}: {}",
+                self.addr,
+                api_error(code, &v)
+            ))),
+            Ok((code, v)) => Err(ConnectErr::Transport(format!(
+                "{}: {}",
+                self.addr,
+                api_error(code, &v)
+            ))),
+            Err(e) if e.contains("does not match the pinned fingerprint") => {
+                Err(ConnectErr::Fatal(e))
+            }
+            Err(e) => Err(ConnectErr::Transport(e)),
+        }
+    }
+
+    fn try_addrs(
+        addrs: &[String],
+        fingerprint: &str,
+        token: &str,
+        connect_timeout: Duration,
+        errors: &mut Vec<String>,
+    ) -> Result<Option<(Client, Value)>, String> {
+        for addr in addrs {
+            let client = Client::new(addr, fingerprint, token);
+            match client.try_projects(connect_timeout) {
+                Ok(v) => return Ok(Some((client, v))),
+                Err(ConnectErr::Fatal(e)) => return Err(e),
+                Err(ConnectErr::Transport(e)) => errors.push(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Try each address, always preferring loopback/RFC1918 LAN addresses ahead of
+    /// Tailscale/remote fallbacks, until one responds to `GET /v1/projects`. Stops
+    /// immediately on auth or certificate-pin errors; otherwise reports every address error.
     pub fn connect_any(
         addrs: &[String],
         fingerprint: &str,
         token: &str,
     ) -> Result<(Client, Value), String> {
-        let mut last_err = "no server address configured".to_string();
-        for addr in addrs {
-            let client = Client::new(addr, fingerprint, token);
-            match client.projects() {
-                Ok(v) => return Ok((client, v)),
-                Err(e) => last_err = e,
-            }
+        if addrs.is_empty() {
+            return Err("no server address configured".into());
         }
-        Err(last_err)
+        let (lan, other) = partition_lan_first(addrs);
+        let mut errors = Vec::new();
+        let lan_timeout = if other.is_empty() {
+            CONNECT
+        } else {
+            LAN_CONNECT
+        };
+        if let Some(hit) = Self::try_addrs(&lan, fingerprint, token, lan_timeout, &mut errors)? {
+            return Ok(hit);
+        }
+        if let Some(hit) = Self::try_addrs(&other, fingerprint, token, CONNECT, &mut errors)? {
+            return Ok(hit);
+        }
+        Err(errors.join("; "))
     }
 
-    /// Try each saved address first; if all fail, browse LAN mDNS (`_estado._tcp.local.`)
-    /// for a server advertising the same certificate fingerprint prefix and verify the full
-    /// 64-char SHA-256 pin before sending the Bearer token. Returns the newly discovered
-    /// `IP:PORT` in the third tuple element when mDNS rescued the connection.
+    /// Prefer local/LAN addresses first:
+    /// 1. Try saved loopback / RFC 1918 LAN addresses (short connect timeout when fallbacks exist).
+    /// 2. If none connect, browse LAN mDNS (`_estado._tcp.local.`) for a server advertising the
+    ///    same certificate fingerprint prefix and verify the full 64-char SHA-256 pin before
+    ///    sending the Bearer token.
+    /// 3. Finally fall back to saved Tailscale (`100.64/10`) or other remote addresses.
+    ///
+    /// Returns the newly discovered `IP:PORT` in the third tuple element when mDNS rescued
+    /// the connection.
     pub fn connect_or_discover(
         addrs: &[String],
         fingerprint: &str,
         token: &str,
     ) -> Result<(Client, Value, Option<String>), String> {
-        match Client::connect_any(addrs, fingerprint, token) {
-            Ok((client, v)) => Ok((client, v, None)),
-            Err(first_err) => {
-                let found: Vec<String> =
-                    discover::discover_by_fingerprint(fingerprint, Duration::from_secs(2))
-                        .into_iter()
-                        .filter(|a| !addrs.contains(a))
-                        .collect();
-                if found.is_empty() {
-                    return Err(first_err);
-                }
-                let (client, v) = Client::connect_any(&found, fingerprint, token)?;
-                let discovered = client.addr.clone();
-                Ok((client, v, Some(discovered)))
-            }
+        let (lan, other) = partition_lan_first(addrs);
+        let mut errors = Vec::new();
+        let lan_timeout = if other.is_empty() {
+            CONNECT
+        } else {
+            LAN_CONNECT
+        };
+        if let Some((client, v)) =
+            Self::try_addrs(&lan, fingerprint, token, lan_timeout, &mut errors)?
+        {
+            return Ok((client, v, None));
+        }
+
+        let mdns_timeout = if other.is_empty() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(800)
+        };
+        let found: Vec<String> = discover::discover_by_fingerprint(fingerprint, mdns_timeout)
+            .into_iter()
+            .filter(|a| !lan.contains(a))
+            .collect();
+        if let Some((client, v)) =
+            Self::try_addrs(&found, fingerprint, token, LAN_CONNECT, &mut errors)?
+        {
+            let discovered = client.addr.clone();
+            return Ok((client, v, Some(discovered)));
+        }
+
+        if let Some((client, v)) =
+            Self::try_addrs(&other, fingerprint, token, CONNECT, &mut errors)?
+        {
+            return Ok((client, v, None));
+        }
+
+        if errors.is_empty() {
+            Err("no server address configured".into())
+        } else {
+            Err(errors.join("; "))
         }
     }
 
@@ -442,6 +541,29 @@ impl Client {
     }
 }
 
+enum ConnectErr {
+    /// Auth (`401`/`403`) or certificate-pin mismatch: retrying other IPs would only mask it.
+    Fatal(String),
+    /// Network / timeout / transient error: keep trying fallback addresses.
+    Transport(String),
+}
+
+/// Split addresses into `(lan_or_loopback, other)` while deduplicating and preserving order.
+pub fn partition_lan_first(addrs: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut lan = Vec::new();
+    let mut other = Vec::new();
+    for a in addrs {
+        if discover::is_lan_or_loopback_addr(a) {
+            if !lan.contains(a) {
+                lan.push(a.clone());
+            }
+        } else if !other.contains(a) {
+            other.push(a.clone());
+        }
+    }
+    (lan, other)
+}
+
 fn api_error(code: u16, v: &Value) -> String {
     v["error"]
         .as_str()
@@ -477,5 +599,30 @@ impl Iterator for Events {
                 data.push_str(d.trim_start());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_lan_first_prefers_lan_and_dedups() {
+        let addrs: Vec<String> = [
+            "100.64.0.9:37823",
+            "192.168.1.20:37823",
+            "100.64.0.9:37823",
+            "10.0.0.5:37823",
+            "127.0.0.1:37823",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (lan, other) = partition_lan_first(&addrs);
+        assert_eq!(
+            lan,
+            vec!["192.168.1.20:37823", "10.0.0.5:37823", "127.0.0.1:37823",]
+        );
+        assert_eq!(other, vec!["100.64.0.9:37823"]);
     }
 }

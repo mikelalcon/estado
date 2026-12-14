@@ -3,6 +3,7 @@ package dev.estado.desktop
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.wifi.WifiManager
 import android.os.Bundle
@@ -12,6 +13,8 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
@@ -40,6 +43,21 @@ class MainActivity : TauriActivity() {
     val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     multicastLock = wifi?.createMulticastLock("estado-mdns")?.apply {
       setReferenceCounted(false)
+    }
+
+    requestLocalNetworkPermissionIfNeeded()
+  }
+
+  private fun requestLocalNetworkPermissionIfNeeded() {
+    val perm = "android.permission.ACCESS_LOCAL_NETWORK"
+    val exists = try {
+      packageManager.getPermissionInfo(perm, 0)
+      true
+    } catch (_: Exception) {
+      false
+    }
+    if (exists && ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
+      ActivityCompat.requestPermissions(this, arrayOf(perm), 4801)
     }
   }
 

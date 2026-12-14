@@ -6,16 +6,30 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 /// The server's port when `--listen` gives none: "ESTAD" on a phone keypad.
 pub const DEFAULT_PORT: u16 = 37823;
 
-/// LAN (10/8, 172.16/12, 192.168/16) or Tailscale / carrier-grade NAT (100.64/10).
-pub fn is_private(ip: Ipv4Addr) -> bool {
+/// RFC 1918 local-network IPv4 address (10/8, 172.16/12, 192.168/16).
+pub fn is_lan(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
-    a == 10
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 168)
-        || (a == 100 && (64..=127).contains(&b))
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
 
-/// 127.0.0.1 first, then every private IPv4 address of an interface that is up.
+/// Tailscale / carrier-grade NAT IPv4 address (100.64/10).
+pub fn is_cgnat(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+/// LAN (10/8, 172.16/12, 192.168/16) or Tailscale / carrier-grade NAT (100.64/10).
+pub fn is_private(ip: Ipv4Addr) -> bool {
+    is_lan(ip) || is_cgnat(ip)
+}
+
+/// Order private IPv4 addresses so RFC 1918 LAN addresses always come before
+/// Tailscale / CGNAT (100.64/10), preserving OS interface order within each group.
+fn sort_private_lan_first(ips: &mut [Ipv4Addr]) {
+    ips.sort_by_key(|ip| if is_lan(*ip) { 0u8 } else { 1u8 });
+}
+
+/// 127.0.0.1 first, then RFC 1918 LAN addresses, then Tailscale / CGNAT addresses.
 pub fn local_addrs() -> Vec<Ipv4Addr> {
     let mut out = vec![Ipv4Addr::LOCALHOST];
     // SAFETY: getifaddrs fills a linked list we only read, then free with freeifaddrs.
@@ -42,6 +56,7 @@ pub fn local_addrs() -> Vec<Ipv4Addr> {
         }
         libc::freeifaddrs(head);
     }
+    sort_private_lan_first(&mut out[1..]);
     out
 }
 
@@ -107,6 +122,26 @@ mod tests {
         let mut d = a.clone();
         d.dedup();
         assert_eq!(a, d);
+    }
+
+    #[test]
+    fn sort_private_puts_lan_before_tailscale() {
+        let mut ips = vec![
+            ip("100.64.0.9"),
+            ip("192.168.1.20"),
+            ip("100.64.0.1"),
+            ip("10.0.0.5"),
+        ];
+        sort_private_lan_first(&mut ips);
+        assert_eq!(
+            ips,
+            vec![
+                ip("192.168.1.20"),
+                ip("10.0.0.5"),
+                ip("100.64.0.9"),
+                ip("100.64.0.1"),
+            ]
+        );
     }
 
     #[test]
