@@ -257,6 +257,13 @@ export async function sendMessage(
   });
 }
 
+export async function forgetProject(
+  server: string,
+  projectId: string
+): Promise<ServerSnapshot[]> {
+  return invoke<ServerSnapshot[]>("forget_project", { server, projectId });
+}
+
 export async function addServer(
   pairUrl: string,
   customName?: string

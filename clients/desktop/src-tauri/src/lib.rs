@@ -572,6 +572,36 @@ async fn send_message(
 }
 
 #[tauri::command]
+async fn forget_project(
+    app: AppHandle,
+    state: State<'_, SharedState>,
+    server: String,
+    project_id: String,
+) -> Result<Vec<ServerSnapshot>, String> {
+    let st = Arc::clone(state.inner());
+    blocking(move || {
+        let client = st.client_for(&server)?;
+        client.forget_project(&project_id)?;
+        let saved = if server == "local" {
+            None
+        } else {
+            load_servers(&st.home)
+                .into_iter()
+                .find(|s| s.name == server)
+        };
+        let (client_opt, snap) = fetch_snapshot(&st.home, &server, saved.as_ref());
+        if let Some(c) = client_opt {
+            lock(&st.clients).insert(server.clone(), c);
+        }
+        lock(&st.snapshots).insert(server, snap.clone());
+        let _ = app.emit("estado://server-update", &snap);
+        update_tray_badge(&app, &st);
+        Ok(st.ordered_snapshots())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn add_server(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -796,6 +826,7 @@ pub fn run() {
             reply_question,
             reply_question_text,
             send_message,
+            forget_project,
             add_server,
             remove_remote_server,
             pair_local_device,

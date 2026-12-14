@@ -518,6 +518,18 @@ impl Client {
         }
     }
 
+    /// `POST /v1/projects/{id}/forget`: remove a project from the server's registry
+    /// (does not delete any files on disk).
+    pub fn forget_project(&self, id: &str) -> Result<Value, String> {
+        let body = serde_json::json!({});
+        let (code, v) = self.request("POST", &format!("/v1/projects/{id}/forget"), Some(&body))?;
+        if code == 200 {
+            Ok(v)
+        } else {
+            Err(api_error(code, &v))
+        }
+    }
+
     /// Open `/v1/events`: an iterator of `(event name, data)`. Fails with the status and
     /// error when the server refuses.
     pub fn events(&self) -> Result<Events, String> {

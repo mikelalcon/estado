@@ -50,6 +50,7 @@ fn method_for(parts: &[&str]) -> Option<&'static str> {
         ["v1", "projects", _, "log" | "view"] => Some("GET"),
         ["v1", "projects", _, "messages"] => Some("POST"),
         ["v1", "projects", _, "questions", _, "reply"] => Some("POST"),
+        ["v1", "projects", _, "forget"] => Some("POST"),
         _ => None,
     }
 }
@@ -155,6 +156,7 @@ fn project_route(
         },
         ["questions", q, "reply"] => reply(root, q, &req.body),
         ["messages"] => message(root, &req.body, who),
+        ["forget"] => forget(home, root),
         _ => error(404, format!("no such endpoint: {}", req.path)),
     }
 }
@@ -242,6 +244,15 @@ fn reply(root: &Path, q: &str, body: &[u8]) -> Reply {
     match write_reply(write_recall(&store, q, how, n), 409) {
         Ok(out) => Reply::Json(200, json!({ "ok": true, "result": out })),
         Err(r) => r,
+    }
+}
+
+/// `POST /v1/projects/{id}/forget`: unregister a project from `~/.estado/projects`
+/// without touching any files on disk.
+fn forget(home: &Path, root: &Path) -> Reply {
+    match estado_core::registry::forget(home, root) {
+        Ok(()) => Reply::Json(200, json!({ "ok": true })),
+        Err(e) => error(500, format!("cannot update project registry: {e}")),
     }
 }
 
@@ -411,5 +422,35 @@ mod tests {
             Some(Who::Client("pixel".into()))
         );
         assert_eq!(authorize(h.path(), None, ip("127.0.0.1")), None);
+    }
+
+    #[test]
+    fn forget_endpoint_unregisters_project_without_deleting_files() {
+        let h = tempfile::tempdir().unwrap();
+        let proj = h.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj = estado_core::project::init(&proj).unwrap();
+        estado_core::registry::add(h.path(), &proj).unwrap();
+        let pid = project_id(&proj);
+        assert!(find(h.path(), &pid).is_some());
+
+        let req = Request {
+            method: "POST".into(),
+            path: format!("/v1/projects/{pid}/forget"),
+            query: Vec::new(),
+            token: None,
+            idempotency_key: None,
+            len: 2,
+            body: b"{}".to_vec(),
+        };
+        let replays = Replays::default();
+        let Reply::Json(status, body) = route(h.path(), &req, &Who::Local, &replays) else {
+            panic!("expected json reply");
+        };
+        assert_eq!(status, 200);
+        assert_eq!(body["ok"], true);
+        assert!(find(h.path(), &pid).is_none());
+        // Project log on disk must remain untouched.
+        assert!(proj.join(".estado/log").exists());
     }
 }

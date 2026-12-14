@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Menu, Terminal } from "lucide-react";
 import {
   addServer,
+  forgetProject,
   getProjectView,
   listServers,
   notifyUrgentQuestion,
@@ -32,7 +33,12 @@ import {
   shouldNotifyQuestion,
   type AppSettings,
 } from "./settings";
-import type { DrawerSelection, ProjectView, ServerSnapshot } from "./types";
+import type {
+  DrawerSelection,
+  ProjectSummary,
+  ProjectView,
+  ServerSnapshot,
+} from "./types";
 import { INBOX_PROJECT_ID } from "./types";
 
 interface Toast {
@@ -516,6 +522,55 @@ export default function App() {
     }
   };
 
+  const handleForgetProject = async (
+    server: string,
+    projectId: string,
+    projectName: string
+  ) => {
+    try {
+      const list = await forgetProject(server, projectId);
+      setServers(list);
+      if (selectedServer === server && selectedProjectId === projectId) {
+        setSelectedProjectId(null);
+        setView(null);
+        setDrawer(null);
+        pickDefaultProject(list);
+      }
+      pushToast(`Removed ${projectName} from list`);
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
+  const handleCleanMissing = async (
+    server: string,
+    missing: ProjectSummary[]
+  ) => {
+    try {
+      let list: ServerSnapshot[] | null = null;
+      for (const p of missing) {
+        list = await forgetProject(server, p.id);
+      }
+      if (list) {
+        setServers(list);
+        if (
+          selectedServer === server &&
+          missing.some((p) => p.id === selectedProjectId)
+        ) {
+          setSelectedProjectId(null);
+          setView(null);
+          setDrawer(null);
+          pickDefaultProject(list);
+        }
+      }
+      pushToast(
+        `Cleaned ${missing.length} missing project${missing.length === 1 ? "" : "s"}`
+      );
+    } catch (err) {
+      pushToast(String(err), "err");
+    }
+  };
+
   const handlePaletteSelect = useCallback(
     (srv: string, pid: string, nextDrawer?: DrawerSelection) => {
       if (srv === selectedServer && pid === selectedProjectId) {
@@ -567,6 +622,12 @@ export default function App() {
           onOpenPairPhone={() => setPairOpen(true)}
           onOpenSettings={() => setSettingsOpen(true)}
           onRemoveServer={(name) => void handleRemoveServer(name)}
+          onForgetProject={(srv, pid, pname) =>
+            void handleForgetProject(srv, pid, pname)
+          }
+          onCleanMissing={(srv, missing) =>
+            void handleCleanMissing(srv, missing)
+          }
           onRefresh={() => void handleRefresh()}
         />
       </div>
@@ -606,6 +667,12 @@ export default function App() {
                 setSettingsOpen(true);
               }}
               onRemoveServer={(name) => void handleRemoveServer(name)}
+              onForgetProject={(srv, pid, pname) =>
+                void handleForgetProject(srv, pid, pname)
+              }
+              onCleanMissing={(srv, missing) =>
+                void handleCleanMissing(srv, missing)
+              }
               onRefresh={() => void handleRefresh()}
               onCloseMobile={() => setSidebarOpen(false)}
             />
