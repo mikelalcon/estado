@@ -1,8 +1,10 @@
 package dev.estado.desktop
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.view.View
@@ -16,6 +18,7 @@ import org.json.JSONObject
 
 class MainActivity : TauriActivity() {
   private var voiceWebView: WebView? = null
+  private var multicastLock: WifiManager.MulticastLock? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
@@ -33,6 +36,29 @@ class MainActivity : TauriActivity() {
       v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
       insets
     }
+
+    val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    multicastLock = wifi?.createMulticastLock("estado-mdns")?.apply {
+      setReferenceCounted(false)
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    try {
+      multicastLock?.acquire()
+    } catch (_: Exception) {
+    }
+  }
+
+  override fun onPause() {
+    try {
+      if (multicastLock?.isHeld == true) {
+        multicastLock?.release()
+      }
+    } catch (_: Exception) {
+    }
+    super.onPause()
   }
 
   override fun onWebViewCreate(webView: WebView) {

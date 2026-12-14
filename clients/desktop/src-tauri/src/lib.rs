@@ -1,6 +1,7 @@
 use estado_client::Client;
 use estado_client::servers::{
-    SavedServer, check_server_name, load_servers, parse_pair_url, remove_server, save_server,
+    SavedServer, check_server_name, load_servers, parse_pair_url, prepend_server_addr,
+    remove_server, save_server,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -88,7 +89,11 @@ impl AppState {
             .into_iter()
             .find(|s| s.name == server)
             .ok_or_else(|| format!("unknown server: {server}"))?;
-        let (c, _) = Client::connect_any(&saved.addrs, &saved.fingerprint, &saved.token)?;
+        let (c, _, discovered) =
+            Client::connect_or_discover(&saved.addrs, &saved.fingerprint, &saved.token)?;
+        if let Some(new_addr) = discovered {
+            let _ = prepend_server_addr(&self.home, &saved.name, &new_addr);
+        }
         lock(&self.clients).insert(server.to_string(), c.clone());
         Ok(c)
     }
@@ -264,8 +269,11 @@ fn fetch_snapshot(
             ),
         }
     } else if let Some(s) = saved {
-        match Client::connect_any(&s.addrs, &s.fingerprint, &s.token) {
-            Ok((client, v)) => {
+        match Client::connect_or_discover(&s.addrs, &s.fingerprint, &s.token) {
+            Ok((client, v, discovered)) => {
+                if let Some(new_addr) = discovered {
+                    let _ = prepend_server_addr(home, &s.name, &new_addr);
+                }
                 let addr = Some(client.addr.clone());
                 let snap = ServerSnapshot {
                     name: s.name.clone(),
@@ -319,8 +327,18 @@ fn spawn_watcher(app: AppHandle, state: SharedState, name: String, saved: Option
     }
     std::thread::spawn(move || {
         let mut backoff = Duration::from_secs(1);
+        let mut saved = saved;
         while !stop.load(Ordering::Relaxed) {
             let (client_opt, snap) = fetch_snapshot(&state.home, &name, saved.as_ref());
+            // Keep the watcher's in-memory address list up to date if mDNS discovered a new IP.
+            if let (Some(s), Some(active_addr)) = (saved.as_mut(), snap.addr.as_ref())
+                && snap.online
+                && s.addrs.first() != Some(active_addr)
+            {
+                s.addrs.retain(|a| a != active_addr);
+                s.addrs.insert(0, active_addr.clone());
+                s.addrs.truncate(8);
+            }
             {
                 let mut clients = lock(&state.clients);
                 match &client_opt {

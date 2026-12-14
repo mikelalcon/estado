@@ -162,6 +162,24 @@ pub fn save_server(home: &Path, mut entry: SavedServer) -> Result<Vec<SavedServe
     Ok(all)
 }
 
+/// Move or prepend `addr` at the front of a saved server's address list (keeping up to 8
+/// addresses so Tailscale + newly discovered LAN IPs both remain available).
+pub fn prepend_server_addr(home: &Path, name: &str, addr: &str) -> Result<bool, String> {
+    let mut all = load_servers(home);
+    let Some(entry) = all.iter_mut().find(|s| s.name == name) else {
+        return Ok(false);
+    };
+    if entry.addrs.first().map(String::as_str) == Some(addr) {
+        return Ok(false);
+    }
+    entry.addrs.retain(|a| a != addr);
+    entry.addrs.insert(0, addr.to_string());
+    entry.addrs.truncate(8);
+    let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+    write_private_file(&servers_file(home), format!("{json}\n").as_bytes())?;
+    Ok(true)
+}
+
 /// Remove a saved remote server by name. Returns true if it existed.
 pub fn remove_server(home: &Path, name: &str) -> Result<bool, String> {
     let mut all = load_servers(home);
@@ -238,6 +256,13 @@ mod tests {
         .unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].token, "t2");
+        assert!(prepend_server_addr(d.path(), "studio", "192.168.1.44:37823").unwrap());
+        assert!(!prepend_server_addr(d.path(), "studio", "192.168.1.44:37823").unwrap());
+        let after = load_servers(d.path());
+        assert_eq!(
+            after[0].addrs,
+            vec!["192.168.1.44:37823", "100.64.0.10:37823"]
+        );
         assert!(remove_server(d.path(), "studio").unwrap());
         assert!(!remove_server(d.path(), "studio").unwrap());
         assert!(load_servers(d.path()).is_empty());

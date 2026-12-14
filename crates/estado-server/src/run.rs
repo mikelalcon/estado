@@ -2,7 +2,7 @@
 
 use super::creds::{self, Creds};
 use super::limits::{DeadlineSock, Pending, PerIp, Slot, Streams};
-use super::{api, http, net, watch};
+use super::{api, http, mdns, net, watch};
 use estado_core::store::CmdError;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -238,6 +238,7 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
         });
     }
     let port = port.unwrap_or(net::DEFAULT_PORT);
+    let mut advertiser = mdns::Advertiser::start(&creds.fingerprint, port, &bound);
     let exe = estado_core::recall::exe_stamp();
     let mut last_scan = Instant::now();
     loop {
@@ -251,20 +252,26 @@ pub fn serve(home: &Path, listen_on: &[String], stop_on_eof: bool) -> Result<(),
                 "estado: estado was updated; stopping so the new version can start"
             );
             let _ = out.flush();
+            drop(advertiser);
             std::process::exit(0);
         }
         if fixed || last_scan.elapsed() < RESCAN {
             continue;
         }
         last_scan = Instant::now();
+        let mut added = false;
         for ip in net::local_addrs() {
             let a = SocketAddr::new(ip.into(), port);
             if !bound.contains(&a) && listen(&ctx, a).is_ok() {
                 bound.push(a);
+                added = true;
                 let mut out = std::io::stdout();
                 let _ = writeln!(out, "estado: also serving on https://{a}");
                 let _ = out.flush();
             }
+        }
+        if added {
+            advertiser.update(&bound);
         }
     }
 }

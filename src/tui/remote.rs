@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use estado_client::Client;
-use estado_client::servers::{SavedServer, load_servers};
+use estado_client::servers::{SavedServer, load_servers, prepend_server_addr};
 use serde_json::Value;
 
 use crate::cli::RecallHow;
@@ -264,7 +264,12 @@ pub fn connect_server(home: &Path, name: &str) -> Result<(Client, Value), String
         .ok_or_else(|| {
             format!("no saved server named {name:?} (connect one with `estado connect <PAIR_URL>`)")
         })?;
-    Client::connect_any(&saved.addrs, &saved.fingerprint, &saved.token)
+    let (client, v, discovered) =
+        Client::connect_or_discover(&saved.addrs, &saved.fingerprint, &saved.token)?;
+    if let Some(new_addr) = discovered {
+        let _ = prepend_server_addr(home, &saved.name, &new_addr);
+    }
+    Ok((client, v))
 }
 
 /// Result of probing all saved remote servers for the All-Projects screen.
@@ -296,7 +301,14 @@ pub fn fetch_all_remote(home: &Path, only_server: Option<&str>) -> RemoteFetch {
 
     for (name, saved) in targets {
         let res = match saved {
-            Some(s) => Client::connect_any(&s.addrs, &s.fingerprint, &s.token),
+            Some(s) => Client::connect_or_discover(&s.addrs, &s.fingerprint, &s.token).map(
+                |(c, v, discovered)| {
+                    if let Some(new_addr) = discovered {
+                        let _ = prepend_server_addr(home, &s.name, &new_addr);
+                    }
+                    (c, v)
+                },
+            ),
             None => Client::local(home).and_then(|c| c.projects().map(|v| (c, v))),
         };
         match res {

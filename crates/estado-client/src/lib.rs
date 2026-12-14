@@ -1,6 +1,7 @@
 //! A small HTTPS client for `estado serve` that trusts exactly one certificate: the one
 //! whose SHA-256 fingerprint it was paired with (or read from `~/.estado/server/local`).
 
+pub mod discover;
 pub mod servers;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -278,6 +279,33 @@ impl Client {
             }
         }
         Err(last_err)
+    }
+
+    /// Try each saved address first; if all fail, browse LAN mDNS (`_estado._tcp.local.`)
+    /// for a server advertising the same certificate fingerprint prefix and verify the full
+    /// 64-char SHA-256 pin before sending the Bearer token. Returns the newly discovered
+    /// `IP:PORT` in the third tuple element when mDNS rescued the connection.
+    pub fn connect_or_discover(
+        addrs: &[String],
+        fingerprint: &str,
+        token: &str,
+    ) -> Result<(Client, Value, Option<String>), String> {
+        match Client::connect_any(addrs, fingerprint, token) {
+            Ok((client, v)) => Ok((client, v, None)),
+            Err(first_err) => {
+                let found: Vec<String> =
+                    discover::discover_by_fingerprint(fingerprint, Duration::from_secs(2))
+                        .into_iter()
+                        .filter(|a| !addrs.contains(a))
+                        .collect();
+                if found.is_empty() {
+                    return Err(first_err);
+                }
+                let (client, v) = Client::connect_any(&found, fingerprint, token)?;
+                let discovered = client.addr.clone();
+                Ok((client, v, Some(discovered)))
+            }
+        }
     }
 
     /// `GET /v1/projects`: returns the JSON response on HTTP 200.

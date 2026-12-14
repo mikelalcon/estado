@@ -5,6 +5,7 @@ pub use estado_client as client;
 pub mod creds;
 pub mod http;
 pub mod limits;
+pub mod mdns;
 pub mod net;
 pub mod run;
 pub mod view;
