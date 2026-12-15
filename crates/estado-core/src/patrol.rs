@@ -290,6 +290,7 @@ pub fn evaluate_patrol(
                 telemetry: tel_by_principal.get(&a.principal_id).copied().cloned(),
                 agent: a.clone(),
                 same_epic_bonus: false,
+                peer_active_area_tags: Vec::new(),
             })
             .collect();
 

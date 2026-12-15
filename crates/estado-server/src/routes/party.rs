@@ -11,7 +11,8 @@ use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use estado_core::clock;
 use estado_core::dispatch::{
-    DispatchCandidate, ScoredCandidate, is_eligible_for_pull, score_candidate, score_candidates,
+    DispatchCandidate, ScoredCandidate, compute_area_collision_penalty, is_eligible_for_pull,
+    score_candidate, score_candidates,
 };
 use estado_core::domain::{PrincipalKind, Task, TaskLease, TaskStatus};
 use estado_core::identity::{
@@ -442,22 +443,35 @@ async fn recommend_dispatch(
                 .into_iter()
                 .map(|t| (t.principal_id.clone(), t))
                 .collect();
-            let task_epics: HashMap<TaskId, EpicId> = all_tasks
-                .into_iter()
-                .filter_map(|t| t.epic_id.map(|e| (t.id, e)))
-                .collect();
+            let mut task_epics: HashMap<TaskId, EpicId> = HashMap::new();
+            let mut task_area_tags: HashMap<TaskId, Vec<String>> = HashMap::new();
+            for t in all_tasks {
+                if let Some(e) = t.epic_id {
+                    task_epics.insert(t.id.clone(), e);
+                }
+                if !t.area_tags.is_empty() {
+                    task_area_tags.insert(t.id, t.area_tags);
+                }
+            }
 
             let mut lease_counts: HashMap<PrincipalId, u32> = HashMap::new();
             let mut active_epics_by_holder: HashMap<PrincipalId, HashSet<EpicId>> = HashMap::new();
+            let mut active_areas_by_holder: HashMap<PrincipalId, Vec<String>> = HashMap::new();
             for l in leases {
                 *lease_counts
                     .entry(l.holder_principal_id.clone())
                     .or_insert(0) += 1;
                 if let Some(eid) = task_epics.get(&l.task_id) {
                     active_epics_by_holder
-                        .entry(l.holder_principal_id)
+                        .entry(l.holder_principal_id.clone())
                         .or_default()
                         .insert(eid.clone());
+                }
+                if let Some(tags) = task_area_tags.get(&l.task_id) {
+                    active_areas_by_holder
+                        .entry(l.holder_principal_id)
+                        .or_default()
+                        .extend(tags.iter().cloned());
                 }
             }
 
@@ -471,12 +485,24 @@ async fn recommend_dispatch(
                             .get(&agent.principal_id)
                             .is_some_and(|set| set.contains(eid))
                     });
+                    let mut peer_active_area_tags: Vec<String> = Vec::new();
+                    let mut seen_peer_tags: HashSet<String> = HashSet::new();
+                    for (holder_id, tags) in &active_areas_by_holder {
+                        if holder_id != &agent.principal_id {
+                            for tag in tags {
+                                if seen_peer_tags.insert(tag.clone()) {
+                                    peer_active_area_tags.push(tag.clone());
+                                }
+                            }
+                        }
+                    }
                     let tel = tel_map.get(&agent.principal_id).cloned();
                     DispatchCandidate {
                         agent,
                         telemetry: tel,
                         active_lease_count,
                         same_epic_bonus,
+                        peer_active_area_tags,
                     }
                 })
                 .collect();
@@ -573,11 +599,29 @@ async fn pull_next_task(
                 .iter()
                 .filter_map(|t| t.epic_id.as_ref().map(|e| (t.id.clone(), e.clone())))
                 .collect();
+            let task_area_tags: HashMap<TaskId, Vec<String>> = all_tasks
+                .iter()
+                .filter(|t| !t.area_tags.is_empty())
+                .map(|t| (t.id.clone(), t.area_tags.clone()))
+                .collect();
             let holder_epics: HashSet<EpicId> = active_leases
                 .iter()
                 .filter(|l| l.holder_principal_id == auth.principal.id)
                 .filter_map(|l| task_epics.get(&l.task_id).cloned())
                 .collect();
+            let mut peer_active_area_tags: Vec<String> = Vec::new();
+            let mut seen_peer_tags: HashSet<String> = HashSet::new();
+            for lease in &active_leases {
+                if lease.holder_principal_id != auth.principal.id
+                    && let Some(tags) = task_area_tags.get(&lease.task_id)
+                {
+                    for tag in tags {
+                        if seen_peer_tags.insert(tag.clone()) {
+                            peer_active_area_tags.push(tag.clone());
+                        }
+                    }
+                }
+            }
 
             let mut eligible: Vec<(Task, i32)> = Vec::new();
             let mut last_reject_reason: Option<&'static str> = None;
@@ -600,6 +644,7 @@ async fn pull_next_task(
                             .epic_id
                             .as_ref()
                             .is_some_and(|e| holder_epics.contains(e)),
+                        peer_active_area_tags: peer_active_area_tags.clone(),
                     };
                     match is_eligible_for_pull(task, &cand, now_ms) {
                         Ok(()) => {
@@ -622,7 +667,11 @@ async fn pull_next_task(
                         } else {
                             0
                         };
-                        eligible.push((task.clone(), bonus));
+                        let (collision_delta, _) = compute_area_collision_penalty(
+                            &task.area_tags,
+                            &peer_active_area_tags,
+                        );
+                        eligible.push((task.clone(), bonus + collision_delta));
                     }
                 }
             }

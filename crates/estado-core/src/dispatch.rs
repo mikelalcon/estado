@@ -7,9 +7,16 @@ use crate::identity::{
 };
 use crate::ids::PrincipalId;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Heartbeat age beyond which an agent's telemetry is considered stale (120 seconds).
 pub const TELEMETRY_STALE_MS: i64 = 120_000;
+
+/// Soft score penalty per overlapping task area tag with a peer's active lease.
+pub const AREA_COLLISION_PENALTY_PER_TAG: i32 = 15;
+
+/// Maximum total soft score penalty applied for area collisions on a single task.
+pub const AREA_COLLISION_MAX_PENALTY: i32 = 30;
 
 /// Input candidate evaluated by the hybrid dispatch engine.
 #[derive(Clone, Debug)]
@@ -18,6 +25,76 @@ pub struct DispatchCandidate {
     pub telemetry: Option<AgentTelemetry>,
     pub active_lease_count: u32,
     pub same_epic_bonus: bool,
+    /// Area/path tags on tasks currently leased by OTHER active principals (never self).
+    pub peer_active_area_tags: Vec<String>,
+}
+
+fn normalize_area_tag(tag: &str) -> String {
+    let mut s = tag.trim().to_ascii_lowercase();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+fn is_path_prefix(prefix: &str, path: &str) -> bool {
+    path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+/// Returns `true` if two area/path tags represent the same area or path containment.
+///
+/// Normalizes tags by trimming whitespace, converting to ASCII lowercase, and stripping
+/// leading `./` and trailing `/`. Empty normalized tags never overlap.
+/// Path containment requires a `/` boundary (e.g. `"crates/auth"` overlaps
+/// `"crates/auth/src/lib.rs"`, but NOT `"crates/auth2"` or `"crates/auth2/lib.rs"`).
+pub fn area_tags_overlap(a: &str, b: &str) -> bool {
+    let na = normalize_area_tag(a);
+    let nb = normalize_area_tag(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    na == nb || is_path_prefix(&na, &nb) || is_path_prefix(&nb, &na)
+}
+
+/// Compute the soft (non-blocking) area-collision penalty for a task against peer active tags.
+///
+/// Deduplicates normalized task area tags, applies `-AREA_COLLISION_PENALTY_PER_TAG` per
+/// overlapping tag, and caps the total penalty magnitude at `AREA_COLLISION_MAX_PENALTY`.
+pub fn compute_area_collision_penalty(
+    task_area_tags: &[String],
+    peer_active_area_tags: &[String],
+) -> (i32, Vec<String>) {
+    if task_area_tags.is_empty() || peer_active_area_tags.is_empty() {
+        return (0, Vec::new());
+    }
+
+    let mut seen_task_tags: HashSet<String> = HashSet::new();
+    let mut total_penalty: i32 = 0;
+    let mut reasons: Vec<String> = Vec::new();
+
+    for task_tag in task_area_tags {
+        let norm = normalize_area_tag(task_tag);
+        if norm.is_empty() || !seen_task_tags.insert(norm.clone()) {
+            continue;
+        }
+        if peer_active_area_tags
+            .iter()
+            .any(|peer_tag| area_tags_overlap(&norm, peer_tag))
+        {
+            let remaining = AREA_COLLISION_MAX_PENALTY.saturating_sub(total_penalty);
+            if remaining == 0 {
+                break;
+            }
+            let applied = AREA_COLLISION_PENALTY_PER_TAG.min(remaining);
+            total_penalty += applied;
+            reasons.push(format!("area_collision:{norm} (-{applied})"));
+        }
+    }
+
+    (-total_penalty, reasons)
 }
 
 /// Eligible candidate with deterministic score and human-readable scoring breakdown.
@@ -194,6 +271,14 @@ pub fn score_candidate(task: &Task, cand: &DispatchCandidate) -> ScoredCandidate
         reasons.push("direct_assignee (+40)".into());
     }
 
+    // 7. Soft area-collision penalty (strictly non-blocking, capped at -AREA_COLLISION_MAX_PENALTY).
+    let (collision_delta, collision_reasons) =
+        compute_area_collision_penalty(&task.area_tags, &cand.peer_active_area_tags);
+    if collision_delta != 0 {
+        score += collision_delta;
+        reasons.extend(collision_reasons);
+    }
+
     ScoredCandidate {
         principal_id: cand.agent.principal_id.clone(),
         handle: cand.agent.handle.clone(),
@@ -336,6 +421,7 @@ mod tests {
             telemetry: None,
             active_lease_count: 0,
             same_epic_bonus: false,
+            peer_active_area_tags: vec![],
         };
         assert_eq!(is_eligible(&task, &manual, 1_000), Err("pool_manual"));
 
@@ -349,6 +435,7 @@ mod tests {
                 telemetry: None,
                 active_lease_count: 0,
                 same_epic_bonus: false,
+                peer_active_area_tags: vec![],
             };
             assert_eq!(is_eligible(&task, &cand, 1_000), Err("role_not_coding_worker"));
         }
@@ -363,6 +450,7 @@ mod tests {
             telemetry: None,
             active_lease_count: 0,
             same_epic_bonus: false,
+            peer_active_area_tags: vec![],
         };
         assert!(is_eligible(&task, &generalist, 1_000).is_ok());
     }
@@ -383,6 +471,7 @@ mod tests {
             telemetry: None,
             active_lease_count: 0,
             same_epic_bonus: false,
+            peer_active_area_tags: vec![],
         };
         assert_eq!(
             is_eligible(&bobs_task, &alice_owner_pool, 1_000),
@@ -399,6 +488,7 @@ mod tests {
             telemetry: None,
             active_lease_count: 0,
             same_epic_bonus: false,
+            peer_active_area_tags: vec![],
         };
         assert!(is_eligible(&bobs_task, &alice_shared, 1_000).is_ok());
 
@@ -436,6 +526,7 @@ mod tests {
             telemetry: Some(tel_q),
             active_lease_count: 0,
             same_epic_bonus: false,
+            peer_active_area_tags: vec![],
         };
         assert_eq!(is_eligible(&task, &cand_q, now), Err("below_min_quota"));
 
@@ -452,6 +543,7 @@ mod tests {
             telemetry: None,
             active_lease_count: 1,
             same_epic_bonus: false,
+            peer_active_area_tags: vec![],
         };
         assert_eq!(is_eligible(&task, &cand_c, now), Err("concurrency_limit"));
 
@@ -474,6 +566,7 @@ mod tests {
             telemetry: Some(tel_s),
             active_lease_count: 0,
             same_epic_bonus: false,
+            peer_active_area_tags: vec![],
         };
         assert_eq!(is_eligible(&task, &cand_s, now), Err("telemetry_stale"));
 
@@ -496,6 +589,7 @@ mod tests {
             telemetry: Some(tel_p),
             active_lease_count: 0,
             same_epic_bonus: false,
+            peer_active_area_tags: vec![],
         };
         assert_eq!(is_eligible(&task, &cand_p, now), Err("pull_only_presence"));
         assert!(is_eligible_for_pull(&task, &cand_p, now).is_ok());
@@ -541,18 +635,21 @@ mod tests {
                 telemetry: None,
                 active_lease_count: 0,
                 same_epic_bonus: false,
+                peer_active_area_tags: vec![],
             },
             DispatchCandidate {
                 agent: a_rust.clone(),
                 telemetry: Some(t_rust),
                 active_lease_count: 0,
                 same_epic_bonus: true,
+                peer_active_area_tags: vec![],
             },
             DispatchCandidate {
                 agent: a_tie2,
                 telemetry: None,
                 active_lease_count: 0,
                 same_epic_bonus: false,
+                peer_active_area_tags: vec![],
             },
         ];
 
@@ -564,5 +661,112 @@ mod tests {
         assert_eq!(ranked[1].score, ranked[2].score);
         assert_eq!(ranked[1].handle, "mikel/alpha");
         assert_eq!(ranked[2].handle, "mikel/beta");
+    }
+
+    #[test]
+    fn area_tags_overlap_handles_exact_case_and_path_containment() {
+        assert!(area_tags_overlap("auth", "AUTH"));
+        assert!(area_tags_overlap("  ./crates/auth/ ", "crates/auth"));
+        assert!(area_tags_overlap("crates/auth", "crates/auth/src/lib.rs"));
+        assert!(area_tags_overlap("crates/auth/src/lib.rs", "crates/auth"));
+        assert!(area_tags_overlap("auth", "auth/login.rs"));
+
+        assert!(!area_tags_overlap("crates/auth", "crates/auth2"));
+        assert!(!area_tags_overlap("crates/auth", "crates/auth2/lib.rs"));
+        assert!(!area_tags_overlap("auth", "ui"));
+        assert!(!area_tags_overlap("", "auth"));
+        assert!(!area_tags_overlap("   ", "./"));
+    }
+
+    #[test]
+    fn area_collision_penalty_caps_at_max_and_deduplicates_task_tags() {
+        let (delta_exact, reasons_exact) =
+            compute_area_collision_penalty(&["auth".into()], &["AUTH".into()]);
+        assert_eq!(delta_exact, -AREA_COLLISION_PENALTY_PER_TAG);
+        assert_eq!(reasons_exact, vec!["area_collision:auth (-15)"]);
+
+        // Duplicate tags on the same task must not double-count.
+        let (delta_dup, reasons_dup) = compute_area_collision_penalty(
+            &["auth".into(), "AUTH".into(), "./auth/".into()],
+            &["auth".into()],
+        );
+        assert_eq!(delta_dup, -15);
+        assert_eq!(reasons_dup, vec!["area_collision:auth (-15)"]);
+
+        // 3+ overlapping distinct tags cap at -AREA_COLLISION_MAX_PENALTY (-30).
+        let (delta_cap, reasons_cap) = compute_area_collision_penalty(
+            &[
+                "crates/auth/src/lib.rs".into(),
+                "crates/server".into(),
+                "ui".into(),
+            ],
+            &[
+                "crates/auth".into(),
+                "crates/server/src/main.rs".into(),
+                "UI".into(),
+            ],
+        );
+        assert_eq!(delta_cap, -AREA_COLLISION_MAX_PENALTY);
+        assert_eq!(
+            reasons_cap,
+            vec![
+                "area_collision:crates/auth/src/lib.rs (-15)",
+                "area_collision:crates/server (-15)",
+            ]
+        );
+    }
+
+    #[test]
+    fn area_collision_is_soft_penalty_never_blocks_and_prefers_non_overlapping() {
+        let owner = PrincipalId::new();
+        let now = 1_000_000;
+        let auth_task = mk_task(Some(owner.clone()), None, vec!["auth"]);
+        let ui_task = mk_task(Some(owner.clone()), None, vec!["ui"]);
+
+        // Overlapping candidate MUST remain eligible for both push and pull (D54 non-blocking).
+        let colliding = DispatchCandidate {
+            agent: mk_agent(
+                "mikel/alpha",
+                Some(owner.clone()),
+                AgentRoleProfile::Worker,
+                PoolMode::SharedPool,
+            ),
+            telemetry: None,
+            active_lease_count: 0,
+            same_epic_bonus: false,
+            peer_active_area_tags: vec!["AUTH".into()],
+        };
+        assert_eq!(is_eligible(&auth_task, &colliding, now), Ok(()));
+        assert_eq!(is_eligible_for_pull(&auth_task, &colliding, now), Ok(()));
+
+        // Same candidate scores non-overlapping task higher than overlapping task.
+        let scored_auth = score_candidate(&auth_task, &colliding);
+        let scored_ui = score_candidate(&ui_task, &colliding);
+        assert_eq!(scored_ui.score - scored_auth.score, 15);
+        assert!(
+            scored_auth
+                .reasons
+                .contains(&"area_collision:auth (-15)".to_string())
+        );
+
+        // Across equal candidates, non-overlapping candidate ranks ahead of colliding one
+        // even when colliding candidate has a lexicographically earlier handle ("alpha" < "zeta").
+        let non_colliding = DispatchCandidate {
+            agent: mk_agent(
+                "mikel/zeta",
+                Some(owner),
+                AgentRoleProfile::Worker,
+                PoolMode::SharedPool,
+            ),
+            telemetry: None,
+            active_lease_count: 0,
+            same_epic_bonus: false,
+            peer_active_area_tags: vec![],
+        };
+        let ranked = score_candidates(&auth_task, &[colliding, non_colliding], now);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].handle, "mikel/zeta");
+        assert_eq!(ranked[1].handle, "mikel/alpha");
+        assert_eq!(ranked[0].score - ranked[1].score, 15);
     }
 }

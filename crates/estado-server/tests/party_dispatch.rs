@@ -945,3 +945,319 @@ async fn coordinator_patrol_quiet_skips_when_clean_and_delivers_compact_digest_o
     let payload_bytes = serde_json::to_vec(&inbox[0].payload).unwrap().len();
     assert!(payload_bytes <= MAX_PATROL_DIGEST_BYTES);
 }
+
+#[tokio::test]
+async fn pull_next_prefers_non_overlapping_area_and_never_hard_blocks() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    let (s, w1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        &fx.mikel_tok,
+        json!({ "slug": "area-w1", "pool_mode": "shared_pool" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let w1_tok = w1["token"].as_str().unwrap().to_string();
+
+    let (s, w2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        &fx.mikel_tok,
+        json!({
+            "slug": "area-w2",
+            "pool_mode": "shared_pool",
+            "max_concurrent_tasks": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let w2_tok = w2["token"].as_str().unwrap().to_string();
+
+    let actor = ActorContext::human(fx.mikel_id.clone());
+    // Active task in area "auth" held by worker-1.
+    let auth_active = fx
+        .state
+        .storage
+        .create_task(
+            &actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Active auth work".into(),
+                description: String::new(),
+                priority: 1,
+                size: TaskSize::M,
+                area_tags: vec!["auth".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    // Created FIRST (lower task_num) with overlapping area "auth".
+    let auth_p2 = fx
+        .state
+        .storage
+        .create_task(
+            &actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Overlapping auth P2".into(),
+                description: String::new(),
+                priority: 2,
+                size: TaskSize::S,
+                area_tags: vec!["auth".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    // Created SECOND (higher task_num) with non-overlapping area "ui".
+    let ui_p2 = fx
+        .state
+        .storage
+        .create_task(
+            &actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Non-overlapping ui P2".into(),
+                description: String::new(),
+                priority: 2,
+                size: TaskSize::S,
+                area_tags: vec!["ui".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    // Worker-1 claims auth_active.
+    let (s, claimed) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/tasks/{}/claim", auth_active.id.0),
+        &w1_tok,
+        json!({ "lease_ttl_secs": 180 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(claimed["claimed"], true);
+
+    // Worker-2 first pull MUST prefer ui_p2 over auth_p2 due to soft area-collision penalty.
+    let (s, pull1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/tasks/next"),
+        &w2_tok,
+        json!({ "lease_ttl_secs": 180 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(pull1["claimed"], true);
+    assert_eq!(pull1["task"]["id"], ui_p2.id.0);
+
+    // Worker-2 second pull MUST still claim auth_p2 (soft penalty, never a hard block!).
+    let (s, pull2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/tasks/next"),
+        &w2_tok,
+        json!({ "lease_ttl_secs": 180 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(pull2["claimed"], true);
+    assert_eq!(pull2["task"]["id"], auth_p2.id.0);
+}
+
+#[tokio::test]
+async fn dispatch_recommend_applies_soft_area_collision_penalty_and_surfaces_reason() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    // holder has max_concurrent_tasks=2 (after 1 active lease -> 1 idle slot).
+    let (s, holder) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        &fx.mikel_tok,
+        json!({
+            "slug": "holder",
+            "pool_mode": "shared_pool",
+            "max_concurrent_tasks": 2
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let holder_tok = holder["token"].as_str().unwrap().to_string();
+
+    // peer has max_concurrent_tasks=1 (0 active leases -> 1 idle slot, matching holder).
+    let (s, peer) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        &fx.mikel_tok,
+        json!({
+            "slug": "peer",
+            "pool_mode": "shared_pool",
+            "max_concurrent_tasks": 1
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let peer_tok = peer["token"].as_str().unwrap().to_string();
+
+    // Give both workers identical telemetry.
+    for tok in [&holder_tok, &peer_tok] {
+        let (s, _) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/v1/projects/{pid}/agents/me/telemetry"),
+            tok,
+            json!({ "presence_state": "listening", "short_term_pct": 80 }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    let actor = ActorContext::human(fx.mikel_id.clone());
+    let leased_auth = fx
+        .state
+        .storage
+        .create_task(
+            &actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Leased auth task".into(),
+                description: String::new(),
+                priority: 1,
+                size: TaskSize::M,
+                area_tags: vec!["crates/auth".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    let target_auth = fx
+        .state
+        .storage
+        .create_task(
+            &actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "New auth subtask".into(),
+                description: String::new(),
+                priority: 2,
+                size: TaskSize::S,
+                area_tags: vec!["crates/auth/src/lib.rs".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    let target_ui = fx
+        .state
+        .storage
+        .create_task(
+            &actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "New ui task".into(),
+                description: String::new(),
+                priority: 2,
+                size: TaskSize::S,
+                area_tags: vec!["ui".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    // Holder claims leased_auth.
+    let (s, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/tasks/{}/claim", leased_auth.id.0),
+        &holder_tok,
+        json!({ "lease_ttl_secs": 180 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Recommend for target_auth: BOTH remain eligible, peer gets -15 area_collision penalty
+    // and reason while holder does not collide with its own lease.
+    let (s, rec_auth) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/dispatch/recommend"),
+        &fx.mikel_tok,
+        json!({ "task_id": target_auth.id.0 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rec_auth["ineligible_count"], 0);
+    let cands_auth = rec_auth["candidates"].as_array().unwrap();
+    assert_eq!(cands_auth.len(), 2);
+    assert_eq!(cands_auth[0]["handle"], "mikel/holder");
+    assert_eq!(cands_auth[1]["handle"], "mikel/peer");
+
+    let holder_score_auth = cands_auth[0]["score"].as_i64().unwrap();
+    let peer_score_auth = cands_auth[1]["score"].as_i64().unwrap();
+    assert_eq!(holder_score_auth - peer_score_auth, 15);
+
+    let holder_reasons: Vec<&str> = cands_auth[0]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !holder_reasons
+            .iter()
+            .any(|r| r.starts_with("area_collision:")),
+        "holder must not collide with its own lease: {holder_reasons:?}"
+    );
+
+    let peer_reasons: Vec<&str> = cands_auth[1]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        peer_reasons.contains(&"area_collision:crates/auth/src/lib.rs (-15)"),
+        "expected area_collision reason for peer, got: {peer_reasons:?}"
+    );
+
+    // Recommend for target_ui: no collision -> peer scores 15 points higher than on target_auth.
+    let (s, rec_ui) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/dispatch/recommend"),
+        &fx.mikel_tok,
+        json!({ "task_id": target_ui.id.0 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let peer_ui = rec_ui["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["handle"] == "mikel/peer")
+        .unwrap();
+    assert_eq!(peer_ui["score"].as_i64().unwrap() - peer_score_auth, 15);
+}
