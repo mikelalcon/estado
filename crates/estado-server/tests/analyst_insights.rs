@@ -1071,3 +1071,519 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     assert!(ht_dec.title.starts_with("[HarnessTweak]"));
     assert_eq!(ht_dec.status, DecisionStatus::Proposed);
 }
+
+#[tokio::test]
+async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+    let mikel_actor = ActorContext::human(fx.mikel_id.clone());
+
+    let (status, analyst_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/analyst/join"),
+        &fx.mikel_tok,
+        json!({ "slug": "prune-analyst", "tool": "claude" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let analyst_tok = analyst_resp["token"].as_str().unwrap().to_string();
+
+    // 1. Done task + duplicate defined task -> `superseded_duplicate`
+    let t_done = fx
+        .state
+        .storage
+        .create_task(
+            &mikel_actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Implement OAuth Login".into(),
+                description: String::new(),
+                priority: 2,
+                size: TaskSize::M,
+                area_tags: vec!["auth".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+    fx.state
+        .storage
+        .transition_task(&mikel_actor, &t_done.id, TaskTransition::Start, None)
+        .unwrap();
+    fx.state
+        .storage
+        .complete_task(&mikel_actor, &t_done.id, Some("shipped".into()), false)
+        .unwrap();
+
+    let t_dup = fx
+        .state
+        .storage
+        .create_task(
+            &mikel_actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "  implement oauth login  ".into(),
+                description: String::new(),
+                priority: 3,
+                size: TaskSize::S,
+                area_tags: vec!["legacy-sync".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    // Explicit "superseded" keyword in description -> also `superseded_duplicate`
+    let t_superseded_kw = fx
+        .state
+        .storage
+        .create_task(
+            &mikel_actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Old v1 token parser".into(),
+                description: "Superseded by v2 credential store".into(),
+                priority: 3,
+                size: TaskSize::S,
+                area_tags: vec!["legacy-sync".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    // 2. Stale defined task (>14 days old, unleased) -> `stale_defined`
+    let t_stale = fx
+        .state
+        .storage
+        .create_task(
+            &mikel_actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Ancient backlog idea".into(),
+                description: String::new(),
+                priority: 3,
+                size: TaskSize::M,
+                area_tags: vec!["legacy-sync".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    // Fresh defined task (<14 days old) -> should NOT be flagged as stale, but counts toward area bloat
+    let t_fresh1 = fx
+        .state
+        .storage
+        .create_task(
+            &mikel_actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Active legacy-sync work 1".into(),
+                description: String::new(),
+                priority: 2,
+                size: TaskSize::S,
+                area_tags: vec!["legacy-sync".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+
+    // 3. Abandoned stalled task (>7 days old, NO open blocking Q#) -> `abandoned_stalled`
+    let t_abandoned = fx
+        .state
+        .storage
+        .create_task(
+            &mikel_actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Forgotten stalled migration".into(),
+                description: String::new(),
+                priority: 2,
+                size: TaskSize::M,
+                area_tags: vec!["legacy-sync".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+    fx.state
+        .storage
+        .transition_task(&mikel_actor, &t_abandoned.id, TaskTransition::Start, None)
+        .unwrap();
+    fx.state
+        .storage
+        .transition_task(
+            &mikel_actor,
+            &t_abandoned.id,
+            TaskTransition::Stall {
+                reason: "Waiting on vague external thing".into(),
+                question_id: None,
+                stall_kind: Some("external".into()),
+            },
+            None,
+        )
+        .unwrap();
+
+    // 4. Stalled task (>7 days old) WITH an open blocking Q# -> must NOT be flagged as abandoned!
+    let t_legit_stalled = fx
+        .state
+        .storage
+        .create_task(
+            &mikel_actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Legitimately waiting on human Q#".into(),
+                description: String::new(),
+                priority: 1,
+                size: TaskSize::M,
+                area_tags: vec!["auth".into()],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+    let q_open = fx
+        .state
+        .storage
+        .ask_question(
+            &mikel_actor,
+            AskQuestionInput {
+                project_id: fx.project_id.clone(),
+                task_id: Some(t_legit_stalled.id.clone()),
+                epic_id: None,
+                title: "Approve production cutover?".into(),
+                why: "Needs sign-off".into(),
+                body: String::new(),
+                options: vec!["Approve".into(), "Hold".into()],
+                priority: 1,
+                blocking: true,
+                pick: None,
+            },
+        )
+        .unwrap();
+    fx.state
+        .storage
+        .transition_task(
+            &mikel_actor,
+            &t_legit_stalled.id,
+            TaskTransition::Start,
+            None,
+        )
+        .unwrap();
+    fx.state
+        .storage
+        .transition_task(
+            &mikel_actor,
+            &t_legit_stalled.id,
+            TaskTransition::Stall {
+                reason: "Awaiting Q1".into(),
+                question_id: Some(q_open.id.clone()),
+                stall_kind: Some("question".into()),
+            },
+            None,
+        )
+        .unwrap();
+
+    // 5. Cancelled task in window -> contributes to `net_subtracted_tasks`
+    let t_cancelled = fx
+        .state
+        .storage
+        .create_task(
+            &mikel_actor,
+            CreateTaskInput {
+                project_id: fx.project_id.clone(),
+                epic_id: None,
+                milestone_id: None,
+                title: "Already pruned task".into(),
+                description: String::new(),
+                priority: 3,
+                size: TaskSize::XS,
+                area_tags: vec![],
+                assignee_principal_id: None,
+            },
+        )
+        .unwrap();
+    fx.state
+        .storage
+        .transition_task(
+            &mikel_actor,
+            &t_cancelled.id,
+            TaskTransition::Cancel {
+                reason: "redundant".into(),
+            },
+            None,
+        )
+        .unwrap();
+
+    // Backdate updated_at_ms to cross deterministic 14d / 7d thresholds
+    {
+        let conn = Connection::open(&fx.db_path).unwrap();
+        let now = clock::now_ms();
+        let twenty_days_ago = now - 20 * 86_400_000;
+        let ten_days_ago = now - 10 * 86_400_000;
+        conn.execute(
+            "UPDATE tasks SET updated_at_ms = ?2 WHERE id = ?1",
+            params![t_stale.id.0, twenty_days_ago],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET updated_at_ms = ?2 WHERE id = ?1",
+            params![t_abandoned.id.0, ten_days_ago],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tasks SET updated_at_ms = ?2 WHERE id = ?1",
+            params![t_legit_stalled.id.0, ten_days_ago],
+        )
+        .unwrap();
+        let _ = t_fresh1;
+    }
+
+    // Run manual analyst review
+    let (status, run_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/analyst/run"),
+        &analyst_tok,
+        json!({ "trigger": "manual" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "resp={run_resp}");
+
+    let report: PerformanceReport = serde_json::from_value(run_resp["report"].clone()).unwrap();
+    let sp = &report.metrics.subtraction_pruning;
+
+    assert_eq!(sp.superseded_task_count, 2);
+    assert_eq!(sp.abandoned_stalled_count, 1);
+    assert_eq!(sp.stale_defined_count, 1);
+    assert_eq!(sp.prune_candidates.len(), 4);
+    assert_eq!(sp.net_subtracted_tasks, 1);
+
+    // Legitimately stalled task with open blocking Q# must NOT be in prune_candidates
+    assert!(
+        !sp.prune_candidates
+            .iter()
+            .any(|c| c.task_id == t_legit_stalled.id.0),
+        "stalled task with active open blocking Q# must not be flagged as abandoned"
+    );
+
+    // Deterministic ordering: superseded_duplicate -> abandoned_stalled -> stale_defined
+    assert_eq!(sp.prune_candidates[0].reason, "superseded_duplicate");
+    assert_eq!(sp.prune_candidates[1].reason, "superseded_duplicate");
+    assert_eq!(sp.prune_candidates[2].reason, "abandoned_stalled");
+    assert_eq!(sp.prune_candidates[2].task_id, t_abandoned.id.0);
+    assert_eq!(sp.prune_candidates[3].reason, "stale_defined");
+    assert_eq!(sp.prune_candidates[3].task_id, t_stale.id.0);
+
+    // High-bloat area: `legacy-sync` has 5 open tasks (t_dup, t_superseded_kw, t_stale, t_fresh1, t_abandoned), 4 stale
+    assert_eq!(sp.high_bloat_areas.len(), 1);
+    assert_eq!(sp.high_bloat_areas[0].area_tag, "legacy-sync");
+    assert_eq!(sp.high_bloat_areas[0].open_task_count, 5);
+    assert_eq!(sp.high_bloat_areas[0].stale_task_count, 4);
+
+    // Summary markdown includes Suite 8 bullet
+    assert!(report.summary_md.contains("Subtraction & Pruning:"));
+
+    // Synthesized recommendations include per-task Prune recs (with target_entity_id) + 1 area bloat Prune rec (without target_entity_id)
+    let prune_recs: Vec<_> = report
+        .recommendations
+        .iter()
+        .filter(|r| r.kind == RecommendationKind::Prune)
+        .collect();
+    assert_eq!(prune_recs.len(), 5, "4 per-task prune recs + 1 bloat area rec");
+
+    let target_prune_rec = prune_recs
+        .iter()
+        .find(|r| r.target_entity_id.as_deref() == Some(t_stale.id.0.as_str()))
+        .expect("expected per-task prune rec targeting stale task");
+
+    let area_prune_rec = prune_recs
+        .iter()
+        .find(|r| r.target_entity_id.is_none())
+        .expect("expected area-bloat prune rec with target_entity_id == None");
+    assert!(area_prune_rec.title.contains("legacy-sync"));
+
+    // 1-click promote per-task Prune rec -> cancels target task in SQLite!
+    let (status, prom_cancel) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/v1/projects/{pid}/insights/recommendations/{}/promote",
+            target_prune_rec.id
+        ),
+        &fx.john_tok,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "resp={prom_cancel}");
+    assert_eq!(prom_cancel["promoted_entity_kind"], "task_cancelled");
+    assert_eq!(prom_cancel["promoted_entity_id"], t_stale.id.0);
+    assert_eq!(prom_cancel["recommendation"]["status"], "promoted");
+
+    let cancelled_task = fx.state.storage.get_task(&t_stale.id).unwrap();
+    assert_eq!(cancelled_task.status, TaskStatus::Cancelled);
+
+    // Duplicate promotion -> 409 Conflict
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/v1/projects/{pid}/insights/recommendations/{}/promote",
+            target_prune_rec.id
+        ),
+        &fx.john_tok,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 1-click promote area-bloat Prune rec (target_entity_id == None) -> spawns cleanup task!
+    let (status, prom_area) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/v1/projects/{pid}/insights/recommendations/{}/promote",
+            area_prune_rec.id
+        ),
+        &fx.john_tok,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "resp={prom_area}");
+    assert_eq!(prom_area["promoted_entity_kind"], "task");
+    let spawned_tid = prom_area["promoted_entity_id"].as_str().unwrap().to_string();
+    let spawned_task = fx.state.storage.get_task(&TaskId(spawned_tid)).unwrap();
+    assert_eq!(spawned_task.status, TaskStatus::Defined);
+    assert!(spawned_task.area_tags.contains(&"prune".to_string()));
+    assert!(spawned_task.area_tags.contains(&"insight".to_string()));
+
+    let _ = (t_dup, t_superseded_kw);
+}
+
+#[test]
+fn analyst_store_migrates_legacy_insight_recommendations_table_safely() {
+    use estado_core::analyst::{AnalystMetricsSnapshot, DraftRecommendation};
+    use estado_server::analyst_store::{AnalystStore, SaveReportInput};
+
+    let fx = setup_fixture();
+    let pid = &fx.project_id.0;
+    let now = clock::now_ms();
+
+    // Simulate a legacy DB that was created before `kind = 'prune'` and `target_entity_id` existed.
+    {
+        let conn = Connection::open(&fx.db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE performance_reports (
+                id              TEXT PRIMARY KEY,
+                project_id      TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                trigger_kind    TEXT NOT NULL,
+                window_start_ms INTEGER NOT NULL,
+                window_end_ms   INTEGER NOT NULL,
+                last_event_seq  INTEGER NOT NULL,
+                summary_md      TEXT NOT NULL,
+                metrics_json    TEXT NOT NULL,
+                created_by      TEXT NOT NULL,
+                created_at_ms   INTEGER NOT NULL
+            );
+            CREATE TABLE insight_recommendations (
+                id                   TEXT PRIMARY KEY,
+                report_id            TEXT NOT NULL REFERENCES performance_reports(id) ON DELETE CASCADE,
+                project_id           TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                kind                 TEXT NOT NULL CHECK (kind IN ('task', 'decision', 'harness_tweak')),
+                title                TEXT NOT NULL,
+                rationale            TEXT NOT NULL,
+                severity             TEXT NOT NULL,
+                status               TEXT NOT NULL DEFAULT 'open'
+                                         CHECK (status IN ('open', 'promoted', 'dismissed')),
+                promoted_entity_kind TEXT,
+                promoted_entity_id   TEXT,
+                created_at_ms        INTEGER NOT NULL
+            );
+            CREATE TABLE analyst_runs (
+                project_id     TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                last_event_seq INTEGER NOT NULL DEFAULT 0,
+                last_run_at_ms INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+
+        let legacy_metrics_json = r#"{
+            "human_starvation": {"open_blocking_questions": 0, "avg_question_latency_ms": 0, "p90_question_latency_ms": 0, "party_idle_starvation_ms": 0, "starved_task_count": 0},
+            "blocked_priority": {"blocked_p0_count": 0, "blocked_p1_count": 0, "longest_blocked_ms": 0, "blocked_task_ids": []},
+            "loop_thrash": {"review_oscillation_tasks": [], "commit_thrash_tasks": [], "total_rework_cycles": 0},
+            "harness_rejections": {"total_rejections": 0, "top_rejection_reasons": [], "first_pass_rate_pct": null},
+            "sizing_accuracy": {"buckets": []},
+            "scope_creep": {"baseline_weight": 0, "added_weight": 0, "removed_weight": 0, "net_scope_delta_weight": 0, "scope_creep_pct": 0},
+            "agent_effectiveness": {"rows": []}
+        }"#;
+
+        conn.execute(
+            "INSERT INTO performance_reports (
+                id, project_id, trigger_kind, window_start_ms, window_end_ms,
+                last_event_seq, summary_md, metrics_json, created_by, created_at_ms
+             ) VALUES ('rpt_legacy', ?1, 'manual', 0, ?2, 1, 'Legacy summary', ?3, ?4, ?2)",
+            params![pid, now, legacy_metrics_json, fx.mikel_id.0],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO insight_recommendations (
+                id, report_id, project_id, kind, title, rationale, severity,
+                status, promoted_entity_kind, promoted_entity_id, created_at_ms
+             ) VALUES ('rec_legacy', 'rpt_legacy', ?1, 'task', 'Legacy task rec', 'Legacy rationale', 'low', 'open', NULL, NULL, ?2)",
+            params![pid, now],
+        )
+        .unwrap();
+    }
+
+    // Opening AnalystStore triggers `ensure_schema` migration.
+    let store = AnalystStore::open(&fx.db_path).expect("migration must succeed");
+
+    // Existing legacy report & recommendation are preserved intact.
+    let legacy_rec = store
+        .get_recommendation(pid, "rec_legacy")
+        .unwrap()
+        .expect("legacy recommendation must survive migration");
+    assert_eq!(legacy_rec.kind, RecommendationKind::Task);
+    assert_eq!(legacy_rec.title, "Legacy task rec");
+    assert_eq!(legacy_rec.target_entity_id, None);
+
+    // Migrated table now accepts `kind = 'prune'` and `target_entity_id`.
+    let new_report = store
+        .save_report(SaveReportInput {
+            project_id: pid.clone(),
+            trigger_kind: "manual".into(),
+            window_start_ms: 0,
+            window_end_ms: now,
+            last_event_seq: 2,
+            summary_md: "Post-migration report".into(),
+            metrics: AnalystMetricsSnapshot::default(),
+            recommendations: vec![DraftRecommendation {
+                kind: RecommendationKind::Prune,
+                title: "Prune/cancel T9: Stale task".into(),
+                rationale: "Untouched for 20d".into(),
+                severity: "low".into(),
+                target_entity_id: Some("tsk_stale_9".into()),
+            }],
+            created_by: fx.mikel_id.0.clone(),
+            created_at_ms: now,
+        })
+        .expect("inserting prune recommendation after migration must succeed");
+
+    assert_eq!(new_report.recommendations.len(), 1);
+    assert_eq!(new_report.recommendations[0].kind, RecommendationKind::Prune);
+    assert_eq!(
+        new_report.recommendations[0].target_entity_id.as_deref(),
+        Some("tsk_stale_9")
+    );
+}

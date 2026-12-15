@@ -48,6 +48,7 @@ import type {
   ProjectMembership,
   ProjectOverviewResponse,
   ProjectRole,
+  PromoteInsightRecommendationResponse,
   PutHarnessLayerResponse,
   Question,
   RevokeCredentialResponse,
@@ -1214,6 +1215,28 @@ export class MobileTransport implements EstadoTransport {
     } catch {
       return [];
     }
+  }
+
+  promoteInsightRecommendation(
+    projectId: string,
+    recId: string,
+  ): Promise<PromoteInsightRecommendationResponse> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/insights/recommendations/${encodeURIComponent(recId)}/promote`,
+      {},
+    );
+  }
+
+  dismissInsightRecommendation(
+    projectId: string,
+    recId: string,
+  ): Promise<{ recommendation: InsightReport["recommendations"][number] }> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/insights/recommendations/${encodeURIComponent(recId)}/dismiss`,
+      {},
+    );
   }
 
   // --- Bearer-authenticated fetch SSE reader with backoff reconnect ---

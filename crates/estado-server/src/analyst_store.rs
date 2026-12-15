@@ -1,16 +1,18 @@
-//! SQLite Analyst 7-Suite Query Engine, Reports & Atomic 1-Click Promotion Store (Phase 4c / 82).
+//! SQLite Analyst 8-Suite Query Engine, Reports & Atomic 1-Click Promotion Store (Phase 4c / 82, v2 / 89).
 
 use crate::error::{ApiError, ApiResult};
 use estado_core::analyst::{
-    AgentToolEffectivenessMetrics, AnalystMetricsSnapshot, BlockedPriorityMetrics,
-    DraftRecommendation, HarnessRejectionMetrics, HumanStarvationMetrics, InsightRecommendation,
-    LoopThrashMetrics, PerformanceReport, PrincipalEffectiveness, RecommendationKind,
-    RecommendationStatus, ScopeCreepMetrics, SizeBucketAccuracy, SizingAccuracyMetrics,
-    compute_sizing_drift_pct, is_meaningful_event_kind, percentile_i64,
+    ABANDONED_STALLED_AGE_MS, AgentToolEffectivenessMetrics, AnalystMetricsSnapshot,
+    AreaBloatEntry, BlockedPriorityMetrics, DraftRecommendation, HIGH_BLOAT_AREA_OPEN_THRESHOLD,
+    HarnessRejectionMetrics, HumanStarvationMetrics, InsightRecommendation, LoopThrashMetrics,
+    PerformanceReport, PrincipalEffectiveness, RecommendationKind, RecommendationStatus,
+    STALE_DEFINED_AGE_MS, ScopeCreepMetrics, SizeBucketAccuracy, SizingAccuracyMetrics,
+    StaleTaskCandidate, SubtractionPruningMetrics, compute_sizing_drift_pct,
+    is_meaningful_event_kind, percentile_i64,
 };
-use estado_core::domain::{ActorContext, DecisionStatus, TaskSize};
-use estado_core::ids::ProjectId;
-use estado_core::storage::{CreateDecisionInput, CreateTaskInput, Storage};
+use estado_core::domain::{ActorContext, DecisionStatus, TaskSize, TaskStatus};
+use estado_core::ids::{ProjectId, TaskId};
+use estado_core::storage::{CreateDecisionInput, CreateTaskInput, Storage, TaskTransition};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -159,8 +161,8 @@ impl AnalystStore {
             tx.execute(
                 "INSERT INTO insight_recommendations (
                     id, report_id, project_id, kind, title, rationale, severity,
-                    status, promoted_entity_kind, promoted_entity_id, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', NULL, NULL, ?8)",
+                    status, target_entity_id, promoted_entity_kind, promoted_entity_id, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, NULL, NULL, ?9)",
                 params![
                     rec_id,
                     report_id,
@@ -169,6 +171,7 @@ impl AnalystStore {
                     draft.title,
                     draft.rationale,
                     draft.severity,
+                    draft.target_entity_id,
                     input.created_at_ms,
                 ],
             )
@@ -183,6 +186,7 @@ impl AnalystStore {
                 rationale: draft.rationale,
                 severity: draft.severity,
                 status: RecommendationStatus::Open,
+                target_entity_id: draft.target_entity_id,
                 promoted_entity_kind: None,
                 promoted_entity_id: None,
                 created_at_ms: input.created_at_ms,
@@ -285,7 +289,7 @@ impl AnalystStore {
         let conn = self.open_conn()?;
         conn.query_row(
             "SELECT id, report_id, project_id, kind, title, rationale, severity,
-                    status, promoted_entity_kind, promoted_entity_id, created_at_ms
+                    status, target_entity_id, promoted_entity_kind, promoted_entity_id, created_at_ms
              FROM insight_recommendations
              WHERE project_id = ?1 AND id = ?2",
             params![project_id, rec_id],
@@ -295,8 +299,8 @@ impl AnalystStore {
         .map_err(map_sql)
     }
 
-    /// Atomically promote an `open` recommendation into a canonical `Task`, `Decision`, or
-    /// `project_admin`-gated `[HarnessTweak]` `Decision`.
+    /// Atomically promote an `open` recommendation into a canonical `Task`, `Decision`,
+    /// `project_admin`-gated `[HarnessTweak]` `Decision`, or `Prune` (cancel target task / spawn cleanup task).
     ///
     /// Rejects duplicate promotion with `409 Conflict` and non-admin `HarnessTweak` promotion
     /// with `403 Forbidden`.
@@ -319,7 +323,7 @@ impl AnalystStore {
             let Some(rec) = tx
                 .query_row(
                     "SELECT id, report_id, project_id, kind, title, rationale, severity,
-                            status, promoted_entity_kind, promoted_entity_id, created_at_ms
+                            status, target_entity_id, promoted_entity_kind, promoted_entity_id, created_at_ms
                      FROM insight_recommendations
                      WHERE project_id = ?1 AND id = ?2",
                     params![project_id, rec_id],
@@ -422,6 +426,60 @@ impl AnalystStore {
                     .map(|d| ("decision".to_string(), d.id.0))
                     .map_err(ApiError::from)
             }
+            RecommendationKind::Prune => {
+                if let Some(target_tid) = rec.target_entity_id.clone() {
+                    let tid = TaskId(target_tid.clone());
+                    let task = storage.get_task(&tid).map_err(ApiError::from)?;
+                    if task.project_id.0 != project_id {
+                        return Err(ApiError::BadRequest(format!(
+                            "prune target task {target_tid} does not belong to project {project_id}"
+                        )));
+                    }
+                    if task.deleted_at_ms.is_none()
+                        && task.status != TaskStatus::Cancelled
+                        && task.status != TaskStatus::Done
+                    {
+                        storage
+                            .transition_task(
+                                actor,
+                                &tid,
+                                TaskTransition::Cancel {
+                                    reason: format!(
+                                        "Pruned via analyst recommendation {}: {}",
+                                        rec.id, rec.title
+                                    ),
+                                },
+                                None,
+                            )
+                            .map_err(ApiError::from)?;
+                    }
+                    Ok(("task_cancelled".to_string(), target_tid))
+                } else {
+                    let title = if rec.title.starts_with("[Prune]") || rec.title.starts_with("Prune")
+                    {
+                        rec.title.clone()
+                    } else {
+                        format!("[Prune] {}", rec.title)
+                    };
+                    storage
+                        .create_task(
+                            actor,
+                            CreateTaskInput {
+                                project_id: pid,
+                                epic_id: None,
+                                milestone_id: None,
+                                title,
+                                description: rec.rationale.clone(),
+                                priority: severity_to_priority(&rec.severity),
+                                size: TaskSize::M,
+                                area_tags: vec!["insight".into(), "prune".into()],
+                                assignee_principal_id: None,
+                            },
+                        )
+                        .map(|t| ("task".to_string(), t.id.0))
+                        .map_err(ApiError::from)
+                }
+            }
         };
 
         let (entity_kind, entity_id) = match created {
@@ -477,7 +535,7 @@ impl AnalystStore {
         let Some(mut rec) = tx
             .query_row(
                 "SELECT id, report_id, project_id, kind, title, rationale, severity,
-                        status, promoted_entity_kind, promoted_entity_id, created_at_ms
+                        status, target_entity_id, promoted_entity_kind, promoted_entity_id, created_at_ms
                  FROM insight_recommendations
                  WHERE project_id = ?1 AND id = ?2",
                 params![project_id, rec_id],
@@ -536,12 +594,13 @@ pub fn ensure_schema(conn: &Connection) -> ApiResult<()> {
             id                   TEXT PRIMARY KEY,
             report_id            TEXT NOT NULL REFERENCES performance_reports(id) ON DELETE CASCADE,
             project_id           TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-            kind                 TEXT NOT NULL CHECK (kind IN ('task', 'decision', 'harness_tweak')),
+            kind                 TEXT NOT NULL CHECK (kind IN ('task', 'decision', 'harness_tweak', 'prune')),
             title                TEXT NOT NULL,
             rationale            TEXT NOT NULL,
             severity             TEXT NOT NULL,
             status               TEXT NOT NULL DEFAULT 'open'
                                      CHECK (status IN ('open', 'promoted', 'dismissed')),
+            target_entity_id     TEXT,
             promoted_entity_kind TEXT,
             promoted_entity_id   TEXT,
             created_at_ms        INTEGER NOT NULL
@@ -557,7 +616,69 @@ pub fn ensure_schema(conn: &Connection) -> ApiResult<()> {
             last_run_at_ms INTEGER NOT NULL
         );",
     )
-    .map_err(map_sql)
+    .map_err(map_sql)?;
+
+    // Safe migration for pre-existing databases whose `insight_recommendations` table
+    // predates `kind = 'prune'` and the `target_entity_id` column.
+    let existing_ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'insight_recommendations'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql)?;
+
+    if let Some(ddl) = existing_ddl
+        && (!ddl.contains("'prune'") || !ddl.contains("target_entity_id"))
+    {
+        let select_target = if ddl.contains("target_entity_id") {
+            "target_entity_id"
+        } else {
+            "NULL"
+        };
+        let migration_sql = format!(
+            "SAVEPOINT migrate_insight_recs_v2;
+             CREATE TABLE insight_recommendations_new (
+                 id                   TEXT PRIMARY KEY,
+                 report_id            TEXT NOT NULL REFERENCES performance_reports(id) ON DELETE CASCADE,
+                 project_id           TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 kind                 TEXT NOT NULL CHECK (kind IN ('task', 'decision', 'harness_tweak', 'prune')),
+                 title                TEXT NOT NULL,
+                 rationale            TEXT NOT NULL,
+                 severity             TEXT NOT NULL,
+                 status               TEXT NOT NULL DEFAULT 'open'
+                                          CHECK (status IN ('open', 'promoted', 'dismissed')),
+                 target_entity_id     TEXT,
+                 promoted_entity_kind TEXT,
+                 promoted_entity_id   TEXT,
+                 created_at_ms        INTEGER NOT NULL
+             );
+             INSERT INTO insight_recommendations_new (
+                 id, report_id, project_id, kind, title, rationale, severity,
+                 status, target_entity_id, promoted_entity_kind, promoted_entity_id, created_at_ms
+             )
+             SELECT id, report_id, project_id, kind, title, rationale, severity,
+                    status, {select_target}, promoted_entity_kind, promoted_entity_id, created_at_ms
+             FROM insight_recommendations;
+             DROP TABLE insight_recommendations;
+             ALTER TABLE insight_recommendations_new RENAME TO insight_recommendations;
+             CREATE INDEX IF NOT EXISTS idx_insight_recs_report
+                 ON insight_recommendations(report_id);
+             CREATE INDEX IF NOT EXISTS idx_insight_recs_project
+                 ON insight_recommendations(project_id, status);
+             RELEASE SAVEPOINT migrate_insight_recs_v2;"
+        );
+        if let Err(err) = conn.execute_batch(&migration_sql) {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT migrate_insight_recs_v2;
+                 RELEASE SAVEPOINT migrate_insight_recs_v2;",
+            );
+            return Err(map_sql(err));
+        }
+    }
+
+    Ok(())
 }
 
 fn row_to_recommendation(r: &Row<'_>) -> rusqlite::Result<InsightRecommendation> {
@@ -578,6 +699,7 @@ fn row_to_recommendation(r: &Row<'_>) -> rusqlite::Result<InsightRecommendation>
         rationale: r.get("rationale")?,
         severity: r.get("severity")?,
         status,
+        target_entity_id: r.get("target_entity_id")?,
         promoted_entity_kind: r.get("promoted_entity_kind")?,
         promoted_entity_id: r.get("promoted_entity_id")?,
         created_at_ms: r.get("created_at_ms")?,
@@ -611,7 +733,7 @@ fn load_report_recommendations(
     let mut stmt = conn
         .prepare(
             "SELECT id, report_id, project_id, kind, title, rationale, severity,
-                    status, promoted_entity_kind, promoted_entity_id, created_at_ms
+                    status, target_entity_id, promoted_entity_kind, promoted_entity_id, created_at_ms
              FROM insight_recommendations
              WHERE report_id = ?1
              ORDER BY created_at_ms ASC, id ASC",
@@ -666,7 +788,7 @@ pub fn count_meaningful_events_since(
     Ok((meaningful, latest_seq))
 }
 
-/// Run all 7 deterministic SQLite performance query suites against `conn`.
+/// Run all 8 deterministic SQLite performance query suites against `conn`.
 pub fn compute_metrics_snapshot(
     conn: &Connection,
     project_id: &str,
@@ -683,6 +805,8 @@ pub fn compute_metrics_snapshot(
     let sizing_accuracy = query_sizing_accuracy(conn, project_id, now_ms)?;
     let scope_creep = query_scope_creep(conn, project_id, window_start_ms, window_end_ms)?;
     let agent_effectiveness = query_agent_effectiveness(conn, project_id)?;
+    let subtraction_pruning =
+        query_subtraction_pruning(conn, project_id, window_start_ms, window_end_ms, now_ms)?;
 
     Ok(AnalystMetricsSnapshot {
         human_starvation,
@@ -692,6 +816,7 @@ pub fn compute_metrics_snapshot(
         sizing_accuracy,
         scope_creep,
         agent_effectiveness,
+        subtraction_pruning,
     })
 }
 
@@ -1394,4 +1519,244 @@ fn query_agent_effectiveness(
     });
 
     Ok(AgentToolEffectivenessMetrics { rows })
+}
+
+/// Suite 8: Subtraction & pruning signals (stale defined, abandoned stalled, superseded duplicates,
+/// high-bloat area tags, and net subtracted tasks in window).
+fn query_subtraction_pruning(
+    conn: &Connection,
+    project_id: &str,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    now_ms: i64,
+) -> ApiResult<SubtractionPruningMetrics> {
+    struct TaskRow {
+        id: String,
+        code: String,
+        title: String,
+        description: String,
+        status: String,
+        area_tags_json: String,
+        review_cycle: i64,
+        harness_retry_count: i64,
+        stall_question_id: Option<String>,
+        updated_at_ms: i64,
+    }
+
+    // 1. Load all non-deleted tasks in the project.
+    let tasks: Vec<TaskRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, code, title, description, status, area_tags_json,
+                        review_cycle, harness_retry_count, stall_question_id, updated_at_ms
+                 FROM tasks
+                 WHERE project_id = ?1
+                   AND deleted_at_ms IS NULL",
+            )
+            .map_err(map_sql)?;
+        stmt.query_map([project_id], |r| {
+            Ok(TaskRow {
+                id: r.get(0)?,
+                code: r.get(1)?,
+                title: r.get(2)?,
+                description: r.get(3)?,
+                status: r.get(4)?,
+                area_tags_json: r.get(5)?,
+                review_cycle: r.get(6)?,
+                harness_retry_count: r.get(7)?,
+                stall_question_id: r.get(8)?,
+                updated_at_ms: r.get(9)?,
+            })
+        })
+        .map_err(map_sql)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sql)?
+    };
+
+    // 2. Load active task leases (`expires_at_ms > now_ms`).
+    let active_leases: HashSet<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_id
+                 FROM task_leases
+                 WHERE project_id = ?1
+                   AND expires_at_ms > ?2",
+            )
+            .map_err(map_sql)?;
+        stmt.query_map(params![project_id, now_ms], |r| r.get::<_, String>(0))
+            .map_err(map_sql)?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(map_sql)?
+    };
+
+    // 3. Load open blocking question IDs.
+    let open_blocking_questions: HashSet<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id
+                 FROM questions
+                 WHERE project_id = ?1
+                   AND state = 'open'
+                   AND blocking = 1",
+            )
+            .map_err(map_sql)?;
+        stmt.query_map([project_id], |r| r.get::<_, String>(0))
+            .map_err(map_sql)?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(map_sql)?
+    };
+
+    // 4. Build normalized title set of `done` tasks for superseded-duplicate detection.
+    let mut done_titles: HashSet<String> = HashSet::new();
+    for t in &tasks {
+        if t.status == "done" {
+            let norm = t.title.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                done_titles.insert(norm);
+            }
+        }
+    }
+
+    // 5. Classify unleased prune candidates in mutually exclusive priority order:
+    //    superseded_duplicate -> abandoned_stalled -> stale_defined.
+    let mut stale_defined_count = 0usize;
+    let mut abandoned_stalled_count = 0usize;
+    let mut superseded_task_count = 0usize;
+    let mut prune_candidates: Vec<StaleTaskCandidate> = Vec::new();
+    let mut prune_candidate_ids: HashSet<String> = HashSet::new();
+
+    for t in &tasks {
+        if active_leases.contains(&t.id) {
+            continue;
+        }
+        let age_ms = (now_ms - t.updated_at_ms).max(0);
+        let reason: Option<&'static str> = if t.status == "defined" {
+            let norm_title = t.title.trim().to_ascii_lowercase();
+            let is_superseded = (!norm_title.is_empty() && done_titles.contains(&norm_title))
+                || norm_title.contains("superseded")
+                || t.description.to_ascii_lowercase().contains("superseded");
+            if is_superseded {
+                superseded_task_count += 1;
+                Some("superseded_duplicate")
+            } else if age_ms >= STALE_DEFINED_AGE_MS {
+                stale_defined_count += 1;
+                Some("stale_defined")
+            } else {
+                None
+            }
+        } else if t.status == "stalled"
+            && age_ms >= ABANDONED_STALLED_AGE_MS
+            && t.stall_question_id
+                .as_deref()
+                .is_none_or(|qid| !open_blocking_questions.contains(qid))
+        {
+            abandoned_stalled_count += 1;
+            Some("abandoned_stalled")
+        } else {
+            None
+        };
+
+        if let Some(reason) = reason {
+            prune_candidate_ids.insert(t.id.clone());
+            prune_candidates.push(StaleTaskCandidate {
+                task_id: t.id.clone(),
+                code: t.code.clone(),
+                title: t.title.clone(),
+                status: t.status.clone(),
+                age_ms,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    fn reason_rank(reason: &str) -> u8 {
+        match reason {
+            "superseded_duplicate" => 0,
+            "abandoned_stalled" => 1,
+            "stale_defined" => 2,
+            _ => 3,
+        }
+    }
+
+    prune_candidates.sort_by(|a, b| {
+        reason_rank(&a.reason)
+            .cmp(&reason_rank(&b.reason))
+            .then_with(|| b.age_ms.cmp(&a.age_ms))
+            .then_with(|| a.code.cmp(&b.code))
+    });
+
+    // 6. Compute high-bloat areas across open tasks (`status NOT IN ('done', 'cancelled')`).
+    #[derive(Default)]
+    struct AreaAcc {
+        open_task_count: usize,
+        stale_task_count: usize,
+        rework_cycles: u32,
+    }
+    let mut area_stats: HashMap<String, AreaAcc> = HashMap::new();
+    for t in &tasks {
+        if t.status == "done" || t.status == "cancelled" {
+            continue;
+        }
+        let tags: Vec<String> = serde_json::from_str(&t.area_tags_json).unwrap_or_default();
+        let unique_tags: HashSet<String> = tags
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let is_stale = prune_candidate_ids.contains(&t.id);
+        let rework = (t.review_cycle.max(0) as u32)
+            .saturating_add(t.harness_retry_count.max(0) as u32);
+        for tag in unique_tags {
+            let acc = area_stats.entry(tag).or_default();
+            acc.open_task_count += 1;
+            if is_stale {
+                acc.stale_task_count += 1;
+            }
+            acc.rework_cycles = acc.rework_cycles.saturating_add(rework);
+        }
+    }
+
+    let mut high_bloat_areas: Vec<AreaBloatEntry> = area_stats
+        .into_iter()
+        .filter(|(_, acc)| {
+            acc.open_task_count >= HIGH_BLOAT_AREA_OPEN_THRESHOLD
+                && (acc.stale_task_count >= 2 || acc.rework_cycles >= 3)
+        })
+        .map(|(area_tag, acc)| AreaBloatEntry {
+            area_tag,
+            open_task_count: acc.open_task_count,
+            stale_task_count: acc.stale_task_count,
+            rework_cycles: acc.rework_cycles,
+        })
+        .collect();
+
+    high_bloat_areas.sort_by(|a, b| {
+        b.open_task_count
+            .cmp(&a.open_task_count)
+            .then_with(|| a.area_tag.cmp(&b.area_tag))
+    });
+
+    // 7. Count net subtracted tasks (cancelled or soft-deleted within the review window).
+    let net_subtracted_tasks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*)
+             FROM tasks
+             WHERE project_id = ?1
+               AND (
+                   (status = 'cancelled' AND updated_at_ms BETWEEN ?2 AND ?3)
+                   OR (deleted_at_ms IS NOT NULL AND deleted_at_ms BETWEEN ?2 AND ?3)
+               )",
+            params![project_id, window_start_ms, window_end_ms],
+            |r| r.get(0),
+        )
+        .map_err(map_sql)?;
+
+    Ok(SubtractionPruningMetrics {
+        stale_defined_count,
+        abandoned_stalled_count,
+        superseded_task_count,
+        prune_candidates,
+        high_bloat_areas,
+        net_subtracted_tasks: net_subtracted_tasks.max(0) as usize,
+    })
 }

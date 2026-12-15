@@ -534,19 +534,32 @@ export interface SearchHit {
   rank: number;
 }
 
+export interface InsightRecommendationItem {
+  id: string;
+  kind: "task" | "decision" | "harness_tweak" | "prune";
+  title: string;
+  rationale: string;
+  severity?: string;
+  status?: "open" | "promoted" | "dismissed";
+  target_entity_id?: string | null;
+  promoted_entity_kind?: string | null;
+  promoted_entity_id?: string | null;
+  promoted?: boolean;
+}
+
 export interface InsightReport {
   id: string;
   title: string;
   summary: string;
   created_at_ms: number;
   metrics: Array<{ label: string; value: string; tone?: "ok" | "warn" | "bad" }>;
-  recommendations: Array<{
-    id: string;
-    kind: "task" | "decision" | "harness_tweak";
-    title: string;
-    rationale: string;
-    promoted?: boolean;
-  }>;
+  recommendations: InsightRecommendationItem[];
+}
+
+export interface PromoteInsightRecommendationResponse {
+  recommendation: InsightRecommendationItem;
+  promoted_entity_kind: string;
+  promoted_entity_id: string;
 }
 
 // --- Governance: Credentials, Invites, Harnesses & Analyst ---

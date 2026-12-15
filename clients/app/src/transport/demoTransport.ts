@@ -46,6 +46,7 @@ import type {
   ProjectMembership,
   ProjectOverviewResponse,
   ProjectRole,
+  PromoteInsightRecommendationResponse,
   PutHarnessLayerResponse,
   Question,
   RevokeCredentialResponse,
@@ -1775,27 +1776,69 @@ export class DemoTransport implements EstadoTransport {
   }
 
   async runAnalyst(
-    _projectId: string,
+    projectId: string,
     trigger: "manual" | "scheduled" = "manual",
   ): Promise<RunAnalystResponse> {
     const now = Date.now();
+    const staleCandidate = this.state.tasks.find(
+      (t) =>
+        t.project_id === projectId &&
+        t.status === "defined" &&
+        t.deleted_at_ms === null,
+    );
     const report: InsightReport = {
       id: `rep_${now}`,
       title: `On-Demand Performance Review (${trigger})`,
       summary:
-        "Deterministic 7-suite performance audit completed across active tasks, review cycles, and human Q# latency.",
+        "Deterministic 8-suite performance audit completed across active tasks, review cycles, human Q# latency, and pruning candidates.",
       created_at_ms: now,
       metrics: [
-        { label: "Open Blocking Q#", value: String(this.state.questions.filter((q) => q.state === "open" && q.blocking).length), tone: "ok" },
+        {
+          label: "Open Blocking Q#",
+          value: String(
+            this.state.questions.filter((q) => q.state === "open" && q.blocking)
+              .length,
+          ),
+          tone: "ok",
+        },
         { label: "First-Pass Approval", value: "88%", tone: "ok" },
         { label: "Scope Creep", value: "+12%", tone: "ok" },
+        {
+          label: "Prune Candidates",
+          value: staleCandidate ? "1" : "0",
+          tone: staleCandidate ? "warn" : "ok",
+        },
       ],
       recommendations: [
+        ...(staleCandidate
+          ? [
+              {
+                id: `rec_prune_${now}`,
+                kind: "prune" as const,
+                title: `Prune/cancel #${staleCandidate.code}: ${staleCandidate.title}`,
+                rationale:
+                  "Untouched defined task without an active lease. Cancel to keep backlog lean.",
+                severity: "low",
+                status: "open" as const,
+                target_entity_id: staleCandidate.id,
+                promoted_entity_kind: null,
+                promoted_entity_id: null,
+                promoted: false,
+              },
+            ]
+          : []),
         {
           id: `rec_${now}`,
           kind: "harness_tweak",
           title: "Enable independent subagent review for P1 tasks",
-          rationale: "Reduces rework cycles without slowing solo owner_pool dispatch.",
+          rationale:
+            "Reduces rework cycles without slowing solo owner_pool dispatch.",
+          severity: "medium",
+          status: "open",
+          target_entity_id: null,
+          promoted_entity_kind: null,
+          promoted_entity_id: null,
+          promoted: false,
         },
       ],
     };
@@ -1804,7 +1847,99 @@ export class DemoTransport implements EstadoTransport {
   }
 
   async listInsights(): Promise<InsightReport[]> {
-    return [...this.state.insights];
+    return this.state.insights.map((rep) => ({
+      ...rep,
+      metrics: rep.metrics.map((m) => ({ ...m })),
+      recommendations: rep.recommendations.map((r) => ({ ...r })),
+    }));
+  }
+
+  async promoteInsightRecommendation(
+    projectId: string,
+    recId: string,
+  ): Promise<PromoteInsightRecommendationResponse> {
+    for (const report of this.state.insights) {
+      const rec = report.recommendations.find((r) => r.id === recId);
+      if (!rec) continue;
+      const curStatus = rec.status ?? (rec.promoted ? "promoted" : "open");
+      if (curStatus !== "open") {
+        throw new ApiHttpError(
+          409,
+          `Recommendation ${recId} is already ${curStatus}`,
+        );
+      }
+
+      let entityKind = "decision";
+      let entityId = `dec_${Date.now()}`;
+
+      if (rec.kind === "prune") {
+        if (rec.target_entity_id) {
+          const target = this.state.tasks.find(
+            (t) => t.id === rec.target_entity_id,
+          );
+          if (target && target.status !== "done" && target.status !== "cancelled") {
+            target.status = "cancelled";
+            target.updated_at_ms = Date.now();
+          }
+          entityKind = "task_cancelled";
+          entityId = rec.target_entity_id;
+        } else {
+          const title =
+            rec.title.startsWith("[Prune]") || rec.title.startsWith("Prune")
+              ? rec.title
+              : `[Prune] ${rec.title}`;
+          const created = await this.createTask(projectId, {
+            title,
+            description: rec.rationale,
+            priority: 2,
+            size: "M",
+          });
+          entityKind = "task";
+          entityId = created.id;
+        }
+      } else if (rec.kind === "task") {
+        const created = await this.createTask(projectId, {
+          title: rec.title,
+          description: rec.rationale,
+          priority: 2,
+          size: "M",
+        });
+        entityKind = "task";
+        entityId = created.id;
+      }
+
+      rec.status = "promoted";
+      rec.promoted = true;
+      rec.promoted_entity_kind = entityKind;
+      rec.promoted_entity_id = entityId;
+      return {
+        recommendation: { ...rec },
+        promoted_entity_kind: entityKind,
+        promoted_entity_id: entityId,
+      };
+    }
+    throw new ApiHttpError(404, `Recommendation ${recId} not found`);
+  }
+
+  async dismissInsightRecommendation(
+    _projectId: string,
+    recId: string,
+  ): Promise<{ recommendation: InsightReport["recommendations"][number] }> {
+    for (const report of this.state.insights) {
+      const rec = report.recommendations.find((r) => r.id === recId);
+      if (!rec) continue;
+      const curStatus = rec.status ?? (rec.promoted ? "promoted" : "open");
+      if (curStatus === "promoted") {
+        throw new ApiHttpError(
+          409,
+          `Recommendation ${recId} is already promoted and cannot be dismissed`,
+        );
+      }
+      rec.status = "dismissed";
+      rec.promoted = false;
+      return { recommendation: { ...rec } };
+    }
+    throw new ApiHttpError(404, `Recommendation ${recId} not found`);
   }
 
   subscribeEvents(

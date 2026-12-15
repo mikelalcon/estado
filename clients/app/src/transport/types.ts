@@ -33,6 +33,7 @@ import type {
   ProjectMembership,
   ProjectOverviewResponse,
   ProjectRole,
+  PromoteInsightRecommendationResponse,
   PutHarnessLayerResponse,
   Question,
   RevokeCredentialResponse,
@@ -379,6 +380,14 @@ export interface EstadoTransport {
 
   // Optional Insights (Phase 4c conditional tab)
   listInsights?(projectId: string): Promise<InsightReport[]>;
+  promoteInsightRecommendation?(
+    projectId: string,
+    recId: string,
+  ): Promise<PromoteInsightRecommendationResponse>;
+  dismissInsightRecommendation?(
+    projectId: string,
+    recId: string,
+  ): Promise<{ recommendation: InsightReport["recommendations"][number] }>;
 
   // Real-time SSE stream
   subscribeEvents(
@@ -477,6 +486,28 @@ export function normalizeInsightReports(raw: unknown): InsightReport[] {
         tone: creep > 25 ? "warn" : "ok",
       });
     }
+    const sp = snap.subtraction_pruning;
+    if (sp) {
+      const pruneCandidates = Array.isArray(sp.prune_candidates)
+        ? sp.prune_candidates.length
+        : 0;
+      metrics.push({
+        label: "Prune Candidates",
+        value: String(pruneCandidates),
+        tone: pruneCandidates > 0 ? "warn" : "ok",
+      });
+      const netSubtracted = Number(sp.net_subtracted_tasks ?? 0);
+      const highBloatCount = Array.isArray(sp.high_bloat_areas)
+        ? sp.high_bloat_areas.length
+        : 0;
+      if (netSubtracted > 0 || highBloatCount > 0) {
+        metrics.push({
+          label: "Net Subtracted",
+          value: String(netSubtracted),
+          tone: netSubtracted > 0 ? "ok" : "warn",
+        });
+      }
+    }
 
     const recsRaw = Array.isArray(r.recommendations) ? r.recommendations : [];
     const recommendations: InsightReport["recommendations"] = recsRaw.map(
@@ -484,16 +515,45 @@ export function normalizeInsightReports(raw: unknown): InsightReport[] {
         const recObj = (rec ?? {}) as Record<string, unknown>;
         const kindRaw = String(recObj.kind ?? "task");
         const kind =
-          kindRaw === "decision" || kindRaw === "harness_tweak"
+          kindRaw === "decision" ||
+          kindRaw === "harness_tweak" ||
+          kindRaw === "prune"
             ? kindRaw
             : "task";
+        const statusRaw =
+          typeof recObj.status === "string" ? recObj.status : undefined;
+        const status: "open" | "promoted" | "dismissed" =
+          statusRaw === "promoted" ||
+          statusRaw === "dismissed" ||
+          statusRaw === "open"
+            ? statusRaw
+            : recObj.promoted === true
+              ? "promoted"
+              : "open";
+        const targetEntityId =
+          typeof recObj.target_entity_id === "string"
+            ? recObj.target_entity_id
+            : null;
+        const promotedEntityKind =
+          typeof recObj.promoted_entity_kind === "string"
+            ? recObj.promoted_entity_kind
+            : null;
+        const promotedEntityId =
+          typeof recObj.promoted_entity_id === "string"
+            ? recObj.promoted_entity_id
+            : null;
         return {
           id: String(recObj.id ?? `rec_${ri}`),
           kind,
           title: String(recObj.title ?? "Recommendation"),
           rationale: String(recObj.rationale ?? ""),
-          promoted:
-            recObj.promoted === true || recObj.status === "promoted",
+          severity:
+            typeof recObj.severity === "string" ? recObj.severity : undefined,
+          status,
+          target_entity_id: targetEntityId,
+          promoted_entity_kind: promotedEntityKind,
+          promoted_entity_id: promotedEntityId,
+          promoted: status === "promoted",
         };
       },
     );

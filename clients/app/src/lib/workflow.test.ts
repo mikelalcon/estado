@@ -8,6 +8,7 @@ import {
   formatDurationMs,
   sortInProgress,
 } from "./workflow.ts";
+import { normalizeInsightReports } from "../transport/types.ts";
 import type { Question, Task, TaskSize, TaskStatus } from "../types/estado.ts";
 
 function mkTask(overrides: Partial<Task> & { id: string; code: string }): Task {
@@ -252,5 +253,160 @@ describe("formatting & mention autocomplete helpers", () => {
     ]);
     assert.equal(cands.length, 1);
     assert.equal(cands[0].token, "@agy-owl");
+  });
+});
+
+describe("normalizeInsightReports — Suite 8 subtraction_pruning & prune recommendations", () => {
+  it("extracts Prune Candidates and Net Subtracted tiles and preserves prune recommendation fields", () => {
+    const reports = normalizeInsightReports({
+      count: 1,
+      reports: [
+        {
+          id: "rpt_1",
+          trigger_kind: "manual",
+          summary_md: "## Agent Performance Review\n\n- **Subtraction & Pruning:** 2 stale defined",
+          created_at_ms: 1_700_000_000_000,
+          metrics: {
+            human_starvation: { open_blocking_questions: 0 },
+            blocked_priority: { blocked_p0_count: 0, blocked_p1_count: 0 },
+            harness_rejections: { first_pass_rate_pct: 90 },
+            scope_creep: { scope_creep_pct: 10 },
+            subtraction_pruning: {
+              stale_defined_count: 2,
+              abandoned_stalled_count: 1,
+              superseded_task_count: 0,
+              prune_candidates: [
+                { task_id: "tsk_1", code: "T1", title: "Old", status: "defined", age_ms: 1_500_000_000, reason: "stale_defined" },
+                { task_id: "tsk_2", code: "T2", title: "Stuck", status: "stalled", age_ms: 900_000_000, reason: "abandoned_stalled" },
+                { task_id: "tsk_3", code: "T3", title: "Old 2", status: "defined", age_ms: 1_300_000_000, reason: "stale_defined" },
+              ],
+              high_bloat_areas: [
+                { area_tag: "legacy-sync", open_task_count: 6, stale_task_count: 3, rework_cycles: 2 },
+              ],
+              net_subtracted_tasks: 4,
+            },
+          },
+          recommendations: [
+            {
+              id: "rec_cancel",
+              kind: "prune",
+              title: "Prune/cancel T1: Old",
+              rationale: "Untouched for 17d",
+              severity: "low",
+              status: "open",
+              target_entity_id: "tsk_1",
+              promoted_entity_kind: null,
+              promoted_entity_id: null,
+            },
+            {
+              id: "rec_area",
+              kind: "prune",
+              title: "Prune & consolidate bloated area(s): legacy-sync",
+              rationale: "6 open tasks, 3 stale",
+              severity: "medium",
+              status: "promoted",
+              target_entity_id: null,
+              promoted_entity_kind: "task",
+              promoted_entity_id: "tsk_cleanup_1",
+            },
+            {
+              id: "rec_cancelled_done",
+              kind: "prune",
+              title: "Prune/cancel T2: Stuck",
+              rationale: "Abandoned stalled",
+              severity: "medium",
+              status: "promoted",
+              target_entity_id: "tsk_2",
+              promoted_entity_kind: "task_cancelled",
+              promoted_entity_id: "tsk_2",
+            },
+            {
+              id: "rec_dismissed",
+              kind: "decision",
+              title: "Trim scope",
+              rationale: "High creep",
+              severity: "medium",
+              status: "dismissed",
+              target_entity_id: null,
+              promoted_entity_kind: null,
+              promoted_entity_id: null,
+            },
+          ],
+        },
+      ],
+    });
+
+    assert.equal(reports.length, 1);
+    const r = reports[0];
+    assert.equal(r.id, "rpt_1");
+
+    const pruneTile = r.metrics.find((m) => m.label === "Prune Candidates");
+    assert.deepEqual(pruneTile, {
+      label: "Prune Candidates",
+      value: "3",
+      tone: "warn",
+    });
+    const subtractedTile = r.metrics.find((m) => m.label === "Net Subtracted");
+    assert.deepEqual(subtractedTile, {
+      label: "Net Subtracted",
+      value: "4",
+      tone: "ok",
+    });
+
+    assert.equal(r.recommendations.length, 4);
+    assert.equal(r.recommendations[0].kind, "prune");
+    assert.equal(r.recommendations[0].severity, "low");
+    assert.equal(r.recommendations[0].status, "open");
+    assert.equal(r.recommendations[0].target_entity_id, "tsk_1");
+    assert.equal(r.recommendations[0].promoted, false);
+
+    assert.equal(r.recommendations[1].kind, "prune");
+    assert.equal(r.recommendations[1].target_entity_id, null);
+    assert.equal(r.recommendations[1].status, "promoted");
+    assert.equal(r.recommendations[1].promoted, true);
+    assert.equal(r.recommendations[1].promoted_entity_kind, "task");
+    assert.equal(r.recommendations[1].promoted_entity_id, "tsk_cleanup_1");
+
+    assert.equal(r.recommendations[2].kind, "prune");
+    assert.equal(r.recommendations[2].promoted_entity_kind, "task_cancelled");
+    assert.equal(r.recommendations[2].promoted_entity_id, "tsk_2");
+
+    assert.equal(r.recommendations[3].kind, "decision");
+    assert.equal(r.recommendations[3].status, "dismissed");
+    assert.equal(r.recommendations[3].promoted, false);
+  });
+
+  it("shows ok tone when prune_candidates is empty and omits Net Subtracted when both zero", () => {
+    const reports = normalizeInsightReports([
+      {
+        id: "rpt_clean",
+        trigger_kind: "scheduled",
+        summary_md: "## Clean Review",
+        created_at_ms: 1_700_000_000_000,
+        metrics: {
+          subtraction_pruning: {
+            stale_defined_count: 0,
+            abandoned_stalled_count: 0,
+            superseded_task_count: 0,
+            prune_candidates: [],
+            high_bloat_areas: [],
+            net_subtracted_tasks: 0,
+          },
+        },
+        recommendations: [],
+      },
+    ]);
+
+    assert.equal(reports.length, 1);
+    const pruneTile = reports[0].metrics.find((m) => m.label === "Prune Candidates");
+    assert.deepEqual(pruneTile, {
+      label: "Prune Candidates",
+      value: "0",
+      tone: "ok",
+    });
+    assert.equal(
+      reports[0].metrics.find((m) => m.label === "Net Subtracted"),
+      undefined,
+    );
   });
 });

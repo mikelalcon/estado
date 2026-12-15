@@ -1,4 +1,4 @@
-//! Optional `analyst` Role: 7 Deterministic Performance Suites, Quiet-Skip Trigger & Insights Types (Phase 4c / 82).
+//! Optional `analyst` Role: 8 Deterministic Performance Suites, Quiet-Skip Trigger & Insights Types (Phase 4c / 82, v2 / 89).
 
 use crate::domain::TaskSize;
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,15 @@ use std::str::FromStr;
 
 /// Strictly read-only + insights scopes granted to an `analyst` agent credential.
 pub const ANALYST_DEFAULT_SCOPES: &[&str] = &["project:read", "agent:observe", "insight:write"];
+
+/// Age threshold (14 days) after which an untouched, unleased `defined` task is flagged as stale.
+pub const STALE_DEFINED_AGE_MS: i64 = 14 * 86_400_000;
+
+/// Age threshold (7 days) after which an unleased `stalled` task without an open blocking Q# is flagged as abandoned.
+pub const ABANDONED_STALLED_AGE_MS: i64 = 7 * 86_400_000;
+
+/// Minimum open-task count for an area tag to be evaluated as high bloat.
+pub const HIGH_BLOAT_AREA_OPEN_THRESHOLD: usize = 5;
 
 /// Event kind prefixes considered meaningful work activity for the 0-token quiet-skip policy.
 /// Pure read/chatter/presence/roster events (such as `agent.*`, `message.*`, `thread.*`) do not
@@ -113,7 +122,38 @@ pub struct AgentToolEffectivenessMetrics {
     pub rows: Vec<PrincipalEffectiveness>,
 }
 
-/// Combined snapshot across all 7 deterministic SQLite metric suites.
+/// Candidate stale, abandoned, or superseded task flagged for pruning/cancellation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleTaskCandidate {
+    pub task_id: String,
+    pub code: String,
+    pub title: String,
+    pub status: String,
+    pub age_ms: i64,
+    pub reason: String,
+}
+
+/// Area tag exhibiting high open-task density combined with staleness or rework churn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AreaBloatEntry {
+    pub area_tag: String,
+    pub open_task_count: usize,
+    pub stale_task_count: usize,
+    pub rework_cycles: u32,
+}
+
+/// Suite 8: Subtraction & pruning metrics (stale defined, abandoned stalled, superseded, area bloat, net subtracted).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtractionPruningMetrics {
+    pub stale_defined_count: usize,
+    pub abandoned_stalled_count: usize,
+    pub superseded_task_count: usize,
+    pub prune_candidates: Vec<StaleTaskCandidate>,
+    pub high_bloat_areas: Vec<AreaBloatEntry>,
+    pub net_subtracted_tasks: usize,
+}
+
+/// Combined snapshot across all 8 deterministic SQLite metric suites.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalystMetricsSnapshot {
     pub human_starvation: HumanStarvationMetrics,
@@ -123,6 +163,8 @@ pub struct AnalystMetricsSnapshot {
     pub sizing_accuracy: SizingAccuracyMetrics,
     pub scope_creep: ScopeCreepMetrics,
     pub agent_effectiveness: AgentToolEffectivenessMetrics,
+    #[serde(default)]
+    pub subtraction_pruning: SubtractionPruningMetrics,
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +177,7 @@ pub enum RecommendationKind {
     Task,
     Decision,
     HarnessTweak,
+    Prune,
 }
 
 impl RecommendationKind {
@@ -143,6 +186,7 @@ impl RecommendationKind {
             Self::Task => "task",
             Self::Decision => "decision",
             Self::HarnessTweak => "harness_tweak",
+            Self::Prune => "prune",
         }
     }
 }
@@ -155,6 +199,7 @@ impl FromStr for RecommendationKind {
             "task" => Ok(Self::Task),
             "decision" => Ok(Self::Decision),
             "harness_tweak" => Ok(Self::HarnessTweak),
+            "prune" => Ok(Self::Prune),
             _ => Err(format!("invalid recommendation kind: {s:?}")),
         }
     }
@@ -198,6 +243,8 @@ pub struct DraftRecommendation {
     pub title: String,
     pub rationale: String,
     pub severity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entity_id: Option<String>,
 }
 
 /// Persisted recommendation attached to a [`PerformanceReport`] supporting 1-click promotion.
@@ -211,6 +258,8 @@ pub struct InsightRecommendation {
     pub rationale: String,
     pub severity: String,
     pub status: RecommendationStatus,
+    #[serde(default)]
+    pub target_entity_id: Option<String>,
     pub promoted_entity_kind: Option<String>,
     pub promoted_entity_id: Option<String>,
     pub created_at_ms: i64,
@@ -296,7 +345,7 @@ pub fn compute_sizing_drift_pct(size: TaskSize, p50_ms: i64, baseline_ms_per_wei
 }
 
 /// Deterministically synthesize concrete, actionable recommendations from threshold breaches
-/// across all 7 metric suites so the engine produces high-signal insights with zero LLM tokens.
+/// across all 8 metric suites so the engine produces high-signal insights with zero LLM tokens.
 pub fn generate_deterministic_recommendations(
     snapshot: &AnalystMetricsSnapshot,
 ) -> Vec<DraftRecommendation> {
@@ -325,6 +374,7 @@ pub fn generate_deterministic_recommendations(
                 hs.open_blocking_questions, hs.starved_task_count, idle_mins, p90_mins
             ),
             severity: severity.into(),
+            target_entity_id: None,
         });
     }
 
@@ -349,6 +399,7 @@ pub fn generate_deterministic_recommendations(
                 longest_mins
             ),
             severity: severity.into(),
+            target_entity_id: None,
         });
     }
 
@@ -370,6 +421,7 @@ pub fn generate_deterministic_recommendations(
                 lt.total_rework_cycles
             ),
             severity: severity.into(),
+            target_entity_id: None,
         });
     }
 
@@ -398,6 +450,7 @@ pub fn generate_deterministic_recommendations(
                 top_reason
             ),
             severity: severity.into(),
+            target_entity_id: None,
         });
     }
 
@@ -421,6 +474,7 @@ pub fn generate_deterministic_recommendations(
                 "Completed task active times drifted significantly from anchored size weights in bucket(s): {details}. Split oversized tasks or update sizing guidelines."
             ),
             severity: "low".into(),
+            target_entity_id: None,
         });
     }
 
@@ -444,6 +498,7 @@ pub fn generate_deterministic_recommendations(
                 sc.scope_creep_pct
             ),
             severity: severity.into(),
+            target_entity_id: None,
         });
     }
 
@@ -476,6 +531,72 @@ pub fn generate_deterministic_recommendations(
                 "Low first-pass approval rates observed for {handles}. Enrich task capsules or route high-risk areas through specialist review gates."
             ),
             severity: "medium".into(),
+            target_entity_id: None,
+        });
+    }
+
+    // 8. Subtraction & pruning candidates + high-bloat areas
+    let sp = &snapshot.subtraction_pruning;
+    for candidate in sp.prune_candidates.iter().take(5) {
+        let age_days = (candidate.age_ms / 86_400_000).max(0);
+        let (severity, rationale) = match candidate.reason.as_str() {
+            "superseded_duplicate" => (
+                "medium",
+                format!(
+                    "Task {} ('{}') appears superseded or duplicated by completed work (status {}, age {}d). Cancel to keep the backlog lean.",
+                    candidate.code, candidate.title, candidate.status, age_days
+                ),
+            ),
+            "abandoned_stalled" => (
+                "medium",
+                format!(
+                    "Task {} has remained stalled for {}d with no active open blocking Q# or lease. Cancel to remove abandoned dead weight.",
+                    candidate.code, age_days
+                ),
+            ),
+            _ => (
+                "low",
+                format!(
+                    "Task {} has been untouched in '{}' for {}d without an active lease. Cancel or prune if no longer needed.",
+                    candidate.code, candidate.status, age_days
+                ),
+            ),
+        };
+        out.push(DraftRecommendation {
+            kind: RecommendationKind::Prune,
+            title: format!("Prune/cancel {}: {}", candidate.code, candidate.title),
+            rationale,
+            severity: severity.into(),
+            target_entity_id: Some(candidate.task_id.clone()),
+        });
+    }
+
+    if !sp.high_bloat_areas.is_empty() {
+        let area_names = sp
+            .high_bloat_areas
+            .iter()
+            .map(|a| a.area_tag.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let details = sp
+            .high_bloat_areas
+            .iter()
+            .map(|a| {
+                format!(
+                    "{} ({} open, {} stale, {} rework)",
+                    a.area_tag, a.open_task_count, a.stale_task_count, a.rework_cycles
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        out.push(DraftRecommendation {
+            kind: RecommendationKind::Prune,
+            title: format!("Prune & consolidate bloated area(s): {area_names}"),
+            rationale: format!(
+                "High open-task bloat with staleness/rework detected in: {details}. Audit and cancel obsolete items or consolidate overlapping work."
+            ),
+            severity: "medium".into(),
+            target_entity_id: None,
         });
     }
 
@@ -523,6 +644,14 @@ pub fn render_deterministic_summary_md(
         snapshot.scope_creep.baseline_weight,
         snapshot.scope_creep.net_scope_delta_weight,
         snapshot.scope_creep.scope_creep_pct,
+    ));
+    md.push_str(&format!(
+        "- **Subtraction & Pruning:** {} stale defined, {} abandoned stalled, {} superseded, {} bloated area(s), {} net subtracted\n",
+        snapshot.subtraction_pruning.stale_defined_count,
+        snapshot.subtraction_pruning.abandoned_stalled_count,
+        snapshot.subtraction_pruning.superseded_task_count,
+        snapshot.subtraction_pruning.high_bloat_areas.len(),
+        snapshot.subtraction_pruning.net_subtracted_tasks,
     ));
     md.push_str(&format!(
         "- **Recommendations:** {} synthesized\n",
@@ -627,6 +756,7 @@ mod tests {
                     first_pass_approval_pct: Some(33),
                 }],
             },
+            subtraction_pruning: SubtractionPruningMetrics::default(),
         };
 
         let recs = generate_deterministic_recommendations(&snapshot);
@@ -634,15 +764,105 @@ mod tests {
         assert!(recs.iter().any(|r| r.kind == RecommendationKind::Decision));
         assert!(recs.iter().any(|r| r.kind == RecommendationKind::HarnessTweak));
         assert_eq!(recs.len(), 7, "all 7 suites breached thresholds");
+        assert!(recs.iter().all(|r| r.target_entity_id.is_none()));
 
         let md = render_deterministic_summary_md(&snapshot, &recs);
         assert!(md.contains("Agent Performance Review"));
         assert!(md.contains("Scope Creep"));
+        assert!(md.contains("Subtraction & Pruning"));
     }
 
     #[test]
     fn clean_snapshot_produces_zero_recommendations() {
         let recs = generate_deterministic_recommendations(&AnalystMetricsSnapshot::default());
         assert!(recs.is_empty());
+    }
+
+    #[test]
+    fn subtraction_pruning_synthesizes_capped_prune_recs_and_area_bloat() {
+        assert_eq!(RecommendationKind::Prune.as_str(), "prune");
+        assert_eq!(
+            RecommendationKind::from_str("prune").unwrap(),
+            RecommendationKind::Prune
+        );
+
+        let mut candidates = Vec::new();
+        for i in 1..=6 {
+            let reason = match i {
+                1 => "superseded_duplicate",
+                2 => "abandoned_stalled",
+                _ => "stale_defined",
+            };
+            candidates.push(StaleTaskCandidate {
+                task_id: format!("tsk_{i}"),
+                code: format!("T{i}"),
+                title: format!("Legacy item {i}"),
+                status: if i == 2 { "stalled" } else { "defined" }.into(),
+                age_ms: 20 * 86_400_000,
+                reason: reason.into(),
+            });
+        }
+
+        let snapshot = AnalystMetricsSnapshot {
+            subtraction_pruning: SubtractionPruningMetrics {
+                stale_defined_count: 4,
+                abandoned_stalled_count: 1,
+                superseded_task_count: 1,
+                prune_candidates: candidates,
+                high_bloat_areas: vec![AreaBloatEntry {
+                    area_tag: "legacy-sync".into(),
+                    open_task_count: 6,
+                    stale_task_count: 3,
+                    rework_cycles: 4,
+                }],
+                net_subtracted_tasks: 2,
+            },
+            ..Default::default()
+        };
+
+        let recs = generate_deterministic_recommendations(&snapshot);
+        assert_eq!(recs.len(), 6, "up to 5 per-task prune recs + 1 area bloat rec");
+        assert!(recs.iter().all(|r| r.kind == RecommendationKind::Prune));
+
+        // First 5 are per-task with target_entity_id
+        for (idx, rec) in recs[..5].iter().enumerate() {
+            assert_eq!(rec.target_entity_id.as_deref(), Some(format!("tsk_{}", idx + 1).as_str()));
+            assert!(rec.title.starts_with("Prune/cancel "));
+        }
+        assert_eq!(recs[0].severity, "medium", "superseded_duplicate -> medium");
+        assert_eq!(recs[1].severity, "medium", "abandoned_stalled -> medium");
+        assert_eq!(recs[2].severity, "low", "stale_defined -> low");
+
+        // Last is high-bloat area rec with no target_entity_id
+        assert_eq!(recs[5].target_entity_id, None);
+        assert!(recs[5].title.contains("legacy-sync"));
+        assert_eq!(recs[5].severity, "medium");
+
+        let md = render_deterministic_summary_md(&snapshot, &recs);
+        assert!(md.contains("Subtraction & Pruning:"));
+        assert!(md.contains("4 stale defined"));
+        assert!(md.contains("1 abandoned stalled"));
+        assert!(md.contains("1 superseded"));
+        assert!(md.contains("1 bloated area(s)"));
+        assert!(md.contains("2 net subtracted"));
+    }
+
+    #[test]
+    fn legacy_metrics_snapshot_json_deserializes_with_default_subtraction_pruning() {
+        let legacy_json = r#"{
+            "human_starvation": {"open_blocking_questions": 0, "avg_question_latency_ms": 0, "p90_question_latency_ms": 0, "party_idle_starvation_ms": 0, "starved_task_count": 0},
+            "blocked_priority": {"blocked_p0_count": 0, "blocked_p1_count": 0, "longest_blocked_ms": 0, "blocked_task_ids": []},
+            "loop_thrash": {"review_oscillation_tasks": [], "commit_thrash_tasks": [], "total_rework_cycles": 0},
+            "harness_rejections": {"total_rejections": 0, "top_rejection_reasons": [], "first_pass_rate_pct": null},
+            "sizing_accuracy": {"buckets": []},
+            "scope_creep": {"baseline_weight": 0, "added_weight": 0, "removed_weight": 0, "net_scope_delta_weight": 0, "scope_creep_pct": 0},
+            "agent_effectiveness": {"rows": []}
+        }"#;
+        let parsed: AnalystMetricsSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.subtraction_pruning, SubtractionPruningMetrics::default());
+
+        let legacy_draft = r#"{"kind": "task", "title": "Do X", "rationale": "Why", "severity": "low"}"#;
+        let draft: DraftRecommendation = serde_json::from_str(legacy_draft).unwrap();
+        assert_eq!(draft.target_entity_id, None);
     }
 }
