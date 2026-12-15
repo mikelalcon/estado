@@ -342,6 +342,12 @@ async fn project_overview(
             let critical_path = compute_critical_path(&scope_refs, &dependencies);
             let next_deliverable = pick_next_deliverable(&epics, &tasks, &open_questions);
 
+            let insights_count = store
+                .db_path()
+                .and_then(|p| crate::analyst_store::AnalystStore::open(p).ok())
+                .and_then(|a| a.count_reports(&pid.0).ok())
+                .unwrap_or(0);
+
             Ok(ProjectOverviewResponse {
                 project,
                 milestones,
@@ -357,7 +363,7 @@ async fn project_overview(
                     critical_path,
                     next_deliverable,
                 },
-                insights_count: 0,
+                insights_count,
             })
         })
         .await?;

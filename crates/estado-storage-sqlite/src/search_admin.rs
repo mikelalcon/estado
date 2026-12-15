@@ -105,6 +105,10 @@ impl SearchStore for SqliteStorage {
 }
 
 impl AdminStore for SqliteStorage {
+    fn db_path(&self) -> Option<&Path> {
+        Some(self.inner.pool.path())
+    }
+
     fn backup_to(&self, dest_path: &Path) -> StorageResult<BackupReport> {
         if let Some(parent) = dest_path.parent()
             && !parent.as_os_str().is_empty()

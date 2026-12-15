@@ -7,9 +7,11 @@ license.workspace = true
 description = "Core domain types, invariants, Storage trait, metrics, and conformance tests for Estado v2"
 
 [dependencies]
+globset.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml_ng.workspace = true
 thiserror.workspace = true
 ulid.workspace = true
 

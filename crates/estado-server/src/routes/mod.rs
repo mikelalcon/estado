@@ -2,9 +2,12 @@
 //! `/healthz`, `/v1/auth/me`, `/v1/auth/logout`, `/v1/credentials`,
 //! `/v1/credentials/agent-token`, `/v1/credentials/{id}`, and project membership RBAC routes.
 
+pub mod analyst;
 pub mod auth_onboarding;
 pub mod collab_inbox;
+pub mod harness;
 pub mod party;
+pub mod webhooks_push;
 pub mod work;
 
 use crate::auth::{AuthContext, build_clear_session_cookie};
@@ -43,6 +46,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(party::router())
         .merge(collab_inbox::router())
         .merge(work::router())
+        .merge(harness::router())
+        .merge(analyst::router())
+        .merge(webhooks_push::router())
         .fallback(crate::static_web::serve_web_fallback)
         .with_state(state)
 }

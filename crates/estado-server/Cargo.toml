@@ -12,11 +12,13 @@ axum.workspace = true
 base64.workspace = true
 estado-client = { path = "../estado-client" }
 estado-core = { path = "../estado-core" }
+estado-sync = { path = "../estado-sync" }
 futures-util.workspace = true
 libc = "0.2.191"
 mdns-sd = { version = "0.23", default-features = false }
 qrcode = { version = "0.14", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rusqlite.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 serde.workspace = true
 serde_json.workspace = true

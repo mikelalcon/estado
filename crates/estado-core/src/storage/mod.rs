@@ -667,6 +667,9 @@ pub trait SearchStore: Send + Sync {
 }
 
 pub trait AdminStore: Send + Sync {
+    fn db_path(&self) -> Option<&Path> {
+        None
+    }
     fn backup_to(&self, dest_path: &Path) -> StorageResult<BackupReport>;
     fn export_snapshot(&self, project_id: &ProjectId) -> StorageResult<ProjectSnapshot>;
     fn import_snapshot(
