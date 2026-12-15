@@ -3,12 +3,16 @@ import {
   BarChart3,
   Bot,
   CloudOff,
+  Crown,
+  FolderGit2,
   Inbox,
   Kanban,
   LayoutDashboard,
   LogOut,
   MessageSquare,
   OctagonAlert,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   QrCode,
   Search,
@@ -68,6 +72,7 @@ export function App() {
   const [focusThreadId, setFocusThreadId] = useState<string | null>(null);
 
   const [partyOpen, setPartyOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
@@ -307,124 +312,290 @@ export function App() {
     );
   }
 
-  return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-zinc-950 text-zinc-100">
-      {/* TOP NAVIGATION CHROME */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-950/95 px-3">
-        {/* Left: Brand, Multi-Server Switcher (mobile only), Project Selector */}
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="flex items-center gap-1.5 pr-1">
-            <Terminal className="h-4 w-4 text-emerald-400" />
-            <span className="hidden text-xs font-semibold tracking-tight text-zinc-100 sm:inline">
-              Estado
-            </span>
-          </div>
+  const navItems: Array<{
+    key: TabKey;
+    label: string;
+    icon: typeof Inbox;
+    badge?: number;
+    badgeTone?: "rose" | "indigo";
+  }> = [
+    {
+      key: "inbox",
+      label: "Needs You",
+      icon: Inbox,
+      badge: inbox.counts.blocking > 0 ? inbox.counts.blocking : undefined,
+      badgeTone: "rose",
+    },
+    { key: "overview", label: "Overview", icon: LayoutDashboard },
+    { key: "board", label: "Board", icon: Kanban },
+    { key: "rooms", label: "Rooms", icon: MessageSquare },
+    ...(insightsCount > 0
+      ? [
+          {
+            key: "insights" as const,
+            label: "Insights",
+            icon: BarChart3,
+            badge: insightsCount,
+            badgeTone: "indigo" as const,
+          },
+        ]
+      : []),
+  ];
 
-          {/* Strictly gated to multi-server mobile shell */}
-          {transport.capabilities.multiServer && (
+  const presenceDotClass = (presence?: string) => {
+    switch (presence) {
+      case "awaiting_approval":
+        return "bg-amber-400 animate-approval-pulse";
+      case "listening":
+        return "bg-emerald-400";
+      case "active":
+        return "bg-sky-400";
+      case "pull_only":
+        return "bg-zinc-400";
+      default:
+        return "bg-zinc-700";
+    }
+  };
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100 md:flex-row">
+      {/* DESKTOP PERSISTENT APP SIDEBAR (Left Rail) */}
+      <aside
+        className={`hidden shrink-0 flex-col border-r border-zinc-800/90 bg-zinc-950 md:flex transition-[width] duration-150 ${
+          sidebarCollapsed ? "w-14" : "w-[236px]"
+        }`}
+      >
+        {/* Top Brand + Collapse */}
+        <div className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800/80 px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Terminal className="h-4 w-4 shrink-0 text-emerald-400" />
+            {!sidebarCollapsed && (
+              <span className="truncate text-xs font-semibold tracking-tight text-zinc-100">
+                Estado
+              </span>
+            )}
+            {!sidebarCollapsed && transport.isDemo && (
+              <button
+                type="button"
+                onClick={handleExitDemo}
+                title="Exit Demo Mode and connect to live server"
+                className="inline-flex items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-300 hover:bg-indigo-500/20"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                Demo
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((c) => !c)}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="rounded p-1 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-3.5 w-3.5" />
+            ) : (
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+
+        {/* Multi-Server Switcher (Mobile/Multi-server capability only) */}
+        {!sidebarCollapsed && transport.capabilities.multiServer && (
+          <div className="border-b border-zinc-800/80 px-2.5 py-2">
             <ServerSwitcher
               transport={transport}
               onServerChanged={() => void refreshWorkspace()}
             />
+          </div>
+        )}
+
+        {/* Quick Command / Search trigger */}
+        {activeProjectId && (
+          <div className="px-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              title="Search project (/)"
+              className={`flex w-full items-center rounded-md border border-zinc-800/90 bg-zinc-900/60 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200 ${
+                sidebarCollapsed ? "justify-center px-0" : "justify-between px-2.5"
+              }`}
+            >
+              <span className="inline-flex items-center gap-2">
+                <Search className="h-3.5 w-3.5 shrink-0" />
+                {!sidebarCollapsed && <span>Search</span>}
+              </span>
+              {!sidebarCollapsed && (
+                <kbd className="rounded border border-zinc-800 bg-zinc-950 px-1 py-0.2 font-mono text-[10px] text-zinc-500">
+                  /
+                </kbd>
+              )}
+            </button>
+          </div>
+        )}
+
+        {/* Primary Workspace Navigation */}
+        <nav className="space-y-0.5 px-2 pt-3">
+          {!sidebarCollapsed && (
+            <div className="px-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-600">
+              Workspace
+            </div>
+          )}
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setActiveTab(item.key)}
+                title={item.label}
+                className={`relative flex w-full items-center rounded-md py-1.5 text-xs font-medium transition ${
+                  sidebarCollapsed ? "justify-center px-0" : "justify-between px-2.5"
+                } ${
+                  active
+                    ? "bg-zinc-800/90 text-zinc-100"
+                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                }`}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <Icon
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      item.key === "insights" ? "text-indigo-400" : ""
+                    }`}
+                  />
+                  {!sidebarCollapsed && (
+                    <span className="truncate">{item.label}</span>
+                  )}
+                </span>
+                {!sidebarCollapsed && item.badge !== undefined && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
+                      item.badgeTone === "indigo"
+                        ? "bg-indigo-500/20 text-indigo-300"
+                        : "bg-rose-500/20 text-rose-300"
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+                {sidebarCollapsed && item.badge !== undefined && (
+                  <span className="absolute right-1.5 top-1 h-1.5 w-1.5 rounded-full bg-rose-400" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Scrollable Middle: Projects + Live Party Roster */}
+        <div className="mt-3 min-h-0 flex-1 space-y-4 overflow-y-auto px-2 pb-3">
+          {/* Projects */}
+          {projects.length > 0 && !sidebarCollapsed && (
+            <div>
+              <div className="px-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-600">
+                Projects
+              </div>
+              <div className="space-y-0.5">
+                {projects.map((p) => {
+                  const isActive = p.id === activeProjectId;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setActiveProjectId(p.id)}
+                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
+                        isActive
+                          ? "bg-zinc-900 text-zinc-100 ring-1 ring-inset ring-zinc-800"
+                          : "text-zinc-400 hover:bg-zinc-900/60 hover:text-zinc-200"
+                      }`}
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-2">
+                        <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                        <span className="truncate">{p.name}</span>
+                      </span>
+                      {p.paused && (
+                        <span className="shrink-0 rounded bg-rose-500/20 px-1 py-0.2 font-mono text-[9px] text-rose-300">
+                          PAUSED
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
 
-          {projects.length > 0 && (
-            <select
-              value={activeProjectId ?? ""}
-              onChange={(e) => setActiveProjectId(e.target.value)}
-              className="max-w-[160px] truncate rounded-md border border-zinc-800 bg-zinc-900/80 px-2 py-1 text-xs font-medium text-zinc-200 focus:border-zinc-700 focus:outline-none"
-            >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+          {/* Live Agents & Party Roster */}
+          {activeProjectId && (
+            <div>
+              <button
+                type="button"
+                onClick={() => setPartyOpen((o) => !o)}
+                title="Toggle Agents & Party Inspector"
+                className={`flex w-full items-center rounded-md py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500 transition hover:text-zinc-300 ${
+                  sidebarCollapsed ? "justify-center px-0" : "justify-between px-2"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Bot className="h-3.5 w-3.5 text-emerald-400" />
+                  {!sidebarCollapsed && <span>Party ({agents.length})</span>}
+                </span>
+                {!sidebarCollapsed && (
+                  <span className="font-mono text-[10px] text-zinc-600">
+                    {partyOpen ? "Hide" : "Manage"}
+                  </span>
+                )}
+              </button>
+
+              {!sidebarCollapsed && (
+                <div className="mt-1 space-y-0.5">
+                  {agents.length === 0 ? (
+                    <div className="px-2.5 py-1 text-[11px] text-zinc-600">
+                      No active agents joined
+                    </div>
+                  ) : (
+                    agents.map((entry) => {
+                      const pres = entry.telemetry?.presence_state;
+                      const pct = entry.telemetry?.short_term_pct;
+                      return (
+                        <button
+                          key={entry.principal_id}
+                          type="button"
+                          onClick={() => setPartyOpen(true)}
+                          className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1 text-left text-[11px] text-zinc-300 transition hover:bg-zinc-900"
+                        >
+                          <span className="inline-flex min-w-0 items-center gap-2">
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${presenceDotClass(pres)}`}
+                            />
+                            <span className="truncate font-mono">
+                              @{entry.handle}
+                            </span>
+                            {entry.is_coordinator && (
+                              <Crown className="h-3 w-3 shrink-0 text-amber-400" />
+                            )}
+                          </span>
+                          {pres === "awaiting_approval" ? (
+                            <span className="shrink-0 font-mono text-[9px] text-amber-300">
+                              WAIT
+                            </span>
+                          ) : pct !== null && pct !== undefined ? (
+                            <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                              {pct}%
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
 
-        {/* Center: Primary Nav Tabs (Insights strictly hidden when insights_count === 0) */}
-        <nav className="flex items-center gap-0.5 rounded-lg border border-zinc-800/80 bg-zinc-900/50 p-0.5">
-          <button
-            type="button"
-            onClick={() => setActiveTab("inbox")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-              activeTab === "inbox"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <Inbox className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Inbox</span>
-            {inbox.counts.blocking > 0 && (
-              <span className="rounded-full bg-rose-500/20 px-1.5 py-0.2 font-mono text-[10px] text-rose-300 tabular-nums">
-                {inbox.counts.blocking}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab("overview")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-              activeTab === "overview"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <LayoutDashboard className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Overview</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab("board")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-              activeTab === "board"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <Kanban className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Board</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab("rooms")}
-            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-              activeTab === "rooms"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <MessageSquare className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Rooms</span>
-          </button>
-
-          {/* Conditional Insights Tab: strictly hidden when insights_count === 0 */}
-          {insightsCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setActiveTab("insights")}
-              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                activeTab === "insights"
-                  ? "bg-zinc-800 text-zinc-100"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              <BarChart3 className="h-3.5 w-3.5 text-indigo-400" />
-              <span className="hidden sm:inline">Insights</span>
-              <span className="rounded-full bg-indigo-500/20 px-1.5 py-0.2 font-mono text-[10px] text-indigo-300 tabular-nums">
-                {insightsCount}
-              </span>
-            </button>
-          )}
-        </nav>
-
-        {/* Right: Emergency Brake, Search, Offline/Outbox, Pair Phone, Party Drawer, User */}
-        <div className="flex items-center gap-1.5">
-          {/* Emergency Brake Toggle */}
+        {/* Bottom Utility Dock: Emergency Brake, Connection/Pair, Account */}
+        <div className="shrink-0 space-y-1.5 border-t border-zinc-800/80 p-2">
           {activeProject && (
             <button
               type="button"
@@ -435,213 +606,258 @@ export function App() {
                   ? "Resume agent dispatches and patrols"
                   : "Emergency Brake: halt agent claims, dispatches & patrols immediately"
               }
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+              className={`flex w-full items-center rounded-md border py-1.5 text-[11px] font-medium transition ${
+                sidebarCollapsed ? "justify-center px-0" : "justify-center gap-1.5 px-2"
+              } ${
                 activeProject.paused
                   ? "border-rose-500/60 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30"
-                  : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-rose-500/40 hover:text-rose-200"
+                  : "border-zinc-800 bg-zinc-900/80 text-zinc-300 hover:border-rose-500/40 hover:text-rose-200"
               }`}
             >
               {activeProject.paused ? (
                 <>
-                  <Play className="h-3 w-3" />
-                  <span className="hidden md:inline">Resume</span>
+                  <Play className="h-3 w-3 shrink-0" />
+                  {!sidebarCollapsed && <span>Resume Project</span>}
                 </>
               ) : (
                 <>
-                  <OctagonAlert className="h-3 w-3 text-rose-400" />
-                  <span className="hidden md:inline">Pause</span>
+                  <OctagonAlert className="h-3 w-3 shrink-0 text-rose-400" />
+                  {!sidebarCollapsed && <span>Emergency Brake</span>}
                 </>
               )}
             </button>
           )}
 
-          {/* Search trigger */}
-          {activeProjectId && (
-            <button
-              type="button"
-              onClick={() => setSearchOpen(true)}
-              title="Search (/)"
-              className="rounded-md border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-            >
-              <Search className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <div
+            className={`flex items-center ${
+              sidebarCollapsed ? "flex-col gap-1.5" : "justify-between gap-1"
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              {connState === "offline" || pendingOutbox > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void transport.flushOutbox()}
+                  title="Offline queue — click to retry flush"
+                  className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200"
+                >
+                  <CloudOff className="h-3 w-3" />
+                  {!sidebarCollapsed &&
+                    (pendingOutbox > 0 ? `${pendingOutbox}` : "off")}
+                </button>
+              ) : (
+                <span
+                  title={`SSE ${connState}`}
+                  className="inline-flex items-center text-emerald-400/80"
+                >
+                  <Wifi className="h-3.5 w-3.5" />
+                </span>
+              )}
+              {!sidebarCollapsed && (
+                <span className="truncate font-mono text-[11px] text-zinc-400">
+                  @{auth.principal.handle}
+                </span>
+              )}
+            </div>
 
-          {/* Connection / Outbox / Demo Indicator */}
-          {transport.isDemo ? (
-            <button
-              type="button"
-              onClick={handleExitDemo}
-              title="Exit Demo Mode and connect to live server"
-              className="inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[10px] font-medium text-indigo-300 hover:bg-indigo-500/20"
-            >
-              <Sparkles className="h-3 w-3" />
-              Demo
-            </button>
-          ) : connState === "offline" || pendingOutbox > 0 ? (
-            <button
-              type="button"
-              onClick={() => void transport.flushOutbox()}
-              title="Offline queue — click to retry flush"
-              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 font-mono text-[10px] text-amber-200"
-            >
-              <CloudOff className="h-3 w-3" />
-              {pendingOutbox > 0 ? `${pendingOutbox} queued` : "offline"}
-            </button>
-          ) : (
-            <span
-              title={`SSE ${connState}`}
-              className="hidden items-center px-1 text-emerald-400/80 lg:inline-flex"
-            >
-              <Wifi className="h-3.5 w-3.5" />
-            </span>
-          )}
+            <div className="flex items-center gap-1">
+              {transport.capabilities.canGeneratePairCode && (
+                <button
+                  type="button"
+                  onClick={() => setPairModalOpen(true)}
+                  title="Pair mobile device via 5-minute QR code"
+                  className="rounded p-1 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                title={`Sign out @${auth.principal.handle}`}
+                className="rounded p-1 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
 
-          {/* Pair Phone (Web PWA only) */}
-          {transport.capabilities.canGeneratePairCode && (
-            <button
-              type="button"
-              onClick={() => setPairModalOpen(true)}
-              title="Pair mobile device via 5-minute QR code"
-              className="rounded-md border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-            >
-              <QrCode className="h-3.5 w-3.5" />
-            </button>
+      {/* MOBILE COMPACT TOP BAR (< md only) */}
+      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-950 px-2.5 md:hidden">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Terminal className="h-4 w-4 shrink-0 text-emerald-400" />
+          {transport.capabilities.multiServer && (
+            <ServerSwitcher
+              transport={transport}
+              onServerChanged={() => void refreshWorkspace()}
+            />
           )}
+          {projects.length > 0 && (
+            <select
+              value={activeProjectId ?? ""}
+              onChange={(e) => setActiveProjectId(e.target.value)}
+              className="max-w-[130px] truncate rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 text-xs text-zinc-200"
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
 
-          {/* Agents & Party Drawer Toggle */}
+        <nav className="flex items-center gap-0.5">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setActiveTab(item.key)}
+                title={item.label}
+                className={`relative rounded p-1.5 ${
+                  activeTab === item.key
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-400"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {item.badge !== undefined && (
+                  <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-rose-400" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => setPartyOpen((o) => !o)}
-            className={`relative inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition ${
-              partyOpen
-                ? "border-zinc-700 bg-zinc-800 text-zinc-100"
-                : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
-            }`}
+            className="relative rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-300"
           >
             <Bot className="h-3.5 w-3.5 text-emerald-400" />
-            <span className="hidden font-mono text-[11px] tabular-nums sm:inline">
-              {agents.length}
-            </span>
             {awaitingApprovalCount > 0 && (
-              <span
-                title={`${awaitingApprovalCount} agent awaiting approval`}
-                className="h-2 w-2 rounded-full bg-amber-400 animate-approval-pulse"
-              />
+              <span className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-amber-400 animate-approval-pulse" />
             )}
           </button>
-
-          {/* User handle & Logout */}
           <button
             type="button"
             onClick={() => void handleLogout()}
-            title={`Signed in as @${auth.principal.handle} — Sign out`}
-            className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+            className="rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400"
           >
-            <span className="hidden lg:inline">@{auth.principal.handle}</span>
-            <LogOut className="h-3 w-3" />
+            <LogOut className="h-3.5 w-3.5" />
           </button>
         </div>
       </header>
 
-      {/* EMERGENCY BRAKE ACTIVE BANNER (78.8) */}
-      {activeProject?.paused && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/70 px-4 py-2 text-xs text-rose-100">
-          <div className="flex items-center gap-2">
-            <OctagonAlert className="h-4 w-4 shrink-0 text-rose-400" />
-            <span className="font-medium">Emergency Brake Active:</span>
-            <span className="text-rose-200/90">
-              {activeProject.paused_reason ||
-                "Agent claims, dispatches, fan-outs, and patrols are halted (HTTP 423)."}
-            </span>
+      {/* MAIN WORKSPACE + DOCKED RIGHT PARTY PANE */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {/* EMERGENCY BRAKE ACTIVE BANNER (78.8) */}
+        {activeProject?.paused && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-950/70 px-4 py-2 text-xs text-rose-100">
+            <div className="flex items-center gap-2">
+              <OctagonAlert className="h-4 w-4 shrink-0 text-rose-400" />
+              <span className="font-medium">Emergency Brake Active:</span>
+              <span className="text-rose-200/90">
+                {activeProject.paused_reason ||
+                  "Agent claims, dispatches, fan-outs, and patrols are halted (HTTP 423)."}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={pauseBusy}
+              onClick={() => void handleToggleEmergencyBrake()}
+              className="inline-flex items-center gap-1 rounded-md bg-rose-500 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-400"
+            >
+              <Play className="h-3 w-3" />
+              Resume Operations
+            </button>
           </div>
-          <button
-            type="button"
-            disabled={pauseBusy}
-            onClick={() => void handleToggleEmergencyBrake()}
-            className="inline-flex items-center gap-1 rounded-md bg-rose-500 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-400"
-          >
-            <Play className="h-3 w-3" />
-            Resume Operations
-          </button>
+        )}
+
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* FULL-BLEED ACTIVE VIEWPORT */}
+          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+            {activeTab === "inbox" && (
+              <InboxView
+                transport={transport}
+                projectId={activeProjectId ?? ""}
+                inbox={inbox}
+                questions={questions}
+                onRefresh={() => refreshWorkspace()}
+                onOpenThread={(tid) => {
+                  setFocusThreadId(tid);
+                  setActiveTab("rooms");
+                }}
+                onOpenTask={(tid) => {
+                  setSelectedTaskId(tid);
+                  setActiveTab("board");
+                }}
+              />
+            )}
+
+            {activeTab === "overview" && overview && (
+              <OverviewView
+                transport={transport}
+                overview={overview}
+                onRefresh={() => refreshWorkspace()}
+                onOpenTask={(tid) => {
+                  setSelectedTaskId(tid);
+                  setActiveTab("board");
+                }}
+              />
+            )}
+
+            {activeTab === "board" && activeProjectId && overview && (
+              <BoardView
+                transport={transport}
+                projectId={activeProjectId}
+                tasks={overview.tasks}
+                epics={overview.epics}
+                questions={questions}
+                agents={agents}
+                selectedTaskId={selectedTaskId}
+                onSelectTask={setSelectedTaskId}
+                onRefresh={() => refreshWorkspace()}
+                onOpenSearch={() => setSearchOpen(true)}
+                onOpenEntityThread={(t) => void handleOpenEntityThread(t)}
+              />
+            )}
+
+            {activeTab === "rooms" && activeProjectId && (
+              <RoomsView
+                transport={transport}
+                projectId={activeProjectId}
+                currentPrincipal={auth.principal}
+                agents={agents}
+                initialThreadId={focusThreadId}
+                onRefreshProject={() => refreshWorkspace()}
+              />
+            )}
+
+            {activeTab === "insights" && activeProjectId && insightsCount > 0 && (
+              <InsightsView transport={transport} projectId={activeProjectId} />
+            )}
+          </main>
+
+          {/* DOCKED RIGHT PARTY PANEL (desktop split pane / mobile slide-over) */}
+          {partyOpen && activeProjectId && (
+            <PartyDrawer
+              transport={transport}
+              projectId={activeProjectId}
+              agents={agents}
+              onClose={() => setPartyOpen(false)}
+              onRefresh={() => refreshWorkspace()}
+            />
+          )}
         </div>
-      )}
+      </div>
 
-      {/* ACTIVE VIEWPORT */}
-      <main className="min-h-0 flex-1 overflow-y-auto">
-        {activeTab === "inbox" && (
-          <InboxView
-            transport={transport}
-            projectId={activeProjectId ?? ""}
-            inbox={inbox}
-            questions={questions}
-            onRefresh={() => refreshWorkspace()}
-            onOpenThread={(tid) => {
-              setFocusThreadId(tid);
-              setActiveTab("rooms");
-            }}
-            onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
-              setActiveTab("board");
-            }}
-          />
-        )}
-
-        {activeTab === "overview" && overview && (
-          <OverviewView
-            transport={transport}
-            overview={overview}
-            onRefresh={() => refreshWorkspace()}
-            onOpenTask={(tid) => {
-              setSelectedTaskId(tid);
-              setActiveTab("board");
-            }}
-          />
-        )}
-
-        {activeTab === "board" && activeProjectId && overview && (
-          <BoardView
-            transport={transport}
-            projectId={activeProjectId}
-            tasks={overview.tasks}
-            epics={overview.epics}
-            questions={questions}
-            agents={agents}
-            selectedTaskId={selectedTaskId}
-            onSelectTask={setSelectedTaskId}
-            onRefresh={() => refreshWorkspace()}
-            onOpenSearch={() => setSearchOpen(true)}
-            onOpenEntityThread={(t) => void handleOpenEntityThread(t)}
-          />
-        )}
-
-        {activeTab === "rooms" && activeProjectId && (
-          <RoomsView
-            transport={transport}
-            projectId={activeProjectId}
-            currentPrincipal={auth.principal}
-            agents={agents}
-            initialThreadId={focusThreadId}
-            onRefreshProject={() => refreshWorkspace()}
-          />
-        )}
-
-        {activeTab === "insights" && activeProjectId && insightsCount > 0 && (
-          <InsightsView transport={transport} projectId={activeProjectId} />
-        )}
-      </main>
-
-      {/* OVERLAYS & DRAWERS */}
-      {partyOpen && activeProjectId && (
-        <PartyDrawer
-          transport={transport}
-          projectId={activeProjectId}
-          agents={agents}
-          onClose={() => setPartyOpen(false)}
-          onRefresh={() => refreshWorkspace()}
-        />
-      )}
-
+      {/* MODALS */}
       {pairModalOpen && (
         <PairDeviceModal
           transport={transport}

@@ -595,9 +595,9 @@ export function InboxView({
   };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6 px-4 py-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
+    <div className="flex h-full w-full flex-col overflow-hidden">
+      {/* Full-bleed App Header Bar */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 px-5 py-3">
         <div>
           <h1 className="text-sm font-medium text-zinc-100">
             Needs You — Calm Inbox
@@ -613,16 +613,22 @@ export function InboxView({
           <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-zinc-300">
             {inbox.ready_fyi.length} ready &amp; FYI
           </span>
+          <span className="rounded-md border border-zinc-800/80 bg-zinc-950 px-2 py-0.5 text-zinc-500">
+            {inbox.background.length} background
+          </span>
         </div>
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+        <div className="mx-5 mt-3 flex shrink-0 items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           {error}
         </div>
       )}
 
+      {/* Full-Width 2-Column App Split: Blocking Now (left primary) | Ready & FYI + Background (right secondary) */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 lg:grid-cols-12">
+        <div className="space-y-4 lg:col-span-7 xl:col-span-8">
       {/* TIER 1: BLOCKING NOW */}
       <section className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/30">
         <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/60 px-4 py-2">
@@ -649,7 +655,9 @@ export function InboxView({
           </div>
         )}
       </section>
+        </div>
 
+        <div className="space-y-4 lg:col-span-5 xl:col-span-4">
       {/* TIER 2: READY & FYI */}
       <section className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20">
         <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-2">
@@ -725,6 +733,8 @@ export function InboxView({
           </div>
         )}
       </section>
+        </div>
+      </div>
     </div>
   );
 }

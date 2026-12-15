@@ -235,7 +235,7 @@ export function OverviewView({
   const unassignedEpics = epics.filter((e) => !e.milestone_id);
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6 px-4 py-5">
+    <div className="w-full space-y-5 p-5">
       {error && (
         <div className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />

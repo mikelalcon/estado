@@ -685,29 +685,30 @@ export function BoardView({
         </div>
       </div>
 
-      {/* Main Board Body */}
-      <div className="flex-1 overflow-y-auto px-4 py-4">
-        <div
-          className={
-            effectiveLayout === "columns"
-              ? "grid grid-cols-3 gap-4 items-start"
-              : "mx-auto max-w-5xl space-y-4"
-          }
-        >
-          {renderSection(
-            "in_progress",
-            "In Progress",
-            board.in_progress,
-            "bg-sky-400",
-          )}
-          {renderSection("pending", "Pending", board.pending, "bg-zinc-500")}
-          {renderSection("done", "Done", board.done, "bg-emerald-400")}
+      {/* Main Board Body + Docked Right Task Inspector */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="min-w-0 flex-1 overflow-y-auto px-4 py-4">
+          <div
+            className={
+              effectiveLayout === "columns"
+                ? "grid grid-cols-3 gap-4 items-start"
+                : "w-full space-y-4"
+            }
+          >
+            {renderSection(
+              "in_progress",
+              "In Progress",
+              board.in_progress,
+              "bg-sky-400",
+            )}
+            {renderSection("pending", "Pending", board.pending, "bg-zinc-500")}
+            {renderSection("done", "Done", board.done, "bg-emerald-400")}
+          </div>
         </div>
-      </div>
 
-      {/* SLIDE-OVER TASK DETAIL DRAWER */}
-      {activeDetailTask && (
-        <div className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl">
+        {/* DOCKED TASK INSPECTOR (Split Pane on lg+, Slide-Over on mobile) */}
+        {activeDetailTask && (
+          <div className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl lg:static lg:z-auto lg:w-[400px] lg:max-w-none lg:shrink-0 lg:shadow-none">
           <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
             <div className="flex items-center gap-2">
               <span className="font-mono text-xs text-zinc-400">
@@ -926,6 +927,7 @@ export function BoardView({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }
