@@ -1247,6 +1247,51 @@ impl CollabStore for SqliteStorage {
             entity_id,
         })
     }
+
+    fn get_question(&self, question_id: &QuestionId) -> StorageResult<Question> {
+        self.inner.pool.read(|conn| {
+            conn.query_row(
+                "SELECT * FROM questions WHERE id = ?1",
+                [&question_id.0],
+                row_to_question,
+            )
+            .map_err(map_sql_err)
+        })
+    }
+
+    fn get_thread(&self, thread_id: &ThreadId) -> StorageResult<Thread> {
+        self.inner.pool.read(|conn| {
+            conn.query_row(
+                "SELECT * FROM threads WHERE id = ?1",
+                [&thread_id.0],
+                row_to_thread,
+            )
+            .map_err(map_sql_err)
+        })
+    }
+
+    fn list_principal_subscriptions(
+        &self,
+        principal_id: &PrincipalId,
+        project_id: &ProjectId,
+    ) -> StorageResult<Vec<ThreadSubscription>> {
+        self.inner.pool.read(|conn| {
+            let mut st = conn
+                .prepare(
+                    "SELECT s.* FROM thread_subscriptions s
+                     JOIN threads t ON t.id = s.thread_id
+                     WHERE s.principal_id = ?1 AND t.project_id = ?2
+                     ORDER BY s.updated_at_ms DESC",
+                )
+                .map_err(map_sql_err)?;
+            let out = st
+                .query_map(params![principal_id.0, project_id.0], row_to_subscription)
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            Ok(out)
+        })
+    }
 }
 
 impl EventStore for SqliteStorage {

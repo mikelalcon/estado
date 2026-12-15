@@ -1,0 +1,1083 @@
+//! BYOA Party, Hybrid Dispatch, Telemetry, Coordinator Handoff, and Patrol routes (Phase 2.5–2.8).
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::patrol_worker::run_patrol_for_project_with_thresholds;
+use crate::state::AppState;
+use crate::tokens::mint_agent_token;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, patch, post, put};
+use axum::{Json, Router};
+use estado_core::clock;
+use estado_core::dispatch::{
+    DispatchCandidate, ScoredCandidate, is_eligible_for_pull, score_candidate, score_candidates,
+};
+use estado_core::domain::{PrincipalKind, Task, TaskLease, TaskStatus};
+use estado_core::identity::{
+    AgentRoleProfile, AgentTelemetry, CredentialKind, DeliveryMode, InboxTier, PoolMode,
+    PresenceState, ProjectAgent, QuotaState, format_byoa_handle,
+};
+use estado_core::ids::{EpicId, PrincipalId, ProjectId, TaskId};
+use estado_core::patrol::{PatrolDigest, PatrolThresholds};
+use estado_core::rbac::{Action, sanitize_agent_scopes};
+use estado_core::storage::{
+    ClaimOutcome, ClaimRequest, CoordinatorTransferResult, CreateCredentialInput,
+    EnqueueInboxInput, EnsurePrincipalInput, TaskFilter, UpsertProjectAgentInput,
+    UpsertTelemetryInput,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/v1/projects/{project_id}/agents/join", post(join_agent))
+        .route("/v1/projects/{project_id}/agents", get(list_agents))
+        .route(
+            "/v1/projects/{project_id}/agents/{principal_id}/pool",
+            patch(update_agent_pool),
+        )
+        .route(
+            "/v1/projects/{project_id}/agents/{principal_id}/leave",
+            post(leave_agent),
+        )
+        .route(
+            "/v1/projects/{project_id}/dispatch/recommend",
+            post(recommend_dispatch),
+        )
+        .route("/v1/projects/{project_id}/tasks/next", post(pull_next_task))
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}/claim",
+            post(claim_task),
+        )
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}/lease/renew",
+            post(renew_task_lease),
+        )
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}/handoff",
+            post(handoff_task),
+        )
+        .route(
+            "/v1/projects/{project_id}/agents/me/telemetry",
+            put(upsert_my_telemetry),
+        )
+        .route("/v1/projects/{project_id}/telemetry", get(list_telemetry))
+        .route(
+            "/v1/projects/{project_id}/coordinator",
+            get(get_coordinator).post(reassign_coordinator),
+        )
+        .route("/v1/projects/{project_id}/patrol/run", post(run_patrol_now))
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+// ---------------------------------------------------------------------------
+// 1. BYOA Agent Join & Roster (76.5)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct JoinAgentReq {
+    slug: String,
+    display_name: Option<String>,
+    tool: Option<String>,
+    role_profile: Option<AgentRoleProfile>,
+    pool_mode: Option<PoolMode>,
+    max_concurrent_tasks: Option<u32>,
+    min_quota_pct: Option<u8>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    delivery_mode: Option<DeliveryMode>,
+    session_id: Option<String>,
+    worktree_path: Option<String>,
+    #[serde(default)]
+    subagent_ro: bool,
+    parent_session_id: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    ttl_secs: Option<i64>,
+}
+
+async fn join_agent(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<JoinAgentReq>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    if auth.principal.kind != PrincipalKind::Human || auth.credential.kind.is_agent_token() {
+        return Err(ApiError::Forbidden(
+            "only human principals may join BYOA agents".into(),
+        ));
+    }
+    let pid = ProjectId(project_id);
+    let owner_id = auth.principal.id.clone();
+    let actor = auth.actor_context();
+    let minted = mint_agent_token();
+    let now_ms = clock::now_ms();
+
+    let body = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::JoinOwnByoaAgent)?;
+            // Strictly enforce `@<owner_handle>/<slug>` namespace (rejects '/' or invalid slugs).
+            let canonical_handle = format_byoa_handle(&auth.principal.handle, &req.slug)?;
+            let display_name = req
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| canonical_handle.clone());
+            // Ensure the target project exists.
+            let _ = store.get_project(&pid)?;
+
+            let principal = store.ensure_principal(EnsurePrincipalInput {
+                kind: PrincipalKind::Agent,
+                handle: canonical_handle.clone(),
+                display_name,
+                owner_principal_id: Some(owner_id.clone()),
+                color: None,
+            })?;
+
+            if req.subagent_ro {
+                let ttl_secs = req.ttl_secs.unwrap_or(3_600).clamp(60, 86_400);
+                let cred = store.create_credential(CreateCredentialInput {
+                    principal_id: principal.id.clone(),
+                    owner_principal_id: Some(owner_id),
+                    kind: CredentialKind::SubagentRo,
+                    token_prefix: minted.prefix,
+                    token_hash: minted.hash,
+                    name: format!("subagent_ro:{canonical_handle}"),
+                    scopes: vec!["project:read".into(), "agent:observe".into()],
+                    project_id: Some(pid),
+                    session_id: req.session_id,
+                    parent_session_id: req.parent_session_id,
+                    sliding_ttl_secs: ttl_secs,
+                    idle_expires_at_ms: now_ms + ttl_secs * 1_000,
+                    absolute_expires_at_ms: now_ms + ttl_secs * 1_000,
+                })?;
+
+                return Ok(json!({
+                    "principal": principal,
+                    "credential": cred,
+                    "token": minted.raw,
+                    "subagent_ro": true,
+                }));
+            }
+
+            let role_profile = req.role_profile.unwrap_or(AgentRoleProfile::Worker);
+            // Q56 locked default: OwnerPool.
+            let pool_mode = req.pool_mode.unwrap_or(PoolMode::OwnerPool);
+            let max_concurrent_tasks = req.max_concurrent_tasks.unwrap_or(1);
+            let delivery_mode = req.delivery_mode.unwrap_or(DeliveryMode::Push);
+
+            let agent = store.upsert_project_agent(
+                &actor,
+                UpsertProjectAgentInput {
+                    project_id: pid.clone(),
+                    principal_id: principal.id.clone(),
+                    owner_principal_id: Some(owner_id.clone()),
+                    tool: req.tool,
+                    role_profile,
+                    pool_mode,
+                    max_concurrent_tasks,
+                    min_quota_pct: req.min_quota_pct,
+                    capabilities: req.capabilities,
+                    delivery_mode,
+                    session_id: req.session_id.clone(),
+                    worktree_path: req.worktree_path,
+                },
+            )?;
+
+            let raw_scopes = if req.scopes.is_empty() {
+                match role_profile {
+                    AgentRoleProfile::Analyst => vec![
+                        "project:read".into(),
+                        "agent:observe".into(),
+                        "insight:write".into(),
+                    ],
+                    _ => vec!["project:read".into(), "agent:work".into()],
+                }
+            } else {
+                req.scopes
+            };
+            let scopes = sanitize_agent_scopes(&raw_scopes);
+            let ttl_secs = req.ttl_secs.unwrap_or(14 * 86_400).clamp(60, 180 * 86_400);
+
+            let cred = store.create_credential(CreateCredentialInput {
+                principal_id: principal.id.clone(),
+                owner_principal_id: Some(owner_id),
+                kind: CredentialKind::AgentSession,
+                token_prefix: minted.prefix,
+                token_hash: minted.hash,
+                name: format!("agent_session:{canonical_handle}"),
+                scopes,
+                project_id: Some(pid),
+                session_id: req.session_id,
+                parent_session_id: req.parent_session_id,
+                sliding_ttl_secs: ttl_secs,
+                idle_expires_at_ms: now_ms + ttl_secs * 1_000,
+                absolute_expires_at_ms: now_ms + ttl_secs * 1_000,
+            })?;
+
+            Ok(json!({
+                "agent": agent,
+                "principal": principal,
+                "credential": cred,
+                "token": minted.raw,
+                "subagent_ro": false,
+            }))
+        })
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
+#[derive(Serialize)]
+struct AgentRosterEntry {
+    #[serde(flatten)]
+    agent: ProjectAgent,
+    telemetry: Option<AgentTelemetry>,
+    active_lease_count: u32,
+}
+
+async fn list_agents(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Vec<AgentRosterEntry>>> {
+    let pid = ProjectId(project_id);
+    let now_ms = clock::now_ms();
+    let entries = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let agents = store.list_project_agents(&pid, true)?;
+            let telemetry = store.list_telemetry(&pid)?;
+            let leases = store.list_active_leases(&pid, now_ms)?;
+
+            let tel_map: HashMap<PrincipalId, AgentTelemetry> = telemetry
+                .into_iter()
+                .map(|t| (t.principal_id.clone(), t))
+                .collect();
+            let mut lease_counts: HashMap<PrincipalId, u32> = HashMap::new();
+            for l in leases {
+                *lease_counts.entry(l.holder_principal_id).or_insert(0) += 1;
+            }
+
+            let out = agents
+                .into_iter()
+                .map(|agent| {
+                    let tel = tel_map.get(&agent.principal_id).cloned();
+                    let active_lease_count = *lease_counts.get(&agent.principal_id).unwrap_or(&0);
+                    AgentRosterEntry {
+                        agent,
+                        telemetry: tel,
+                        active_lease_count,
+                    }
+                })
+                .collect();
+            Ok(out)
+        })
+        .await?;
+
+    Ok(Json(entries))
+}
+
+#[derive(Deserialize)]
+struct UpdatePoolReq {
+    pool_mode: PoolMode,
+    max_concurrent_tasks: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    min_quota_pct: Option<Option<u8>>,
+}
+
+async fn update_agent_pool(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, principal_id)): Path<(String, String)>,
+    Json(req): Json<UpdatePoolReq>,
+) -> ApiResult<Json<ProjectAgent>> {
+    let pid = ProjectId(project_id);
+    let target = PrincipalId(principal_id);
+    let actor = auth.actor_context();
+
+    let updated = state
+        .blocking(move |store| {
+            let Some(existing) = store.get_project_agent(&pid, &target)? else {
+                return Err(ApiError::NotFound(format!(
+                    "project agent {} not found",
+                    target.0
+                )));
+            };
+
+            let is_admin = auth
+                .authorize(store.as_ref(), Some(&pid), Action::ManageProjectMembers)
+                .is_ok();
+            let is_owner = existing.owner_principal_id.as_ref() == Some(&auth.principal.id)
+                && auth
+                    .authorize(store.as_ref(), Some(&pid), Action::JoinOwnByoaAgent)
+                    .is_ok();
+
+            if !is_admin && !is_owner {
+                return Err(ApiError::Forbidden(
+                    "only the agent's owner or a project_admin may update pool settings".into(),
+                ));
+            }
+
+            let agent = store.set_project_agent_pool(
+                &actor,
+                &pid,
+                &target,
+                req.pool_mode,
+                req.max_concurrent_tasks,
+                req.min_quota_pct,
+            )?;
+            Ok(agent)
+        })
+        .await?;
+
+    Ok(Json(updated))
+}
+
+async fn leave_agent(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, principal_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let pid = ProjectId(project_id);
+    let target = PrincipalId(principal_id);
+    let actor = auth.actor_context();
+    let pid_c = pid.clone();
+    let target_c = target.clone();
+
+    state
+        .blocking(move |store| {
+            let Some(existing) = store.get_project_agent(&pid_c, &target_c)? else {
+                return Err(ApiError::NotFound(format!(
+                    "project agent {} not found",
+                    target_c.0
+                )));
+            };
+
+            let is_self = auth.principal.id == target_c
+                && auth.credential.kind != CredentialKind::SubagentRo
+                && auth
+                    .authorize(store.as_ref(), Some(&pid_c), Action::ReadProject)
+                    .is_ok();
+            let is_owner = existing.owner_principal_id.as_ref() == Some(&auth.principal.id)
+                && auth
+                    .authorize(store.as_ref(), Some(&pid_c), Action::JoinOwnByoaAgent)
+                    .is_ok();
+            let is_admin = auth
+                .authorize(store.as_ref(), Some(&pid_c), Action::ManageProjectMembers)
+                .is_ok();
+
+            if !is_self && !is_owner && !is_admin {
+                return Err(ApiError::Forbidden(
+                    "only the agent, its owner, or a project_admin may remove an agent".into(),
+                ));
+            }
+
+            store.leave_project_agent(&actor, &pid_c, &target_c)?;
+            Ok(())
+        })
+        .await?;
+
+    let closed_streams = state.revocations.revoke_project_principal(&pid, &target);
+    Ok(Json(json!({
+        "left": true,
+        "closed_streams": closed_streams,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Hybrid Dispatch & Atomic Leases (76.6)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RecommendDispatchReq {
+    task_id: String,
+}
+
+#[derive(Serialize)]
+struct RecommendDispatchResp {
+    task_id: TaskId,
+    candidates: Vec<ScoredCandidate>,
+    ineligible_count: usize,
+}
+
+async fn recommend_dispatch(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<RecommendDispatchReq>,
+) -> ApiResult<Json<RecommendDispatchResp>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(req.task_id);
+    let now_ms = clock::now_ms();
+
+    let resp = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::DispatchTasks)?;
+            let task = store.get_task(&tid)?;
+            if task.project_id != pid {
+                return Err(ApiError::NotFound(format!(
+                    "task {} not found in project {}",
+                    tid.0, pid.0
+                )));
+            }
+
+            let agents = store.list_project_agents(&pid, true)?;
+            let telemetry = store.list_telemetry(&pid)?;
+            let leases = store.list_active_leases(&pid, now_ms)?;
+            let all_tasks = store.list_tasks(&pid, &TaskFilter::default())?;
+
+            let tel_map: HashMap<PrincipalId, AgentTelemetry> = telemetry
+                .into_iter()
+                .map(|t| (t.principal_id.clone(), t))
+                .collect();
+            let task_epics: HashMap<TaskId, EpicId> = all_tasks
+                .into_iter()
+                .filter_map(|t| t.epic_id.map(|e| (t.id, e)))
+                .collect();
+
+            let mut lease_counts: HashMap<PrincipalId, u32> = HashMap::new();
+            let mut active_epics_by_holder: HashMap<PrincipalId, HashSet<EpicId>> = HashMap::new();
+            for l in leases {
+                *lease_counts
+                    .entry(l.holder_principal_id.clone())
+                    .or_insert(0) += 1;
+                if let Some(eid) = task_epics.get(&l.task_id) {
+                    active_epics_by_holder
+                        .entry(l.holder_principal_id)
+                        .or_default()
+                        .insert(eid.clone());
+                }
+            }
+
+            let total = agents.len();
+            let candidates: Vec<DispatchCandidate> = agents
+                .into_iter()
+                .map(|agent| {
+                    let active_lease_count = *lease_counts.get(&agent.principal_id).unwrap_or(&0);
+                    let same_epic_bonus = task.epic_id.as_ref().is_some_and(|eid| {
+                        active_epics_by_holder
+                            .get(&agent.principal_id)
+                            .is_some_and(|set| set.contains(eid))
+                    });
+                    let tel = tel_map.get(&agent.principal_id).cloned();
+                    DispatchCandidate {
+                        agent,
+                        telemetry: tel,
+                        active_lease_count,
+                        same_epic_bonus,
+                    }
+                })
+                .collect();
+
+            let scored = score_candidates(&task, &candidates, now_ms);
+            let ineligible_count = total.saturating_sub(scored.len());
+            Ok(RecommendDispatchResp {
+                task_id: tid,
+                candidates: scored,
+                ineligible_count,
+            })
+        })
+        .await?;
+
+    Ok(Json(resp))
+}
+
+#[derive(Default, Deserialize)]
+struct NextTaskReq {
+    lease_ttl_secs: Option<i64>,
+    branch: Option<String>,
+    worktree_path: Option<String>,
+}
+
+async fn pull_next_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    body: Option<Json<NextTaskReq>>,
+) -> ApiResult<Json<Value>> {
+    let pid = ProjectId(project_id);
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let actor = auth.actor_context();
+    let now_ms = clock::now_ms();
+    let ttl_secs = req.lease_ttl_secs.unwrap_or(180);
+
+    let res = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ClaimCodingTask)?;
+
+            let all_tasks = store.list_tasks(&pid, &TaskFilter::default())?;
+            let deps = store.list_dependencies(&pid)?;
+            let active_leases = store.list_active_leases(&pid, now_ms)?;
+
+            let leased_tasks: HashSet<TaskId> =
+                active_leases.iter().map(|l| l.task_id.clone()).collect();
+            let done_tasks: HashSet<TaskId> = all_tasks
+                .iter()
+                .filter(|t| t.deleted_at_ms.is_none() && t.status == TaskStatus::Done)
+                .map(|t| t.id.clone())
+                .collect();
+            let active_task_ids: HashSet<TaskId> = all_tasks
+                .iter()
+                .filter(|t| t.deleted_at_ms.is_none())
+                .map(|t| t.id.clone())
+                .collect();
+
+            // Map each task to its unmet dependencies.
+            let mut unmet_deps: HashSet<TaskId> = HashSet::new();
+            for d in &deps {
+                if active_task_ids.contains(&d.depends_on_task_id)
+                    && !done_tasks.contains(&d.depends_on_task_id)
+                {
+                    unmet_deps.insert(d.task_id.clone());
+                }
+            }
+
+            let (agent_cand_base, max_concurrent) = if auth.principal.kind == PrincipalKind::Agent {
+                let Some(agent) = store.get_project_agent(&pid, &auth.principal.id)? else {
+                    return Err(ApiError::Forbidden(
+                        "agent is not registered in this project".into(),
+                    ));
+                };
+                if !agent.active {
+                    return Err(ApiError::Forbidden(
+                        "agent is not active in this project".into(),
+                    ));
+                }
+                let telemetry = store
+                    .list_telemetry(&pid)?
+                    .into_iter()
+                    .find(|t| t.principal_id == auth.principal.id);
+                let active_lease_count = active_leases
+                    .iter()
+                    .filter(|l| l.holder_principal_id == auth.principal.id)
+                    .count() as u32;
+                let max_c = Some(agent.max_concurrent_tasks);
+                (Some((agent, telemetry, active_lease_count)), max_c)
+            } else {
+                (None, None)
+            };
+
+            let task_epics: HashMap<TaskId, EpicId> = all_tasks
+                .iter()
+                .filter_map(|t| t.epic_id.as_ref().map(|e| (t.id.clone(), e.clone())))
+                .collect();
+            let holder_epics: HashSet<EpicId> = active_leases
+                .iter()
+                .filter(|l| l.holder_principal_id == auth.principal.id)
+                .filter_map(|l| task_epics.get(&l.task_id).cloned())
+                .collect();
+
+            let mut eligible: Vec<(Task, i32)> = Vec::new();
+            let mut last_reject_reason: Option<&'static str> = None;
+
+            for task in &all_tasks {
+                if task.deleted_at_ms.is_some()
+                    || task.status != TaskStatus::Defined
+                    || leased_tasks.contains(&task.id)
+                    || unmet_deps.contains(&task.id)
+                {
+                    continue;
+                }
+
+                if let Some((agent, tel, active_lease_count)) = &agent_cand_base {
+                    let cand = DispatchCandidate {
+                        agent: agent.clone(),
+                        telemetry: tel.clone(),
+                        active_lease_count: *active_lease_count,
+                        same_epic_bonus: task
+                            .epic_id
+                            .as_ref()
+                            .is_some_and(|e| holder_epics.contains(e)),
+                    };
+                    match is_eligible_for_pull(task, &cand, now_ms) {
+                        Ok(()) => {
+                            let s = score_candidate(task, &cand).score;
+                            eligible.push((task.clone(), s));
+                        }
+                        Err(reason) => {
+                            last_reject_reason = Some(reason);
+                        }
+                    }
+                } else {
+                    // Human pull: allow unassigned or assigned to self.
+                    if task.assignee_principal_id.is_none()
+                        || task.assignee_principal_id.as_ref() == Some(&auth.principal.id)
+                    {
+                        let bonus = if task.assignee_principal_id.as_ref()
+                            == Some(&auth.principal.id)
+                        {
+                            40
+                        } else {
+                            0
+                        };
+                        eligible.push((task.clone(), bonus));
+                    }
+                }
+            }
+
+            // Sort by priority ASC (P0 first), then score DESC, then task_num/sub_num ASC.
+            eligible.sort_by(|(ta, sa), (tb, sb)| {
+                ta.priority
+                    .cmp(&tb.priority)
+                    .then_with(|| sb.cmp(sa))
+                    .then_with(|| ta.task_num.cmp(&tb.task_num))
+                    .then_with(|| ta.sub_num.cmp(&tb.sub_num))
+            });
+
+            for (task, _score) in eligible {
+                let outcome = store.claim_task(
+                    &actor,
+                    ClaimRequest {
+                        project_id: pid.clone(),
+                        task_id: task.id.clone(),
+                        lease_ttl_secs: ttl_secs,
+                        max_concurrent,
+                        branch: req.branch.clone(),
+                        worktree_path: req.worktree_path.clone(),
+                        force: false,
+                    },
+                )?;
+                match outcome {
+                    ClaimOutcome::Claimed { task, lease } => {
+                        return Ok(json!({
+                            "claimed": true,
+                            "task": task,
+                            "lease": lease,
+                        }));
+                    }
+                    ClaimOutcome::ConcurrencyLimit { active, max } => {
+                        return Ok(json!({
+                            "claimed": false,
+                            "reason": format!("concurrency_limit ({active}/{max})"),
+                        }));
+                    }
+                    ClaimOutcome::AlreadyClaimed { .. }
+                    | ClaimOutcome::DependenciesUnmet { .. } => {
+                        // Try next candidate in case of concurrent claim race.
+                        continue;
+                    }
+                }
+            }
+
+            Ok(json!({
+                "claimed": false,
+                "reason": last_reject_reason.unwrap_or("no_eligible_tasks"),
+            }))
+        })
+        .await?;
+
+    Ok(Json(res))
+}
+
+#[derive(Default, Deserialize)]
+struct ClaimTaskReq {
+    lease_ttl_secs: Option<i64>,
+    branch: Option<String>,
+    worktree_path: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn claim_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+    body: Option<Json<ClaimTaskReq>>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let actor = auth.actor_context();
+
+    let (status, payload) = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ClaimCodingTask)?;
+            let max_concurrent = if auth.principal.kind == PrincipalKind::Agent {
+                store
+                    .get_project_agent(&pid, &auth.principal.id)?
+                    .map(|a| a.max_concurrent_tasks)
+            } else {
+                None
+            };
+
+            let outcome = store.claim_task(
+                &actor,
+                ClaimRequest {
+                    project_id: pid,
+                    task_id: tid,
+                    lease_ttl_secs: req.lease_ttl_secs.unwrap_or(180),
+                    max_concurrent,
+                    branch: req.branch,
+                    worktree_path: req.worktree_path,
+                    force: req.force,
+                },
+            )?;
+
+            let pair = match outcome {
+                ClaimOutcome::Claimed { task, lease } => (
+                    StatusCode::OK,
+                    json!({
+                        "claimed": true,
+                        "task": task,
+                        "lease": lease,
+                    }),
+                ),
+                ClaimOutcome::AlreadyClaimed {
+                    holder,
+                    expires_at_ms,
+                } => (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "claimed": false,
+                        "outcome": "already_claimed",
+                        "holder": holder,
+                        "expires_at_ms": expires_at_ms,
+                    }),
+                ),
+                ClaimOutcome::DependenciesUnmet { blocking_ids } => (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "claimed": false,
+                        "outcome": "dependencies_unmet",
+                        "blocking_ids": blocking_ids,
+                    }),
+                ),
+                ClaimOutcome::ConcurrencyLimit { active, max } => (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "claimed": false,
+                        "outcome": "concurrency_limit",
+                        "active": active,
+                        "max": max,
+                    }),
+                ),
+            };
+            Ok(pair)
+        })
+        .await?;
+
+    Ok((status, Json(payload)))
+}
+
+#[derive(Deserialize)]
+struct RenewLeaseReq {
+    lease_token: String,
+    ttl_secs: Option<i64>,
+}
+
+async fn renew_task_lease(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+    Json(req): Json<RenewLeaseReq>,
+) -> ApiResult<Json<TaskLease>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let actor = auth.actor_context();
+    let ttl_secs = req.ttl_secs.unwrap_or(180);
+
+    let lease = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ClaimCodingTask)?;
+            let task = store.get_task(&tid)?;
+            if task.project_id != pid {
+                return Err(ApiError::NotFound(format!(
+                    "task {} not found in project {}",
+                    tid.0, pid.0
+                )));
+            }
+            Ok(store.renew_lease(&actor, &tid, &req.lease_token, ttl_secs)?)
+        })
+        .await?;
+
+    Ok(Json(lease))
+}
+
+#[derive(Deserialize)]
+struct HandoffTaskReq {
+    lease_token: String,
+    target_status: Option<TaskStatus>,
+    note: Option<String>,
+}
+
+async fn handoff_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+    Json(req): Json<HandoffTaskReq>,
+) -> ApiResult<Json<Task>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let actor = auth.actor_context();
+    let target_status = req.target_status.unwrap_or(TaskStatus::Defined);
+
+    let task = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let existing = store.get_task(&tid)?;
+            if existing.project_id != pid {
+                return Err(ApiError::NotFound(format!(
+                    "task {} not found in project {}",
+                    tid.0, pid.0
+                )));
+            }
+            Ok(store.release_lease(&actor, &tid, &req.lease_token, target_status, req.note)?)
+        })
+        .await?;
+
+    Ok(Json(task))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Ephemeral Telemetry (76.7 — NEVER touches `events`)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct UpsertTelemetryReq {
+    presence_state: PresenceState,
+    delivery_mode: Option<DeliveryMode>,
+    short_term_pct: Option<u8>,
+    short_term_resets_at_ms: Option<i64>,
+    long_term_pct: Option<u8>,
+    long_term_resets_at_ms: Option<i64>,
+    current_task_id: Option<String>,
+}
+
+async fn upsert_my_telemetry(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<UpsertTelemetryReq>,
+) -> ApiResult<Json<AgentTelemetry>> {
+    if auth.principal.kind != PrincipalKind::Agent
+        || auth.credential.kind == CredentialKind::SubagentRo
+    {
+        return Err(ApiError::Forbidden(
+            "only active project agents may publish telemetry".into(),
+        ));
+    }
+
+    let pid = ProjectId(project_id);
+    let quota_state = QuotaState::derive(req.short_term_pct, req.long_term_pct);
+
+    let telemetry = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let Some(agent) = store.get_project_agent(&pid, &auth.principal.id)? else {
+                return Err(ApiError::Forbidden(
+                    "agent is not registered in this project".into(),
+                ));
+            };
+            if !agent.active {
+                return Err(ApiError::Forbidden(
+                    "agent is not active in this project".into(),
+                ));
+            }
+            let delivery_mode = req.delivery_mode.unwrap_or(agent.delivery_mode);
+            let tel = store.upsert_telemetry(UpsertTelemetryInput {
+                principal_id: auth.principal.id.clone(),
+                project_id: pid,
+                presence_state: req.presence_state,
+                delivery_mode,
+                short_term_pct: req.short_term_pct,
+                short_term_resets_at_ms: req.short_term_resets_at_ms,
+                long_term_pct: req.long_term_pct,
+                long_term_resets_at_ms: req.long_term_resets_at_ms,
+                quota_state,
+                current_task_id: req.current_task_id.map(TaskId),
+            })?;
+            Ok(tel)
+        })
+        .await?;
+
+    Ok(Json(telemetry))
+}
+
+async fn list_telemetry(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Vec<AgentTelemetry>>> {
+    let pid = ProjectId(project_id);
+    let list = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_telemetry(&pid)?)
+        })
+        .await?;
+    Ok(Json(list))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Coordinator Assignment, Clean Handoff & On-Demand Patrol (76.8)
+// ---------------------------------------------------------------------------
+
+async fn get_coordinator(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Option<ProjectAgent>>> {
+    let pid = ProjectId(project_id);
+    let coord = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.get_project_coordinator(&pid)?)
+        })
+        .await?;
+    Ok(Json(coord))
+}
+
+#[derive(Deserialize)]
+struct ReassignCoordinatorReq {
+    agent_principal_id: String,
+    handoff_note: Option<String>,
+}
+
+async fn reassign_coordinator(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<ReassignCoordinatorReq>,
+) -> ApiResult<Json<CoordinatorTransferResult>> {
+    let pid = ProjectId(project_id);
+    let new_coord_id = PrincipalId(req.agent_principal_id);
+    let actor = auth.actor_context();
+    let handoff_note = req.handoff_note.clone();
+
+    let (transfer, notifications): (CoordinatorTransferResult, Vec<(PrincipalId, String)>) = state
+        .blocking(move |store| {
+            // Strictly human-only (`Action::ReassignCoordinator` rejects all agents with 403).
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReassignCoordinator)?;
+
+            let transfer = store.set_project_coordinator(
+                &actor,
+                &pid,
+                &new_coord_id,
+                handoff_note.clone(),
+            )?;
+
+            let mut to_notify = Vec::new();
+            if let Some(prev_id) = &transfer.previous_coordinator
+                && prev_id != &transfer.new_coordinator.principal_id
+                && let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
+                    project_id: pid.clone(),
+                    recipient_principal_id: prev_id.clone(),
+                    tier: InboxTier::ReadyFyi,
+                    kind: "coordinator.step_down".into(),
+                    entity_kind: None,
+                    entity_id: None,
+                    thread_id: None,
+                    message_id: None,
+                    payload: json!({
+                        "project_id": pid.0,
+                        "previous_coordinator": prev_id.0,
+                        "new_coordinator": transfer.new_coordinator.principal_id.0,
+                        "new_coordinator_handle": transfer.new_coordinator.handle,
+                        "handoff_note": handoff_note,
+                    }),
+                    dedupe_key: None,
+                })?
+            {
+                to_notify.push((prev_id.clone(), item.id));
+            }
+
+            if let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
+                project_id: pid.clone(),
+                recipient_principal_id: transfer.new_coordinator.principal_id.clone(),
+                tier: InboxTier::ReadyFyi,
+                kind: "coordinator.takeover".into(),
+                entity_kind: None,
+                entity_id: None,
+                thread_id: None,
+                message_id: None,
+                payload: json!({
+                    "project_id": pid.0,
+                    "previous_coordinator": transfer.previous_coordinator.as_ref().map(|p| &p.0),
+                    "new_coordinator": transfer.new_coordinator.principal_id.0,
+                    "handoff_note": handoff_note,
+                }),
+                dedupe_key: None,
+            })? {
+                to_notify.push((transfer.new_coordinator.principal_id.clone(), item.id));
+            }
+
+            Ok((transfer, to_notify))
+        })
+        .await?;
+
+    for (recipient, item_id) in notifications {
+        state.inbox_notifier.notify(&recipient, item_id);
+    }
+
+    Ok(Json(transfer))
+}
+
+#[derive(Default, Deserialize)]
+struct PatrolRunReq {
+    stale_lease_warn_secs: Option<i64>,
+    stalled_task_warn_secs: Option<i64>,
+    unanswered_blocking_q_warn_secs: Option<i64>,
+    low_quota_pct: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct PatrolRunResp {
+    skipped: bool,
+    digest: Option<PatrolDigest>,
+}
+
+async fn run_patrol_now(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    body: Option<Json<PatrolRunReq>>,
+) -> ApiResult<Json<PatrolRunResp>> {
+    let pid = ProjectId(project_id);
+    let pid_check = pid.clone();
+    state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid_check), Action::DispatchTasks)
+                .or_else(|_| {
+                    auth.authorize(
+                        store.as_ref(),
+                        Some(&pid_check),
+                        Action::ReassignCoordinator,
+                    )
+                })
+        })
+        .await?;
+
+    let mut thresholds = PatrolThresholds::default();
+    if let Some(Json(req)) = body {
+        if let Some(v) = req.stale_lease_warn_secs {
+            thresholds.stale_lease_warn_secs = v;
+        }
+        if let Some(v) = req.stalled_task_warn_secs {
+            thresholds.stalled_task_warn_secs = v;
+        }
+        if let Some(v) = req.unanswered_blocking_q_warn_secs {
+            thresholds.unanswered_blocking_q_warn_secs = v;
+        }
+        if let Some(v) = req.low_quota_pct {
+            thresholds.low_quota_pct = v;
+        }
+    }
+
+    let digest = run_patrol_for_project_with_thresholds(&state, &pid, thresholds).await?;
+    Ok(Json(PatrolRunResp {
+        skipped: digest.is_none(),
+        digest,
+    }))
+}

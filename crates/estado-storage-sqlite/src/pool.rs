@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../migrations/0002_phase2_identity_party.sql");
 
 pub fn map_sql_err(e: rusqlite::Error) -> StorageError {
     match e {
@@ -56,25 +57,31 @@ fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
     )
     .map_err(map_sql_err)?;
 
-    let applied: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 1)",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(map_sql_err)?;
+    let migrations: &[(i64, &str, &str)] = &[
+        (1, "0001_init", MIGRATION_0001),
+        (2, "0002_phase2_identity_party", MIGRATION_0002),
+    ];
 
-    if !applied {
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+    for &(version, name, sql) in migrations {
+        let applied: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                [version],
+                |r| r.get(0),
+            )
             .map_err(map_sql_err)?;
-        tx.execute_batch(MIGRATION_0001).map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (1, '0001_init', ?1)",
-            [clock::now_ms()],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
+        if !applied {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            tx.execute_batch(sql).map_err(map_sql_err)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+                rusqlite::params![version, name, clock::now_ms()],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+        }
     }
     Ok(())
 }

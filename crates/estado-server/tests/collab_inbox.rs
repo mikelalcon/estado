@@ -1,0 +1,1002 @@
+//! Phase 2.9 integration tests:
+//! 1. Zero agent room firehose, shorthand `@mention` resolution, and thread subscribe/mute/leave.
+//! 2. `coordinator_watch` room auto-subscription & `@coordinator` routing.
+//! 3. 1-click promote message -> task, entity thread, and multi-party approvals.
+//! 4. Multi-party question, pick re-evaluation history, human-only answer sign-off & calm 3-tier inbox.
+//! 5. Live principal-scoped SSE streams (`/v1/events/stream` & `/agents/me/stream`) + instant revocation (<200ms).
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use estado_core::clock;
+use estado_core::domain::{ActorContext, CodeMode, InboundTrustPolicy, Principal, PrincipalKind};
+use estado_core::identity::{
+    AgentRoleProfile, CredentialKind, DeliveryMode, PoolMode, ProjectRole, ServerRole,
+};
+use estado_core::ids::{PrincipalId, ProjectId};
+use estado_core::storage::{
+    CreateCredentialInput, CreateProjectInput, EnsurePrincipalInput, Storage,
+    UpsertProjectAgentInput,
+};
+use estado_server::tokens::{mint_agent_token, mint_user_token};
+use estado_server::{AppState, ServerConfig, build_router};
+use estado_storage_sqlite::SqliteStorage;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tower::ServiceExt;
+
+struct TestFixture {
+    _dir: tempfile::TempDir,
+    state: AppState,
+    project_id: ProjectId,
+    admin: Principal,
+    admin_tok: String,
+    member_tok: String,
+    member_cred_id: String,
+    viewer_tok: String,
+    agent: Principal,
+    agent_tok: String,
+    agent_cred_id: String,
+    coord: Principal,
+    coord_tok: String,
+}
+
+fn setup_fixture() -> TestFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("collab_inbox_test.db");
+    let store: Arc<dyn Storage> = Arc::new(SqliteStorage::open(&db).unwrap());
+
+    let admin = store
+        .ensure_principal(EnsurePrincipalInput {
+            kind: PrincipalKind::Human,
+            handle: "mikel".into(),
+            display_name: "Mikel".into(),
+            owner_principal_id: None,
+            color: Some("emerald".into()),
+        })
+        .unwrap();
+    store
+        .set_principal_server_role(&admin.id, ServerRole::Admin)
+        .unwrap();
+
+    let member = store
+        .ensure_principal(EnsurePrincipalInput {
+            kind: PrincipalKind::Human,
+            handle: "alex".into(),
+            display_name: "Alex".into(),
+            owner_principal_id: None,
+            color: Some("amber".into()),
+        })
+        .unwrap();
+
+    let viewer = store
+        .ensure_principal(EnsurePrincipalInput {
+            kind: PrincipalKind::Human,
+            handle: "guest".into(),
+            display_name: "Guest".into(),
+            owner_principal_id: None,
+            color: None,
+        })
+        .unwrap();
+
+    let agent = store
+        .ensure_principal(EnsurePrincipalInput {
+            kind: PrincipalKind::Agent,
+            handle: "mikel/agy-owl".into(),
+            display_name: "Agy Owl".into(),
+            owner_principal_id: Some(admin.id.clone()),
+            color: Some("violet".into()),
+        })
+        .unwrap();
+
+    let coord = store
+        .ensure_principal(EnsurePrincipalInput {
+            kind: PrincipalKind::Agent,
+            handle: "mikel/agy-coord".into(),
+            display_name: "Agy Coordinator".into(),
+            owner_principal_id: Some(admin.id.clone()),
+            color: Some("rose".into()),
+        })
+        .unwrap();
+
+    let actor = ActorContext::human(admin.id.clone());
+    let proj = store
+        .create_project(
+            &actor,
+            CreateProjectInput {
+                slug: "estado-v2".into(),
+                name: "Estado v2".into(),
+                description: String::new(),
+                root_path: None,
+                code_mode: CodeMode::LocalGit,
+                inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
+            },
+        )
+        .unwrap();
+
+    store
+        .upsert_membership(&actor, &proj.id, &admin.id, ProjectRole::ProjectAdmin)
+        .unwrap();
+    store
+        .upsert_membership(&actor, &proj.id, &member.id, ProjectRole::Member)
+        .unwrap();
+    store
+        .upsert_membership(&actor, &proj.id, &viewer.id, ProjectRole::Viewer)
+        .unwrap();
+
+    store
+        .upsert_project_agent(
+            &actor,
+            UpsertProjectAgentInput {
+                project_id: proj.id.clone(),
+                principal_id: agent.id.clone(),
+                owner_principal_id: Some(admin.id.clone()),
+                tool: Some("antigravity".into()),
+                role_profile: AgentRoleProfile::Worker,
+                pool_mode: PoolMode::OwnerPool,
+                max_concurrent_tasks: 2,
+                min_quota_pct: None,
+                capabilities: vec!["rust".into()],
+                delivery_mode: DeliveryMode::Push,
+                session_id: Some("sess_owl".into()),
+                worktree_path: None,
+            },
+        )
+        .unwrap();
+
+    store
+        .upsert_project_agent(
+            &actor,
+            UpsertProjectAgentInput {
+                project_id: proj.id.clone(),
+                principal_id: coord.id.clone(),
+                owner_principal_id: Some(admin.id.clone()),
+                tool: Some("antigravity".into()),
+                role_profile: AgentRoleProfile::Coordinator,
+                pool_mode: PoolMode::Manual,
+                max_concurrent_tasks: 1,
+                min_quota_pct: None,
+                capabilities: vec!["triage".into()],
+                delivery_mode: DeliveryMode::Push,
+                session_id: Some("sess_coord".into()),
+                worktree_path: None,
+            },
+        )
+        .unwrap();
+    store
+        .set_project_coordinator(&actor, &proj.id, &coord.id, Some("initial".into()))
+        .unwrap();
+
+    let now = clock::now_ms();
+    let mint_human_cred = |pid: &PrincipalId, name: &str| -> (String, String) {
+        let tok = mint_user_token();
+        let cred = store
+            .create_credential(CreateCredentialInput {
+                principal_id: pid.clone(),
+                owner_principal_id: None,
+                kind: CredentialKind::UserDevice,
+                token_prefix: tok.prefix,
+                token_hash: tok.hash,
+                name: name.into(),
+                scopes: vec!["project:read".into(), "project:write".into()],
+                project_id: None,
+                session_id: None,
+                parent_session_id: None,
+                sliding_ttl_secs: 3600,
+                idle_expires_at_ms: now + 3_600_000,
+                absolute_expires_at_ms: now + 86_400_000,
+            })
+            .unwrap();
+        (tok.raw, cred.id)
+    };
+
+    let mint_agent_cred = |pid: &PrincipalId, owner: &PrincipalId, name: &str| -> (String, String) {
+        let tok = mint_agent_token();
+        let cred = store
+            .create_credential(CreateCredentialInput {
+                principal_id: pid.clone(),
+                owner_principal_id: Some(owner.clone()),
+                kind: CredentialKind::AgentSession,
+                token_prefix: tok.prefix,
+                token_hash: tok.hash,
+                name: name.into(),
+                scopes: vec!["project:read".into(), "agent:work".into()],
+                project_id: Some(proj.id.clone()),
+                session_id: Some(name.into()),
+                parent_session_id: None,
+                sliding_ttl_secs: 3600,
+                idle_expires_at_ms: now + 3_600_000,
+                absolute_expires_at_ms: now + 86_400_000,
+            })
+            .unwrap();
+        (tok.raw, cred.id)
+    };
+
+    let (admin_tok, _) = mint_human_cred(&admin.id, "admin-cli");
+    let (member_tok, member_cred_id) = mint_human_cred(&member.id, "member-cli");
+    let (viewer_tok, _) = mint_human_cred(&viewer.id, "viewer-cli");
+    let (agent_tok, agent_cred_id) = mint_agent_cred(&agent.id, &admin.id, "owl-session");
+    let (coord_tok, _) = mint_agent_cred(&coord.id, &admin.id, "coord-session");
+
+    let state = AppState::new(store, ServerConfig::default());
+    TestFixture {
+        _dir: dir,
+        state,
+        project_id: proj.id,
+        admin,
+        admin_tok,
+        member_tok,
+        member_cred_id,
+        viewer_tok,
+        agent,
+        agent_tok,
+        agent_cred_id,
+        coord,
+        coord_tok,
+    }
+}
+
+async fn read_json(resp: axum::response::Response) -> Value {
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let req_body = if let Some(v) = body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(v.to_string())
+    } else {
+        Body::empty()
+    };
+    let resp = app
+        .clone()
+        .oneshot(builder.body(req_body).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let val = read_json(resp).await;
+    (status, val)
+}
+
+#[tokio::test]
+async fn zero_agent_room_firehose_and_thread_subscription_lifecycle() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    // 1. Create #lounge room (coordinator_watch = false) and a thread (default #general already exists).
+    let (st, rooms) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/rooms"),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rooms.as_array().unwrap().iter().any(|r| r["slug"] == "general"));
+
+    let (st, room) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms"),
+        &fx.admin_tok,
+        Some(json!({
+            "slug": "lounge",
+            "name": "Lounge",
+            "description": "Team lounge",
+            "coordinator_watch": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = room["id"].as_str().unwrap();
+
+    let (st, thread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms/{room_id}/threads"),
+        &fx.admin_tok,
+        Some(json!({ "title": "Release checklist" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let thread_id = thread["id"].as_str().unwrap();
+
+    // 2. Post message without mentioning @mikel/agy-owl (even with @all -> humans only!).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Hey @all, coffee is ready! Email ops@example.com for snacks." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Agent inbox MUST be completely empty (zero room firehose!).
+    let (st, owl_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(owl_inbox["counts"]["total"], 0);
+
+    // Human @alex received the @all mention as blocking!
+    let (st, alex_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.member_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(alex_inbox["counts"]["blocking"], 1);
+    assert_eq!(alex_inbox["blocking"][0]["kind"], "message.mention");
+
+    // 3. Post message mentioning @agy-owl via shorthand -> resolves to @mikel/agy-owl, auto-subscribes & delivers!
+    let (st, msg2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Can @agy-owl check the migration script?" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mentions = msg2["mentions"].as_array().unwrap();
+    assert!(
+        mentions.iter().any(|m| m.as_str() == Some(&fx.agent.id.0)),
+        "shorthand @agy-owl must resolve to mikel/agy-owl principal_id"
+    );
+
+    let (st, owl_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(owl_inbox["counts"]["blocking"], 1);
+    assert_eq!(owl_inbox["counts"]["total"], 1);
+    let first_item_id = owl_inbox["blocking"][0]["id"].as_str().unwrap().to_string();
+
+    // 4. Subsequent unmentioned reply in THAT SAME thread delivers to @mikel/agy-owl (ready_fyi).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Also double-check foreign key pragmas." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, owl_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(owl_inbox["counts"]["blocking"], 1);
+    assert_eq!(owl_inbox["counts"]["ready_fyi"], 1);
+    assert_eq!(owl_inbox["counts"]["total"], 2);
+
+    // 5. @mikel/agy-owl leaves the thread -> further unmentioned replies do NOT enter its inbox!
+    let (st, sub) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/subscription"),
+        &fx.agent_tok,
+        Some(json!({ "state": "left" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sub["state"], "muted");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Unrelated chatter after agent left." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, owl_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(owl_inbox["counts"]["total"], 2);
+
+    // Verify list_threads(?room_id=...) and list_messages endpoints.
+    let (st, threads) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/threads?room_id={room_id}"),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(threads.as_array().unwrap().len(), 1);
+
+    let (st, messages) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(messages.as_array().unwrap().len(), 4);
+
+    // 6. Test single-item ack, tier filter, include_acked, and ack-all.
+    let (st, ack_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/inbox/{first_item_id}/ack"),
+        &fx.agent_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ack_res["acked"], true);
+
+    let (st, only_blocking) = send_json(
+        &app,
+        Method::GET,
+        "/v1/inbox?tier=blocking",
+        &fx.agent_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(only_blocking["counts"]["blocking"], 0);
+
+    let (st, with_acked) = send_json(
+        &app,
+        Method::GET,
+        "/v1/inbox?include_acked=true",
+        &fx.agent_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(with_acked["counts"]["total"], 2);
+
+    let (st, ack_all_res) = send_json(
+        &app,
+        Method::POST,
+        "/v1/inbox/ack-all",
+        &fx.agent_tok,
+        Some(json!({ "project_id": pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ack_all_res["acked"], 1);
+
+    let (st, owl_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(owl_inbox["counts"]["total"], 0);
+}
+
+#[tokio::test]
+async fn coordinator_watch_room_auto_subscribes_coordinator() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    // Create a coordinator_watch = true room.
+    let (st, room) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms"),
+        &fx.admin_tok,
+        Some(json!({
+            "slug": "triage",
+            "name": "Triage",
+            "coordinator_watch": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = room["id"].as_str().unwrap();
+
+    // Create a thread in #triage.
+    let (st, thread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms/{room_id}/threads"),
+        &fx.admin_tok,
+        Some(json!({ "title": "CI flaky on macOS" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let thread_id = thread["id"].as_str().unwrap();
+
+    // Verify subscriptions include creator ("created") and coordinator ("coordinator_watch").
+    let (st, subs) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/subscriptions"),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let subs_arr = subs.as_array().unwrap();
+    assert!(subs_arr.iter().any(|s| {
+        s["principal_id"] == fx.coord.id.0
+            && s["state"] == "subscribed"
+            && s["reason"] == "coordinator_watch"
+    }));
+    assert!(
+        !subs_arr.iter().any(|s| s["principal_id"] == fx.agent.id.0),
+        "non-coordinator worker must NOT be auto-subscribed"
+    );
+
+    // Post message without @mention -> coordinator gets it, worker does NOT!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Please triage the flaky macOS test." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, coord_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.coord_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(coord_inbox["counts"]["ready_fyi"], 1);
+
+    let (st, owl_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(owl_inbox["counts"]["total"], 0);
+
+    // Also test `@coordinator` mention inside a non-watch room routes to the active coordinator.
+    let (_, quiet_room) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms"),
+        &fx.admin_tok,
+        Some(json!({ "slug": "quiet", "name": "Quiet", "coordinator_watch": false })),
+    )
+    .await;
+    let quiet_room_id = quiet_room["id"].as_str().unwrap();
+    let (_, quiet_thread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms/{quiet_room_id}/threads"),
+        &fx.admin_tok,
+        Some(json!({ "title": "Need triage" })),
+    )
+    .await;
+    let quiet_thread_id = quiet_thread["id"].as_str().unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{quiet_thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Hey @coordinator please look at this." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, coord_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.coord_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(coord_inbox["counts"]["blocking"], 1);
+    assert_eq!(coord_inbox["counts"]["ready_fyi"], 1);
+}
+
+#[tokio::test]
+async fn one_click_promote_entity_thread_and_approvals() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    let (_, room) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms"),
+        &fx.admin_tok,
+        Some(json!({ "slug": "ideas", "name": "Ideas" })),
+    )
+    .await;
+    let room_id = room["id"].as_str().unwrap();
+
+    let (_, thread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms/{room_id}/threads"),
+        &fx.admin_tok,
+        Some(json!({ "title": "Performance" })),
+    )
+    .await;
+    let thread_id = thread["id"].as_str().unwrap();
+
+    let (_, msg) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "We should add an index on inbox_items(created_at_ms)." })),
+    )
+    .await;
+    let msg_id = msg["id"].as_str().unwrap();
+
+    // 1-click promote message -> Task.
+    let (st, promoted) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/messages/{msg_id}/promote"),
+        &fx.admin_tok,
+        Some(json!({
+            "target_kind": "task",
+            "title": "Add inbox index"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(promoted["entity_kind"], "task");
+    let task_id = promoted["entity_id"].as_str().unwrap();
+    assert!(task_id.starts_with("tsk_"));
+    assert_eq!(promoted["message"]["promoted_to_kind"], "task");
+    assert_eq!(promoted["message"]["promoted_to_id"], task_id);
+
+    // Ensure entity thread for promoted task.
+    let (st, ethread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/entities/task/{task_id}/thread"),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ethread["entity_kind"], "task");
+    assert_eq!(ethread["entity_id"], task_id);
+
+    // Peer review verdict from agent + human approval sign-off + viewer forbidden.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/entities/task/{task_id}/approvals"),
+        &fx.agent_tok,
+        Some(json!({ "verdict": "changes_requested", "note": "Need composite index" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/entities/task/{task_id}/approvals"),
+        &fx.viewer_tok,
+        Some(json!({ "verdict": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/entities/task/{task_id}/approvals"),
+        &fx.admin_tok,
+        Some(json!({ "verdict": "approved", "note": "LGTM", "commit_sha": "abc1234" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, approvals) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/entities/task/{task_id}/approvals"),
+        &fx.viewer_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(approvals.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn multi_party_question_pick_history_and_calm_3_tier_inbox() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    // 1. Agent asks a blocking question with an initial pick.
+    let (st, q) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions"),
+        &fx.agent_tok,
+        Some(json!({
+            "title": "Choose primary storage engine",
+            "why": "Impacts deployment complexity",
+            "body": "Should we default to SQLite WAL or require Postgres?",
+            "options": ["SQLite WAL", "Postgres"],
+            "priority": 0,
+            "blocking": true,
+            "pick": ["Postgres", 65]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q["id"].as_str().unwrap();
+
+    // 2. Human sees it in the `blocking` tier of their calm 3-tier inbox.
+    let (st, admin_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.admin_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(admin_inbox["counts"]["blocking"], 1);
+    assert_eq!(admin_inbox["counts"]["ready_fyi"], 0);
+    assert_eq!(admin_inbox["counts"]["background"], 0);
+    assert_eq!(admin_inbox["blocking"][0]["kind"], "question.asked");
+    assert_eq!(admin_inbox["blocking"][0]["entity_id"], qid);
+
+    // 3. Agent re-evaluates its pick -> full pick history recorded.
+    let (st, pick_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions/{qid}/pick"),
+        &fx.agent_tok,
+        Some(json!({
+            "pick_text": "SQLite WAL",
+            "sure_pct": 92,
+            "rationale": "Zero-ops local startup under 2ms"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pick_resp["question"]["current_pick"], "SQLite WAL");
+    assert_eq!(pick_resp["question"]["current_pick_sure"], 92);
+    assert_eq!(pick_resp["pick_history"].as_array().unwrap().len(), 2);
+
+    let (st, picks) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/questions/{qid}/picks"),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let picks_arr = picks.as_array().unwrap();
+    assert_eq!(picks_arr.len(), 2);
+    assert_eq!(picks_arr[0]["pick_text"], "Postgres");
+    assert_eq!(picks_arr[1]["pick_text"], "SQLite WAL");
+
+    // 4. Agent CANNOT answer its own question (human-only sign-off!).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions/{qid}/answer"),
+        &fx.agent_tok,
+        Some(json!({ "summary": "SQLite WAL" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Human answers -> blocking inbox item auto-clears for all humans, and `question.answered` lands in agent inbox!
+    let (st, answered) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions/{qid}/answer"),
+        &fx.admin_tok,
+        Some(json!({ "summary": "Go with SQLite WAL by default." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(answered["state"], "answered");
+    assert_eq!(answered["answered_by"], fx.admin.id.0);
+
+    let (st, admin_inbox_after) =
+        send_json(&app, Method::GET, "/v1/inbox", &fx.admin_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(admin_inbox_after["counts"]["blocking"], 0);
+    assert_eq!(admin_inbox_after["counts"]["total"], 0);
+
+    let (st, member_inbox_after) =
+        send_json(&app, Method::GET, "/v1/inbox", &fx.member_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(member_inbox_after["counts"]["blocking"], 0);
+
+    let (st, owl_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(owl_inbox["counts"]["ready_fyi"], 1);
+    assert_eq!(owl_inbox["ready_fyi"][0]["kind"], "question.answered");
+    assert_eq!(owl_inbox["ready_fyi"][0]["entity_id"], qid);
+}
+
+#[tokio::test]
+async fn live_sse_stream_delivers_events_and_closes_on_revocation() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    // Prepare a room & thread.
+    let (_, room) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms"),
+        &fx.admin_tok,
+        Some(json!({ "slug": "live", "name": "Live" })),
+    )
+    .await;
+    let room_id = room["id"].as_str().unwrap();
+
+    let (_, thread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms/{room_id}/threads"),
+        &fx.admin_tok,
+        Some(json!({ "title": "Live alerts" })),
+    )
+    .await;
+    let thread_id = thread["id"].as_str().unwrap();
+
+    // 1. Human @alex opens live SSE stream on GET /v1/events/stream.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v1/events/stream?project_id={pid}"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.member_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    // Consume initial `:connected` frame.
+    let first_frame = tokio::time::timeout(Duration::from_millis(500), body.frame())
+        .await
+        .expect("connected comment should flush immediately")
+        .expect("stream open")
+        .expect("valid frame");
+    let first_txt = String::from_utf8(first_frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(first_txt.contains("connected"));
+    assert_eq!(fx.state.revocations.active_stream_count(), 1);
+
+    // 2. Post a @alex mention -> verify live delivery over SSE!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Ping @alex live check!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let event_frame = tokio::time::timeout(Duration::from_millis(500), body.frame())
+        .await
+        .expect("live inbox_item SSE event must arrive immediately")
+        .expect("stream open")
+        .expect("valid frame");
+    let event_txt = String::from_utf8(event_frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(event_txt.contains("event: inbox_item"));
+    assert!(event_txt.contains("Ping @alex live check!"));
+
+    // 3. Revoke @alex's credential via DELETE /v1/credentials/{id} -> stream MUST close in <200ms!
+    let t0 = Instant::now();
+    let (st, rev_resp) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/v1/credentials/{}", fx.member_cred_id),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rev_resp["revoked"], true);
+    assert_eq!(rev_resp["closed_streams"], 1);
+
+    // Drain until EOF and assert revoked frame + clean closure under 200ms.
+    let mut saw_revoked = false;
+    tokio::time::timeout(Duration::from_millis(200), async {
+        while let Some(Ok(frame)) = body.frame().await {
+            if let Ok(data) = frame.into_data() {
+                let s = String::from_utf8_lossy(&data);
+                if s.contains("event: revoked") {
+                    saw_revoked = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("SSE stream must terminate cleanly within 200ms after revocation");
+    assert!(t0.elapsed() < Duration::from_millis(200));
+    assert!(saw_revoked, "expected event: revoked frame before EOF");
+
+    // 4. Verify GET /v1/projects/{pid}/agents/me/stream rejects humans and delivers strictly to the agent.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v1/projects/{pid}/agents/me/stream"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.admin_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/v1/projects/{pid}/agents/me/stream"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", fx.agent_tok))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut agent_body = resp.into_body();
+    let _ = tokio::time::timeout(Duration::from_millis(500), agent_body.frame())
+        .await
+        .unwrap();
+
+    // Post an unmentioned message -> agent stream receives NOTHING.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Quiet message not mentioning agent" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), agent_body.frame())
+            .await
+            .is_err(),
+        "agent stream must NOT receive unmentioned room traffic"
+    );
+
+    // Mention @agy-owl -> agent stream receives it live and marks it delivered!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Wake up @agy-owl!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let ag_frame = tokio::time::timeout(Duration::from_millis(500), agent_body.frame())
+        .await
+        .expect("agent stream must wake up immediately on @mention")
+        .expect("stream open")
+        .expect("valid frame");
+    let ag_txt = String::from_utf8(ag_frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(ag_txt.contains("event: inbox_item"));
+    assert!(ag_txt.contains("Wake up @agy-owl!"));
+
+    // Verify `delivered_at_ms` was marked in SQLite.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let items = fx
+        .state
+        .storage
+        .list_inbox_items(&fx.agent.id, Some(&fx.project_id), None, false, 10)
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0].delivered_at_ms.is_some());
+
+    // Revoke agent credential -> agent stream closes in <200ms!
+    let t1 = Instant::now();
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/v1/credentials/{}", fx.agent_cred_id),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    tokio::time::timeout(Duration::from_millis(200), async {
+        while let Some(Ok(_)) = agent_body.frame().await {}
+    })
+    .await
+    .expect("agent SSE stream must terminate cleanly within 200ms after revocation");
+    assert!(t1.elapsed() < Duration::from_millis(200));
+}

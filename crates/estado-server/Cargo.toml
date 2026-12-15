@@ -8,14 +8,24 @@ description = "HTTPS + Web PWA + SSE server (axum/tokio) for Estado v2"
 
 [dependencies]
 aws-lc-rs.workspace = true
+axum.workspace = true
+base64.workspace = true
 estado-client = { path = "../estado-client" }
+estado-core = { path = "../estado-core" }
+futures-util.workspace = true
 libc = "0.2.191"
 mdns-sd = { version = "0.23", default-features = false }
 qrcode = { version = "0.14", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+ulid.workspace = true
 
 [dev-dependencies]
+estado-storage-sqlite = { path = "../estado-storage-sqlite" }
+http-body-util.workspace = true
 tempfile.workspace = true

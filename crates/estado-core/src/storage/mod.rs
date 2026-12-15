@@ -1,6 +1,13 @@
 //! Pluggable synchronous `Storage` supertrait and backend-agnostic conformance suite.
 
 pub mod conformance;
+pub mod phase2;
+
+pub use phase2::{
+    CoordinatorTransferResult, CreateCredentialInput, CreateDeviceCodeInput, CreateInviteInput,
+    EnqueueInboxInput, IdentityStore, InboxStore, LinkExternalIdentityInput, PartyStore,
+    UpsertProjectAgentInput, UpsertTelemetryInput,
+};
 
 use crate::domain::{
     ActorContext, Approval, ApprovalVerdict, CapsuleEntityKind, CodeMode, ContextCapsule, Decision,
@@ -549,6 +556,7 @@ pub trait CollabStore: Send + Sync {
         project_id: &ProjectId,
         state: Option<QuestionState>,
     ) -> StorageResult<Vec<Question>>;
+    fn get_question(&self, question_id: &QuestionId) -> StorageResult<Question>;
     fn list_pick_history(
         &self,
         question_id: &QuestionId,
@@ -600,6 +608,7 @@ pub trait CollabStore: Send + Sync {
         project_id: &ProjectId,
         room_id: Option<&RoomId>,
     ) -> StorageResult<Vec<Thread>>;
+    fn get_thread(&self, thread_id: &ThreadId) -> StorageResult<Thread>;
     fn post_message(&self, actor: &ActorContext, input: PostMessageInput)
     -> StorageResult<Message>;
     fn list_messages(&self, thread_id: &ThreadId) -> StorageResult<Vec<Message>>;
@@ -613,6 +622,11 @@ pub trait CollabStore: Send + Sync {
     fn list_thread_subscriptions(
         &self,
         thread_id: &ThreadId,
+    ) -> StorageResult<Vec<ThreadSubscription>>;
+    fn list_principal_subscriptions(
+        &self,
+        principal_id: &PrincipalId,
+        project_id: &ProjectId,
     ) -> StorageResult<Vec<ThreadSubscription>>;
     fn mark_thread_read(
         &self,
@@ -671,6 +685,9 @@ pub trait Storage:
     + EventStore
     + SearchStore
     + AdminStore
+    + IdentityStore
+    + PartyStore
+    + InboxStore
     + Send
     + Sync
     + 'static
@@ -685,6 +702,9 @@ impl<T> Storage for T where
         + EventStore
         + SearchStore
         + AdminStore
+        + IdentityStore
+        + PartyStore
+        + InboxStore
         + Send
         + Sync
         + 'static

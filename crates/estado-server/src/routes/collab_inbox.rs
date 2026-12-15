@@ -1,0 +1,1351 @@
+//! Phase 2.9: Thread-Scoped Agent Inboxes, Rooms/Threads/Messages, Multi-Party Questions &
+//! Approvals, Calm 3-Tier Human Inbox, and Principal-Scoped SSE Streams wired to
+//! `RevocationRegistry`.
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use estado_core::clock;
+use estado_core::domain::{
+    Approval, ApprovalVerdict, EntityKind, Message, PickHistoryEntry, PrincipalKind, Question,
+    QuestionState, Room, SubscriptionState, Thread, ThreadSubscription,
+};
+use estado_core::identity::{
+    CredentialKind, InboxItem, InboxTier, resolve_handle_shorthand,
+};
+use estado_core::ids::{EpicId, MessageId, PrincipalId, ProjectId, QuestionId, RoomId, TaskId, ThreadId};
+use estado_core::rbac::Action;
+use estado_core::storage::{
+    AskQuestionInput, CreateRoomInput, EnqueueInboxInput, PostMessageInput, PromoteMessageResult,
+    RecordApprovalInput,
+};
+use futures_util::Stream;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        // 1. Rooms, Threads, Messages & Subscriptions
+        .route(
+            "/v1/projects/{project_id}/rooms",
+            post(create_room).get(list_rooms),
+        )
+        .route(
+            "/v1/projects/{project_id}/rooms/{room_id}/threads",
+            post(create_room_thread),
+        )
+        .route(
+            "/v1/projects/{project_id}/entities/{entity_kind}/{entity_id}/thread",
+            post(ensure_entity_thread),
+        )
+        .route("/v1/projects/{project_id}/threads", get(list_threads))
+        .route(
+            "/v1/projects/{project_id}/threads/{thread_id}/messages",
+            get(list_messages).post(post_message),
+        )
+        .route(
+            "/v1/projects/{project_id}/threads/{thread_id}/subscription",
+            put(update_thread_subscription),
+        )
+        .route(
+            "/v1/projects/{project_id}/threads/{thread_id}/subscriptions",
+            get(list_thread_subscriptions),
+        )
+        .route(
+            "/v1/projects/{project_id}/messages/{message_id}/promote",
+            post(promote_message),
+        )
+        // 2. Multi-Party Questions, Pick Re-evaluation & Approvals
+        .route(
+            "/v1/projects/{project_id}/questions",
+            post(ask_question).get(list_questions),
+        )
+        .route(
+            "/v1/projects/{project_id}/questions/{question_id}/pick",
+            post(propose_pick),
+        )
+        .route(
+            "/v1/projects/{project_id}/questions/{question_id}/answer",
+            post(answer_question),
+        )
+        .route(
+            "/v1/projects/{project_id}/questions/{question_id}/picks",
+            get(list_pick_history),
+        )
+        .route(
+            "/v1/projects/{project_id}/entities/{entity_kind}/{entity_id}/approvals",
+            post(record_approval).get(list_approvals),
+        )
+        // 3. Calm 3-Tier Human & Agent Inbox
+        .route("/v1/inbox", get(get_inbox))
+        .route("/v1/inbox/ack-all", post(ack_all_inbox))
+        .route("/v1/inbox/{item_id}/ack", post(ack_inbox_item))
+        // 4. Principal-Scoped SSE Streams (wired to RevocationRegistry)
+        .route("/v1/events/stream", get(events_stream))
+        .route(
+            "/v1/projects/{project_id}/agents/me/stream",
+            get(agent_me_stream),
+        )
+}
+
+// ===========================================================================
+// 1. Rooms, Threads, Messages & Strict Thread-Scoped Agent Delivery
+// ===========================================================================
+
+#[derive(Deserialize)]
+struct CreateRoomReq {
+    slug: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    coordinator_watch: bool,
+}
+
+async fn create_room(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<CreateRoomReq>,
+) -> ApiResult<(StatusCode, Json<Room>)> {
+    let slug = req.slug.trim().to_string();
+    let name = req.name.trim().to_string();
+    if slug.is_empty() || name.is_empty() {
+        return Err(ApiError::BadRequest(
+            "room slug and name are required".into(),
+        ));
+    }
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let room = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.create_room(
+                &actor,
+                CreateRoomInput {
+                    project_id: pid,
+                    slug,
+                    name,
+                    description: req.description,
+                    coordinator_watch: req.coordinator_watch,
+                },
+            )?)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(room)))
+}
+
+async fn list_rooms(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Vec<Room>>> {
+    let pid = ProjectId(project_id);
+    let rooms = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_rooms(&pid)?)
+        })
+        .await?;
+    Ok(Json(rooms))
+}
+
+#[derive(Deserialize)]
+struct CreateRoomThreadReq {
+    title: String,
+}
+
+async fn create_room_thread(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, room_id)): Path<(String, String)>,
+    Json(req): Json<CreateRoomThreadReq>,
+) -> ApiResult<(StatusCode, Json<Thread>)> {
+    let title = req.title.trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::BadRequest("thread title is required".into()));
+    }
+    let pid = ProjectId(project_id);
+    let rid = RoomId(room_id);
+    let actor = auth.actor_context();
+
+    let thread = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let room = store
+                .list_rooms(&pid)?
+                .into_iter()
+                .find(|r| r.id == rid)
+                .ok_or_else(|| ApiError::NotFound(format!("room {}", rid.0)))?;
+
+            let thread = store.create_room_thread(&actor, &pid, &rid, title)?;
+            store.set_thread_subscription(
+                &thread.id,
+                &actor.actor_principal_id,
+                SubscriptionState::Subscribed,
+                "authored".into(),
+            )?;
+
+            if room.coordinator_watch
+                && let Some(coord) = store.get_project_coordinator(&pid)?
+                && coord.active
+                && coord.principal_id != actor.actor_principal_id
+            {
+                store.set_thread_subscription(
+                    &thread.id,
+                    &coord.principal_id,
+                    SubscriptionState::Subscribed,
+                    "coordinator_watch".into(),
+                )?;
+            }
+
+            Ok(thread)
+        })
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
+async fn ensure_entity_thread(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, entity_kind, entity_id)): Path<(String, String, String)>,
+) -> ApiResult<Json<Thread>> {
+    let kind = EntityKind::from_str(&entity_kind).map_err(ApiError::BadRequest)?;
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+
+    let thread = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let thread = store.ensure_entity_thread(&actor, &pid, kind, &entity_id)?;
+            store.set_thread_subscription(
+                &thread.id,
+                &actor.actor_principal_id,
+                SubscriptionState::Subscribed,
+                "authored".into(),
+            )?;
+            Ok(thread)
+        })
+        .await?;
+
+    Ok(Json(thread))
+}
+
+#[derive(Deserialize)]
+struct ListThreadsQuery {
+    room_id: Option<String>,
+}
+
+async fn list_threads(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Query(query): Query<ListThreadsQuery>,
+) -> ApiResult<Json<Vec<Thread>>> {
+    let pid = ProjectId(project_id);
+    let rid = query.room_id.map(RoomId);
+    let threads = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_threads(&pid, rid.as_ref())?)
+        })
+        .await?;
+    Ok(Json(threads))
+}
+
+async fn list_messages(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, thread_id)): Path<(String, String)>,
+) -> ApiResult<Json<Vec<Message>>> {
+    let pid = ProjectId(project_id);
+    let tid = ThreadId(thread_id);
+    let messages = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let thread = store.get_thread(&tid)?;
+            if thread.project_id != pid {
+                return Err(ApiError::NotFound(format!("thread {}", tid.0)));
+            }
+            Ok(store.list_messages(&tid)?)
+        })
+        .await?;
+    Ok(Json(messages))
+}
+
+#[derive(Deserialize)]
+struct PostMessageReq {
+    body: String,
+    #[serde(default)]
+    mentions: Vec<String>,
+    reply_to_message_id: Option<String>,
+    on_behalf_of_principal_id: Option<String>,
+}
+
+/// Extract `@mention` tokens from free-form text while ignoring email addresses like `a@b.com`.
+fn extract_mention_tokens(body: &str) -> Vec<String> {
+    let bytes = body.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let preceded_by_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'.');
+            if !preceded_by_ident {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'_'
+                        || bytes[end] == b'-'
+                        || bytes[end] == b'/')
+                {
+                    end += 1;
+                }
+                let token = body[start..end].trim_end_matches('/').to_ascii_lowercase();
+                if !token.is_empty() {
+                    out.push(token);
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+async fn post_message(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, thread_id)): Path<(String, String)>,
+    Json(req): Json<PostMessageReq>,
+) -> ApiResult<(StatusCode, Json<Message>)> {
+    if req.body.trim().is_empty() {
+        return Err(ApiError::BadRequest("message body is required".into()));
+    }
+    let pid = ProjectId(project_id);
+    let tid = ThreadId(thread_id);
+    let actor = auth.actor_context();
+    let author_handle = auth.principal.handle.clone();
+
+    let (msg, notifications) = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let thread = store.get_thread(&tid)?;
+            if thread.project_id != pid {
+                return Err(ApiError::NotFound(format!("thread {}", tid.0)));
+            }
+
+            // Build project roster (active human members + active project agents).
+            let memberships = store.list_memberships(&pid)?;
+            let active_agents = store.list_project_agents(&pid, true)?;
+            let coordinator = store.get_project_coordinator(&pid)?;
+
+            let mut human_member_ids: Vec<PrincipalId> = Vec::new();
+            let mut active_agent_ids: HashSet<PrincipalId> = HashSet::new();
+            let mut handle_to_pid: HashMap<String, PrincipalId> = HashMap::new();
+            let mut known_pids: HashMap<PrincipalId, PrincipalKind> = HashMap::new();
+            let mut candidates: Vec<String> = Vec::new();
+
+            for m in &memberships {
+                if let Ok(p) = store.get_principal(&m.principal_id)
+                    && p.active
+                {
+                    let h = p.handle.to_ascii_lowercase();
+                    if p.kind == PrincipalKind::Human {
+                        human_member_ids.push(p.id.clone());
+                    }
+                    if handle_to_pid.insert(h.clone(), p.id.clone()).is_none() {
+                        candidates.push(h);
+                    }
+                    known_pids.insert(p.id, p.kind);
+                }
+            }
+            for ag in &active_agents {
+                let h = ag.handle.to_ascii_lowercase();
+                active_agent_ids.insert(ag.principal_id.clone());
+                if handle_to_pid
+                    .insert(h.clone(), ag.principal_id.clone())
+                    .is_none()
+                {
+                    candidates.push(h);
+                }
+                known_pids.insert(ag.principal_id.clone(), PrincipalKind::Agent);
+            }
+
+            // Resolve mentions from body text AND explicit request mentions.
+            let mut mention_ids: Vec<PrincipalId> = Vec::new();
+            let mut mention_seen: HashSet<PrincipalId> = HashSet::new();
+            let mut push_mention = |id: PrincipalId| {
+                if mention_seen.insert(id.clone()) {
+                    mention_ids.push(id);
+                }
+            };
+
+            let mut resolve_token = |raw: &str| {
+                let tok = raw.trim().trim_start_matches('@').to_ascii_lowercase();
+                if tok.is_empty() {
+                    return;
+                }
+                if tok == "coordinator" {
+                    if let Some(coord) = &coordinator
+                        && coord.active
+                    {
+                        push_mention(coord.principal_id.clone());
+                    }
+                    return;
+                }
+                if tok == "all" || tok == "humans" {
+                    // `@all` resolves strictly to human project members — NEVER agents (zero agent firehose).
+                    for hid in &human_member_ids {
+                        push_mention(hid.clone());
+                    }
+                    return;
+                }
+                // Allow explicit PrincipalId matches in `req.mentions`.
+                let direct_pid = PrincipalId(raw.trim().to_string());
+                if known_pids.contains_key(&direct_pid) {
+                    push_mention(direct_pid);
+                    return;
+                }
+                if let Ok(canonical) = resolve_handle_shorthand(&tok, &candidates)
+                    && let Some(target_pid) = handle_to_pid.get(&canonical)
+                {
+                    push_mention(target_pid.clone());
+                }
+            };
+
+            for tok in extract_mention_tokens(&req.body) {
+                resolve_token(&tok);
+            }
+            for explicit in &req.mentions {
+                resolve_token(explicit);
+            }
+
+            let msg = store.post_message(
+                &actor,
+                PostMessageInput {
+                    project_id: pid.clone(),
+                    thread_id: tid.clone(),
+                    body: req.body,
+                    mentions: mention_ids.clone(),
+                    reply_to_message_id: req.reply_to_message_id.map(MessageId),
+                    on_behalf_of_principal_id: req.on_behalf_of_principal_id.map(PrincipalId),
+                },
+            )?;
+
+            // Ensure author is subscribed as authored; direct @mentions are already subscribed by post_message.
+            store.set_thread_subscription(
+                &tid,
+                &actor.actor_principal_id,
+                SubscriptionState::Subscribed,
+                "authored".into(),
+            )?;
+
+            // Thread-scoped inbox fanout:
+            // - Agents ONLY receive an inbox item if explicitly @mentioned OR actively Subscribed
+            //   to THIS exact thread_id (and not the author). Zero unsubscribed room firehose!
+            // - Humans receive Blocking if directly @mentioned, or ReadyFyi if Subscribed to this thread.
+            let subs = store.list_thread_subscriptions(&tid)?;
+            let mut recipients: Vec<PrincipalId> = Vec::new();
+            let mut recipient_seen: HashSet<PrincipalId> = HashSet::new();
+
+            for mid in &mention_ids {
+                if mid != &actor.actor_principal_id && recipient_seen.insert(mid.clone()) {
+                    recipients.push(mid.clone());
+                }
+            }
+            for sub in &subs {
+                if sub.state == SubscriptionState::Subscribed
+                    && sub.principal_id != actor.actor_principal_id
+                    && recipient_seen.insert(sub.principal_id.clone())
+                {
+                    recipients.push(sub.principal_id.clone());
+                }
+            }
+
+            let mut notifications: Vec<(PrincipalId, String)> = Vec::new();
+            for rid in recipients {
+                let kind = match known_pids.get(&rid).copied() {
+                    Some(k) => k,
+                    None => match store.get_principal(&rid) {
+                        Ok(p) if p.active => p.kind,
+                        _ => continue,
+                    },
+                };
+                if kind == PrincipalKind::Agent && !active_agent_ids.contains(&rid) {
+                    continue;
+                }
+
+                let is_mentioned = mention_seen.contains(&rid);
+                let (tier, event_kind) = if is_mentioned {
+                    (InboxTier::Blocking, "message.mention")
+                } else {
+                    (InboxTier::ReadyFyi, "thread.reply")
+                };
+
+                let payload = json!({
+                    "thread_id": tid.0,
+                    "thread_title": thread.title,
+                    "room_id": thread.room_id.as_ref().map(|r| r.0.as_str()),
+                    "message_id": msg.id.0,
+                    "seq_in_thread": msg.seq_in_thread,
+                    "author_principal_id": actor.actor_principal_id.0,
+                    "author_handle": author_handle,
+                    "body": msg.body,
+                    "mentioned": is_mentioned,
+                });
+
+                if let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
+                    project_id: pid.clone(),
+                    recipient_principal_id: rid.clone(),
+                    tier,
+                    kind: event_kind.into(),
+                    entity_kind: thread.entity_kind,
+                    entity_id: thread.entity_id.clone(),
+                    thread_id: Some(tid.clone()),
+                    message_id: Some(msg.id.clone()),
+                    payload,
+                    dedupe_key: Some(format!("msg:{}", msg.id.0)),
+                })? {
+                    notifications.push((rid, item.id));
+                }
+            }
+
+            Ok((msg, notifications))
+        })
+        .await?;
+
+    for (rid, item_id) in notifications {
+        state.inbox_notifier.notify(&rid, item_id);
+    }
+
+    Ok((StatusCode::CREATED, Json(msg)))
+}
+
+#[derive(Deserialize)]
+struct UpdateSubscriptionReq {
+    state: String,
+}
+
+async fn update_thread_subscription(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, thread_id)): Path<(String, String)>,
+    Json(req): Json<UpdateSubscriptionReq>,
+) -> ApiResult<Json<ThreadSubscription>> {
+    let (sub_state, reason) = match req.state.trim().to_ascii_lowercase().as_str() {
+        "subscribed" => (SubscriptionState::Subscribed, "added".to_string()),
+        "muted" | "left" => (SubscriptionState::Muted, "added".to_string()),
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid subscription state {other:?}; expected subscribed, muted, or left"
+            )));
+        }
+    };
+    let pid = ProjectId(project_id);
+    let tid = ThreadId(thread_id);
+    let principal_id = auth.principal.id.clone();
+
+    let sub = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let thread = store.get_thread(&tid)?;
+            if thread.project_id != pid {
+                return Err(ApiError::NotFound(format!("thread {}", tid.0)));
+            }
+            Ok(store.set_thread_subscription(&tid, &principal_id, sub_state, reason)?)
+        })
+        .await?;
+
+    Ok(Json(sub))
+}
+
+async fn list_thread_subscriptions(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, thread_id)): Path<(String, String)>,
+) -> ApiResult<Json<Vec<ThreadSubscription>>> {
+    let pid = ProjectId(project_id);
+    let tid = ThreadId(thread_id);
+    let subs = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let thread = store.get_thread(&tid)?;
+            if thread.project_id != pid {
+                return Err(ApiError::NotFound(format!("thread {}", tid.0)));
+            }
+            Ok(store.list_thread_subscriptions(&tid)?)
+        })
+        .await?;
+    Ok(Json(subs))
+}
+
+#[derive(Deserialize)]
+struct PromoteMessageReq {
+    target_kind: EntityKind,
+    title: String,
+}
+
+async fn promote_message(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, message_id)): Path<(String, String)>,
+    Json(req): Json<PromoteMessageReq>,
+) -> ApiResult<(StatusCode, Json<PromoteMessageResult>)> {
+    let title = req.title.trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::BadRequest("title is required".into()));
+    }
+    let pid = ProjectId(project_id);
+    let mid = MessageId(message_id);
+    let actor = auth.actor_context();
+
+    let result = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.promote_message_to_entity(&actor, &mid, req.target_kind, title)?)
+        })
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+// ===========================================================================
+// 2. Multi-Party Questions, Pick Re-evaluation & Approvals
+// ===========================================================================
+
+fn default_question_priority() -> u8 {
+    1
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PickInput {
+    Tuple(String, u8),
+    Object { text: String, sure_pct: u8 },
+    Text(String),
+}
+
+#[derive(Deserialize)]
+struct AskQuestionReq {
+    task_id: Option<String>,
+    epic_id: Option<String>,
+    title: String,
+    #[serde(default)]
+    why: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(default = "default_question_priority")]
+    priority: u8,
+    #[serde(default)]
+    blocking: bool,
+    pick: Option<PickInput>,
+    pick_sure: Option<u8>,
+}
+
+async fn ask_question(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<AskQuestionReq>,
+) -> ApiResult<(StatusCode, Json<Question>)> {
+    let title = req.title.trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::BadRequest("question title is required".into()));
+    }
+    let pick = match req.pick {
+        Some(PickInput::Tuple(t, s)) => Some((t, s)),
+        Some(PickInput::Object { text, sure_pct }) => Some((text, sure_pct)),
+        Some(PickInput::Text(t)) => Some((t, req.pick_sure.unwrap_or(50))),
+        None => None,
+    };
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let asked_by_handle = auth.principal.handle.clone();
+
+    let (q, notifications) = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let q = store.ask_question(
+                &actor,
+                AskQuestionInput {
+                    project_id: pid.clone(),
+                    task_id: req.task_id.map(TaskId),
+                    epic_id: req.epic_id.map(EpicId),
+                    title,
+                    why: req.why,
+                    body: req.body,
+                    options: req.options,
+                    priority: req.priority,
+                    blocking: req.blocking,
+                    pick,
+                },
+            )?;
+
+            let tier = if q.blocking {
+                InboxTier::Blocking
+            } else {
+                InboxTier::ReadyFyi
+            };
+            let dedupe_key = format!("q:{}", q.id.0);
+            let memberships = store.list_memberships(&pid)?;
+            let mut notifications = Vec::new();
+
+            for m in memberships {
+                if m.principal_id == actor.actor_principal_id {
+                    continue;
+                }
+                let Ok(p) = store.get_principal(&m.principal_id) else {
+                    continue;
+                };
+                if !p.active || p.kind != PrincipalKind::Human {
+                    continue;
+                }
+                let payload = json!({
+                    "question_id": q.id.0,
+                    "code": q.code(),
+                    "num": q.num,
+                    "title": q.title,
+                    "why": q.why,
+                    "priority": q.priority,
+                    "blocking": q.blocking,
+                    "current_pick": q.current_pick,
+                    "current_pick_sure": q.current_pick_sure,
+                    "asked_by": actor.actor_principal_id.0,
+                    "asked_by_handle": asked_by_handle,
+                });
+                if let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
+                    project_id: pid.clone(),
+                    recipient_principal_id: p.id.clone(),
+                    tier,
+                    kind: "question.asked".into(),
+                    entity_kind: Some(EntityKind::Question),
+                    entity_id: Some(q.id.0.clone()),
+                    thread_id: None,
+                    message_id: None,
+                    payload,
+                    dedupe_key: Some(dedupe_key.clone()),
+                })? {
+                    notifications.push((p.id, item.id));
+                }
+            }
+
+            Ok((q, notifications))
+        })
+        .await?;
+
+    for (rid, item_id) in notifications {
+        state.inbox_notifier.notify(&rid, item_id);
+    }
+
+    Ok((StatusCode::CREATED, Json(q)))
+}
+
+#[derive(Deserialize)]
+struct ListQuestionsQuery {
+    state: Option<String>,
+}
+
+async fn list_questions(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Query(query): Query<ListQuestionsQuery>,
+) -> ApiResult<Json<Vec<Question>>> {
+    let q_state = match query.state {
+        Some(s) => Some(QuestionState::from_str(&s).map_err(ApiError::BadRequest)?),
+        None => None,
+    };
+    let pid = ProjectId(project_id);
+    let questions = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_questions(&pid, q_state)?)
+        })
+        .await?;
+    Ok(Json(questions))
+}
+
+#[derive(Deserialize)]
+struct ProposePickReq {
+    #[serde(alias = "pick")]
+    pick_text: String,
+    #[serde(alias = "sure")]
+    sure_pct: u8,
+    rationale: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProposePickResp {
+    question: Question,
+    pick_history: Vec<PickHistoryEntry>,
+}
+
+async fn propose_pick(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, question_id)): Path<(String, String)>,
+    Json(req): Json<ProposePickReq>,
+) -> ApiResult<Json<ProposePickResp>> {
+    let pick_text = req.pick_text.trim().to_string();
+    if pick_text.is_empty() {
+        return Err(ApiError::BadRequest("pick_text is required".into()));
+    }
+    let pid = ProjectId(project_id);
+    let qid = QuestionId(question_id);
+    let actor = auth.actor_context();
+
+    let (question, pick_history) = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let existing = store.get_question(&qid)?;
+            if existing.project_id != pid {
+                return Err(ApiError::NotFound(format!("question {}", qid.0)));
+            }
+            let question =
+                store.propose_pick(&actor, &qid, pick_text, req.sure_pct, req.rationale)?;
+            let pick_history = store.list_pick_history(&qid)?;
+            Ok((question, pick_history))
+        })
+        .await?;
+
+    Ok(Json(ProposePickResp {
+        question,
+        pick_history,
+    }))
+}
+
+#[derive(Deserialize)]
+struct AnswerQuestionReq {
+    #[serde(alias = "answer")]
+    summary: String,
+}
+
+async fn answer_question(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, question_id)): Path<(String, String)>,
+    Json(req): Json<AnswerQuestionReq>,
+) -> ApiResult<Json<Question>> {
+    let summary = req.summary.trim().to_string();
+    if summary.is_empty() {
+        return Err(ApiError::BadRequest("answer summary is required".into()));
+    }
+    let pid = ProjectId(project_id);
+    let qid = QuestionId(question_id);
+    let actor = auth.actor_context();
+    let answered_by_handle = auth.principal.handle.clone();
+    let now_ms = clock::now_ms();
+
+    let (answered, notification) = state
+        .blocking(move |store| {
+            // Strictly human-only sign-off!
+            auth.authorize(store.as_ref(), Some(&pid), Action::HumanApprovalSignOff)?;
+            let existing = store.get_question(&qid)?;
+            if existing.project_id != pid {
+                return Err(ApiError::NotFound(format!("question {}", qid.0)));
+            }
+
+            let answered = store.answer_question(&actor, &qid, summary)?;
+
+            // Auto-clear open q:{question_id} inbox items for all project humans.
+            let dedupe_key = format!("q:{}", answered.id.0);
+            let memberships = store.list_memberships(&pid)?;
+            for m in memberships {
+                let _ = store.cancel_inbox_by_dedupe(&m.principal_id, &dedupe_key, now_ms)?;
+            }
+
+            // Notify the asking principal (typically an agent) that the question was answered.
+            let mut notif = None;
+            if let Some(asked_by) = &answered.asked_by
+                && asked_by != &actor.actor_principal_id
+            {
+                let payload = json!({
+                    "question_id": answered.id.0,
+                    "code": answered.code(),
+                    "num": answered.num,
+                    "title": answered.title,
+                    "answer_summary": answered.answer_summary,
+                    "answered_by": actor.actor_principal_id.0,
+                    "answered_by_handle": answered_by_handle,
+                });
+                if let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
+                    project_id: pid.clone(),
+                    recipient_principal_id: asked_by.clone(),
+                    tier: InboxTier::ReadyFyi,
+                    kind: "question.answered".into(),
+                    entity_kind: Some(EntityKind::Question),
+                    entity_id: Some(answered.id.0.clone()),
+                    thread_id: None,
+                    message_id: None,
+                    payload,
+                    dedupe_key: Some(format!("q_answered:{}", answered.id.0)),
+                })? {
+                    notif = Some((asked_by.clone(), item.id));
+                }
+            }
+
+            Ok((answered, notif))
+        })
+        .await?;
+
+    if let Some((rid, item_id)) = notification {
+        state.inbox_notifier.notify(&rid, item_id);
+    }
+
+    Ok(Json(answered))
+}
+
+async fn list_pick_history(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, question_id)): Path<(String, String)>,
+) -> ApiResult<Json<Vec<PickHistoryEntry>>> {
+    let pid = ProjectId(project_id);
+    let qid = QuestionId(question_id);
+    let history = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let existing = store.get_question(&qid)?;
+            if existing.project_id != pid {
+                return Err(ApiError::NotFound(format!("question {}", qid.0)));
+            }
+            Ok(store.list_pick_history(&qid)?)
+        })
+        .await?;
+    Ok(Json(history))
+}
+
+#[derive(Deserialize)]
+struct RecordApprovalReq {
+    verdict: ApprovalVerdict,
+    note: Option<String>,
+    commit_sha: Option<String>,
+}
+
+async fn record_approval(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, entity_kind, entity_id)): Path<(String, String, String)>,
+    Json(req): Json<RecordApprovalReq>,
+) -> ApiResult<(StatusCode, Json<Approval>)> {
+    let kind = EntityKind::from_str(&entity_kind).map_err(ApiError::BadRequest)?;
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let action = if auth.principal.kind == PrincipalKind::Human
+        && req.verdict == ApprovalVerdict::Approved
+    {
+        Action::HumanApprovalSignOff
+    } else {
+        Action::SubmitReviewVerdict
+    };
+
+    let approval = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), action)?;
+            Ok(store.record_approval(
+                &actor,
+                RecordApprovalInput {
+                    project_id: pid,
+                    entity_kind: kind,
+                    entity_id,
+                    verdict: req.verdict,
+                    note: req.note,
+                    commit_sha: req.commit_sha,
+                },
+            )?)
+        })
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(approval)))
+}
+
+async fn list_approvals(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, entity_kind, entity_id)): Path<(String, String, String)>,
+) -> ApiResult<Json<Vec<Approval>>> {
+    let kind = EntityKind::from_str(&entity_kind).map_err(ApiError::BadRequest)?;
+    let pid = ProjectId(project_id);
+    let approvals = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_approvals(&pid, kind, &entity_id)?)
+        })
+        .await?;
+    Ok(Json(approvals))
+}
+
+// ===========================================================================
+// 3. Calm 3-Tier Human & Agent Inbox Endpoints
+// ===========================================================================
+
+#[derive(Deserialize)]
+struct InboxQuery {
+    project_id: Option<String>,
+    tier: Option<String>,
+    #[serde(default)]
+    include_acked: bool,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct InboxCounts {
+    blocking: usize,
+    ready_fyi: usize,
+    background: usize,
+    total: usize,
+}
+
+#[derive(Serialize)]
+struct CalmInboxResp {
+    blocking: Vec<InboxItem>,
+    ready_fyi: Vec<InboxItem>,
+    background: Vec<InboxItem>,
+    counts: InboxCounts,
+}
+
+async fn get_inbox(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(query): Query<InboxQuery>,
+) -> ApiResult<Json<CalmInboxResp>> {
+    let tier = match query.tier {
+        Some(t) => Some(InboxTier::from_str(&t).map_err(ApiError::BadRequest)?),
+        None => None,
+    };
+    let project_id = resolve_scoped_project(&auth, query.project_id.map(ProjectId))?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let principal_id = auth.principal.id.clone();
+
+    let items = state
+        .blocking(move |store| {
+            Ok(store.list_inbox_items(
+                &principal_id,
+                project_id.as_ref(),
+                tier,
+                query.include_acked,
+                limit,
+            )?)
+        })
+        .await?;
+
+    let mut blocking = Vec::new();
+    let mut ready_fyi = Vec::new();
+    let mut background = Vec::new();
+    for item in items {
+        match item.tier {
+            InboxTier::Blocking => blocking.push(item),
+            InboxTier::ReadyFyi => ready_fyi.push(item),
+            InboxTier::Background => background.push(item),
+        }
+    }
+    let counts = InboxCounts {
+        blocking: blocking.len(),
+        ready_fyi: ready_fyi.len(),
+        background: background.len(),
+        total: blocking.len() + ready_fyi.len() + background.len(),
+    };
+
+    Ok(Json(CalmInboxResp {
+        blocking,
+        ready_fyi,
+        background,
+        counts,
+    }))
+}
+
+async fn ack_inbox_item(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(item_id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let pid = auth.principal.id.clone();
+    let iid = item_id.clone();
+    let now_ms = clock::now_ms();
+    let acked = state
+        .blocking(move |store| Ok(store.ack_inbox_item(&pid, &iid, now_ms)?))
+        .await?;
+    Ok(Json(json!({ "acked": acked, "item_id": item_id })))
+}
+
+#[derive(Deserialize, Default)]
+struct AckAllInboxReq {
+    project_id: Option<String>,
+    tier: Option<InboxTier>,
+}
+
+async fn ack_all_inbox(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    body: Option<Json<AckAllInboxReq>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let project_id = resolve_scoped_project(&auth, req.project_id.map(ProjectId))?;
+    let pid = auth.principal.id.clone();
+    let tier = req.tier;
+    let now_ms = clock::now_ms();
+
+    let acked = state
+        .blocking(move |store| Ok(store.ack_all_inbox(&pid, project_id.as_ref(), tier, now_ms)?))
+        .await?;
+    Ok(Json(json!({ "acked": acked })))
+}
+
+fn resolve_scoped_project(
+    auth: &AuthContext,
+    requested: Option<ProjectId>,
+) -> ApiResult<Option<ProjectId>> {
+    if let Some(pinned) = &auth.credential.project_id {
+        if let Some(req) = &requested
+            && req != pinned
+        {
+            return Err(ApiError::Forbidden(format!(
+                "credential is pinned to project {}",
+                pinned.0
+            )));
+        }
+        return Ok(Some(pinned.clone()));
+    }
+    Ok(requested)
+}
+
+// ===========================================================================
+// 4. Principal-Scoped SSE Streams Wired to `RevocationRegistry`
+// ===========================================================================
+
+struct SseChannelStream {
+    rx: mpsc::Receiver<Result<Event, Infallible>>,
+}
+
+impl Stream for SseChannelStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+#[derive(Deserialize)]
+struct EventsStreamQuery {
+    project_id: Option<String>,
+}
+
+async fn events_stream(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(query): Query<EventsStreamQuery>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let project_id = resolve_scoped_project(&auth, query.project_id.map(ProjectId))?;
+    if let Some(pid) = project_id.clone() {
+        let auth_c = auth.clone();
+        state
+            .blocking(move |store| {
+                auth_c.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+                Ok(())
+            })
+            .await?;
+    }
+
+    Ok(spawn_inbox_sse_stream(state, auth, project_id, true))
+}
+
+async fn agent_me_stream(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    if auth.principal.kind != PrincipalKind::Agent {
+        return Err(ApiError::Forbidden(
+            "agent principal required for /agents/me/stream".into(),
+        ));
+    }
+    if auth.credential.kind == CredentialKind::SubagentRo {
+        return Err(ApiError::Forbidden(
+            "read-only subagents do not have a personal agent inbox stream".into(),
+        ));
+    }
+    let pid = ProjectId(project_id);
+    let pid_c = pid.clone();
+    let auth_c = auth.clone();
+    state
+        .blocking(move |store| {
+            auth_c.authorize(store.as_ref(), Some(&pid_c), Action::ReadProject)?;
+            Ok(())
+        })
+        .await?;
+
+    Ok(spawn_inbox_sse_stream(state, auth, Some(pid), true))
+}
+
+/// Build a principal-scoped, backfill-then-tail SSE stream wired to `RevocationRegistry`.
+///
+/// Guarantees:
+/// 1. Subscribes to `inbox_notifier` BEFORE initial backfill query (zero missed events).
+/// 2. Deduplicates emitted items by `item.id` across backfill + live wakeups.
+/// 3. Terminates cleanly in `<50ms` the instant `RevocationRegistry` revokes the credential,
+///    principal, or project membership.
+fn spawn_inbox_sse_stream(
+    state: AppState,
+    auth: AuthContext,
+    project_id: Option<ProjectId>,
+    mark_delivered: bool,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (tx, rx_out) = mpsc::channel::<Result<Event, Infallible>>(64);
+
+    // Register with RevocationRegistry & InboxNotifier BEFORE spawning / querying DB.
+    let mut guard = state.revocations.register(
+        auth.credential.id.clone(),
+        auth.principal.id.clone(),
+        project_id.clone(),
+    );
+    let mut notif_rx = state.inbox_notifier.subscribe(&auth.principal.id);
+    let principal_id = auth.principal.id;
+
+    tokio::spawn(async move {
+        // Send an initial SSE comment so HTTP clients see headers flushed immediately.
+        if tx
+            .send(Ok(Event::default().comment("connected")))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let mut seen_ids: HashSet<String> = HashSet::new();
+
+        // Initial backfill of pending inbox items.
+        if !flush_pending_inbox(
+            &state,
+            &principal_id,
+            project_id.as_ref(),
+            mark_delivered,
+            &mut seen_ids,
+            &tx,
+        )
+        .await
+        {
+            return;
+        }
+
+        loop {
+            tokio::select! {
+                biased;
+
+                _ = guard.revoked() => {
+                    let _ = tx.try_send(Ok(
+                        Event::default()
+                            .event("revoked")
+                            .data(r#"{"reason":"revoked"}"#),
+                    ));
+                    break;
+                }
+
+                _ = tx.closed() => {
+                    break;
+                }
+
+                recv = notif_rx.recv() => {
+                    match recv {
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if !flush_pending_inbox(
+                                &state,
+                                &principal_id,
+                                project_id.as_ref(),
+                                mark_delivered,
+                                &mut seen_ids,
+                                &tx,
+                            ).await {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        // Dropping `guard` here immediately unregisters this stream from `RevocationRegistry`.
+        drop(guard);
+    });
+
+    Sse::new(SseChannelStream { rx: rx_out }).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+async fn flush_pending_inbox(
+    state: &AppState,
+    principal_id: &PrincipalId,
+    project_id: Option<&ProjectId>,
+    mark_delivered: bool,
+    seen_ids: &mut HashSet<String>,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> bool {
+    let pid = principal_id.clone();
+    let proj = project_id.cloned();
+    let store = Arc::clone(&state.storage);
+    let fetched = tokio::task::spawn_blocking(move || {
+        store.list_inbox_items(&pid, proj.as_ref(), None, false, 200)
+    })
+    .await;
+
+    let mut items = match fetched {
+        Ok(Ok(items)) => items,
+        _ => return true,
+    };
+
+    // Emit in chronological order and skip anything already streamed.
+    items.sort_by_key(|i| i.created_at_ms);
+    let mut newly_delivered: Vec<String> = Vec::new();
+
+    for item in items {
+        if !seen_ids.insert(item.id.clone()) {
+            continue;
+        }
+        let Ok(data) = serde_json::to_string(&item) else {
+            continue;
+        };
+        let ev = Event::default()
+            .event("inbox_item")
+            .id(item.id.clone())
+            .data(data);
+        if tx.send(Ok(ev)).await.is_err() {
+            return false;
+        }
+        newly_delivered.push(item.id);
+    }
+
+    if mark_delivered && !newly_delivered.is_empty() {
+        let store = Arc::clone(&state.storage);
+        let now_ms = clock::now_ms();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.mark_inbox_delivered(&newly_delivered, now_ms);
+        })
+        .await;
+    }
+
+    true
+}

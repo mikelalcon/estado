@@ -2,6 +2,9 @@
 
 pub mod event_hub;
 mod helpers;
+mod identity_store;
+mod inbox_store;
+mod party_store;
 pub mod pool;
 mod project_store;
 mod collab_store;
@@ -180,5 +183,307 @@ mod tests {
         h.join().unwrap();
         assert_eq!(ev.seq, 2);
         assert_eq!(ev.kind, "task.created");
+    }
+
+    #[test]
+    fn phase2_identity_party_telemetry_and_inbox_invariants() {
+        use estado_core::clock;
+        use estado_core::identity::{
+            AgentRoleProfile, CredentialKind, DeliveryMode, DeviceCodeStatus, InboxTier, PoolMode,
+            PresenceState, ProjectRole, QuotaState, ServerRole,
+        };
+        use estado_core::storage::{
+            CreateCredentialInput, CreateDeviceCodeInput, CreateInviteInput, EnqueueInboxInput,
+            IdentityStore, InboxStore, LinkExternalIdentityInput, PartyStore,
+            UpsertProjectAgentInput, UpsertTelemetryInput,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("p2.db");
+        let store = SqliteStorage::open(&db).unwrap();
+        let now = clock::now_ms();
+
+        // 1. Principals, server roles, memberships, external identities
+        let mikel = store
+            .ensure_principal(EnsurePrincipalInput {
+                kind: PrincipalKind::Human,
+                handle: "mikel".into(),
+                display_name: "Mikel".into(),
+                owner_principal_id: None,
+                color: None,
+            })
+            .unwrap();
+        store
+            .set_principal_server_role(&mikel.id, ServerRole::Admin)
+            .unwrap();
+        assert_eq!(
+            store.get_principal_server_role(&mikel.id).unwrap(),
+            ServerRole::Admin
+        );
+
+        store
+            .link_external_identity(LinkExternalIdentityInput {
+                principal_id: mikel.id.clone(),
+                provider: "github".into(),
+                external_user_id: "gh-123".into(),
+                external_handle: Some("mikel".into()),
+                email: Some("mikel@example.com".into()),
+                verified: true,
+            })
+            .unwrap();
+        // Duplicate (provider, external_user_id) must fail
+        assert!(
+            store
+                .link_external_identity(LinkExternalIdentityInput {
+                    principal_id: mikel.id.clone(),
+                    provider: "github".into(),
+                    external_user_id: "gh-123".into(),
+                    external_handle: None,
+                    email: None,
+                    verified: true,
+                })
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .find_principal_by_external("github", "gh-123")
+                .unwrap()
+                .unwrap()
+                .id,
+            mikel.id
+        );
+
+        let actor = ActorContext::human(mikel.id.clone());
+        let proj = store
+            .create_project(
+                &actor,
+                CreateProjectInput {
+                    slug: "p2".into(),
+                    name: "Phase 2".into(),
+                    description: String::new(),
+                    root_path: None,
+                    code_mode: CodeMode::LocalGit,
+                    inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
+                },
+            )
+            .unwrap();
+        store
+            .upsert_membership(&actor, &proj.id, &mikel.id, ProjectRole::ProjectAdmin)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_membership(&proj.id, &mikel.id)
+                .unwrap()
+                .unwrap()
+                .role,
+            ProjectRole::ProjectAdmin
+        );
+
+        // 2. Credentials, pairing codes, invites, device codes (atomic single-use)
+        let cred = store
+            .create_credential(CreateCredentialInput {
+                principal_id: mikel.id.clone(),
+                owner_principal_id: None,
+                kind: CredentialKind::UserDevice,
+                token_prefix: "est_u_test1234".into(),
+                token_hash: vec![1, 2, 3, 4],
+                name: "laptop".into(),
+                scopes: vec!["project:read".into(), "project:write".into()],
+                project_id: None,
+                session_id: None,
+                parent_session_id: None,
+                sliding_ttl_secs: 3600,
+                idle_expires_at_ms: now + 3_600_000,
+                absolute_expires_at_ms: now + 86_400_000,
+            })
+            .unwrap();
+        assert!(store.authenticate_token(&[1, 2, 3, 4], now).unwrap().is_some());
+
+        store
+            .create_pairing_code(
+                b"pairhash",
+                &mikel.id,
+                &cred.id,
+                Some("Pixel".into()),
+                now + 300_000,
+            )
+            .unwrap();
+        let consumed = store.consume_pairing_code(b"pairhash", now).unwrap();
+        assert_eq!(consumed, Some((mikel.id.clone(), Some("Pixel".into()))));
+        // Second consume must return None (single-use)
+        assert!(store.consume_pairing_code(b"pairhash", now).unwrap().is_none());
+
+        let inv = store
+            .create_invite(CreateInviteInput {
+                token_hash: b"invhash".to_vec(),
+                server_role: ServerRole::User,
+                project_id: Some(proj.id.clone()),
+                project_role: Some(ProjectRole::Member),
+                suggested_handle: Some("john".into()),
+                email_hint: None,
+                created_by: mikel.id.clone(),
+                expires_at_ms: now + 3_600_000,
+            })
+            .unwrap();
+        store.consume_invite(&inv.id, &mikel.id, now).unwrap();
+        assert!(store.consume_invite(&inv.id, &mikel.id, now).is_err());
+
+        store
+            .create_device_code(CreateDeviceCodeInput {
+                device_code_hash: b"devhash".to_vec(),
+                user_code: "ABCD-EFGH".into(),
+                client_name: "estado-cli".into(),
+                scopes: vec!["project:read".into()],
+                interval_secs: 5,
+                expires_at_ms: now + 600_000,
+            })
+            .unwrap();
+        assert_eq!(
+            store.poll_device_code(b"devhash", now).unwrap().unwrap().1,
+            DeviceCodeStatus::Pending
+        );
+        store
+            .decide_device_code("ABCD-EFGH", &mikel.id, true, now)
+            .unwrap()
+            .unwrap();
+        assert!(
+            store
+                .consume_approved_device_code(b"devhash", now)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .consume_approved_device_code(b"devhash", now)
+                .unwrap()
+                .is_none()
+        );
+
+        // Revoking credential immediately invalidates auth
+        store.revoke_credential(&cred.id, &mikel.id, now).unwrap();
+        assert!(store.authenticate_token(&[1, 2, 3, 4], now).unwrap().is_none());
+
+        // 3. BYOA party & single active coordinator transfer
+        let owl = store
+            .ensure_principal(EnsurePrincipalInput {
+                kind: PrincipalKind::Agent,
+                handle: "mikel/agy-owl".into(),
+                display_name: "Owl".into(),
+                owner_principal_id: Some(mikel.id.clone()),
+                color: None,
+            })
+            .unwrap();
+        let fox = store
+            .ensure_principal(EnsurePrincipalInput {
+                kind: PrincipalKind::Agent,
+                handle: "mikel/codex-fox".into(),
+                display_name: "Fox".into(),
+                owner_principal_id: Some(mikel.id.clone()),
+                color: None,
+            })
+            .unwrap();
+        for a in [&owl, &fox] {
+            store
+                .upsert_project_agent(
+                    &actor,
+                    UpsertProjectAgentInput {
+                        project_id: proj.id.clone(),
+                        principal_id: a.id.clone(),
+                        owner_principal_id: Some(mikel.id.clone()),
+                        tool: Some("agy".into()),
+                        role_profile: AgentRoleProfile::Worker,
+                        pool_mode: PoolMode::OwnerPool,
+                        max_concurrent_tasks: 2,
+                        min_quota_pct: Some(15),
+                        capabilities: vec!["rust".into()],
+                        delivery_mode: DeliveryMode::Push,
+                        session_id: None,
+                        worktree_path: None,
+                    },
+                )
+                .unwrap();
+        }
+
+        let t1 = store
+            .set_project_coordinator(&actor, &proj.id, &owl.id, None)
+            .unwrap();
+        assert_eq!(t1.previous_coordinator, None);
+        assert!(t1.new_coordinator.is_coordinator);
+
+        let t2 = store
+            .set_project_coordinator(&actor, &proj.id, &fox.id, Some("quota low".into()))
+            .unwrap();
+        assert_eq!(t2.previous_coordinator, Some(owl.id.clone()));
+        assert_eq!(
+            store.get_project_coordinator(&proj.id).unwrap().unwrap().principal_id,
+            fox.id
+        );
+
+        // 4. Ephemeral telemetry MUST write zero rows to `events`
+        let seq_before = store.latest_seq(&proj.id).unwrap();
+        let tel = store
+            .upsert_telemetry(UpsertTelemetryInput {
+                principal_id: owl.id.clone(),
+                project_id: proj.id.clone(),
+                presence_state: PresenceState::Listening,
+                delivery_mode: DeliveryMode::Push,
+                short_term_pct: Some(72),
+                short_term_resets_at_ms: Some(now + 3_600_000),
+                long_term_pct: Some(85),
+                long_term_resets_at_ms: None,
+                quota_state: QuotaState::Ok,
+                current_task_id: None,
+            })
+            .unwrap();
+        assert_eq!(tel.short_term_pct, Some(72));
+        assert_eq!(
+            store.latest_seq(&proj.id).unwrap(),
+            seq_before,
+            "telemetry updates must never append to the permanent events table"
+        );
+
+        // 5. Deduplicated 3-tier calm inbox
+        let first = store
+            .enqueue_inbox_item(EnqueueInboxInput {
+                project_id: proj.id.clone(),
+                recipient_principal_id: mikel.id.clone(),
+                tier: InboxTier::Blocking,
+                kind: "question.asked".into(),
+                entity_kind: None,
+                entity_id: None,
+                thread_id: None,
+                message_id: None,
+                payload: serde_json::json!({"q": "Q1"}),
+                dedupe_key: Some("q:Q1".into()),
+            })
+            .unwrap();
+        assert!(first.is_some());
+        let dup = store
+            .enqueue_inbox_item(EnqueueInboxInput {
+                project_id: proj.id.clone(),
+                recipient_principal_id: mikel.id.clone(),
+                tier: InboxTier::Blocking,
+                kind: "question.asked".into(),
+                entity_kind: None,
+                entity_id: None,
+                thread_id: None,
+                message_id: None,
+                payload: serde_json::json!({"q": "Q1"}),
+                dedupe_key: Some("q:Q1".into()),
+            })
+            .unwrap();
+        assert!(dup.is_none(), "active dedupe_key must suppress duplicate inbox item");
+
+        let items = store
+            .list_inbox_items(&mikel.id, Some(&proj.id), None, false, 50)
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(store.ack_inbox_item(&mikel.id, &items[0].id, now).unwrap());
+        assert!(
+            store
+                .list_inbox_items(&mikel.id, Some(&proj.id), None, false, 50)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
