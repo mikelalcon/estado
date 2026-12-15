@@ -1,43 +1,29 @@
 [workspace]
 members = [
-    ".",
     "crates/estado-core",
-    "crates/estado-client",
+    "crates/estado-storage-sqlite",
+    "crates/estado-sync",
+    "crates/estado-runner",
     "crates/estado-server",
+    "crates/estado-client",
+    "crates/estado-cli",
 ]
 exclude = ["clients/desktop/src-tauri"]
 resolver = "3"
 
-[package]
-name = "estado"
-version = "0.1.0"
+[workspace.package]
+version = "2.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.89"
-description = "Record AI-agent progress as an append-only text log and view it in the terminal"
 license = "Apache-2.0"
 
-[lib]
-name = "estado"
-path = "src/lib.rs"
-
-[[bin]]
-name = "estado"
-path = "src/main.rs"
-
-[dependencies]
+[workspace.dependencies]
+aws-lc-rs = "1"
 clap = { version = "4.6.10", features = ["derive"] }
-crossterm = "0.29.0"
-estado-client = { path = "crates/estado-client" }
-estado-core = { path = "crates/estado-core" }
-estado-server = { path = "crates/estado-server" }
 jiff = "1.1.1"
-libc = "0.2.191"
-ratatui = "0.30.2"
+rusqlite = { version = "0.35", features = ["bundled", "backup", "functions"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-similar = "3.2.1"
-unicode-width = "0.2.3"
-
-[dev-dependencies]
-assert_cmd = "2.2.2"
-predicates = "3.1.4"
 tempfile = "3.27.0"
+thiserror = "2"
+ulid = { version = "1", features = ["serde"] }

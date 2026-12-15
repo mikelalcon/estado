@@ -1,0 +1,217 @@
+//! SQLite WAL connection management: serialized `BEGIN IMMEDIATE` writer + bounded read-only pool.
+
+use estado_core::clock;
+use estado_core::error::{StorageError, StorageResult};
+use rusqlite::{Connection, OpenFlags};
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+
+const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
+
+pub fn map_sql_err(e: rusqlite::Error) -> StorageError {
+    match e {
+        rusqlite::Error::QueryReturnedNoRows => StorageError::NotFound("row not found".into()),
+        rusqlite::Error::SqliteFailure(err, msg) => {
+            let detail = msg.unwrap_or_else(|| err.to_string());
+            match err.extended_code {
+                2067 | 1555 => StorageError::AlreadyExists(detail),
+                275 => StorageError::Validation(detail),
+                _ => StorageError::Backend(detail),
+            }
+        }
+        other => StorageError::Backend(other.to_string()),
+    }
+}
+
+fn apply_common_pragmas(conn: &Connection, read_only: bool) -> StorageResult<()> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )
+    .map_err(map_sql_err)?;
+    if read_only {
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(map_sql_err)?;
+    } else {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA wal_autocheckpoint = 1000;",
+        )
+        .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+             version       INTEGER PRIMARY KEY,
+             name          TEXT NOT NULL,
+             applied_at_ms INTEGER NOT NULL
+         );",
+    )
+    .map_err(map_sql_err)?;
+
+    let applied: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 1)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sql_err)?;
+
+    if !applied {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute_batch(MIGRATION_0001).map_err(map_sql_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (1, '0001_init', ?1)",
+            [clock::now_ms()],
+        )
+        .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+
+pub struct ReadPool {
+    idle: Mutex<Vec<Connection>>,
+    ready: Condvar,
+}
+
+impl ReadPool {
+    fn open(path: &Path, size: usize) -> StorageResult<Self> {
+        let mut conns = Vec::with_capacity(size.max(1));
+        for _ in 0..size.max(1) {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(map_sql_err)?;
+            apply_common_pragmas(&conn, true)?;
+            conns.push(conn);
+        }
+        Ok(Self {
+            idle: Mutex::new(conns),
+            ready: Condvar::new(),
+        })
+    }
+
+    pub fn get(&self) -> ReadGuard<'_> {
+        let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_empty() {
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        let conn = guard.pop().expect("non-empty read pool");
+        ReadGuard {
+            pool: self,
+            conn: Some(conn),
+        }
+    }
+}
+
+pub struct ReadGuard<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for ReadGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("connection active")
+    }
+}
+
+impl DerefMut for ReadGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn.as_mut().expect("connection active")
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut guard = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(conn);
+            self.pool.ready.notify_one();
+        }
+    }
+}
+
+pub struct SqlitePool {
+    path: PathBuf,
+    writer: Mutex<Connection>,
+    readers: ReadPool,
+}
+
+impl SqlitePool {
+    pub fn open(path: &Path, read_pool_size: usize) -> StorageResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| StorageError::Backend(format!("create db dir: {e}")))?;
+        }
+        let mut writer = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sql_err)?;
+        apply_common_pragmas(&writer, false)?;
+        run_migrations(&mut writer)?;
+
+        let readers = ReadPool::open(path, read_pool_size)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: Mutex::new(writer),
+            readers,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn read<F, T>(&self, f: F) -> StorageResult<T>
+    where
+        F: FnOnce(&Connection) -> StorageResult<T>,
+    {
+        let conn = self.readers.get();
+        f(&conn)
+    }
+
+    pub fn read_mut<F, T>(&self, f: F) -> StorageResult<T>
+    where
+        F: FnOnce(&mut Connection) -> StorageResult<T>,
+    {
+        let mut conn = self.readers.get();
+        f(&mut conn)
+    }
+
+    /// Execute an atomic `BEGIN IMMEDIATE` write transaction on the serialized writer connection.
+    pub fn write_tx<F, T>(&self, f: F) -> StorageResult<T>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> StorageResult<T>,
+    {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let out = f(&tx)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(out)
+    }
+
+    pub fn with_writer<F, T>(&self, f: F) -> StorageResult<T>
+    where
+        F: FnOnce(&mut Connection) -> StorageResult<T>,
+    {
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+}

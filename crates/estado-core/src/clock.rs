@@ -1,18 +1,26 @@
-use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+//! UTC epoch-millisecond clock with `ESTADO_NOW` override for deterministic tests.
 
-/// Current time; `ESTADO_NOW` (RFC 3339) overrides it, for tests.
-pub fn now() -> ZonedDateTime {
-    if let Ok(v) = std::env::var("ESTADO_NOW")
-        && let Ok(ts) = v.trim().parse::<Timestamp>()
-    {
-        return ts.to_zoned_datetime(TimeZone::system());
+use jiff::Timestamp;
+
+/// Current UTC epoch milliseconds. Honors `ESTADO_NOW` (RFC 3339 or integer ms) for tests.
+pub fn now_ms() -> i64 {
+    if let Ok(v) = std::env::var("ESTADO_NOW") {
+        let trimmed = v.trim();
+        if let Ok(ms) = trimmed.parse::<i64>() {
+            return ms;
+        }
+        if let Ok(ts) = trimmed.parse::<Timestamp>() {
+            return ts.as_millisecond();
+        }
     }
-    ZonedDateTime::now()
+    Timestamp::now().as_millisecond()
 }
 
-/// `%Y-%m-%dT%H:%M:%S%:z`
-pub fn stamp(z: &ZonedDateTime) -> String {
-    z.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+/// Format UTC epoch milliseconds as RFC 3339 (`YYYY-MM-DDTHH:MM:SS.sssZ`) for display/API.
+pub fn format_ms(ms: i64) -> String {
+    Timestamp::from_millisecond(ms)
+        .map(|ts| ts.to_string())
+        .unwrap_or_else(|_| ms.to_string())
 }
 
 #[cfg(test)]
@@ -20,8 +28,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stamp_format() {
-        let z: ZonedDateTime = "2026-12-10T15:12:03+00:00[UTC]".parse().unwrap();
-        assert_eq!(stamp(&z), "2026-12-10T15:12:03+00:00");
+    fn format_ms_renders_rfc3339() {
+        let ts: Timestamp = "2026-12-15T15:30:00.123Z".parse().unwrap();
+        assert_eq!(format_ms(ts.as_millisecond()), "2026-12-15T15:30:00.123Z");
     }
 }

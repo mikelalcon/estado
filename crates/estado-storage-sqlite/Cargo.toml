@@ -1,0 +1,18 @@
+[package]
+name = "estado-storage-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SQLite WAL + FTS5 Storage implementation for Estado v2"
+
+[dependencies]
+estado-core = { path = "../estado-core" }
+jiff.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

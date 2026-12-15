@@ -1,19 +1,11 @@
-pub mod agents;
+//! Estado v2 core domain types, invariants, Storage trait, metrics, and local git/project helpers.
+
 pub mod clock;
-pub mod event;
-pub mod format;
+pub mod domain;
+pub mod error;
 pub mod git;
-pub mod handoff;
 pub mod ids;
-pub mod import;
-pub mod inbox;
-pub mod presence;
-pub mod proc;
+pub mod metrics;
 pub mod project;
-pub mod recall;
 pub mod registry;
-pub mod replay;
-pub mod status;
-pub mod store;
-pub mod summary;
-pub mod write;
+pub mod storage;

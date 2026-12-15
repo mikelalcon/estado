@@ -1,15 +1,17 @@
 [package]
 name = "estado-core"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.89"
-description = "Core log format, replay, storage, status, and write primitives for estado"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core domain types, invariants, Storage trait, metrics, and conformance tests for Estado v2"
 
 [dependencies]
-jiff = "1.1.1"
-libc = "0.2.191"
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ulid.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile.workspace = true

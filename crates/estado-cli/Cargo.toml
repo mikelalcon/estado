@@ -1,0 +1,22 @@
+[package]
+name = "estado-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line interface for Estado v2"
+
+[[bin]]
+name = "estado"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+estado-core = { path = "../estado-core" }
+estado-storage-sqlite = { path = "../estado-storage-sqlite" }
+serde_json.workspace = true
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+tempfile.workspace = true

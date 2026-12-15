@@ -1,0 +1,9 @@
+[package]
+name = "estado-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bidirectional external tracker sync engine (GitHub Issues & Linear) for Estado v2"
+
+[dependencies]

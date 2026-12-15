@@ -1,0 +1,1142 @@
+//! Estado v2 CLI (Phase 1: direct local SQLite WAL + FTS5 workflow).
+
+use clap::{Parser, Subcommand};
+use estado_core::clock;
+use estado_core::domain::{
+    ActorContext, CapsuleEntityKind, CodeMode, DecisionStatus, InboundTrustPolicy, PrincipalKind,
+    QuestionState, SearchEntityKind, TaskSize, TaskStatus, TestStatus,
+};
+use estado_core::ids::{EpicCode, MilestoneCode, QuestionCode, TaskCode};
+use estado_core::metrics::{
+    EtaBand, compute_burnup, compute_critical_path, compute_epic_rollup, compute_eta,
+    compute_milestone_rollup, compute_task_rollup, pick_next_deliverable,
+};
+use estado_core::project;
+use estado_core::registry;
+use estado_core::storage::{
+    AdminStore, AskQuestionInput, CapsuleStore, CheckpointInput, CollabStore, CreateDecisionInput,
+    CreateEpicInput, CreateMilestoneInput, CreateProjectInput, CreateRoomInput, CreateSubtaskInput,
+    CreateTaskInput, EnsurePrincipalInput, PostMessageInput, ProjectStore, SearchStore, TaskFilter,
+    TaskTransition, WorkStore,
+};
+use estado_storage_sqlite::SqliteStorage;
+use estado_storage_sqlite::search_admin::{snapshot_to_jsonl, snapshot_to_markdown};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "estado", version, about = "Estado v2 — collaborative project state for humans and AI agents")]
+struct Cli {
+    /// Project folder (any directory inside the project or linked worktree).
+    #[arg(short = 'C', long, global = true)]
+    dir: Option<PathBuf>,
+
+    /// Acting principal handle (defaults to OS username in solo local mode).
+    #[arg(long = "as", global = true)]
+    actor: Option<String>,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Initialize a clean Estado v2 SQLite database in `.estado/estado.db`.
+    Init {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "local_git")]
+        code_mode: String,
+        #[arg(long, default_value = "project_members_only")]
+        trust: String,
+        /// Allow initializing `.estado/estado.db` alongside a legacy v1 `.estado/log`.
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Show project status, Milestones/Epics rollups, empirical ETA, Critical Path & tasks.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage Milestones (MS#).
+    Milestone {
+        #[command(subcommand)]
+        sub: MilestoneCmd,
+    },
+    /// Manage Epics (E#).
+    Epic {
+        #[command(subcommand)]
+        sub: EpicCmd,
+    },
+    /// Add a top-level Task or Subtask (`estado add [PARENT] <TITLE>`).
+    Add {
+        /// Optional parent task code (e.g. `1`) when adding a subtask, or the task title.
+        first: String,
+        /// Task title when `first` is a parent task code.
+        second: Option<String>,
+        #[arg(long)]
+        epic: Option<String>,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long, default_value = "P2")]
+        priority: String,
+        #[arg(long, default_value = "M")]
+        size: String,
+        #[arg(long, default_value = "")]
+        body: String,
+    },
+    /// Start a task or subtask.
+    Start { code: String },
+    /// Record progress (0..=99%) on an active task.
+    Progress {
+        code: String,
+        pct: u8,
+        msg: String,
+    },
+    /// Mark a task stalled on a reason or question (`Q#`).
+    Stall { code: String, reason: String },
+    /// Complete a task or subtask (`100%`; refuses unfinished children without `--force`).
+    Done {
+        code: String,
+        msg: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Add a DAG dependency (`<TASK>` depends on `<DEPENDS_ON>`).
+    Dep {
+        task: String,
+        depends_on: String,
+    },
+    /// Record a durable Context Capsule checkpoint (branch/SHA/tests/remaining/pitfalls).
+    Checkpoint {
+        code: String,
+        note: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        sha: Option<String>,
+        #[arg(long)]
+        pr: Option<String>,
+        #[arg(long, default_value = "unknown")]
+        tests: String,
+        #[arg(long)]
+        test_summary: Option<String>,
+        #[arg(long)]
+        remaining: Vec<String>,
+        #[arg(long)]
+        pitfall: Vec<String>,
+    },
+    /// Emit a task's structured Context Capsule brief for fresh-context restart or handoff.
+    Resume { code: String },
+    /// Ask a tracked Question (`Q#`).
+    Ask {
+        title: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value = "")]
+        why: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long)]
+        pick: Option<String>,
+        #[arg(long)]
+        sure: Option<u8>,
+        #[arg(long)]
+        blocking: bool,
+    },
+    /// Answer an open Question (`Q#`).
+    Answer { code: String, summary: String },
+    /// Record a Decision (`D#`).
+    Decide {
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long)]
+        question: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        alt: Vec<String>,
+    },
+    /// Manage project chat Rooms.
+    Room {
+        #[command(subcommand)]
+        sub: RoomCmd,
+    },
+    /// Post a message to a room thread.
+    Msg {
+        room: String,
+        text: String,
+        #[arg(long, default_value = "Discussion")]
+        thread_title: String,
+    },
+    /// Full-text FTS5 search across Epics, Tasks, Questions, Decisions, Capsules & Messages.
+    Search {
+        query: String,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Create a WAL-safe online SQLite backup (`VACUUM INTO` + `PRAGMA quick_check`).
+    Backup { dest: PathBuf },
+    /// Export project snapshot as `jsonl` or `markdown`.
+    Export {
+        #[arg(long, default_value = "jsonl")]
+        format: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Emergency Brake: pause project dispatches/patrols/runners.
+    Pause { reason: Option<String> },
+    /// Release the Emergency Brake and resume project execution.
+    Unpause,
+}
+
+#[derive(Subcommand)]
+enum MilestoneCmd {
+    Add {
+        slug: String,
+        title: String,
+        #[arg(long)]
+        target: Option<String>,
+    },
+    Done {
+        code: String,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EpicCmd {
+    Add {
+        title: String,
+        #[arg(long, default_value = "")]
+        outcome: String,
+        #[arg(long)]
+        milestone: Option<String>,
+        #[arg(long, default_value = "P2")]
+        priority: String,
+    },
+    Done {
+        code: String,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoomCmd {
+    Add {
+        slug: String,
+        name: String,
+        #[arg(long)]
+        watch: bool,
+    },
+    List,
+}
+
+fn parse_priority(s: &str) -> Result<u8, String> {
+    let norm = s.trim().to_ascii_uppercase();
+    let num = norm.strip_prefix('P').unwrap_or(&norm);
+    let p: u8 = num
+        .parse()
+        .map_err(|_| format!("invalid priority {s:?} (expected P0..P3)"))?;
+    if p > 3 {
+        return Err(format!("invalid priority {s:?} (expected P0..P3)"));
+    }
+    Ok(p)
+}
+
+fn default_handle() -> String {
+    let raw = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "owner".into());
+    project::slugify(&raw)
+}
+
+fn open_project(
+    dir: Option<&Path>,
+    actor_override: Option<&str>,
+) -> Result<(SqliteStorage, estado_core::domain::Project, ActorContext), String> {
+    let cwd = match dir {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| e.to_string())?,
+    };
+    let home = registry::home();
+    let root = project::find_root(&cwd, home.as_deref())
+        .ok_or_else(|| "no `.estado/estado.db` found here or in any parent directory; run `estado init`".to_string())?;
+    let store = SqliteStorage::open(&project::db_path(&root)).map_err(|e| e.to_string())?;
+    let projects = store.list_projects().map_err(|e| e.to_string())?;
+    let proj = projects
+        .into_iter()
+        .next()
+        .ok_or_else(|| "database contains no projects".to_string())?;
+
+    let handle = actor_override
+        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+        .unwrap_or_else(default_handle);
+    let principal = store
+        .ensure_principal(EnsurePrincipalInput {
+            kind: PrincipalKind::Human,
+            handle: handle.clone(),
+            display_name: handle,
+            owner_principal_id: None,
+            color: Some("emerald".into()),
+        })
+        .map_err(|e| e.to_string())?;
+    Ok((store, proj, ActorContext::human(principal.id)))
+}
+
+fn format_duration_ms(ms: i64) -> String {
+    let secs = (ms / 1_000).max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m}m")
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.cmd {
+        Cmd::Init {
+            name,
+            code_mode,
+            trust,
+            fresh,
+        } => {
+            let cwd = match cli.dir {
+                Some(p) => p,
+                None => std::env::current_dir().map_err(|e| e.to_string())?,
+            };
+            let cm: CodeMode = code_mode.parse()?;
+            let tp: InboundTrustPolicy = trust.parse()?;
+            let root = project::prepare_dir(&cwd, fresh).map_err(|e| e.to_string())?;
+            let db = project::db_path(&root);
+            let store = SqliteStorage::open(&db).map_err(|e| e.to_string())?;
+
+            let handle = cli
+                .actor
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+                .unwrap_or_else(default_handle);
+            let owner = store
+                .ensure_principal(EnsurePrincipalInput {
+                    kind: PrincipalKind::Human,
+                    handle: handle.clone(),
+                    display_name: handle,
+                    owner_principal_id: None,
+                    color: Some("emerald".into()),
+                })
+                .map_err(|e| e.to_string())?;
+            let actor = ActorContext::human(owner.id);
+
+            let proj_name = name.unwrap_or_else(|| project::name(&root));
+            let slug = project::slugify(&proj_name);
+            let proj = if let Some(existing) =
+                store.get_project_by_slug(&slug).map_err(|e| e.to_string())?
+            {
+                existing
+            } else {
+                store
+                    .create_project(
+                        &actor,
+                        CreateProjectInput {
+                            slug,
+                            name: proj_name,
+                            description: String::new(),
+                            root_path: Some(root.display().to_string()),
+                            code_mode: cm,
+                            inbound_trust_policy: tp,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?
+            };
+
+            if let Some(home) = registry::home() {
+                let _ = registry::add(&home, &root);
+            }
+            println!(
+                "Initialized Estado v2 project '{}' ({}) at {}",
+                proj.name,
+                proj.slug,
+                db.display()
+            );
+            Ok(())
+        }
+        Cmd::Status { json } => {
+            let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let milestones = store.list_milestones(&proj.id).map_err(|e| e.to_string())?;
+            let epics = store.list_epics(&proj.id).map_err(|e| e.to_string())?;
+            let tasks = store
+                .list_tasks(&proj.id, &TaskFilter::default())
+                .map_err(|e| e.to_string())?;
+            let deps = store.list_dependencies(&proj.id).map_err(|e| e.to_string())?;
+            let questions = store.list_questions(&proj.id, None).map_err(|e| e.to_string())?;
+            let samples = store
+                .list_completed_samples(&proj.id, 50)
+                .map_err(|e| e.to_string())?;
+            let leases = store
+                .list_active_leases(&proj.id, clock::now_ms())
+                .map_err(|e| e.to_string())?;
+            let ledger = store
+                .list_scope_ledger(&proj.id, None)
+                .map_err(|e| e.to_string())?;
+
+            let ms_rollups: Vec<_> = milestones
+                .iter()
+                .map(|m| compute_milestone_rollup(m, &epics, &tasks))
+                .collect();
+            let epic_rollups: Vec<_> = epics
+                .iter()
+                .map(|e| compute_epic_rollup(e, &tasks, &questions))
+                .collect();
+            let top_refs: Vec<_> = tasks.iter().filter(|t| t.parent_task_id.is_none()).collect();
+            let eta = compute_eta(&top_refs, &deps, &questions, leases.len(), &samples);
+            let cp = compute_critical_path(&top_refs, &deps);
+            let next_deliv = pick_next_deliverable(&epics, &tasks, &questions);
+            let burnup = compute_burnup(&ledger, proj.created_at_ms + 3_600_000);
+
+            if json {
+                let out = serde_json::json!({
+                    "project": proj,
+                    "milestones": ms_rollups,
+                    "epics": epic_rollups,
+                    "eta": eta,
+                    "critical_path": cp,
+                    "next_deliverable": next_deliv,
+                    "burnup": burnup,
+                    "tasks": tasks,
+                    "open_questions": questions.iter().filter(|q| q.state == QuestionState::Open).collect::<Vec<_>>(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                return Ok(());
+            }
+
+            let paused_tag = if proj.paused { " [PAUSED]" } else { "" };
+            println!(
+                "{} ({}) · code={} · trust={}{paused_tag}",
+                proj.name,
+                proj.slug,
+                proj.code_mode.as_str(),
+                proj.inbound_trust_policy.as_str()
+            );
+            if proj.paused
+                && let Some(r) = &proj.paused_reason
+            {
+                println!("  PAUSED: {r}");
+            }
+
+            let eta_str = match &eta {
+                EtaBand::Complete => "Complete".to_string(),
+                EtaBand::Calibrating {
+                    samples,
+                    min_required,
+                } => format!("Calibrating ({samples}/{min_required} tasks)"),
+                EtaBand::Estimate {
+                    p50_ms,
+                    p85_ms,
+                    active_workers,
+                } => format!(
+                    "ETA ~{}–{} (p50–p85 · {active_workers} worker(s))",
+                    format_duration_ms(*p50_ms),
+                    format_duration_ms(*p85_ms)
+                ),
+                EtaBand::Blocked {
+                    blocking_questions, ..
+                } => format!("Blocked on {} question(s)", blocking_questions.len()),
+            };
+            println!(
+                "PACE  {eta_str} · scope {}/{} pts (+{} added)",
+                burnup.done_weight, burnup.total_weight, burnup.scope_added_weight
+            );
+
+            if let Some(d) = &next_deliv {
+                println!(
+                    "NEXT  {} {} — {} ({} task(s) left, {}%)",
+                    d.code, d.title, d.outcome, d.remaining_tasks, d.pct
+                );
+            }
+            if let Some(head) = &cp.bottleneck_head
+                && let Some(t) = tasks.iter().find(|t| &t.id == head)
+            {
+                println!("CRIT  {} ({} · {}%)", t.code, t.title, t.effective_pct());
+            }
+
+            for m in &ms_rollups {
+                println!(
+                    "MS    {} {} — {}% ({}/{} tasks)",
+                    m.code, m.title, m.pct, m.done_tasks, m.total_tasks
+                );
+            }
+            for e in &epic_rollups {
+                let ready = if e.ready_to_close { " [ready to close]" } else { "" };
+                println!(
+                    "EPIC  {} {} — {}% ({}/{} tasks){ready}",
+                    e.code, e.title, e.pct, e.done_tasks, e.total_tasks
+                );
+            }
+
+            let mut in_prog = Vec::new();
+            let mut pending = Vec::new();
+            let mut done = Vec::new();
+            for t in tasks.iter().filter(|t| t.parent_task_id.is_none()) {
+                let r = compute_task_rollup(t, &tasks);
+                match r.bucket {
+                    estado_core::domain::WorkflowBucket::InProgress => in_prog.push((t, r)),
+                    estado_core::domain::WorkflowBucket::Pending => pending.push((t, r)),
+                    estado_core::domain::WorkflowBucket::Done => done.push((t, r)),
+                }
+            }
+            if !in_prog.is_empty() {
+                println!("IN PROGRESS ({}):", in_prog.len());
+                for (t, r) in in_prog {
+                    println!(
+                        "  {} [P{} · {} · {} {}%] {}",
+                        t.code,
+                        t.priority,
+                        t.size.as_str(),
+                        t.status.as_str(),
+                        r.pct,
+                        t.title
+                    );
+                }
+            }
+            if !pending.is_empty() {
+                println!("PENDING ({}):", pending.len());
+                for (t, r) in pending {
+                    println!(
+                        "  {} [P{} · {} · {}%] {}",
+                        t.code,
+                        t.priority,
+                        t.size.as_str(),
+                        r.pct,
+                        t.title
+                    );
+                }
+            }
+            if !done.is_empty() {
+                println!("DONE ({}):", done.len());
+                for (t, _) in done {
+                    println!("  {} [{} · 100%] {}", t.code, t.size.as_str(), t.title);
+                }
+            }
+
+            for q in questions.iter().filter(|q| q.state == QuestionState::Open) {
+                let pick = match (&q.current_pick, q.current_pick_sure) {
+                    (Some(p), Some(s)) => format!(" · PICK {p:?} ({s}%)"),
+                    _ => String::new(),
+                };
+                println!("OPEN  {} [P{}] {}{pick}", q.code(), q.priority, q.title);
+            }
+            Ok(())
+        }
+        Cmd::Milestone { sub } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            match sub {
+                MilestoneCmd::Add {
+                    slug,
+                    title,
+                    target,
+                } => {
+                    let m = store
+                        .create_milestone(
+                            &actor,
+                            CreateMilestoneInput {
+                                project_id: proj.id,
+                                slug,
+                                title,
+                                description: String::new(),
+                                target_date: target,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    println!("{}", m.code());
+                }
+                MilestoneCmd::Done { code, force } => {
+                    let parsed: MilestoneCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+                    let all = store.list_milestones(&proj.id).map_err(|e| e.to_string())?;
+                    let ms = all
+                        .into_iter()
+                        .find(|m| m.num == parsed.0)
+                        .ok_or_else(|| format!("milestone {code} not found"))?;
+                    store
+                        .complete_milestone(&actor, &ms.id, force)
+                        .map_err(|e| e.to_string())?;
+                    println!("{} DONE", ms.code());
+                }
+            }
+            Ok(())
+        }
+        Cmd::Epic { sub } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            match sub {
+                EpicCmd::Add {
+                    title,
+                    outcome,
+                    milestone,
+                    priority,
+                } => {
+                    let p = parse_priority(&priority)?;
+                    let ms_id = match milestone {
+                        Some(code) => {
+                            let parsed: MilestoneCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+                            let ms = store
+                                .list_milestones(&proj.id)
+                                .map_err(|e| e.to_string())?
+                                .into_iter()
+                                .find(|m| m.num == parsed.0)
+                                .ok_or_else(|| format!("milestone {code} not found"))?;
+                            Some(ms.id)
+                        }
+                        None => None,
+                    };
+                    let e = store
+                        .create_epic(
+                            &actor,
+                            CreateEpicInput {
+                                project_id: proj.id,
+                                milestone_id: ms_id,
+                                title,
+                                outcome,
+                                description: String::new(),
+                                priority: p,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    println!("{}", e.code());
+                }
+                EpicCmd::Done { code, force } => {
+                    let parsed: EpicCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+                    let epic = store
+                        .list_epics(&proj.id)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .find(|e| e.num == parsed.0)
+                        .ok_or_else(|| format!("epic {code} not found"))?;
+                    store
+                        .complete_epic(&actor, &epic.id, force)
+                        .map_err(|e| e.to_string())?;
+                    println!("{} DONE", epic.code());
+                }
+            }
+            Ok(())
+        }
+        Cmd::Add {
+            first,
+            second,
+            epic,
+            milestone,
+            priority,
+            size,
+            body,
+        } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let p = parse_priority(&priority)?;
+            let sz: TaskSize = size.parse()?;
+
+            if let Some(title) = second {
+                let _: TaskCode = first.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+                let parent = store
+                    .get_task_by_code(&proj.id, &first)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("parent task {first} not found"))?;
+                let sub = store
+                    .create_subtask(
+                        &actor,
+                        CreateSubtaskInput {
+                            project_id: proj.id,
+                            parent_task_id: parent.id,
+                            title,
+                            description: body,
+                            priority: p,
+                            size: sz,
+                            area_tags: vec![],
+                            assignee_principal_id: None,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                println!("{}", sub.code);
+            } else {
+                let epic_id = match epic {
+                    Some(code) => {
+                        let parsed: EpicCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+                        let ep = store
+                            .list_epics(&proj.id)
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .find(|e| e.num == parsed.0)
+                            .ok_or_else(|| format!("epic {code} not found"))?;
+                        Some(ep.id)
+                    }
+                    None => None,
+                };
+                let ms_id = match milestone {
+                    Some(code) => {
+                        let parsed: MilestoneCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+                        let ms = store
+                            .list_milestones(&proj.id)
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .find(|m| m.num == parsed.0)
+                            .ok_or_else(|| format!("milestone {code} not found"))?;
+                        Some(ms.id)
+                    }
+                    None => None,
+                };
+                let t = store
+                    .create_task(
+                        &actor,
+                        CreateTaskInput {
+                            project_id: proj.id,
+                            epic_id,
+                            milestone_id: ms_id,
+                            title: first,
+                            description: body,
+                            priority: p,
+                            size: sz,
+                            area_tags: vec![],
+                            assignee_principal_id: None,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                println!("{}", t.code);
+            }
+            Ok(())
+        }
+        Cmd::Start { code } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let t = store
+                .get_task_by_code(&proj.id, &code)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task {code} not found"))?;
+            store
+                .transition_task(&actor, &t.id, TaskTransition::Start, None)
+                .map_err(|e| e.to_string())?;
+            println!("{} IN_PROGRESS", t.code);
+            Ok(())
+        }
+        Cmd::Progress { code, pct, msg } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let t = store
+                .get_task_by_code(&proj.id, &code)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task {code} not found"))?;
+            let updated = store
+                .transition_task(&actor, &t.id, TaskTransition::Progress { pct, msg }, None)
+                .map_err(|e| e.to_string())?;
+            println!("{} {}%", updated.code, updated.pct);
+            Ok(())
+        }
+        Cmd::Stall { code, reason } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let t = store
+                .get_task_by_code(&proj.id, &code)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task {code} not found"))?;
+            let q_id = if let Ok(qc) = reason.parse::<QuestionCode>() {
+                store
+                    .list_questions(&proj.id, None)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .find(|q| q.num == qc.0)
+                    .map(|q| q.id)
+            } else {
+                None
+            };
+            store
+                .transition_task(
+                    &actor,
+                    &t.id,
+                    TaskTransition::Stall {
+                        reason,
+                        question_id: q_id,
+                        stall_kind: None,
+                    },
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            println!("{} STALLED", t.code);
+            Ok(())
+        }
+        Cmd::Done { code, msg, force } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let t = store
+                .get_task_by_code(&proj.id, &code)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task {code} not found"))?;
+            store
+                .complete_task(&actor, &t.id, msg, force)
+                .map_err(|e| e.to_string())?;
+            println!("{} DONE 100%", t.code);
+            Ok(())
+        }
+        Cmd::Dep { task, depends_on } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let t1 = store
+                .get_task_by_code(&proj.id, &task)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task {task} not found"))?;
+            let t2 = store
+                .get_task_by_code(&proj.id, &depends_on)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task {depends_on} not found"))?;
+            store
+                .add_dependency(&actor, &t1.id, &t2.id)
+                .map_err(|e| e.to_string())?;
+            println!("{} DEPENDS_ON {}", t1.code, t2.code);
+            Ok(())
+        }
+        Cmd::Checkpoint {
+            code,
+            note,
+            branch,
+            sha,
+            pr,
+            tests,
+            test_summary,
+            remaining,
+            pitfall,
+        } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let t = store
+                .get_task_by_code(&proj.id, &code)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task {code} not found"))?;
+            let ts: TestStatus = tests.parse()?;
+            let cap = store
+                .record_checkpoint(
+                    &actor,
+                    CheckpointInput {
+                        project_id: proj.id,
+                        entity_kind: CapsuleEntityKind::Task,
+                        entity_id: t.id.0,
+                        branch,
+                        commit_sha: sha,
+                        pr_url: pr,
+                        files_touched: vec![],
+                        test_status: ts,
+                        test_summary,
+                        remaining_steps: remaining,
+                        pitfalls: pitfall,
+                        note,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            println!(
+                "{} CHECKPOINTED (v{}, tests={})",
+                t.code,
+                cap.version,
+                cap.test_status.as_str()
+            );
+            Ok(())
+        }
+        Cmd::Resume { code } => {
+            let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let t = store
+                .get_task_by_code(&proj.id, &code)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("task {code} not found"))?;
+            let cap = store
+                .get_capsule(CapsuleEntityKind::Task, &t.id.0)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "TASK {} [P{} · {} · {} {}%]: {}",
+                t.code,
+                t.priority,
+                t.size.as_str(),
+                t.status.as_str(),
+                t.effective_pct(),
+                t.title
+            );
+            if !t.description.is_empty() {
+                println!("DESC: {}", t.description);
+            }
+            if let Some(c) = cap {
+                if !c.goal.is_empty() {
+                    println!("GOAL: {}", c.goal);
+                }
+                if let Some(b) = &c.branch {
+                    println!("BRANCH: {b}");
+                }
+                if let Some(s) = &c.commit_sha {
+                    println!("SHA: {s}");
+                }
+                if let Some(p) = &c.pr_url {
+                    println!("PR: {p}");
+                }
+                println!("TESTS: {}", c.test_status.as_str());
+                if let Some(note) = &c.checkpoint_note {
+                    println!("CHECKPOINT: {note}");
+                }
+                if !c.remaining_steps.is_empty() {
+                    println!("REMAINING:");
+                    for step in &c.remaining_steps {
+                        println!("  - {step}");
+                    }
+                }
+                if !c.pitfalls.is_empty() {
+                    println!("PITFALLS:");
+                    for pit in &c.pitfalls {
+                        println!("  - {pit}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Ask {
+            title,
+            task,
+            why,
+            body,
+            pick,
+            sure,
+            blocking,
+        } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let task_id = match task {
+                Some(c) => Some(
+                    store
+                        .get_task_by_code(&proj.id, &c)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("task {c} not found"))?
+                        .id,
+                ),
+                None => None,
+            };
+            let pick_pair = pick.map(|p| (p, sure.unwrap_or(75)));
+            let q = store
+                .ask_question(
+                    &actor,
+                    AskQuestionInput {
+                        project_id: proj.id,
+                        task_id,
+                        epic_id: None,
+                        title,
+                        why,
+                        body,
+                        options: vec![],
+                        priority: if blocking { 1 } else { 2 },
+                        blocking,
+                        pick: pick_pair,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            println!("{}", q.code());
+            Ok(())
+        }
+        Cmd::Answer { code, summary } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let parsed: QuestionCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+            let q = store
+                .list_questions(&proj.id, None)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|q| q.num == parsed.0)
+                .ok_or_else(|| format!("question {code} not found"))?;
+            store
+                .answer_question(&actor, &q.id, summary)
+                .map_err(|e| e.to_string())?;
+            println!("{} ANSWERED", q.code());
+            Ok(())
+        }
+        Cmd::Decide {
+            title,
+            body,
+            question,
+            task,
+            alt,
+        } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let q_id = match question {
+                Some(code) => {
+                    let parsed: QuestionCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+                    Some(
+                        store
+                            .list_questions(&proj.id, None)
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .find(|q| q.num == parsed.0)
+                            .ok_or_else(|| format!("question {code} not found"))?
+                            .id,
+                    )
+                }
+                None => None,
+            };
+            let t_id = match task {
+                Some(c) => Some(
+                    store
+                        .get_task_by_code(&proj.id, &c)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("task {c} not found"))?
+                        .id,
+                ),
+                None => None,
+            };
+            let d = store
+                .create_decision(
+                    &actor,
+                    CreateDecisionInput {
+                        project_id: proj.id,
+                        question_id: q_id,
+                        task_id: t_id,
+                        epic_id: None,
+                        title,
+                        body,
+                        alternatives: alt,
+                        status: DecisionStatus::Accepted,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            println!("{}", d.code());
+            Ok(())
+        }
+        Cmd::Room { sub } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            match sub {
+                RoomCmd::Add { slug, name, watch } => {
+                    let r = store
+                        .create_room(
+                            &actor,
+                            CreateRoomInput {
+                                project_id: proj.id,
+                                slug,
+                                name,
+                                description: String::new(),
+                                coordinator_watch: watch,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    println!("#{}", r.slug);
+                }
+                RoomCmd::List => {
+                    for r in store.list_rooms(&proj.id).map_err(|e| e.to_string())? {
+                        let w = if r.coordinator_watch { " [watch]" } else { "" };
+                        println!("#{} ({}){w}", r.slug, r.name);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Msg {
+            room,
+            text,
+            thread_title,
+        } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let slug = room.trim().trim_start_matches('#');
+            let rm = store
+                .list_rooms(&proj.id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|r| r.slug == slug)
+                .ok_or_else(|| format!("room #{slug} not found"))?;
+            let thread = store
+                .create_room_thread(&actor, &proj.id, &rm.id, thread_title)
+                .map_err(|e| e.to_string())?;
+            let m = store
+                .post_message(
+                    &actor,
+                    PostMessageInput {
+                        project_id: proj.id,
+                        thread_id: thread.id,
+                        body: text,
+                        mentions: vec![],
+                        reply_to_message_id: None,
+                        on_behalf_of_principal_id: None,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            println!("{} posted in #{}", m.id, rm.slug);
+            Ok(())
+        }
+        Cmd::Search { query, kind, limit } => {
+            let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let k: Option<SearchEntityKind> = match kind {
+                Some(s) => Some(s.parse()?),
+                None => None,
+            };
+            let hits = store
+                .search(&proj.id, &query, k, limit, 0)
+                .map_err(|e| e.to_string())?;
+            if hits.is_empty() {
+                println!("No matches for {query:?}");
+            } else {
+                for h in hits {
+                    println!(
+                        "[{} {}] {} — {}",
+                        h.entity_kind.as_str(),
+                        h.code,
+                        h.title,
+                        h.snippet
+                    );
+                }
+            }
+            Ok(())
+        }
+        Cmd::Backup { dest } => {
+            let (store, _, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let report = store.backup_to(&dest).map_err(|e| e.to_string())?;
+            println!(
+                "Backup written to {} ({} bytes, quick_check={})",
+                report.dest_path, report.size_bytes, report.quick_check_ok
+            );
+            Ok(())
+        }
+        Cmd::Export { format, out } => {
+            let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let snap = store.export_snapshot(&proj.id).map_err(|e| e.to_string())?;
+            let rendered = match format.to_ascii_lowercase().as_str() {
+                "jsonl" => snapshot_to_jsonl(&snap).map_err(|e| e.to_string())?,
+                "markdown" | "md" => snapshot_to_markdown(&snap),
+                other => return Err(format!("unsupported export format: {other:?}")),
+            };
+            if let Some(path) = out {
+                std::fs::write(&path, rendered).map_err(|e| e.to_string())?;
+                println!("Exported {} to {}", format, path.display());
+            } else {
+                print!("{rendered}");
+            }
+            Ok(())
+        }
+        Cmd::Pause { reason } => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            store
+                .set_project_paused(&actor, &proj.id, true, reason)
+                .map_err(|e| e.to_string())?;
+            println!("PROJECT PAUSED");
+            Ok(())
+        }
+        Cmd::Unpause => {
+            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            store
+                .set_project_paused(&actor, &proj.id, false, None)
+                .map_err(|e| e.to_string())?;
+            println!("PROJECT RESUMED");
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("estado: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _status_ref(_: TaskStatus) {}

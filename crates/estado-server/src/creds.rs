@@ -3,7 +3,13 @@
 //! (`local`: address, certificate fingerprint, token) and the paired clients' tokens
 //! (`clients`: one `NAME TOKEN CREATED` line each).
 
-use estado_core::store::CmdError;
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CmdError {
+    #[error("{0}")]
+    Usage(String),
+    #[error("{0}")]
+    Io(String),
+}
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::fs;

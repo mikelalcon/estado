@@ -1,0 +1,9 @@
+[package]
+name = "estado-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless BYOA agent runner daemon (Codex/Claude/Agy) for Estado v2"
+
+[dependencies]
