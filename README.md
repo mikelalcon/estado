@@ -19,8 +19,8 @@ Prerequisites: `git`, **Rust 1.89+** ([rustup](https://rustup.rs)), and **Node.j
 ### 1. Install `estado` + background server
 
 ```bash
-git clone https://github.com/mikelalcon/estado-skill.git
-cd estado-skill
+git clone https://github.com/mikelalcon/estado.git
+cd estado
 cargo install --path . --locked
 estado install              # installs skill, rule & hooks for Claude Code, Codex, Antigravity
 estado install --server     # registers launchd (macOS) / systemd (Linux) server service
@@ -138,8 +138,8 @@ You need git and Rust 1.89 or newer (install Rust with [rustup](https://rustup.r
 estado runs on macOS and Linux.
 
 ```
-git clone https://github.com/mikelalcon/estado-skill.git
-cd estado-skill
+git clone https://github.com/mikelalcon/estado.git
+cd estado
 cargo install --path .
 estado install --dry-run    # shows every change it would make, as a diff
 estado install              # makes them

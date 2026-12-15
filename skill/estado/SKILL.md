@@ -196,5 +196,5 @@ Don't invent detail you don't have; imported lines are marked reconstructed. For
 
 ## If `estado` is missing
 
-Tell the user once: "estado isn't installed: run `cargo install --path <estado-skill clone>` then
+Tell the user once: "estado isn't installed: run `cargo install --path <estado clone>` then
 `estado install`". Then carry on without logging; don't write the log by hand.
