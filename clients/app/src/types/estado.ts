@@ -145,12 +145,37 @@ export interface InvitePreviewResponse {
   expires_at_ms: number;
 }
 
+export interface V1LogPreview {
+  tasks_total: number;
+  tasks_open: number;
+  subtasks_total: number;
+  questions_total: number;
+  questions_open: number;
+  decisions_total: number;
+}
+
+export interface ImportV1Options {
+  include_done_tasks?: boolean;
+  include_resolved_questions?: boolean;
+  include_decisions?: boolean;
+}
+
+export interface V1ImportSummary {
+  tasks_imported: number;
+  subtasks_imported: number;
+  questions_imported: number;
+  decisions_imported: number;
+  skipped_existing: number;
+  source_path: string;
+}
+
 export interface FolderInspectResponse {
   resolved_path: string;
   exists: boolean;
   is_dir: boolean;
   is_git_repo: boolean;
   has_v1_log: boolean;
+  v1_preview?: V1LogPreview | null;
   suggested_name: string;
   suggested_slug: string;
   detected_commands: string[];

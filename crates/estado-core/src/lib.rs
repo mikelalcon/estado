@@ -15,3 +15,4 @@ pub mod project;
 pub mod rbac;
 pub mod registry;
 pub mod storage;
+pub mod v1_import;

@@ -31,6 +31,7 @@ import type {
   ExchangePairResponse,
   FolderInspectResponse,
   HarnessPresetInfo,
+  ImportV1Options,
   InboundTrustPolicy,
   InboxItem,
   InboxTier,
@@ -61,6 +62,7 @@ import type {
   TaskStatus,
   Thread,
   ThreadSubscription,
+  V1ImportSummary,
 } from "../types/estado";
 import {
   ApiHttpError,
@@ -585,8 +587,20 @@ export class MobileTransport implements EstadoTransport {
     root_path?: string | null;
     code_mode?: CodeMode;
     inbound_trust_policy?: InboundTrustPolicy;
+    import_v1_log?: boolean;
   }): Promise<Project> {
     return this.request("POST", "/v1/projects", input);
+  }
+
+  importV1Log(
+    projectId: string,
+    opts?: ImportV1Options,
+  ): Promise<V1ImportSummary> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/import-v1`,
+      opts ?? {},
+    );
   }
 
   getProjectOverview(projectId: string): Promise<ProjectOverviewResponse> {

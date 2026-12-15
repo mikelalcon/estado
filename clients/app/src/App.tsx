@@ -107,6 +107,7 @@ export function App() {
   const [newProjCodeMode, setNewProjCodeMode] = useState<CodeMode>("local_git");
   const [newProjTrustPolicy, setNewProjTrustPolicy] =
     useState<InboundTrustPolicy>("project_members_only");
+  const [newProjImportV1, setNewProjImportV1] = useState(true);
   const [newProjBusy, setNewProjBusy] = useState(false);
   const [newProjError, setNewProjError] = useState<string | null>(null);
 
@@ -123,6 +124,7 @@ export function App() {
     setNewProjDesc("");
     setNewProjCodeMode("local_git");
     setNewProjTrustPolicy("project_members_only");
+    setNewProjImportV1(true);
     setNewProjError(null);
     setNewProjectOpen(true);
   };
@@ -174,6 +176,7 @@ export function App() {
         root_path: newProjFolderPath.trim() || null,
         code_mode: newProjCodeMode,
         inbound_trust_policy: newProjTrustPolicy,
+        import_v1_log: Boolean(folderInspect?.has_v1_log && newProjImportV1),
       });
       setNewProjectOpen(false);
       setActiveProjectId(created.id);
@@ -995,7 +998,7 @@ export function App() {
                 currentPrincipal={auth.principal}
                 agents={agents}
                 insightsCount={insightsCount}
-                onRefresh={() => refreshWorkspace()}
+                onRefresh={() => refreshWorkspace(activeProject.id)}
                 onOpenInsights={() => setActiveTab("insights")}
               />
             )}
@@ -1138,9 +1141,14 @@ export function App() {
                             </span>
                           )}
                           {folderInspect.has_v1_log && (
-                            <span className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-300">
-                              <CheckCircle2 className="h-2.5 w-2.5" />
-                              v1 .estado/log detected (stays untouched)
+                            <span className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium leading-snug text-sky-300">
+                              <CheckCircle2 className="h-2.5 w-2.5 shrink-0" />
+                              <span>
+                                v1 .estado/log detected (stays untouched)
+                                {folderInspect.v1_preview
+                                  ? ` — ${folderInspect.v1_preview.tasks_open} open / ${folderInspect.v1_preview.tasks_total} tasks, ${folderInspect.v1_preview.questions_open} open Q#, ${folderInspect.v1_preview.decisions_total} decisions`
+                                  : ""}
+                              </span>
                             </span>
                           )}
                           {folderInspect.detected_commands.map((cmd) => (
@@ -1155,6 +1163,27 @@ export function App() {
                         </>
                       )}
                     </div>
+                    {folderInspect.exists &&
+                      folderInspect.is_dir &&
+                      folderInspect.has_v1_log && (
+                        <label className="mt-1.5 flex cursor-pointer items-start gap-2 rounded-md border border-sky-500/25 bg-sky-500/[0.06] px-2.5 py-2 transition hover:border-sky-500/40">
+                          <input
+                            type="checkbox"
+                            checked={newProjImportV1}
+                            onChange={(e) => setNewProjImportV1(e.target.checked)}
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-zinc-700 bg-zinc-950 accent-sky-400"
+                          />
+                          <span className="min-w-0 space-y-0.5">
+                            <span className="block text-[11px] font-medium text-zinc-100">
+                              Import v1 tasks, questions &amp; decisions into v2
+                            </span>
+                            <span className="block text-[10px] text-zinc-400">
+                              Read-only &amp; idempotent — your v1 .estado/log
+                              stays untouched.
+                            </span>
+                          </span>
+                        </label>
+                      )}
                     {folderInspect.resolved_path &&
                       folderInspect.resolved_path !== newProjFolderPath.trim() && (
                         <div className="truncate font-mono text-[10px] text-zinc-500">

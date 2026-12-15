@@ -30,6 +30,7 @@ import type {
   FolderInspectResponse,
   HarnessPresetInfo,
   HarnessRule,
+  ImportV1Options,
   InboundTrustPolicy,
   InboxTier,
   InsightReport,
@@ -60,6 +61,7 @@ import type {
   TaskStatus,
   Thread,
   ThreadSubscription,
+  V1ImportSummary,
 } from "../types/estado";
 import {
   ApiHttpError,
@@ -361,6 +363,7 @@ export class DemoTransport implements EstadoTransport {
   private harnessLayers: Record<string, StoredPolicyLayer[]> = {};
   private demoPresets: HarnessPresetInfo[] = buildDefaultHarnessPresets(["cargo test"]);
   private compiledHarnessByProject: Record<string, CompiledHarness> = {};
+  private v1ImportedProjects = new Set<string>();
 
   constructor(baseCapabilities: ClientCapabilities) {
     this.capabilities = { ...baseCapabilities };
@@ -547,12 +550,23 @@ export class DemoTransport implements EstadoTransport {
             ? ["go test ./..."]
             : ["cargo test"];
 
+    const hasV1Log = !missing && lower.includes("estado");
     return {
       resolved_path: normalized || trimmed,
       exists: !missing,
       is_dir: !missing,
       is_git_repo: !missing,
-      has_v1_log: !missing && lower.includes("estado"),
+      has_v1_log: hasV1Log,
+      v1_preview: hasV1Log
+        ? {
+            tasks_total: 12,
+            tasks_open: 4,
+            subtasks_total: 6,
+            questions_total: 3,
+            questions_open: 1,
+            decisions_total: 5,
+          }
+        : null,
       suggested_name: suggestedName || "New Project",
       suggested_slug: suggestedSlug || "new-project",
       detected_commands,
@@ -566,6 +580,7 @@ export class DemoTransport implements EstadoTransport {
     root_path?: string | null;
     code_mode?: CodeMode;
     inbound_trust_policy?: InboundTrustPolicy;
+    import_v1_log?: boolean;
   }): Promise<Project> {
     const now = Date.now();
     const proj: Project = {
@@ -593,7 +608,76 @@ export class DemoTransport implements EstadoTransport {
       added_by: DEMO_AUTH.principal.id,
       created_at_ms: now,
     });
+    if (input.import_v1_log && proj.root_path) {
+      await this.importV1Log(proj.id, {
+        include_done_tasks: true,
+        include_resolved_questions: true,
+        include_decisions: true,
+      });
+    }
     return { ...proj };
+  }
+
+  async importV1Log(
+    projectId: string,
+    opts?: ImportV1Options,
+  ): Promise<V1ImportSummary> {
+    const proj = this.state.projects.find((p) => p.id === projectId);
+    if (!proj) throw new ApiHttpError(404, "Project not found");
+    if (!proj.root_path) {
+      throw new ApiHttpError(
+        400,
+        "Project has no local folder configured (root_path is empty).",
+      );
+    }
+    const sourcePath = `${proj.root_path.replace(/\/+$/, "")}/.estado/log`;
+    if (this.v1ImportedProjects.has(projectId)) {
+      return {
+        tasks_imported: 0,
+        subtasks_imported: 0,
+        questions_imported: 0,
+        decisions_imported: 0,
+        skipped_existing: 8,
+        source_path: sourcePath,
+      };
+    }
+    this.v1ImportedProjects.add(projectId);
+    const includeDone = opts?.include_done_tasks !== false;
+    const includeDecisions = opts?.include_decisions !== false;
+    const t1 = await this.createTask(projectId, {
+      title: "[v1] Imported open task from .estado/log",
+      priority: 1,
+      size: "M",
+      description: `Imported read-only from ${sourcePath}.`,
+    });
+    await this.createSubtask(projectId, t1.id, {
+      title: "Verify v1 subtask migration",
+      priority: 2,
+      size: "S",
+    });
+    if (includeDone) {
+      const t2 = await this.createTask(projectId, {
+        title: "[v1] Previously completed milestone task",
+        priority: 2,
+        size: "S",
+        description: `Imported completed task from ${sourcePath}.`,
+      });
+      await this.completeTask(projectId, t2.id, true);
+    }
+    await this.askQuestion(projectId, {
+      title: "[v1] Confirm v2 migration rollout checklist",
+      why: "Imported open question from v1 .estado/log",
+      priority: 2,
+      blocking: false,
+    });
+    return {
+      tasks_imported: includeDone ? 2 : 1,
+      subtasks_imported: 1,
+      questions_imported: 1,
+      decisions_imported: includeDecisions ? 2 : 0,
+      skipped_existing: 0,
+      source_path: sourcePath,
+    };
   }
 
   async getProjectOverview(projectId: string): Promise<ProjectOverviewResponse> {

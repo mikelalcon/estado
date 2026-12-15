@@ -66,6 +66,9 @@ enum Cmd {
         code_mode: String,
         #[arg(long, default_value = "project_members_only")]
         trust: String,
+        /// Import tasks, subtasks, questions & decisions from an existing v1 `.estado/log` (read-only & idempotent).
+        #[arg(long)]
+        import_v1: bool,
     },
     /// Show project status, Milestones/Epics rollups, empirical ETA, Critical Path & tasks.
     Status {
@@ -529,6 +532,7 @@ fn run(cli: Cli) -> Result<(), String> {
             db,
             code_mode,
             trust,
+            import_v1,
         } => {
             let target = match path.or(cli.dir) {
                 Some(p) => p,
@@ -611,7 +615,8 @@ fn run(cli: Cli) -> Result<(), String> {
             std::fs::write(estado_dir.join("project.json"), ptr_json)
                 .map_err(|e| e.to_string())?;
 
-            let has_v1 = estado_dir.join("log").is_file();
+            let v1_log = estado_dir.join("log");
+            let has_v1 = v1_log.is_file();
             println!(
                 "Attached '{}' ({}) -> {} (DB: {}){}",
                 proj.name,
@@ -624,6 +629,28 @@ fn run(cli: Cli) -> Result<(), String> {
                     ""
                 }
             );
+            if import_v1 {
+                if has_v1 {
+                    let summary = estado_core::v1_import::import_v1_log_into_project(
+                        &store,
+                        &actor,
+                        &proj.id,
+                        &v1_log,
+                        &estado_core::v1_import::V1ImportOptions::default(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    println!(
+                        "Imported v1 log: {} tasks, {} subtasks, {} questions, {} decisions ({} skipped)",
+                        summary.tasks_imported,
+                        summary.subtasks_imported,
+                        summary.questions_imported,
+                        summary.decisions_imported,
+                        summary.skipped_existing
+                    );
+                } else {
+                    println!("No v1 .estado/log found at {}; skipped import.", v1_log.display());
+                }
+            }
             Ok(())
         }
         Cmd::Status { json } => {

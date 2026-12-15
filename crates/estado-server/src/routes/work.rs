@@ -27,6 +27,10 @@ use estado_core::storage::{
     UpdateEpicPatch, UpdateMilestonePatch, UpdateProjectPatch, UpdateTaskPatch,
     UpsertCapsuleInput,
 };
+use estado_core::v1_import::{
+    V1ImportOptions, V1ImportSummary, V1LogPreview, import_v1_log_into_project,
+    inspect_v1_log_file,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -39,6 +43,7 @@ pub fn router() -> Router<AppState> {
             get(get_project).patch(update_project),
         )
         .route("/v1/projects/{project_id}/pause", post(set_project_paused))
+        .route("/v1/projects/{project_id}/import-v1", post(import_v1_log))
         .route("/v1/projects/{project_id}/overview", get(project_overview))
         .route("/v1/projects/{project_id}/search", get(search_project))
         .route(
@@ -164,6 +169,8 @@ struct CreateProjectReq {
     code_mode: CodeMode,
     #[serde(default = "default_trust_policy")]
     inbound_trust_policy: InboundTrustPolicy,
+    #[serde(default)]
+    import_v1_log: bool,
 }
 
 fn expand_tilde(raw: &str) -> std::path::PathBuf {
@@ -196,6 +203,7 @@ struct FolderInspectResponse {
     suggested_name: String,
     suggested_slug: String,
     detected_commands: Vec<String>,
+    v1_preview: Option<V1LogPreview>,
 }
 
 async fn inspect_folder(
@@ -229,7 +237,13 @@ async fn inspect_folder(
         expanded
     };
     let is_git_repo = is_dir && resolved.join(".git").exists();
-    let has_v1_log = is_dir && resolved.join(".estado").join("log").is_file();
+    let v1_log_path = resolved.join(".estado").join("log");
+    let has_v1_log = is_dir && v1_log_path.is_file();
+    let v1_preview = if has_v1_log {
+        inspect_v1_log_file(&v1_log_path).ok()
+    } else {
+        None
+    };
     let suggested_name = estado_core::project::name(&resolved);
     let suggested_slug = estado_core::project::slugify(&suggested_name);
     let detected_commands = if is_dir {
@@ -247,6 +261,7 @@ async fn inspect_folder(
         suggested_name,
         suggested_slug,
         detected_commands,
+        v1_preview,
     }))
 }
 
@@ -302,7 +317,9 @@ async fn create_project(
     } else {
         estado_core::project::slugify(&name)
     };
+    let root_path_for_import = resolved_root.clone();
     let root_path_str = resolved_root.map(|p| p.display().to_string());
+    let should_import_v1 = req.import_v1_log;
 
     let actor = auth.actor_context();
     let creator_id = auth.principal.id.clone();
@@ -320,10 +337,67 @@ async fn create_project(
                 },
             )?;
             store.upsert_membership(&actor, &p.id, &creator_id, ProjectRole::ProjectAdmin)?;
+            if should_import_v1
+                && let Some(ref root) = root_path_for_import
+            {
+                let v1_log = root.join(".estado").join("log");
+                if v1_log.is_file() {
+                    import_v1_log_into_project(
+                        store.as_ref(),
+                        &actor,
+                        &p.id,
+                        &v1_log,
+                        &V1ImportOptions::default(),
+                    )?;
+                }
+            }
             Ok(p)
         })
         .await?;
     Ok((StatusCode::CREATED, Json(project)))
+}
+
+async fn import_v1_log(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    body: Option<Json<V1ImportOptions>>,
+) -> ApiResult<Json<V1ImportSummary>> {
+    let pid = ProjectId(project_id);
+    let opts = body.map(|Json(o)| o).unwrap_or_default();
+    let actor = auth.actor_context();
+
+    let summary = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let proj = store.get_project(&pid)?;
+            let Some(root_raw) = proj
+                .root_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(ApiError::BadRequest(
+                    "project has no local root_path configured".into(),
+                ));
+            };
+            let v1_log = expand_tilde(root_raw).join(".estado").join("log");
+            if !v1_log.is_file() {
+                return Err(ApiError::NotFound(format!(
+                    "no v1 .estado/log found at {}",
+                    v1_log.display()
+                )));
+            }
+            Ok(import_v1_log_into_project(
+                store.as_ref(),
+                &actor,
+                &pid,
+                &v1_log,
+                &opts,
+            )?)
+        })
+        .await?;
+    Ok(Json(summary))
 }
 
 async fn get_project(

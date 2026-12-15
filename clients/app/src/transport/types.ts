@@ -16,6 +16,7 @@ import type {
   Epic,
   FolderInspectResponse,
   HarnessPresetInfo,
+  ImportV1Options,
   InboundTrustPolicy,
   InboxItem,
   InboxTier,
@@ -46,6 +47,7 @@ import type {
   TaskStatus,
   Thread,
   ThreadSubscription,
+  V1ImportSummary,
 } from "../types/estado";
 
 export type AuthMethod =
@@ -136,7 +138,12 @@ export interface EstadoTransport {
     root_path?: string | null;
     code_mode?: CodeMode;
     inbound_trust_policy?: InboundTrustPolicy;
+    import_v1_log?: boolean;
   }): Promise<Project>;
+  importV1Log?(
+    projectId: string,
+    opts?: ImportV1Options,
+  ): Promise<V1ImportSummary>;
   getProjectOverview(projectId: string): Promise<ProjectOverviewResponse>;
   setProjectPaused(
     projectId: string,

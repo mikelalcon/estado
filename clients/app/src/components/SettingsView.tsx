@@ -9,9 +9,11 @@ import {
   ChevronRight,
   Code2,
   Copy,
+  Download,
   FolderGit2,
   KeyRound,
   Link2,
+  Loader2,
   Lock,
   Play,
   Plus,
@@ -62,6 +64,7 @@ import type {
   ProjectMembership,
   ProjectRole,
   ServerRole,
+  V1ImportSummary,
 } from "../types/estado";
 
 type SettingsSection = "harness" | "members" | "credentials" | "analyst";
@@ -200,6 +203,12 @@ export function SettingsView({
   } | null>(null);
   const [analystRunResult, setAnalystRunResult] = useState<string | null>(null);
 
+  // v1 .estado/log import state
+  const [importIncludeDone, setImportIncludeDone] = useState(true);
+  const [importBusy, setImportBusy] = useState(false);
+  const [importResult, setImportResult] = useState<V1ImportSummary | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+
   // Copy feedback
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -295,6 +304,11 @@ export function SettingsView({
       setCredsLoading(false);
     }
   }, [transport]);
+
+  useEffect(() => {
+    setImportResult(null);
+    setImportError(null);
+  }, [project.id]);
 
   useEffect(() => {
     setError(null);
@@ -534,6 +548,30 @@ export function SettingsView({
     }
   };
 
+  const handleImportV1Log = async () => {
+    if (!transport.importV1Log || !project.root_path) return;
+    setImportBusy(true);
+    setImportError(null);
+    setImportResult(null);
+    try {
+      const summary = await transport.importV1Log(project.id, {
+        include_done_tasks: importIncludeDone,
+        include_resolved_questions: true,
+        include_decisions: true,
+      });
+      setImportResult(summary);
+      await onRefresh();
+    } catch (err) {
+      setImportError(
+        err instanceof Error
+          ? err.message
+          : "Failed to import from v1 .estado/log",
+      );
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   const activeAnalystAgents = agents.filter(
     (a) => a.role_profile === "analyst" && a.active,
   );
@@ -610,6 +648,89 @@ export function SettingsView({
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
             <span>{notice}</span>
           </div>
+        )}
+
+        {/* Import from v1 .estado/log card */}
+        {project.root_path && transport.importV1Log && (
+          <section className="rounded-lg border border-zinc-800/90 bg-zinc-900/35 px-4 py-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Download className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span className="text-xs font-medium text-zinc-100">
+                    Import from v1{" "}
+                    <span className="font-mono text-sky-300">.estado/log</span>
+                  </span>
+                  <span
+                    title={project.root_path}
+                    className="inline-flex max-w-full items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+                  >
+                    <FolderGit2 className="h-2.5 w-2.5 shrink-0 text-emerald-400" />
+                    <span className="truncate">{project.root_path}</span>
+                  </span>
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  Pull tasks, subtasks, questions &amp; decisions into v2.
+                  Read-only &amp; idempotent — your v1 log stays untouched.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={importIncludeDone}
+                    disabled={importBusy}
+                    onChange={(e) => setImportIncludeDone(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-zinc-700 bg-zinc-950 accent-sky-400"
+                  />
+                  Include done tasks
+                </label>
+                <button
+                  type="button"
+                  disabled={importBusy}
+                  onClick={() => void handleImportV1Log()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-50"
+                >
+                  {importBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  {importBusy ? "Importing..." : "Import v1 log"}
+                </button>
+              </div>
+            </div>
+
+            {importResult && (
+              <div className="flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span>
+                  Imported {importResult.tasks_imported}{" "}
+                  {importResult.tasks_imported === 1 ? "task" : "tasks"},{" "}
+                  {importResult.subtasks_imported}{" "}
+                  {importResult.subtasks_imported === 1
+                    ? "subtask"
+                    : "subtasks"}
+                  , {importResult.questions_imported}{" "}
+                  {importResult.questions_imported === 1
+                    ? "question"
+                    : "questions"}
+                  , {importResult.decisions_imported}{" "}
+                  {importResult.decisions_imported === 1
+                    ? "decision"
+                    : "decisions"}{" "}
+                  ({importResult.skipped_existing} already imported).
+                </span>
+              </div>
+            )}
+
+            {importError && (
+              <div className="flex items-center gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>{importError}</span>
+              </div>
+            )}
+          </section>
         )}
 
         {/* 1. HARNESS & GATES */}

@@ -20,6 +20,16 @@ async fn read_json(resp: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+fn json_req(method: Method, uri: &str, token: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
 fn setup_human_state(web_dist_dir: Option<std::path::PathBuf>) -> (tempfile::TempDir, AppState, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("work_test.db");
@@ -519,4 +529,146 @@ async fn static_pwa_serving_csp_spa_fallback_and_traversal_defense() {
         resp.status(),
         StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
     ));
+}
+
+#[tokio::test]
+async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
+    let (_dir, state, mikel_tok, _john_tok) = setup_human_state(None);
+    let app = build_router(state);
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo_dir.path().join(".estado")).unwrap();
+    let v1_log_contents = r#"# estado log v1
+2026-12-10T16:13:11+01:00 PROJECT_NAME "voxel"
+2026-12-10T16:13:11+01:00 NEW_TASK 1 "Chunk mesher"
+2026-12-10T16:13:12+01:00 TASK_PRIORITY 1 P1
+2026-12-10T16:13:13+01:00 NEW_SUBTASK 1.1 "Greedy face merge"
+2026-12-10T16:13:14+01:00 SUBTASK_DONE 1.1 "Merged quads"
+2026-12-10T16:13:15+01:00 TASK_DONE 1 "Done"
+2026-12-10T16:14:00+01:00 NEW_TASK 2 "Lighting BFS"
+2026-12-10T16:14:01+01:00 TASK_STARTED 2
+2026-12-10T16:14:02+01:00 TASK_PROGRESS 2 55% "Sunlight done"
+2026-12-10T16:14:03+01:00 OPEN_QUESTION Q1 2 "4-bit or 8-bit light?"
+2026-12-10T16:14:03+01:00 QUESTION_PICK Q1 85% "4-bit"
+2026-12-10T16:14:04+01:00 TASK_STALLED 2 Q1
+2026-12-10T16:15:00+01:00 DECISION D1 "Use wgpu"
+"#;
+    let v1_log_path = repo_dir.path().join(".estado").join("log");
+    std::fs::write(&v1_log_path, v1_log_contents).unwrap();
+
+    // 1. Inspect folder returns v1_preview counts
+    let inspect_resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            "/v1/projects/inspect-folder",
+            &mikel_tok,
+            json!({ "path": repo_dir.path().display().to_string() }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(inspect_resp.status(), StatusCode::OK);
+    let inspected = read_json(inspect_resp).await;
+    assert_eq!(inspected["has_v1_log"], true);
+    assert_eq!(inspected["v1_preview"]["tasks_total"], 2);
+    assert_eq!(inspected["v1_preview"]["tasks_open"], 1);
+    assert_eq!(inspected["v1_preview"]["subtasks_total"], 1);
+    assert_eq!(inspected["v1_preview"]["questions_open"], 1);
+    assert_eq!(inspected["v1_preview"]["decisions_total"], 1);
+
+    // 2. Create project with import_v1_log: true
+    let create_resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            "/v1/projects",
+            &mikel_tok,
+            json!({
+                "name": "Voxel",
+                "slug": "voxel",
+                "root_path": repo_dir.path().display().to_string(),
+                "import_v1_log": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let proj = read_json(create_resp).await;
+    let pid = proj["id"].as_str().unwrap();
+
+    // Verify imported tasks, questions, decisions & untouched v1 log
+    let overview = read_json(
+        app.clone()
+            .oneshot(
+                Request::get(format!("/v1/projects/{pid}/overview"))
+                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let tasks = overview["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 3, "2 top-level tasks + 1 subtask");
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t["title"] == "Lighting BFS" && t["status"] == "stalled" && t["stall_question_id"].is_string())
+    );
+    assert!(tasks.iter().any(|t| t["title"] == "Chunk mesher" && t["status"] == "done"));
+
+    let qs = read_json(
+        app.clone()
+            .oneshot(
+                Request::get(format!("/v1/projects/{pid}/questions"))
+                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let q_arr = qs.as_array().unwrap();
+    assert_eq!(q_arr.len(), 1);
+    assert_eq!(q_arr[0]["title"], "4-bit or 8-bit light?");
+    assert_eq!(q_arr[0]["current_pick"], "4-bit");
+    assert_eq!(q_arr[0]["current_pick_sure"], 85);
+
+    let decisions = read_json(
+        app.clone()
+            .oneshot(
+                Request::get(format!("/v1/projects/{pid}/decisions"))
+                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(decisions.as_array().unwrap().len(), 1);
+
+    // 3. Re-running POST /v1/projects/{id}/import-v1 is strictly idempotent
+    let reimport_resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/v1/projects/{pid}/import-v1"),
+            &mikel_tok,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reimport_resp.status(), StatusCode::OK);
+    let summary = read_json(reimport_resp).await;
+    assert_eq!(summary["tasks_imported"], 0);
+    assert_eq!(summary["subtasks_imported"], 0);
+    assert_eq!(summary["questions_imported"], 0);
+    assert_eq!(summary["decisions_imported"], 0);
+    assert_eq!(summary["skipped_existing"], 5);
+
+    // 4. Legacy v1 log file is byte-for-byte untouched
+    assert_eq!(std::fs::read_to_string(&v1_log_path).unwrap(), v1_log_contents);
 }
