@@ -561,7 +561,30 @@ export class DemoTransport implements EstadoTransport {
   }
 
   async listProjects(): Promise<Project[]> {
-    return [...this.state.projects];
+    return this.state.projects.map((p) => {
+      const active = this.state.tasks.filter(
+        (t) =>
+          t.project_id === p.id &&
+          t.deleted_at_ms === null &&
+          t.status !== "cancelled",
+      );
+      const parents = new Set(
+        active.map((t) => t.parent_task_id).filter(Boolean),
+      );
+      const leaves = active.filter(
+        (t) => t.parent_task_id !== null || !parents.has(t.id),
+      );
+      const done_tasks = leaves.filter((t) => t.status === "done").length;
+      const open_questions = this.state.questions.filter(
+        (q) => q.project_id === p.id && q.state === "open",
+      ).length;
+      return {
+        ...p,
+        done_tasks,
+        total_tasks: leaves.length,
+        open_questions,
+      };
+    });
   }
 
   async inspectFolder(path: string): Promise<FolderInspectResponse> {

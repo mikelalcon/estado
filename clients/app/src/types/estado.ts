@@ -197,6 +197,10 @@ export interface Project {
   version: number;
   created_at_ms: number;
   updated_at_ms: number;
+  /** Live sidebar summary counts populated by `GET /v1/projects`. */
+  done_tasks?: number;
+  total_tasks?: number;
+  open_questions?: number;
 }
 
 export interface Milestone {

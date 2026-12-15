@@ -582,18 +582,48 @@ export function App() {
                 <div className="space-y-0.5">
                   {projects.map((p) => {
                     const isActive = p.id === activeProjectId;
+                    let doneCount = p.done_tasks;
+                    let totalCount = p.total_tasks;
+                    let openQCount = p.open_questions;
+                    if (
+                      totalCount === undefined &&
+                      isActive &&
+                      overview?.project.id === p.id
+                    ) {
+                      const activeTasks = overview.tasks.filter(
+                        (t) =>
+                          t.deleted_at_ms === null && t.status !== "cancelled",
+                      );
+                      const parentIds = new Set(
+                        activeTasks
+                          .map((t) => t.parent_task_id)
+                          .filter(Boolean),
+                      );
+                      const leaves = activeTasks.filter(
+                        (t) => t.parent_task_id !== null || !parentIds.has(t.id),
+                      );
+                      doneCount = leaves.filter(
+                        (t) => t.status === "done",
+                      ).length;
+                      totalCount = leaves.length;
+                      openQCount = questions.filter(
+                        (q) => q.state === "open",
+                      ).length;
+                    }
+                    const allDone =
+                      (totalCount ?? 0) > 0 && doneCount === totalCount;
                     return (
                       <button
                         key={p.id}
                         type="button"
                         onClick={() => selectProject(p.id)}
-                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
+                        className={`flex w-full items-center justify-between gap-1.5 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
                           isActive
                             ? "bg-zinc-800/90 font-medium text-zinc-100 ring-1 ring-inset ring-zinc-700/80"
                             : "text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-200"
                         }`}
                       >
-                        <span className="inline-flex min-w-0 items-center gap-2">
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
                           <span
                             className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                               isActive ? "bg-emerald-400" : "bg-zinc-700"
@@ -602,11 +632,31 @@ export function App() {
                           <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                           <span className="truncate">{p.name}</span>
                         </span>
-                        {p.paused && (
-                          <span className="shrink-0 rounded bg-rose-500/20 px-1 py-0.2 font-mono text-[9px] text-rose-300">
-                            PAUSED
-                          </span>
-                        )}
+                        <span className="flex shrink-0 items-center gap-1 font-mono text-[10px] tabular-nums">
+                          {p.paused && (
+                            <span className="rounded bg-rose-500/20 px-1 py-0.2 text-[9px] text-rose-300">
+                              PAUSED
+                            </span>
+                          )}
+                          {totalCount !== undefined && totalCount > 0 && (
+                            <span
+                              title={`${doneCount ?? 0} of ${totalCount} tasks done`}
+                              className={
+                                allDone ? "text-emerald-400" : "text-zinc-500"
+                              }
+                            >
+                              {doneCount ?? 0}/{totalCount}
+                            </span>
+                          )}
+                          {openQCount !== undefined && openQCount > 0 && (
+                            <span
+                              title={`${openQCount} open question${openQCount === 1 ? "" : "s"}`}
+                              className="rounded bg-amber-500/15 px-1 py-0.2 text-amber-300"
+                            >
+                              {openQCount}Q
+                            </span>
+                          )}
+                        </span>
                       </button>
                     );
                   })}

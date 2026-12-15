@@ -124,33 +124,86 @@ pub fn router() -> Router<AppState> {
 // Projects & Emergency Brake
 // ---------------------------------------------------------------------------
 
+#[derive(Serialize)]
+struct ProjectWithSummary {
+    #[serde(flatten)]
+    project: Project,
+    done_tasks: usize,
+    total_tasks: usize,
+    open_questions: usize,
+}
+
+fn summarize_project_counts(
+    tasks: &[Task],
+    open_questions: usize,
+) -> (usize, usize, usize) {
+    let active: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.deleted_at_ms.is_none() && t.status != TaskStatus::Cancelled)
+        .collect();
+    let parents_with_children: std::collections::HashSet<&TaskId> = active
+        .iter()
+        .filter_map(|t| t.parent_task_id.as_ref())
+        .collect();
+    let mut done = 0usize;
+    let mut total = 0usize;
+    for t in &active {
+        if t.parent_task_id.is_none() && parents_with_children.contains(&t.id) {
+            continue;
+        }
+        total += 1;
+        if t.status == TaskStatus::Done {
+            done += 1;
+        }
+    }
+    (done, total, open_questions)
+}
+
 async fn list_projects(
     State(state): State<AppState>,
     auth: AuthContext,
-) -> ApiResult<Json<Vec<Project>>> {
+) -> ApiResult<Json<Vec<ProjectWithSummary>>> {
     let projects = state
         .blocking(move |store| {
             let all = store.list_projects()?;
-            if auth.principal.kind == PrincipalKind::Human && auth.server_role == ServerRole::Admin
+            let visible: Vec<Project> = if auth.principal.kind == PrincipalKind::Human
+                && auth.server_role == ServerRole::Admin
             {
-                return Ok(all);
-            }
-            let effective_pid = match auth.principal.kind {
-                PrincipalKind::Human => auth.principal.id.clone(),
-                PrincipalKind::Agent => auth
-                    .credential
-                    .owner_principal_id
-                    .clone()
-                    .or_else(|| auth.principal.owner_principal_id.clone())
-                    .unwrap_or_else(|| auth.principal.id.clone()),
+                all
+            } else {
+                let effective_pid = match auth.principal.kind {
+                    PrincipalKind::Human => auth.principal.id.clone(),
+                    PrincipalKind::Agent => auth
+                        .credential
+                        .owner_principal_id
+                        .clone()
+                        .or_else(|| auth.principal.owner_principal_id.clone())
+                        .unwrap_or_else(|| auth.principal.id.clone()),
+                };
+                let memberships = store.list_principal_memberships(&effective_pid)?;
+                let allowed: std::collections::HashSet<&str> =
+                    memberships.iter().map(|m| m.project_id.0.as_str()).collect();
+                all.into_iter()
+                    .filter(|p| allowed.contains(p.id.0.as_str()))
+                    .collect()
             };
-            let memberships = store.list_principal_memberships(&effective_pid)?;
-            let allowed: std::collections::HashSet<&str> =
-                memberships.iter().map(|m| m.project_id.0.as_str()).collect();
-            Ok(all
-                .into_iter()
-                .filter(|p| allowed.contains(p.id.0.as_str()))
-                .collect())
+
+            let mut out = Vec::with_capacity(visible.len());
+            for project in visible {
+                let tasks = store.list_tasks(&project.id, &TaskFilter::default())?;
+                let open_q = store
+                    .list_questions(&project.id, Some(QuestionState::Open))?
+                    .len();
+                let (done_tasks, total_tasks, open_questions) =
+                    summarize_project_counts(&tasks, open_q);
+                out.push(ProjectWithSummary {
+                    project,
+                    done_tasks,
+                    total_tasks,
+                    open_questions,
+                });
+            }
+            Ok(out)
         })
         .await?;
     Ok(Json(projects))
