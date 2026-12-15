@@ -306,7 +306,7 @@ export class DemoTransport implements EstadoTransport {
       name: "local-macbook.estado",
       baseUrl: "http://127.0.0.1:8787",
       token: "demo_token_local",
-      principalHandle: "mikel",
+      principalHandle: "alex",
       lastConnectedMs: Date.now(),
     },
     {
@@ -314,7 +314,7 @@ export class DemoTransport implements EstadoTransport {
       name: "team-staging.estado.dev",
       baseUrl: "https://team-staging.estado.dev",
       token: "demo_token_team",
-      principalHandle: "mikel",
+      principalHandle: "alex",
       lastConnectedMs: Date.now() - 120_000,
     },
   ];
@@ -346,7 +346,7 @@ export class DemoTransport implements EstadoTransport {
       owner_principal_id: DEMO_AUTH.principal.id,
       kind: "agent_session",
       token_prefix: "est_a_owl92a",
-      name: "agent_session:mikel/agy-owl",
+      name: "agent_session:alex/agy-owl",
       scopes: ["project:read", "agent:work"],
       project_id: "prj_estado_v2",
       session_id: "sess_owl_01",
@@ -421,7 +421,7 @@ export class DemoTransport implements EstadoTransport {
       name: input.name || input.baseUrl.replace(/^https?:\/\//, ""),
       baseUrl: input.baseUrl || "https://paired.estado.local",
       token: `est_u_demo_${input.code.slice(0, 6)}`,
-      principalHandle: "mikel",
+      principalHandle: "alex",
       lastConnectedMs: Date.now(),
     };
     this.servers.push(profile);
@@ -516,7 +516,7 @@ export class DemoTransport implements EstadoTransport {
   async inspectFolder(path: string): Promise<FolderInspectResponse> {
     const trimmed = path.trim();
     const resolved = trimmed.startsWith("~")
-      ? trimmed.replace(/^~/, "/Users/mikel")
+      ? trimmed.replace(/^~/, "/home/alex")
       : trimmed;
     const normalized = resolved.replace(/\/+$/, "");
     const seg = normalized.split("/").filter(Boolean).pop() || "my-project";

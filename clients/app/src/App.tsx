@@ -1097,7 +1097,7 @@ export function App() {
                         void handleInspectFolder(trimmed);
                       }
                     }}
-                    placeholder="/Users/mikel/dev/my-repo"
+                    placeholder="~/projects/my-repo"
                     className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
                   />
                   {transport.inspectFolder && (

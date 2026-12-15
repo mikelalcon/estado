@@ -35,7 +35,7 @@ export function AuthScreen({
   const [error, setError] = useState<string | null>(connectionError ?? null);
 
   // Local Solo bootstrap state
-  const [handle, setHandle] = useState("mikel");
+  const [handle, setHandle] = useState("");
   const [bootstrapSecret, setBootstrapSecret] = useState("");
 
   // Invite token state
@@ -82,7 +82,7 @@ export function AuthScreen({
     setError(null);
     try {
       const me = await transport.localBootstrap({
-        handle: handle.trim() || "mikel",
+        handle: handle.trim() || undefined,
         secret: bootstrapSecret.trim() || undefined,
       });
       onAuthenticated(me);
