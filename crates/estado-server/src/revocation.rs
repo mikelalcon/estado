@@ -110,6 +110,17 @@ impl RevocationRegistry {
         count
     }
 
+    /// Immediately terminate all active streams (used during graceful server shutdown).
+    pub fn shutdown_all(&self) -> usize {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let count = guard.len();
+        for entry in guard.iter() {
+            let _ = entry.cancel_tx.send(true);
+        }
+        guard.clear();
+        count
+    }
+
     pub fn active_stream_count(&self) -> usize {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -178,5 +189,24 @@ mod tests {
         assert!(guard.is_revoked());
         drop(guard);
         assert_eq!(reg.active_stream_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_terminates_every_active_stream_immediately() {
+        let reg = Arc::new(RevocationRegistry::new());
+        let mut g1 = reg.register("crd_1".into(), PrincipalId::new(), None);
+        let mut g2 = reg.register("crd_2".into(), PrincipalId::new(), None);
+        assert_eq!(reg.active_stream_count(), 2);
+
+        let closed = reg.shutdown_all();
+        assert_eq!(closed, 2);
+        assert_eq!(reg.active_stream_count(), 0);
+
+        tokio::time::timeout(Duration::from_millis(100), g1.revoked())
+            .await
+            .expect("stream 1 must terminate on shutdown_all");
+        tokio::time::timeout(Duration::from_millis(100), g2.revoked())
+            .await
+            .expect("stream 2 must terminate on shutdown_all");
     }
 }

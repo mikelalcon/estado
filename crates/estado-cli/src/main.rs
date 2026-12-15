@@ -1594,8 +1594,9 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
             let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-            rt.block_on(async move {
-                let _workers = estado_server::patrol_worker::spawn_background_workers(state.clone());
+            let result: Result<(), String> = rt.block_on(async move {
+                let workers = estado_server::patrol_worker::spawn_background_workers(state.clone());
+                let revocations = std::sync::Arc::clone(&state.revocations);
                 let app = estado_server::build_router(state);
                 let listener = tokio::net::TcpListener::bind(&bind)
                     .await
@@ -1604,13 +1605,64 @@ fn run(cli: Cli) -> Result<(), String> {
                     "Estado v2 server listening on http://{bind} (DB: {})",
                     db_path.display()
                 );
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(async {
+
+                let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    #[cfg(unix)]
+                    {
+                        let mut sigterm = tokio::signal::unix::signal(
+                            tokio::signal::unix::SignalKind::terminate(),
+                        )
+                        .ok();
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = async {
+                                if let Some(ref mut s) = sigterm {
+                                    s.recv().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {}
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
                         let _ = tokio::signal::ctrl_c().await;
-                    })
-                    .await
-                    .map_err(|e| e.to_string())
-            })
+                    }
+                    let closed = revocations.shutdown_all();
+                    workers.abort();
+                    eprintln!("Shutting down Estado v2 server (closed {closed} live SSE stream(s))...");
+                    let _ = shutdown_tx.send(true);
+                });
+
+                let mut shutdown_wait = shutdown_rx.clone();
+                let mut serve_fut = std::pin::pin!(async {
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            while !*shutdown_wait.borrow() {
+                                if shutdown_wait.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .await
+                });
+
+                tokio::select! {
+                    res = &mut serve_fut => res.map_err(|e| e.to_string()),
+                    _ = async {
+                        while !*shutdown_rx.borrow() {
+                            if shutdown_rx.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        // Cap graceful drain at 2s so keep-alive sockets never hang Ctrl+C.
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    } => Ok(()),
+                }
+            });
+            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            result
         }
     }
 }
