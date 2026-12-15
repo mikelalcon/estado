@@ -430,17 +430,13 @@ export function App() {
     );
   }
 
-  const openTopTasksCount = useMemo(
-    () =>
-      (overview?.tasks ?? []).filter(
-        (t) =>
-          t.parent_task_id === null &&
-          t.deleted_at_ms === null &&
-          t.status !== "done" &&
-          t.status !== "cancelled",
-      ).length,
-    [overview],
-  );
+  const openTopTasksCount = (overview?.tasks ?? []).filter(
+    (t) =>
+      t.parent_task_id === null &&
+      t.deleted_at_ms === null &&
+      t.status !== "done" &&
+      t.status !== "cancelled",
+  ).length;
 
   const selectProject = (projectId: string) => {
     setActiveProjectId(projectId);
