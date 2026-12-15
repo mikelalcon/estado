@@ -5,6 +5,7 @@
 pub mod auth_onboarding;
 pub mod collab_inbox;
 pub mod party;
+pub mod work;
 
 use crate::auth::{AuthContext, build_clear_session_cookie};
 use crate::error::{ApiError, ApiResult};
@@ -41,6 +42,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth_onboarding::router())
         .merge(party::router())
         .merge(collab_inbox::router())
+        .merge(work::router())
+        .fallback(crate::static_web::serve_web_fallback)
         .with_state(state)
 }
 

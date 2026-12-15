@@ -853,6 +853,9 @@ struct UpsertTelemetryReq {
     long_term_pct: Option<u8>,
     long_term_resets_at_ms: Option<i64>,
     current_task_id: Option<String>,
+    approval_summary: Option<String>,
+    approval_since_ms: Option<i64>,
+    approval_source: Option<String>,
 }
 
 async fn upsert_my_telemetry(
@@ -871,8 +874,9 @@ async fn upsert_my_telemetry(
 
     let pid = ProjectId(project_id);
     let quota_state = QuotaState::derive(req.short_term_pct, req.long_term_pct);
+    let now_ms = clock::now_ms();
 
-    let telemetry = state
+    let (telemetry, notify_owner) = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
             let Some(agent) = store.get_project_agent(&pid, &auth.principal.id)? else {
@@ -888,7 +892,7 @@ async fn upsert_my_telemetry(
             let delivery_mode = req.delivery_mode.unwrap_or(agent.delivery_mode);
             let tel = store.upsert_telemetry(UpsertTelemetryInput {
                 principal_id: auth.principal.id.clone(),
-                project_id: pid,
+                project_id: pid.clone(),
                 presence_state: req.presence_state,
                 delivery_mode,
                 short_term_pct: req.short_term_pct,
@@ -897,10 +901,50 @@ async fn upsert_my_telemetry(
                 long_term_resets_at_ms: req.long_term_resets_at_ms,
                 quota_state,
                 current_task_id: req.current_task_id.map(TaskId),
+                approval_summary: req.approval_summary,
+                approval_since_ms: req.approval_since_ms,
+                approval_source: req.approval_source,
             })?;
-            Ok(tel)
+
+            // 77.7: Auto-enqueue owner-only Tier 1 Blocking alert on `awaiting_approval`,
+            // and auto-cancel it via dedupe_key as soon as the agent resumes.
+            let mut notify_owner = None;
+            if let Some(owner_id) = agent.owner_principal_id.clone() {
+                let dedupe_key = format!("approval:{}", auth.principal.id.0);
+                if req.presence_state == PresenceState::AwaitingApproval {
+                    if let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
+                        project_id: pid,
+                        recipient_principal_id: owner_id.clone(),
+                        tier: InboxTier::Blocking,
+                        kind: "agent.awaiting_approval".into(),
+                        entity_kind: None,
+                        entity_id: None,
+                        thread_id: None,
+                        message_id: None,
+                        payload: json!({
+                            "agent_principal_id": auth.principal.id.0,
+                            "agent_handle": auth.principal.handle,
+                            "summary": tel.approval_summary,
+                            "since_ms": tel.approval_since_ms,
+                            "source": tel.approval_source,
+                            "current_task_id": tel.current_task_id.as_ref().map(|t| t.0.as_str()),
+                        }),
+                        dedupe_key: Some(dedupe_key),
+                    })? {
+                        notify_owner = Some((owner_id, item.id));
+                    }
+                } else {
+                    store.cancel_inbox_by_dedupe(&owner_id, &dedupe_key, now_ms)?;
+                }
+            }
+
+            Ok((tel, notify_owner))
         })
         .await?;
+
+    if let Some((owner_id, item_id)) = notify_owner {
+        state.inbox_notifier.notify(&owner_id, item_id);
+    }
 
     Ok(Json(telemetry))
 }

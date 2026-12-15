@@ -317,6 +317,7 @@ impl FromStr for DeliveryMode {
 pub enum PresenceState {
     Listening,
     Active,
+    AwaitingApproval,
     PullOnly,
     #[default]
     Offline,
@@ -327,6 +328,7 @@ impl PresenceState {
         match self {
             Self::Listening => "listening",
             Self::Active => "active",
+            Self::AwaitingApproval => "awaiting_approval",
             Self::PullOnly => "pull_only",
             Self::Offline => "offline",
         }
@@ -339,6 +341,7 @@ impl FromStr for PresenceState {
         match s {
             "listening" => Ok(Self::Listening),
             "active" => Ok(Self::Active),
+            "awaiting_approval" => Ok(Self::AwaitingApproval),
             "pull_only" => Ok(Self::PullOnly),
             "offline" => Ok(Self::Offline),
             _ => Err(format!("invalid presence state: {s:?}")),
@@ -675,6 +678,9 @@ pub struct AgentTelemetry {
     pub long_term_resets_at_ms: Option<i64>,
     pub quota_state: QuotaState,
     pub current_task_id: Option<TaskId>,
+    pub approval_summary: Option<String>,
+    pub approval_since_ms: Option<i64>,
+    pub approval_source: Option<String>,
     pub last_heartbeat_at_ms: i64,
     pub updated_at_ms: i64,
 }

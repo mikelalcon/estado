@@ -9,6 +9,7 @@ pub mod patrol_worker;
 pub mod revocation;
 pub mod routes;
 pub mod state;
+pub mod static_web;
 pub mod tokens;
 
 pub use routes::build_router;

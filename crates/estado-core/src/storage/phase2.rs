@@ -88,6 +88,9 @@ pub struct UpsertTelemetryInput {
     pub long_term_resets_at_ms: Option<i64>,
     pub quota_state: QuotaState,
     pub current_task_id: Option<TaskId>,
+    pub approval_summary: Option<String>,
+    pub approval_since_ms: Option<i64>,
+    pub approval_source: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

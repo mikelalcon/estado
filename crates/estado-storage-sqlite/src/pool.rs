@@ -9,6 +9,7 @@ use std::sync::{Condvar, Mutex};
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase2_identity_party.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_awaiting_approval.sql");
 
 pub fn map_sql_err(e: rusqlite::Error) -> StorageError {
     match e {
@@ -60,6 +61,7 @@ fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
     let migrations: &[(i64, &str, &str)] = &[
         (1, "0001_init", MIGRATION_0001),
         (2, "0002_phase2_identity_party", MIGRATION_0002),
+        (3, "0003_awaiting_approval", MIGRATION_0003),
     ];
 
     for &(version, name, sql) in migrations {

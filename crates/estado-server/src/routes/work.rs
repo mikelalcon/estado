@@ -1,0 +1,1119 @@
+//! Work hierarchy (Projects, Milestones, Epics, Tasks, Subtasks, Dependencies),
+//! Context Capsules, Decisions, Emergency Brake (`pause`), Overview Metrics, and FTS5 Search routes.
+
+use crate::auth::AuthContext;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use estado_core::domain::{
+    CapsuleEntityKind, CodeMode, ContextCapsule, Decision, DecisionStatus, Epic,
+    InboundTrustPolicy, Milestone, PrincipalKind, Project, QuestionState, SearchEntityKind,
+    SearchHit, Task, TaskDependency, TaskSize, TaskStatus, TestStatus,
+};
+use estado_core::identity::{ProjectRole, ServerRole};
+use estado_core::ids::{DecisionId, EpicId, MilestoneId, PrincipalId, ProjectId, TaskId};
+use estado_core::metrics::{
+    BurnupSeries, CriticalPath, EpicRollup, EtaBand, MilestoneRollup, NextDeliverable, TaskRollup,
+    compute_burnup, compute_critical_path, compute_epic_rollup, compute_eta,
+    compute_milestone_rollup, compute_task_rollup, pick_next_deliverable,
+};
+use estado_core::rbac::Action;
+use estado_core::storage::{
+    CheckpointInput, CreateDecisionInput, CreateEpicInput, CreateMilestoneInput,
+    CreateProjectInput, CreateSubtaskInput, CreateTaskInput, TaskFilter, TaskTransition,
+    UpdateEpicPatch, UpdateMilestonePatch, UpdateProjectPatch, UpdateTaskPatch,
+    UpsertCapsuleInput,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/v1/projects", get(list_projects).post(create_project))
+        .route(
+            "/v1/projects/{project_id}",
+            get(get_project).patch(update_project),
+        )
+        .route("/v1/projects/{project_id}/pause", post(set_project_paused))
+        .route("/v1/projects/{project_id}/overview", get(project_overview))
+        .route("/v1/projects/{project_id}/search", get(search_project))
+        .route(
+            "/v1/projects/{project_id}/milestones",
+            get(list_milestones).post(create_milestone),
+        )
+        .route(
+            "/v1/projects/{project_id}/milestones/{milestone_id}",
+            patch(update_milestone),
+        )
+        .route(
+            "/v1/projects/{project_id}/milestones/{milestone_id}/complete",
+            post(complete_milestone),
+        )
+        .route(
+            "/v1/projects/{project_id}/epics",
+            get(list_epics).post(create_epic),
+        )
+        .route(
+            "/v1/projects/{project_id}/epics/{epic_id}",
+            patch(update_epic),
+        )
+        .route(
+            "/v1/projects/{project_id}/epics/{epic_id}/move",
+            post(move_epic_milestone),
+        )
+        .route(
+            "/v1/projects/{project_id}/epics/{epic_id}/complete",
+            post(complete_epic),
+        )
+        .route(
+            "/v1/projects/{project_id}/tasks",
+            get(list_tasks).post(create_task),
+        )
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}",
+            get(get_task).patch(update_task).delete(soft_delete_task),
+        )
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}/subtasks",
+            post(create_subtask),
+        )
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}/transition",
+            post(transition_task),
+        )
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}/complete",
+            post(complete_task),
+        )
+        .route(
+            "/v1/projects/{project_id}/dependencies",
+            get(list_dependencies).post(add_dependency),
+        )
+        .route(
+            "/v1/projects/{project_id}/dependencies/{task_id}/{depends_on_id}",
+            delete(remove_dependency),
+        )
+        .route(
+            "/v1/projects/{project_id}/capsules/{kind}/{entity_id}",
+            get(get_capsule).put(upsert_capsule),
+        )
+        .route(
+            "/v1/projects/{project_id}/capsules/{kind}/{entity_id}/checkpoint",
+            post(record_checkpoint),
+        )
+        .route(
+            "/v1/projects/{project_id}/decisions",
+            get(list_decisions).post(create_decision),
+        )
+        .route(
+            "/v1/projects/{project_id}/decisions/{decision_id}/supersede",
+            post(supersede_decision),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Projects & Emergency Brake
+// ---------------------------------------------------------------------------
+
+async fn list_projects(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> ApiResult<Json<Vec<Project>>> {
+    let projects = state
+        .blocking(move |store| {
+            let all = store.list_projects()?;
+            if auth.principal.kind == PrincipalKind::Human && auth.server_role == ServerRole::Admin
+            {
+                return Ok(all);
+            }
+            let effective_pid = match auth.principal.kind {
+                PrincipalKind::Human => auth.principal.id.clone(),
+                PrincipalKind::Agent => auth
+                    .credential
+                    .owner_principal_id
+                    .clone()
+                    .or_else(|| auth.principal.owner_principal_id.clone())
+                    .unwrap_or_else(|| auth.principal.id.clone()),
+            };
+            let memberships = store.list_principal_memberships(&effective_pid)?;
+            let allowed: std::collections::HashSet<&str> =
+                memberships.iter().map(|m| m.project_id.0.as_str()).collect();
+            Ok(all
+                .into_iter()
+                .filter(|p| allowed.contains(p.id.0.as_str()))
+                .collect())
+        })
+        .await?;
+    Ok(Json(projects))
+}
+
+#[derive(Deserialize)]
+struct CreateProjectReq {
+    slug: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    root_path: Option<String>,
+    #[serde(default = "default_code_mode")]
+    code_mode: CodeMode,
+    #[serde(default = "default_trust_policy")]
+    inbound_trust_policy: InboundTrustPolicy,
+}
+
+fn default_code_mode() -> CodeMode {
+    CodeMode::LocalGit
+}
+
+fn default_trust_policy() -> InboundTrustPolicy {
+    InboundTrustPolicy::ProjectMembersOnly
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<CreateProjectReq>,
+) -> ApiResult<(StatusCode, Json<Project>)> {
+    if auth.principal.kind != PrincipalKind::Human {
+        return Err(ApiError::Forbidden(
+            "only human principals may create projects".into(),
+        ));
+    }
+    let actor = auth.actor_context();
+    let creator_id = auth.principal.id.clone();
+    let project = state
+        .blocking(move |store| {
+            let p = store.create_project(
+                &actor,
+                CreateProjectInput {
+                    slug: req.slug,
+                    name: req.name,
+                    description: req.description,
+                    root_path: req.root_path,
+                    code_mode: req.code_mode,
+                    inbound_trust_policy: req.inbound_trust_policy,
+                },
+            )?;
+            store.upsert_membership(&actor, &p.id, &creator_id, ProjectRole::ProjectAdmin)?;
+            Ok(p)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+async fn get_project(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Project>> {
+    let pid = ProjectId(project_id);
+    let proj = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.get_project(&pid)?)
+        })
+        .await?;
+    Ok(Json(proj))
+}
+
+#[derive(Deserialize)]
+struct UpdateProjectReq {
+    #[serde(flatten)]
+    patch: UpdateProjectPatch,
+    expected_version: i64,
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<UpdateProjectReq>,
+) -> ApiResult<Json<Project>> {
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let proj = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ManageProjectMembers)?;
+            Ok(store.update_project(&actor, &pid, req.patch, req.expected_version)?)
+        })
+        .await?;
+    Ok(Json(proj))
+}
+
+#[derive(Deserialize)]
+struct PauseProjectReq {
+    paused: bool,
+    reason: Option<String>,
+}
+
+async fn set_project_paused(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<PauseProjectReq>,
+) -> ApiResult<Json<Project>> {
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let proj = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::EmergencyPause)?;
+            Ok(store.set_project_paused(&actor, &pid, req.paused, req.reason)?)
+        })
+        .await?;
+    Ok(Json(proj))
+}
+
+// ---------------------------------------------------------------------------
+// Overview (Rollups, Deterministic Timekeeper, Burnup, Critical Path)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct OverviewMetrics {
+    milestone_rollups: Vec<MilestoneRollup>,
+    epic_rollups: Vec<EpicRollup>,
+    task_rollups: Vec<TaskRollup>,
+    eta_summary: EtaBand,
+    burnup: BurnupSeries,
+    critical_path: CriticalPath,
+    next_deliverable: Option<NextDeliverable>,
+}
+
+#[derive(Serialize)]
+struct ProjectOverviewResponse {
+    project: Project,
+    milestones: Vec<Milestone>,
+    epics: Vec<Epic>,
+    tasks: Vec<Task>,
+    dependencies: Vec<TaskDependency>,
+    metrics: OverviewMetrics,
+    insights_count: usize,
+}
+
+async fn project_overview(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<ProjectOverviewResponse>> {
+    let pid = ProjectId(project_id);
+    let out = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let project = store.get_project(&pid)?;
+            let milestones = store.list_milestones(&pid)?;
+            let epics = store.list_epics(&pid)?;
+            let tasks = store.list_tasks(&pid, &TaskFilter::default())?;
+            let dependencies = store.list_dependencies(&pid)?;
+            let open_questions = store.list_questions(&pid, Some(QuestionState::Open))?;
+            let ledger = store.list_scope_ledger(&pid, None)?;
+            let samples = store.list_completed_samples(&pid, 50)?;
+            let active_agents = store.list_project_agents(&pid, true)?;
+
+            let task_rollups: Vec<TaskRollup> = tasks
+                .iter()
+                .filter(|t| t.parent_task_id.is_none())
+                .map(|t| compute_task_rollup(t, &tasks))
+                .collect();
+            let epic_rollups: Vec<EpicRollup> = epics
+                .iter()
+                .map(|e| compute_epic_rollup(e, &tasks, &open_questions))
+                .collect();
+            let milestone_rollups: Vec<MilestoneRollup> = milestones
+                .iter()
+                .map(|m| compute_milestone_rollup(m, &epics, &tasks))
+                .collect();
+
+            let scope_refs: Vec<&Task> = tasks.iter().collect();
+            let active_workers = active_agents
+                .iter()
+                .filter(|a| !a.is_coordinator)
+                .count()
+                .max(1);
+            let eta_summary = compute_eta(
+                &scope_refs,
+                &dependencies,
+                &open_questions,
+                active_workers,
+                &samples,
+            );
+            let baseline_cutoff_ms = project.created_at_ms.saturating_add(3_600_000);
+            let burnup = compute_burnup(&ledger, baseline_cutoff_ms);
+            let critical_path = compute_critical_path(&scope_refs, &dependencies);
+            let next_deliverable = pick_next_deliverable(&epics, &tasks, &open_questions);
+
+            Ok(ProjectOverviewResponse {
+                project,
+                milestones,
+                epics,
+                tasks,
+                dependencies,
+                metrics: OverviewMetrics {
+                    milestone_rollups,
+                    epic_rollups,
+                    task_rollups,
+                    eta_summary,
+                    burnup,
+                    critical_path,
+                    next_deliverable,
+                },
+                insights_count: 0,
+            })
+        })
+        .await?;
+    Ok(Json(out))
+}
+
+// ---------------------------------------------------------------------------
+// FTS5 Search
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    kind: Option<SearchEntityKind>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn search_project(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Vec<SearchHit>>> {
+    let pid = ProjectId(project_id);
+    let hits = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.search(
+                &pid,
+                &query.q,
+                query.kind,
+                query.limit.unwrap_or(25).clamp(1, 100),
+                query.offset.unwrap_or(0),
+            )?)
+        })
+        .await?;
+    Ok(Json(hits))
+}
+
+// ---------------------------------------------------------------------------
+// Milestones & Epics
+// ---------------------------------------------------------------------------
+
+async fn list_milestones(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Vec<Milestone>>> {
+    let pid = ProjectId(project_id);
+    let ms = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_milestones(&pid)?)
+        })
+        .await?;
+    Ok(Json(ms))
+}
+
+#[derive(Deserialize)]
+struct CreateMilestoneReq {
+    slug: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    target_date: Option<String>,
+}
+
+async fn create_milestone(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<CreateMilestoneReq>,
+) -> ApiResult<(StatusCode, Json<Milestone>)> {
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let m = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.create_milestone(
+                &actor,
+                CreateMilestoneInput {
+                    project_id: pid,
+                    slug: req.slug,
+                    title: req.title,
+                    description: req.description,
+                    target_date: req.target_date,
+                },
+            )?)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(m)))
+}
+
+#[derive(Deserialize)]
+struct UpdateMilestoneReq {
+    #[serde(flatten)]
+    patch: UpdateMilestonePatch,
+    expected_version: i64,
+}
+
+async fn update_milestone(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, milestone_id)): Path<(String, String)>,
+    Json(req): Json<UpdateMilestoneReq>,
+) -> ApiResult<Json<Milestone>> {
+    let pid = ProjectId(project_id);
+    let mid = MilestoneId(milestone_id);
+    let actor = auth.actor_context();
+    let m = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.update_milestone(&actor, &mid, req.patch, req.expected_version)?)
+        })
+        .await?;
+    Ok(Json(m))
+}
+
+#[derive(Deserialize, Default)]
+struct CompleteReq {
+    #[serde(default)]
+    force: bool,
+    msg: Option<String>,
+}
+
+async fn complete_milestone(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, milestone_id)): Path<(String, String)>,
+    body: Option<Json<CompleteReq>>,
+) -> ApiResult<Json<Milestone>> {
+    let pid = ProjectId(project_id);
+    let mid = MilestoneId(milestone_id);
+    let force = body.map(|b| b.force).unwrap_or(false);
+    let actor = auth.actor_context();
+    let m = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.complete_milestone(&actor, &mid, force)?)
+        })
+        .await?;
+    Ok(Json(m))
+}
+
+async fn list_epics(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Vec<Epic>>> {
+    let pid = ProjectId(project_id);
+    let epics = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_epics(&pid)?)
+        })
+        .await?;
+    Ok(Json(epics))
+}
+
+#[derive(Deserialize)]
+struct CreateEpicReq {
+    milestone_id: Option<String>,
+    title: String,
+    #[serde(default)]
+    outcome: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_prio")]
+    priority: u8,
+}
+
+fn default_prio() -> u8 {
+    2
+}
+
+async fn create_epic(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<CreateEpicReq>,
+) -> ApiResult<(StatusCode, Json<Epic>)> {
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let epic = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.create_epic(
+                &actor,
+                CreateEpicInput {
+                    project_id: pid,
+                    milestone_id: req.milestone_id.map(MilestoneId),
+                    title: req.title,
+                    outcome: req.outcome,
+                    description: req.description,
+                    priority: req.priority,
+                },
+            )?)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(epic)))
+}
+
+#[derive(Deserialize)]
+struct UpdateEpicReq {
+    #[serde(flatten)]
+    patch: UpdateEpicPatch,
+    expected_version: i64,
+}
+
+async fn update_epic(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, epic_id)): Path<(String, String)>,
+    Json(req): Json<UpdateEpicReq>,
+) -> ApiResult<Json<Epic>> {
+    let pid = ProjectId(project_id);
+    let eid = EpicId(epic_id);
+    let actor = auth.actor_context();
+    let epic = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.update_epic(&actor, &eid, req.patch, req.expected_version)?)
+        })
+        .await?;
+    Ok(Json(epic))
+}
+
+#[derive(Deserialize)]
+struct MoveEpicReq {
+    milestone_id: Option<String>,
+}
+
+async fn move_epic_milestone(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, epic_id)): Path<(String, String)>,
+    Json(req): Json<MoveEpicReq>,
+) -> ApiResult<Json<Epic>> {
+    let pid = ProjectId(project_id);
+    let eid = EpicId(epic_id);
+    let actor = auth.actor_context();
+    let epic = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.move_epic_milestone(&actor, &eid, req.milestone_id.map(MilestoneId))?)
+        })
+        .await?;
+    Ok(Json(epic))
+}
+
+async fn complete_epic(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, epic_id)): Path<(String, String)>,
+    body: Option<Json<CompleteReq>>,
+) -> ApiResult<Json<Epic>> {
+    let pid = ProjectId(project_id);
+    let eid = EpicId(epic_id);
+    let force = body.map(|b| b.force).unwrap_or(false);
+    let actor = auth.actor_context();
+    let epic = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.complete_epic(&actor, &eid, force)?)
+        })
+        .await?;
+    Ok(Json(epic))
+}
+
+// ---------------------------------------------------------------------------
+// Tasks, Subtasks, Transitions & Dependencies
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct ListTasksQuery {
+    epic_id: Option<String>,
+    milestone_id: Option<String>,
+    parent_task_id: Option<String>,
+    status: Option<TaskStatus>,
+    #[serde(default)]
+    include_deleted: bool,
+}
+
+async fn list_tasks(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Query(q): Query<ListTasksQuery>,
+) -> ApiResult<Json<Vec<Task>>> {
+    let pid = ProjectId(project_id);
+    let filter = TaskFilter {
+        epic_id: q.epic_id.map(EpicId),
+        milestone_id: q.milestone_id.map(MilestoneId),
+        parent_task_id: q.parent_task_id.map(TaskId),
+        status: q.status,
+        include_deleted: q.include_deleted,
+    };
+    let tasks = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_tasks(&pid, &filter)?)
+        })
+        .await?;
+    Ok(Json(tasks))
+}
+
+#[derive(Deserialize)]
+struct CreateTaskReq {
+    epic_id: Option<String>,
+    milestone_id: Option<String>,
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_prio")]
+    priority: u8,
+    #[serde(default = "default_size")]
+    size: TaskSize,
+    #[serde(default)]
+    area_tags: Vec<String>,
+    assignee_principal_id: Option<String>,
+}
+
+fn default_size() -> TaskSize {
+    TaskSize::M
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<CreateTaskReq>,
+) -> ApiResult<(StatusCode, Json<Task>)> {
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let task = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.create_task(
+                &actor,
+                CreateTaskInput {
+                    project_id: pid,
+                    epic_id: req.epic_id.map(EpicId),
+                    milestone_id: req.milestone_id.map(MilestoneId),
+                    title: req.title,
+                    description: req.description,
+                    priority: req.priority,
+                    size: req.size,
+                    area_tags: req.area_tags,
+                    assignee_principal_id: req.assignee_principal_id.map(PrincipalId),
+                },
+            )?)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn create_subtask(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, parent_task_id)): Path<(String, String)>,
+    Json(req): Json<CreateTaskReq>,
+) -> ApiResult<(StatusCode, Json<Task>)> {
+    let pid = ProjectId(project_id);
+    let parent_id = TaskId(parent_task_id);
+    let actor = auth.actor_context();
+    let task = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.create_subtask(
+                &actor,
+                CreateSubtaskInput {
+                    project_id: pid,
+                    parent_task_id: parent_id,
+                    title: req.title,
+                    description: req.description,
+                    priority: req.priority,
+                    size: req.size,
+                    area_tags: req.area_tags,
+                    assignee_principal_id: req.assignee_principal_id.map(PrincipalId),
+                },
+            )?)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn get_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+) -> ApiResult<Json<Task>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let task = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let t = store.get_task(&tid)?;
+            if t.project_id != pid {
+                return Err(ApiError::NotFound(format!("task {}", tid.0)));
+            }
+            Ok(t)
+        })
+        .await?;
+    Ok(Json(task))
+}
+
+#[derive(Deserialize)]
+struct UpdateTaskReq {
+    #[serde(flatten)]
+    patch: UpdateTaskPatch,
+    expected_version: i64,
+}
+
+async fn update_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+    Json(req): Json<UpdateTaskReq>,
+) -> ApiResult<Json<Task>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let actor = auth.actor_context();
+    let task = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.update_task(&actor, &tid, req.patch, req.expected_version)?)
+        })
+        .await?;
+    Ok(Json(task))
+}
+
+#[derive(Deserialize)]
+struct TransitionTaskReq {
+    transition: TaskTransition,
+    expected_version: Option<i64>,
+}
+
+async fn transition_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+    Json(req): Json<TransitionTaskReq>,
+) -> ApiResult<Json<Task>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let actor = auth.actor_context();
+    let task = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.transition_task(&actor, &tid, req.transition, req.expected_version)?)
+        })
+        .await?;
+    Ok(Json(task))
+}
+
+async fn complete_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+    body: Option<Json<CompleteReq>>,
+) -> ApiResult<Json<Task>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let actor = auth.actor_context();
+    let task = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.complete_task(&actor, &tid, req.msg, req.force)?)
+        })
+        .await?;
+    Ok(Json(task))
+}
+
+async fn soft_delete_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let actor = auth.actor_context();
+    state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            store.soft_delete_task(&actor, &tid, None)?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn list_dependencies(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Vec<TaskDependency>>> {
+    let pid = ProjectId(project_id);
+    let deps = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_dependencies(&pid)?)
+        })
+        .await?;
+    Ok(Json(deps))
+}
+
+#[derive(Deserialize)]
+struct AddDepReq {
+    task_id: String,
+    depends_on_task_id: String,
+}
+
+async fn add_dependency(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<AddDepReq>,
+) -> ApiResult<(StatusCode, Json<TaskDependency>)> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(req.task_id);
+    let dep = TaskId(req.depends_on_task_id);
+    let actor = auth.actor_context();
+    let created = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.add_dependency(&actor, &tid, &dep)?)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn remove_dependency(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id, depends_on_id)): Path<(String, String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let dep = TaskId(depends_on_id);
+    let actor = auth.actor_context();
+    state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            store.remove_dependency(&actor, &tid, &dep)?;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "removed": true })))
+}
+
+// ---------------------------------------------------------------------------
+// Context Capsules & Decisions
+// ---------------------------------------------------------------------------
+
+fn parse_capsule_kind(raw: &str) -> ApiResult<CapsuleEntityKind> {
+    raw.parse::<CapsuleEntityKind>()
+        .map_err(|_| ApiError::BadRequest(format!("invalid capsule kind: {raw}")))
+}
+
+async fn get_capsule(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, kind, entity_id)): Path<(String, String, String)>,
+) -> ApiResult<Json<Option<ContextCapsule>>> {
+    let pid = ProjectId(project_id);
+    let ek = parse_capsule_kind(&kind)?;
+    let cap = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.get_capsule(ek, &entity_id)?)
+        })
+        .await?;
+    Ok(Json(cap))
+}
+
+#[derive(Deserialize)]
+struct UpsertCapsuleReq {
+    goal: Option<String>,
+    acceptance_criteria: Option<String>,
+    plan_md: Option<String>,
+    linked_decisions: Option<Vec<String>>,
+    linked_questions: Option<Vec<String>>,
+    expected_version: Option<i64>,
+}
+
+async fn upsert_capsule(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, kind, entity_id)): Path<(String, String, String)>,
+    Json(req): Json<UpsertCapsuleReq>,
+) -> ApiResult<Json<ContextCapsule>> {
+    let pid = ProjectId(project_id);
+    let ek = parse_capsule_kind(&kind)?;
+    let actor = auth.actor_context();
+    let cap = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.upsert_capsule(
+                &actor,
+                UpsertCapsuleInput {
+                    project_id: pid,
+                    entity_kind: ek,
+                    entity_id,
+                    goal: req.goal,
+                    acceptance_criteria: req.acceptance_criteria,
+                    plan_md: req.plan_md,
+                    linked_decisions: req.linked_decisions,
+                    linked_questions: req.linked_questions,
+                },
+                req.expected_version,
+            )?)
+        })
+        .await?;
+    Ok(Json(cap))
+}
+
+#[derive(Deserialize)]
+struct RecordCheckpointReq {
+    branch: Option<String>,
+    commit_sha: Option<String>,
+    pr_url: Option<String>,
+    #[serde(default)]
+    files_touched: Vec<String>,
+    #[serde(default = "default_test_status")]
+    test_status: TestStatus,
+    test_summary: Option<String>,
+    #[serde(default)]
+    remaining_steps: Vec<String>,
+    #[serde(default)]
+    pitfalls: Vec<String>,
+    #[serde(default)]
+    note: String,
+}
+
+fn default_test_status() -> TestStatus {
+    TestStatus::Unknown
+}
+
+async fn record_checkpoint(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, kind, entity_id)): Path<(String, String, String)>,
+    Json(req): Json<RecordCheckpointReq>,
+) -> ApiResult<Json<ContextCapsule>> {
+    let pid = ProjectId(project_id);
+    let ek = parse_capsule_kind(&kind)?;
+    let actor = auth.actor_context();
+    let cap = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.record_checkpoint(
+                &actor,
+                CheckpointInput {
+                    project_id: pid,
+                    entity_kind: ek,
+                    entity_id,
+                    branch: req.branch,
+                    commit_sha: req.commit_sha,
+                    pr_url: req.pr_url,
+                    files_touched: req.files_touched,
+                    test_status: req.test_status,
+                    test_summary: req.test_summary,
+                    remaining_steps: req.remaining_steps,
+                    pitfalls: req.pitfalls,
+                    note: req.note,
+                },
+            )?)
+        })
+        .await?;
+    Ok(Json(cap))
+}
+
+async fn list_decisions(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<Vec<Decision>>> {
+    let pid = ProjectId(project_id);
+    let decs = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            Ok(store.list_decisions(&pid)?)
+        })
+        .await?;
+    Ok(Json(decs))
+}
+
+#[derive(Deserialize)]
+struct CreateDecisionReq {
+    question_id: Option<String>,
+    task_id: Option<String>,
+    epic_id: Option<String>,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    alternatives: Vec<String>,
+    #[serde(default = "default_dec_status")]
+    status: DecisionStatus,
+}
+
+fn default_dec_status() -> DecisionStatus {
+    DecisionStatus::Accepted
+}
+
+async fn create_decision(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Json(req): Json<CreateDecisionReq>,
+) -> ApiResult<(StatusCode, Json<Decision>)> {
+    let pid = ProjectId(project_id);
+    let actor = auth.actor_context();
+    let dec = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.create_decision(
+                &actor,
+                CreateDecisionInput {
+                    project_id: pid,
+                    question_id: req.question_id.map(estado_core::ids::QuestionId),
+                    task_id: req.task_id.map(TaskId),
+                    epic_id: req.epic_id.map(EpicId),
+                    title: req.title,
+                    body: req.body,
+                    alternatives: req.alternatives,
+                    status: req.status,
+                },
+            )?)
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(dec)))
+}
+
+#[derive(Deserialize)]
+struct SupersedeDecisionReq {
+    new_decision_id: String,
+}
+
+async fn supersede_decision(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, decision_id)): Path<(String, String)>,
+    Json(req): Json<SupersedeDecisionReq>,
+) -> ApiResult<Json<Decision>> {
+    let pid = ProjectId(project_id);
+    let old_id = DecisionId(decision_id);
+    let new_id = DecisionId(req.new_decision_id);
+    let actor = auth.actor_context();
+    let dec = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            Ok(store.supersede_decision(&actor, &old_id, &new_id)?)
+        })
+        .await?;
+    Ok(Json(dec))
+}

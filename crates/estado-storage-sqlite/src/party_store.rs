@@ -76,6 +76,9 @@ fn row_to_telemetry(r: &Row<'_>) -> rusqlite::Result<AgentTelemetry> {
         long_term_resets_at_ms: r.get("long_term_resets_at_ms")?,
         quota_state: parse_enum(&qs_s)?,
         current_task_id: r.get::<_, Option<String>>("current_task_id")?.map(TaskId),
+        approval_summary: r.get("approval_summary")?,
+        approval_since_ms: r.get("approval_since_ms")?,
+        approval_source: r.get("approval_source")?,
         last_heartbeat_at_ms: r.get("last_heartbeat_at_ms")?,
         updated_at_ms: r.get("updated_at_ms")?,
     })
@@ -490,6 +493,21 @@ impl PartyStore for SqliteStorage {
             ));
         }
         let now_ms = clock::now_ms();
+        let approval_summary = if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
+            input.approval_summary
+        } else {
+            None
+        };
+        let approval_since_ms = if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
+            Some(input.approval_since_ms.unwrap_or(now_ms))
+        } else {
+            None
+        };
+        let approval_source = if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
+            input.approval_source
+        } else {
+            None
+        };
         // Strictly ephemeral: writes ONLY to `agent_telemetry`, NEVER to `events`.
         self.inner.pool.write_tx(|tx| {
             tx.execute(
@@ -497,8 +515,10 @@ impl PartyStore for SqliteStorage {
                     principal_id, project_id, presence_state, delivery_mode,
                     short_term_pct, short_term_resets_at_ms,
                     long_term_pct, long_term_resets_at_ms,
-                    quota_state, current_task_id, last_heartbeat_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                    quota_state, current_task_id,
+                    approval_summary, approval_since_ms, approval_source,
+                    last_heartbeat_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
                  ON CONFLICT(principal_id) DO UPDATE SET
                     project_id = excluded.project_id,
                     presence_state = excluded.presence_state,
@@ -509,6 +529,9 @@ impl PartyStore for SqliteStorage {
                     long_term_resets_at_ms = excluded.long_term_resets_at_ms,
                     quota_state = excluded.quota_state,
                     current_task_id = excluded.current_task_id,
+                    approval_summary = excluded.approval_summary,
+                    approval_since_ms = excluded.approval_since_ms,
+                    approval_source = excluded.approval_source,
                     last_heartbeat_at_ms = excluded.last_heartbeat_at_ms,
                     updated_at_ms = excluded.updated_at_ms",
                 params![
@@ -522,6 +545,9 @@ impl PartyStore for SqliteStorage {
                     input.long_term_resets_at_ms,
                     input.quota_state.as_str(),
                     input.current_task_id.as_ref().map(|t| t.0.as_str()),
+                    approval_summary,
+                    approval_since_ms,
+                    approval_source,
                     now_ms,
                 ],
             )

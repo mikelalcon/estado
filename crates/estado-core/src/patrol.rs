@@ -473,6 +473,9 @@ mod tests {
             long_term_resets_at_ms: None,
             quota_state: QuotaState::Ok,
             current_task_id: None,
+            approval_summary: None,
+            approval_since_ms: None,
+            approval_source: None,
             last_heartbeat_at_ms: now - 5_000,
             updated_at_ms: now - 5_000,
         };
@@ -527,6 +530,9 @@ mod tests {
             long_term_resets_at_ms: None,
             quota_state: QuotaState::Low,
             current_task_id: None,
+            approval_summary: None,
+            approval_since_ms: None,
+            approval_source: None,
             last_heartbeat_at_ms: now - 5_000,
             updated_at_ms: now - 5_000,
         };

@@ -95,6 +95,9 @@ fn check_eligibility(
         if tel.presence_state == PresenceState::Offline {
             return Err("agent_offline");
         }
+        if tel.presence_state == PresenceState::AwaitingApproval {
+            return Err("awaiting_approval");
+        }
         if !allow_pull_only && tel.presence_state == PresenceState::PullOnly {
             return Err("pull_only_presence");
         }
@@ -160,6 +163,7 @@ pub fn score_candidate(task: &Task, cand: &DispatchCandidate) -> ScoredCandidate
         (Some(PresenceState::Active), _) | (None, DeliveryMode::Runner) => (10, "active_runner"),
         (None, DeliveryMode::Cron) => (5, "cron"),
         (Some(PresenceState::Offline), _) => (0, "offline"),
+        (Some(PresenceState::AwaitingApproval), _) => (-10, "awaiting_approval"),
     };
     if resp_pts != 0 {
         score += resp_pts;
@@ -309,6 +313,9 @@ mod tests {
             long_term_resets_at_ms: None,
             quota_state: QuotaState::derive(short_pct, None),
             current_task_id: None,
+            approval_summary: None,
+            approval_since_ms: None,
+            approval_source: None,
             last_heartbeat_at_ms: heartbeat_ms,
             updated_at_ms: heartbeat_ms,
         }

@@ -11,10 +11,15 @@ name = "estado"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
 clap.workspace = true
 estado-core = { path = "../estado-core" }
+estado-runner = { path = "../estado-runner" }
+estado-server = { path = "../estado-server" }
 estado-storage-sqlite = { path = "../estado-storage-sqlite" }
+estado-sync = { path = "../estado-sync" }
 serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

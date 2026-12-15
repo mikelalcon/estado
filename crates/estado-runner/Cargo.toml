@@ -7,3 +7,17 @@ license.workspace = true
 description = "Headless BYOA agent runner daemon (Codex/Claude/Agy) for Estado v2"
 
 [dependencies]
+estado-client = { path = "../estado-client" }
+estado-core = { path = "../estado-core" }
+futures-util.workspace = true
+libc = "0.2.191"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+estado-server = { path = "../estado-server" }
+estado-storage-sqlite = { path = "../estado-storage-sqlite" }
+tempfile.workspace = true

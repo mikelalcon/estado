@@ -191,6 +191,59 @@ enum Cmd {
     Pause { reason: Option<String> },
     /// Release the Emergency Brake and resume project execution.
     Unpause,
+    /// Manage external tracker sync connectors, quarantine triage & secret redaction checks.
+    Sync {
+        #[command(subcommand)]
+        sub: SyncCmd,
+    },
+    /// List or prune isolated git worktrees managed by `estado runner`.
+    Worktrees {
+        #[command(subcommand)]
+        sub: WorktreeCmd,
+    },
+    /// Emit native-wake & awaiting-approval hook JSON snippets for coding agents.
+    Hooks {
+        #[command(subcommand)]
+        sub: HooksCmd,
+    },
+    /// Run the Estado v2 HTTP/SSE + Web PWA server against this project's SQLite database.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7420")]
+        bind: String,
+        #[arg(long)]
+        web_dir: Option<PathBuf>,
+        #[arg(long, default_value = "local_solo")]
+        mode: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Show configured sync connectors for this project.
+    Status,
+    /// List quarantined untrusted inbound items (human-only air-gap).
+    Quarantine,
+    /// Dismiss a quarantined inbound item by ID.
+    Dismiss { id: String },
+    /// Test the mandatory outbound secret redactor against a sample string.
+    RedactCheck { text: String },
+}
+
+#[derive(Subcommand)]
+enum WorktreeCmd {
+    /// List runner worktrees for this project.
+    List,
+    /// Prune clean worktrees (dirty worktrees are preserved unless `--force-dirty` is set).
+    Prune {
+        #[arg(long)]
+        force_dirty: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HooksCmd {
+    /// Print hook configuration snippet for `claude`, `agy`, or `codex`.
+    Snippet { tool: String },
 }
 
 #[derive(Subcommand)]
@@ -1123,6 +1176,157 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             println!("PROJECT RESUMED");
             Ok(())
+        }
+        Cmd::Sync { sub } => match sub {
+            SyncCmd::Status => {
+                let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+                let sync_store =
+                    estado_sync::store::SyncStore::open(store.db_path()).map_err(|e| e.to_string())?;
+                let connectors = sync_store
+                    .list_connectors(&proj.id)
+                    .map_err(|e| e.to_string())?;
+                if connectors.is_empty() {
+                    println!("No external sync connectors configured for {}.", proj.slug);
+                } else {
+                    for c in connectors {
+                        println!(
+                            "{} [{}] {} policy={} enabled={}",
+                            c.id,
+                            c.provider.as_str(),
+                            c.name,
+                            c.inbound_trust_policy.as_str(),
+                            c.enabled
+                        );
+                    }
+                }
+                Ok(())
+            }
+            SyncCmd::Quarantine => {
+                let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+                let sync_store =
+                    estado_sync::store::SyncStore::open(store.db_path()).map_err(|e| e.to_string())?;
+                let caller = estado_sync::store::CallerAuth::human(actor.actor_principal_id, None);
+                let items = estado_sync::trust::list_quarantine_for_human(
+                    &sync_store,
+                    &caller,
+                    &proj.id,
+                    Some(estado_sync::store::QuarantineStatus::Pending),
+                )
+                    .map_err(|e| e.to_string())?;
+                if items.is_empty() {
+                    println!("Quarantine is empty.");
+                } else {
+                    for it in items {
+                        println!(
+                            "{} [{}] author={} ({}) reason={}",
+                            it.id,
+                            it.payload_kind,
+                            it.external_author_handle.as_deref().unwrap_or("unknown"),
+                            it.external_author_id,
+                            it.reason
+                        );
+                    }
+                }
+                Ok(())
+            }
+            SyncCmd::Dismiss { id } => {
+                let (store, _, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+                let sync_store =
+                    estado_sync::store::SyncStore::open(store.db_path()).map_err(|e| e.to_string())?;
+                let caller = estado_sync::store::CallerAuth::human(actor.actor_principal_id, None);
+                estado_sync::trust::dismiss_quarantine_item(&sync_store, &caller, &id)
+                    .map_err(|e| e.to_string())?;
+                println!("Dismissed quarantine item {id}");
+                Ok(())
+            }
+            SyncCmd::RedactCheck { text } => {
+                let (redacted, report) = estado_sync::redactor::redact_secrets(&text);
+                println!("redacted_count={}", report.redacted_count);
+                if !report.rules_triggered.is_empty() {
+                    println!("rules={}", report.rules_triggered.join(","));
+                }
+                println!("{redacted}");
+                Ok(())
+            }
+        },
+        Cmd::Worktrees { sub } => {
+            let (_store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let mgr = estado_runner::WorktreeManager::default_home().map_err(|e| e.to_string())?;
+            match sub {
+                WorktreeCmd::List => {
+                    let list = mgr.list_worktrees(&proj.id.0).map_err(|e| e.to_string())?;
+                    if list.is_empty() {
+                        println!("No managed worktrees for {}.", proj.slug);
+                    } else {
+                        for w in list {
+                            println!(
+                                "{} branch={} dirty={}",
+                                w.path.display(),
+                                w.branch.as_deref().unwrap_or("(detached)"),
+                                w.dirty
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                WorktreeCmd::Prune { force_dirty } => {
+                    let root = project::main_worktree_path(
+                        cli.dir.as_deref().unwrap_or_else(|| Path::new(".")),
+                    );
+                    let rep = mgr
+                        .prune_worktrees(&root, &proj.id.0, force_dirty)
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "Pruned {} worktrees (preserved {} dirty)",
+                        rep.removed.len(),
+                        rep.preserved_dirty.len()
+                    );
+                    Ok(())
+                }
+            }
+        }
+        Cmd::Hooks { sub } => match sub {
+            HooksCmd::Snippet { tool } => {
+                let snippet = estado_runner::generate_hook_snippets(&tool);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snippet).map_err(|e| e.to_string())?
+                );
+                Ok(())
+            }
+        },
+        Cmd::Serve {
+            bind,
+            web_dir,
+            mode,
+        } => {
+            let (store, _, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let server_mode = match mode.as_str() {
+                "team" => estado_server::ServerMode::Team,
+                _ => estado_server::ServerMode::LocalSolo,
+            };
+            let cfg = estado_server::ServerConfig {
+                mode: server_mode,
+                public_base_url: format!("http://{bind}"),
+                web_dist_dir: web_dir,
+                ..estado_server::ServerConfig::default()
+            };
+            let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
+            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            rt.block_on(async move {
+                let _workers = estado_server::patrol_worker::spawn_background_workers(state.clone());
+                let app = estado_server::build_router(state);
+                let listener = tokio::net::TcpListener::bind(&bind)
+                    .await
+                    .map_err(|e| format!("bind {bind}: {e}"))?;
+                println!("Estado v2 server listening on http://{bind}");
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = tokio::signal::ctrl_c().await;
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+            })
         }
     }
 }
