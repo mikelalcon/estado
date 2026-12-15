@@ -8,6 +8,7 @@ import {
   FolderGit2,
   GitBranch,
   MoveRight,
+  Plus,
   Scissors,
   Target,
   TrendingUp,
@@ -132,6 +133,88 @@ export function OverviewView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Create Milestone / Create Epic modals
+  const [showNewMilestone, setShowNewMilestone] = useState(false);
+  const [msTitle, setMsTitle] = useState("");
+  const [msSlug, setMsSlug] = useState("");
+  const [msSlugEdited, setMsSlugEdited] = useState(false);
+  const [msTargetDate, setMsTargetDate] = useState("");
+
+  const [showNewEpic, setShowNewEpic] = useState(false);
+  const [epTitle, setEpTitle] = useState("");
+  const [epOutcome, setEpOutcome] = useState("");
+  const [epMilestoneId, setEpMilestoneId] = useState("");
+  const [epPriority, setEpPriority] = useState(2);
+
+  const slugify = (val: string) =>
+    val
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+
+  const openNewMilestone = () => {
+    setMsTitle("");
+    setMsSlug("");
+    setMsSlugEdited(false);
+    setMsTargetDate("");
+    setShowNewMilestone(true);
+  };
+
+  const openNewEpic = (defaultMilestoneId = "") => {
+    setEpTitle("");
+    setEpOutcome("");
+    setEpMilestoneId(defaultMilestoneId || milestones[0]?.id || "");
+    setEpPriority(2);
+    setShowNewEpic(true);
+  };
+
+  const handleCreateMilestone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = msTitle.trim();
+    if (!title) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const slug = (msSlug.trim() || slugify(title) || `ms-${Date.now()}`);
+      await transport.createMilestone(project.id, {
+        slug,
+        title,
+        target_date: msTargetDate.trim() || null,
+      });
+      setShowNewMilestone(false);
+      await onRefresh();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to create milestone",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateEpic = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = epTitle.trim();
+    if (!title) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await transport.createEpic(project.id, {
+        title,
+        outcome: epOutcome.trim(),
+        milestone_id: epMilestoneId || null,
+        priority: epPriority,
+      });
+      setShowNewEpic(false);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create epic");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const taskById = new Map(tasks.map((t) => [t.id, t]));
   const epicRollupById = new Map(
     metrics.epic_rollups.map((r) => [r.epic_id, r]),
@@ -236,6 +319,37 @@ export function OverviewView({
 
   return (
     <div className="w-full space-y-5 p-5">
+      {/* Overview Top Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
+        <div>
+          <h1 className="text-sm font-medium text-zinc-100">
+            {project.name} — Overview
+          </h1>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            Milestones, outcome-driven epics, deterministic pace, and burnup
+            ledger.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={openNewMilestone}
+            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800"
+          >
+            <Plus className="h-3.5 w-3.5 text-indigo-400" />
+            New Milestone
+          </button>
+          <button
+            type="button"
+            onClick={() => openNewEpic()}
+            className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-2.5 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            New Epic
+          </button>
+        </div>
+      </div>
+
       {error && (
         <div className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -419,6 +533,36 @@ export function OverviewView({
           </span>
         </div>
 
+        {milestones.length === 0 && unassignedEpics.length === 0 && (
+          <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-900/20 px-6 py-10 text-center">
+            <div className="text-sm font-medium text-zinc-200">
+              No milestones or epics yet
+            </div>
+            <p className="mt-1 text-xs text-zinc-500">
+              Structure your project with a target milestone or create your
+              first outcome-driven epic.
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={openNewMilestone}
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+              >
+                <Plus className="h-3.5 w-3.5 text-indigo-400" />
+                New Milestone
+              </button>
+              <button
+                type="button"
+                onClick={() => openNewEpic()}
+                className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                New Epic
+              </button>
+            </div>
+          </div>
+        )}
+
         {milestones.map((ms) => {
           const mr = msRollupById.get(ms.id);
           const pct = mr?.pct ?? (ms.status === "done" ? 100 : 0);
@@ -494,8 +638,16 @@ export function OverviewView({
               {/* Epics inside Milestone */}
               <div className="divide-y divide-zinc-800/70">
                 {msEpics.length === 0 ? (
-                  <div className="px-4 py-3 text-xs text-zinc-500">
-                    No epics assigned to this milestone yet.
+                  <div className="flex items-center justify-between gap-2 px-4 py-3 text-xs text-zinc-500">
+                    <span>No epics assigned to this milestone yet.</span>
+                    <button
+                      type="button"
+                      onClick={() => openNewEpic(ms.id)}
+                      className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Add Epic
+                    </button>
                   </div>
                 ) : (
                   msEpics.map((epic) => {
@@ -631,6 +783,181 @@ export function OverviewView({
           </div>
         )}
       </section>
+
+      {/* CREATE MILESTONE MODAL */}
+      {showNewMilestone && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="flex items-center gap-2 text-sm font-medium text-zinc-100">
+                <Flag className="h-4 w-4 text-indigo-400" />
+                New Milestone
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowNewMilestone(false)}
+                className="rounded p-1 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateMilestone} className="space-y-3">
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">Title</label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={msTitle}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setMsTitle(next);
+                    if (!msSlugEdited) setMsSlug(slugify(next));
+                  }}
+                  placeholder="e.g. v2 Alpha — Launch Readiness"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-zinc-400">Slug</label>
+                  <input
+                    type="text"
+                    required
+                    value={msSlug}
+                    onChange={(e) => {
+                      setMsSlugEdited(true);
+                      setMsSlug(e.target.value);
+                    }}
+                    placeholder="v2-alpha"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-zinc-400">
+                    Target Date (optional)
+                  </label>
+                  <input
+                    type="date"
+                    value={msTargetDate}
+                    onChange={(e) => setMsTargetDate(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowNewMilestone(false)}
+                  className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || !msTitle.trim()}
+                  className="rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white disabled:opacity-50"
+                >
+                  {busy ? "Creating..." : "Create Milestone"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* CREATE EPIC MODAL */}
+      {showNewEpic && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="flex items-center gap-2 text-sm font-medium text-zinc-100">
+                <FolderGit2 className="h-4 w-4 text-emerald-400" />
+                New Epic
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowNewEpic(false)}
+                className="rounded p-1 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateEpic} className="space-y-3">
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">Title</label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={epTitle}
+                  onChange={(e) => setEpTitle(e.target.value)}
+                  placeholder="e.g. Native-Wake Runner & Worktrees"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">
+                  Outcome (what this enables)
+                </label>
+                <input
+                  type="text"
+                  value={epOutcome}
+                  onChange={(e) => setEpOutcome(e.target.value)}
+                  placeholder="Clear deliverable outcome for users or agents..."
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-zinc-400">Milestone</label>
+                  <select
+                    value={epMilestoneId}
+                    onChange={(e) => setEpMilestoneId(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                  >
+                    <option value="">(Backlog — No Milestone)</option>
+                    {milestones.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        MS{m.num} · {m.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-zinc-400">Priority</label>
+                  <select
+                    value={epPriority}
+                    onChange={(e) => setEpPriority(Number(e.target.value))}
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                  >
+                    <option value={0}>P0 — Critical</option>
+                    <option value={1}>P1 — High</option>
+                    <option value={2}>P2 — Normal</option>
+                    <option value={3}>P3 — Low</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowNewEpic(false)}
+                  className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy || !epTitle.trim()}
+                  className="rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white disabled:opacity-50"
+                >
+                  {busy ? "Creating..." : "Create Epic"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* PARENT CLOSING GUARD MODAL */}
       {closingGuard && (

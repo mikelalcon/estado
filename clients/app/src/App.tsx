@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   BarChart3,
   Bot,
   CloudOff,
@@ -14,11 +15,14 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Play,
+  Plus,
   QrCode,
   Search,
+  Settings,
   Sparkles,
   Terminal,
   Wifi,
+  X,
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
 import { BoardView } from "./components/BoardView";
@@ -30,12 +34,15 @@ import { PartyDrawer } from "./components/PartyDrawer";
 import { RoomsView } from "./components/RoomsView";
 import { SearchModal } from "./components/SearchModal";
 import { ServerSwitcher } from "./components/ServerSwitcher";
+import { SettingsView } from "./components/SettingsView";
 import { createDemoTransport, createTransport } from "./transport";
 import type { ConnectionState, EstadoTransport } from "./transport/types";
 import type {
   AgentRosterEntry,
   AuthMeResponse,
   CalmInboxResponse,
+  CodeMode,
+  InboundTrustPolicy,
   Project,
   ProjectOverviewResponse,
   Question,
@@ -43,7 +50,7 @@ import type {
   Task,
 } from "./types/estado";
 
-type TabKey = "inbox" | "overview" | "board" | "rooms" | "insights";
+type TabKey = "inbox" | "overview" | "board" | "rooms" | "insights" | "settings";
 
 const EMPTY_INBOX: CalmInboxResponse = {
   blocking: [],
@@ -76,6 +83,63 @@ export function App() {
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+
+  // Create Project modal state
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [newProjName, setNewProjName] = useState("");
+  const [newProjSlug, setNewProjSlug] = useState("");
+  const [newProjSlugEdited, setNewProjSlugEdited] = useState(false);
+  const [newProjDesc, setNewProjDesc] = useState("");
+  const [newProjCodeMode, setNewProjCodeMode] = useState<CodeMode>("local_git");
+  const [newProjTrustPolicy, setNewProjTrustPolicy] =
+    useState<InboundTrustPolicy>("project_members_only");
+  const [newProjBusy, setNewProjBusy] = useState(false);
+  const [newProjError, setNewProjError] = useState<string | null>(null);
+
+  const openNewProjectModal = () => {
+    setNewProjName("");
+    setNewProjSlug("");
+    setNewProjSlugEdited(false);
+    setNewProjDesc("");
+    setNewProjCodeMode("local_git");
+    setNewProjTrustPolicy("project_members_only");
+    setNewProjError(null);
+    setNewProjectOpen(true);
+  };
+
+  const slugifyProject = (val: string) =>
+    val
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newProjName.trim();
+    if (!name) return;
+    setNewProjBusy(true);
+    setNewProjError(null);
+    try {
+      const slug = newProjSlug.trim() || slugifyProject(name) || `project-${Date.now()}`;
+      const created = await transport.createProject({
+        slug,
+        name,
+        description: newProjDesc.trim() || undefined,
+        code_mode: newProjCodeMode,
+        inbound_trust_policy: newProjTrustPolicy,
+      });
+      setNewProjectOpen(false);
+      setActiveProjectId(created.id);
+      await refreshWorkspace(created.id);
+    } catch (err) {
+      setNewProjError(
+        err instanceof Error ? err.message : "Failed to create project",
+      );
+    } finally {
+      setNewProjBusy(false);
+    }
+  };
 
   const [connState, setConnState] = useState<ConnectionState>(
     transport.getConnectionState(),
@@ -340,6 +404,7 @@ export function App() {
           },
         ]
       : []),
+    { key: "settings", label: "Settings", icon: Settings },
   ];
 
   const presenceDotClass = (presence?: string) => {
@@ -490,38 +555,59 @@ export function App() {
         {/* Scrollable Middle: Projects + Live Party Roster */}
         <div className="mt-3 min-h-0 flex-1 space-y-4 overflow-y-auto px-2 pb-3">
           {/* Projects */}
-          {projects.length > 0 && !sidebarCollapsed && (
+          {!sidebarCollapsed && (
             <div>
-              <div className="px-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-600">
-                Projects
+              <div className="flex items-center justify-between px-2 pb-1">
+                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-600">
+                  Projects
+                </span>
+                <button
+                  type="button"
+                  onClick={openNewProjectModal}
+                  title="New Project"
+                  className="rounded p-0.5 text-zinc-500 transition hover:bg-zinc-900 hover:text-zinc-200"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <div className="space-y-0.5">
-                {projects.map((p) => {
-                  const isActive = p.id === activeProjectId;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => setActiveProjectId(p.id)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
-                        isActive
-                          ? "bg-zinc-900 text-zinc-100 ring-1 ring-inset ring-zinc-800"
-                          : "text-zinc-400 hover:bg-zinc-900/60 hover:text-zinc-200"
-                      }`}
-                    >
-                      <span className="inline-flex min-w-0 items-center gap-2">
-                        <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-                        <span className="truncate">{p.name}</span>
-                      </span>
-                      {p.paused && (
-                        <span className="shrink-0 rounded bg-rose-500/20 px-1 py-0.2 font-mono text-[9px] text-rose-300">
-                          PAUSED
+              {projects.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={openNewProjectModal}
+                  className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-zinc-800 bg-zinc-900/40 px-2.5 py-2 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-100"
+                >
+                  <Plus className="h-3.5 w-3.5 text-emerald-400" />
+                  Create First Project
+                </button>
+              ) : (
+                <div className="space-y-0.5">
+                  {projects.map((p) => {
+                    const isActive = p.id === activeProjectId;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setActiveProjectId(p.id)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
+                          isActive
+                            ? "bg-zinc-900 text-zinc-100 ring-1 ring-inset ring-zinc-800"
+                            : "text-zinc-400 hover:bg-zinc-900/60 hover:text-zinc-200"
+                        }`}
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-2">
+                          <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                          <span className="truncate">{p.name}</span>
                         </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
+                        {p.paused && (
+                          <span className="shrink-0 rounded bg-rose-500/20 px-1 py-0.2 font-mono text-[9px] text-rose-300">
+                            PAUSED
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -550,9 +636,14 @@ export function App() {
               {!sidebarCollapsed && (
                 <div className="mt-1 space-y-0.5">
                   {agents.length === 0 ? (
-                    <div className="px-2.5 py-1 text-[11px] text-zinc-600">
-                      No active agents joined
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPartyOpen(true)}
+                      className="flex w-full items-center gap-1.5 rounded-md px-2.5 py-1 text-left text-[11px] text-zinc-500 transition hover:bg-zinc-900 hover:text-zinc-200"
+                    >
+                      <Plus className="h-3 w-3 text-emerald-400" />
+                      Add first BYOA agent
+                    </button>
                   ) : (
                     agents.map((entry) => {
                       const pres = entry.telemetry?.presence_state;
@@ -694,7 +785,7 @@ export function App() {
               onServerChanged={() => void refreshWorkspace()}
             />
           )}
-          {projects.length > 0 && (
+          {projects.length > 0 ? (
             <select
               value={activeProjectId ?? ""}
               onChange={(e) => setActiveProjectId(e.target.value)}
@@ -706,7 +797,15 @@ export function App() {
                 </option>
               ))}
             </select>
-          )}
+          ) : null}
+          <button
+            type="button"
+            onClick={openNewProjectModal}
+            title="New Project"
+            className="rounded border border-zinc-800 bg-zinc-900 p-1 text-zinc-300 hover:text-zinc-100"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
         </div>
 
         <nav className="flex items-center gap-0.5">
@@ -842,6 +941,41 @@ export function App() {
             {activeTab === "insights" && activeProjectId && insightsCount > 0 && (
               <InsightsView transport={transport} projectId={activeProjectId} />
             )}
+
+            {activeTab === "settings" && activeProject && (
+              <SettingsView
+                transport={transport}
+                project={activeProject}
+                currentPrincipal={auth.principal}
+                agents={agents}
+                insightsCount={insightsCount}
+                onRefresh={() => refreshWorkspace()}
+                onOpenInsights={() => setActiveTab("insights")}
+              />
+            )}
+
+            {!activeProject && activeTab !== "inbox" && (
+              <div className="flex h-full items-center justify-center p-6">
+                <div className="max-w-sm space-y-3 rounded-xl border border-dashed border-zinc-800 bg-zinc-900/25 p-6 text-center">
+                  <FolderGit2 className="mx-auto h-6 w-6 text-zinc-500" />
+                  <div className="text-sm font-medium text-zinc-200">
+                    No projects yet
+                  </div>
+                  <p className="text-xs text-zinc-500">
+                    Create your first project to organize milestones, epics,
+                    tasks, BYOA agents, and quality gates.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={openNewProjectModal}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Create First Project
+                  </button>
+                </div>
+              </div>
+            )}
           </main>
 
           {/* DOCKED RIGHT PARTY PANEL (desktop split pane / mobile slide-over) */}
@@ -858,6 +992,137 @@ export function App() {
       </div>
 
       {/* MODALS */}
+      {newProjectOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-950 p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <span className="flex items-center gap-2 text-sm font-medium text-zinc-100">
+                <FolderGit2 className="h-4 w-4 text-emerald-400" />
+                New Project
+              </span>
+              <button
+                type="button"
+                onClick={() => setNewProjectOpen(false)}
+                className="rounded p-1 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {newProjError && (
+              <div className="mb-3 flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                {newProjError}
+              </div>
+            )}
+
+            <form onSubmit={handleCreateProject} className="space-y-3">
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">
+                  Project Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={newProjName}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setNewProjName(next);
+                    if (!newProjSlugEdited) setNewProjSlug(slugifyProject(next));
+                  }}
+                  placeholder="e.g. Estado Core"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">Slug</label>
+                <input
+                  type="text"
+                  required
+                  value={newProjSlug}
+                  onChange={(e) => {
+                    setNewProjSlugEdited(true);
+                    setNewProjSlug(e.target.value);
+                  }}
+                  placeholder="estado-core"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">
+                  Description (optional)
+                </label>
+                <input
+                  type="text"
+                  value={newProjDesc}
+                  onChange={(e) => setNewProjDesc(e.target.value)}
+                  placeholder="Short project summary..."
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-zinc-400">Code Mode</label>
+                  <select
+                    value={newProjCodeMode}
+                    onChange={(e) =>
+                      setNewProjCodeMode(e.target.value as CodeMode)
+                    }
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                  >
+                    <option value="local_git">local_git</option>
+                    <option value="github">github</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-zinc-400">
+                    Inbound Trust Policy
+                  </label>
+                  <select
+                    value={newProjTrustPolicy}
+                    onChange={(e) =>
+                      setNewProjTrustPolicy(
+                        e.target.value as InboundTrustPolicy,
+                      )
+                    }
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                  >
+                    <option value="project_members_only">
+                      project_members_only
+                    </option>
+                    <option value="repo_collaborators">
+                      repo_collaborators
+                    </option>
+                    <option value="outbound_only">outbound_only</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setNewProjectOpen(false)}
+                  className="rounded-lg border border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={newProjBusy || !newProjName.trim()}
+                  className="rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white disabled:opacity-50"
+                >
+                  {newProjBusy ? "Creating..." : "Create Project"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {pairModalOpen && (
         <PairDeviceModal
           transport={transport}

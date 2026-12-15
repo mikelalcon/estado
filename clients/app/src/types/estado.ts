@@ -537,3 +537,192 @@ export interface InsightReport {
     promoted?: boolean;
   }>;
 }
+
+// --- Governance: Credentials, Invites, Harnesses & Analyst ---
+
+export type CredentialKind =
+  | "local_auto"
+  | "web_session"
+  | "user_device"
+  | "agent_session"
+  | "agent_pat"
+  | "subagent_ro";
+
+export interface CredentialRecord {
+  id: string;
+  principal_id: string;
+  owner_principal_id: string | null;
+  kind: CredentialKind;
+  token_prefix: string;
+  name: string;
+  scopes: string[];
+  project_id: string | null;
+  session_id: string | null;
+  parent_session_id: string | null;
+  sliding_ttl_secs: number;
+  idle_expires_at_ms: number;
+  absolute_expires_at_ms: number;
+  last_used_at_ms: number | null;
+  revoked_at_ms: number | null;
+  revoked_by: string | null;
+  created_at_ms: number;
+}
+
+export interface MintAgentTokenResponse {
+  credential: CredentialRecord;
+  token: string;
+}
+
+export interface RevokeCredentialResponse {
+  revoked: boolean;
+  closed_streams: number;
+}
+
+export interface InviteRecord {
+  id: string;
+  server_role: ServerRole;
+  project_id: string | null;
+  project_role: ProjectRole | null;
+  suggested_handle: string | null;
+  email_hint: string | null;
+  created_by: string;
+  expires_at_ms: number;
+  consumed_at_ms: number | null;
+  consumed_by: string | null;
+  created_at_ms: number;
+}
+
+export interface CreateInviteResponse {
+  invite: InviteRecord;
+  invite_token: string;
+  invite_url: string;
+}
+
+export type PolicyLayer =
+  | "org_baseline"
+  | "server_preset"
+  | "repo_yaml"
+  | "project_db";
+
+export type HarnessPreset =
+  | "minimal"
+  | "solo_subagent_review"
+  | "team_peer_review"
+  | "multi_specialist";
+
+export type IndependenceLevel =
+  | "distinct_session"
+  | "distinct_tool"
+  | "distinct_owner";
+
+export type MergeTrigger =
+  | "manual"
+  | "auto_after_ci"
+  | "auto_after_peer_review"
+  | "human_approval_then_auto_merge";
+
+export type HarnessGateKind =
+  | {
+      kind: "deterministic_check";
+      commands: string[];
+      require_github_ci: boolean;
+    }
+  | {
+      kind: "independent_review";
+      independence: IndependenceLevel;
+      require_subagent_ro: boolean;
+    }
+  | {
+      kind: "specialist_pipeline";
+      specialists: string[];
+      spawn_fix_subtasks: boolean;
+    }
+  | {
+      kind: "human_approval";
+      min_approvals: number;
+      require_project_admin: boolean;
+    }
+  | {
+      kind: "pr_merge";
+      trigger: MergeTrigger;
+      require_small_pr: boolean;
+    };
+
+export interface ScopeMatcherSpec {
+  entity_kinds: string[];
+  path_globs: string[];
+  area_tags: string[];
+  min_priority: number | null;
+  min_size: string | null;
+}
+
+export interface HarnessRule {
+  id: string;
+  name: string;
+  scope: ScopeMatcherSpec;
+  gate: HarnessGateKind;
+  required: boolean;
+  locked: boolean;
+}
+
+export interface HarnessPolicySpec {
+  version: number;
+  auto_complete_on_pass: boolean;
+  max_gate_retries: number;
+  rules: HarnessRule[];
+  disabled_rules?: string[];
+}
+
+export interface CompiledHarness {
+  version: number;
+  auto_complete_on_pass: boolean;
+  max_gate_retries: number;
+  rules: HarnessRule[];
+  locked_rule_ids: string[];
+  locked_max_gate_retries: number | null;
+  applied_layers: PolicyLayer[];
+}
+
+export interface StoredPolicyLayer {
+  id: string;
+  project_id: string;
+  layer: PolicyLayer;
+  locked: boolean;
+  yaml_text: string;
+  trusted_source: string;
+  updated_by: string;
+  updated_at_ms: number;
+}
+
+export interface HarnessPresetEntry {
+  id: HarnessPreset | string;
+  description: string;
+  yaml: string;
+  policy: HarnessPolicySpec;
+  compiled: CompiledHarness;
+}
+
+export interface ProjectHarnessResponse {
+  layers: StoredPolicyLayer[];
+  compiled: CompiledHarness;
+}
+
+export interface PutHarnessLayerResponse {
+  layer: StoredPolicyLayer;
+  compiled: CompiledHarness;
+}
+
+export interface JoinAgentResponse {
+  agent: ProjectAgent;
+  principal?: Principal;
+  credential?: CredentialRecord;
+  token: string;
+  subagent_ro?: boolean;
+}
+
+export interface RunAnalystResponse {
+  skipped: boolean;
+  reason?: string;
+  meaningful_events?: number;
+  report: unknown | null;
+}

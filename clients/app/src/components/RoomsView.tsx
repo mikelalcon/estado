@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowUpRight,
   Bell,
   BellOff,
@@ -9,6 +10,7 @@ import {
   Plus,
   Send,
   Sparkles,
+  X,
 } from "lucide-react";
 import {
   buildMentionCandidates,
@@ -62,6 +64,9 @@ export function RoomsView({
   const [newRoomName, setNewRoomName] = useState("");
   const [newRoomWatch, setNewRoomWatch] = useState(false);
   const [newThreadTitle, setNewThreadTitle] = useState("");
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [creatingThread, setCreatingThread] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   // Promote message popover
   const [promoteMsgId, setPromoteMsgId] = useState<string | null>(null);
@@ -71,33 +76,52 @@ export function RoomsView({
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const loadRooms = async () => {
-    const list = await transport.listRooms(projectId);
-    setRooms(list);
-    if (!selectedRoomId && list.length > 0) {
-      setSelectedRoomId(list[0].id);
+    try {
+      const list = await transport.listRooms(projectId);
+      setRooms(list);
+      if (
+        list.length > 0 &&
+        (!selectedRoomId || !list.some((r) => r.id === selectedRoomId))
+      ) {
+        setSelectedRoomId(list[0].id);
+      } else if (list.length === 0) {
+        setSelectedRoomId(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load rooms");
     }
   };
 
   const loadThreads = async (roomId: string | null) => {
-    const list = await transport.listThreads(projectId, roomId ?? undefined);
-    setThreads(list);
-    if (initialThreadId && list.some((t) => t.id === initialThreadId)) {
-      setSelectedThreadId(initialThreadId);
-    } else if (
-      !selectedThreadId ||
-      !list.some((t) => t.id === selectedThreadId)
-    ) {
-      setSelectedThreadId(list[0]?.id ?? null);
+    try {
+      const list = await transport.listThreads(projectId, roomId ?? undefined);
+      setThreads(list);
+      if (initialThreadId && list.some((t) => t.id === initialThreadId)) {
+        setSelectedThreadId(initialThreadId);
+      } else if (
+        !selectedThreadId ||
+        !list.some((t) => t.id === selectedThreadId)
+      ) {
+        setSelectedThreadId(list[0]?.id ?? null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load threads");
     }
   };
 
   const loadThreadDetails = async (threadId: string) => {
-    const [msgs, subs] = await Promise.all([
-      transport.listMessages(projectId, threadId),
-      transport.listThreadSubscriptions(projectId, threadId),
-    ]);
-    setMessages(msgs);
-    setSubscriptions(subs);
+    try {
+      const [msgs, subs] = await Promise.all([
+        transport.listMessages(projectId, threadId),
+        transport.listThreadSubscriptions(projectId, threadId),
+      ]);
+      setMessages(msgs);
+      setSubscriptions(subs);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load thread messages",
+      );
+    }
   };
 
   useEffect(() => {
@@ -180,11 +204,14 @@ export function RoomsView({
     e.preventDefault();
     if (!selectedThreadId || !draft.trim()) return;
     setSending(true);
+    setError(null);
     try {
       await transport.postMessage(projectId, selectedThreadId, draft.trim());
       setDraft("");
       setMentionQuery(null);
       await loadThreadDetails(selectedThreadId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send message");
     } finally {
       setSending(false);
     }
@@ -198,54 +225,84 @@ export function RoomsView({
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, "-")
       .replace(/^-|-$/g, "");
-    const created = await transport.createRoom(projectId, {
-      slug: slug || "room",
-      name: clean,
-      coordinator_watch: newRoomWatch,
-    });
-    setNewRoomName("");
-    setNewRoomWatch(false);
-    setShowNewRoom(false);
-    await loadRooms();
-    setSelectedRoomId(created.id);
+    setCreatingRoom(true);
+    setError(null);
+    try {
+      const created = await transport.createRoom(projectId, {
+        slug: slug || "room",
+        name: clean,
+        coordinator_watch: newRoomWatch,
+      });
+      setNewRoomName("");
+      setNewRoomWatch(false);
+      setShowNewRoom(false);
+      await loadRooms();
+      setSelectedRoomId(created.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create room");
+    } finally {
+      setCreatingRoom(false);
+    }
   };
 
   const handleCreateThread = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedRoomId || !newThreadTitle.trim()) return;
-    const created = await transport.createRoomThread(
-      projectId,
-      selectedRoomId,
-      newThreadTitle.trim(),
-    );
-    setNewThreadTitle("");
-    await loadThreads(selectedRoomId);
-    setSelectedThreadId(created.id);
+    setCreatingThread(true);
+    setError(null);
+    try {
+      const created = await transport.createRoomThread(
+        projectId,
+        selectedRoomId,
+        newThreadTitle.trim(),
+      );
+      setNewThreadTitle("");
+      await loadThreads(selectedRoomId);
+      setSelectedThreadId(created.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create thread");
+    } finally {
+      setCreatingThread(false);
+    }
   };
 
   const handleToggleMySub = async () => {
     if (!selectedThreadId) return;
-    await transport.updateThreadSubscription(
-      projectId,
-      selectedThreadId,
-      amSubscribed ? "muted" : "subscribed",
-    );
-    await loadThreadDetails(selectedThreadId);
+    setError(null);
+    try {
+      await transport.updateThreadSubscription(
+        projectId,
+        selectedThreadId,
+        amSubscribed ? "muted" : "subscribed",
+      );
+      await loadThreadDetails(selectedThreadId);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to update subscription",
+      );
+    }
   };
 
   const handlePromote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!promoteMsgId || !promoteTitle.trim()) return;
-    await transport.promoteMessage(
-      projectId,
-      promoteMsgId,
-      promoteKind,
-      promoteTitle.trim(),
-    );
-    setPromoteMsgId(null);
-    setPromoteTitle("");
-    if (selectedThreadId) await loadThreadDetails(selectedThreadId);
-    await onRefreshProject();
+    setError(null);
+    try {
+      await transport.promoteMessage(
+        projectId,
+        promoteMsgId,
+        promoteKind,
+        promoteTitle.trim(),
+      );
+      setPromoteMsgId(null);
+      setPromoteTitle("");
+      if (selectedThreadId) await loadThreadDetails(selectedThreadId);
+      await onRefreshProject();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to promote message",
+      );
+    }
   };
 
   const activeThread = threads.find((t) => t.id === selectedThreadId) ?? null;
@@ -263,10 +320,11 @@ export function RoomsView({
             <button
               type="button"
               onClick={() => setShowNewRoom((v) => !v)}
-              className="rounded p-0.5 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
-              title="New Room"
+              className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+              title="Create a new room"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-3 w-3" />
+              Room
             </button>
           </div>
 
@@ -277,10 +335,12 @@ export function RoomsView({
             >
               <input
                 type="text"
+                required
+                autoFocus
                 value={newRoomName}
                 onChange={(e) => setNewRoomName(e.target.value)}
-                placeholder="room-name"
-                className="w-full rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus:outline-none"
+                placeholder="Room name (e.g. architecture)"
+                className="w-full rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
               />
               <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
                 <input
@@ -292,9 +352,10 @@ export function RoomsView({
               </label>
               <button
                 type="submit"
-                className="w-full rounded bg-zinc-100 py-1 text-[11px] font-medium text-zinc-950"
+                disabled={creatingRoom || !newRoomName.trim()}
+                className="w-full rounded bg-zinc-100 py-1 text-[11px] font-medium text-zinc-950 hover:bg-white disabled:opacity-50"
               >
-                Create Room
+                {creatingRoom ? "Creating..." : "Create Room"}
               </button>
             </form>
           )}
@@ -335,14 +396,22 @@ export function RoomsView({
             Threads
           </div>
           {selectedRoomId && (
-            <form onSubmit={handleCreateThread} className="mb-2 flex gap-1">
+            <form onSubmit={handleCreateThread} className="mb-2 flex gap-1.5">
               <input
                 type="text"
                 value={newThreadTitle}
                 onChange={(e) => setNewThreadTitle(e.target.value)}
-                placeholder="+ New thread..."
-                className="w-full rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-700 focus:outline-none"
+                placeholder="New thread title..."
+                className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-700 focus:outline-none"
               />
+              <button
+                type="submit"
+                disabled={creatingThread || !newThreadTitle.trim()}
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-zinc-100 px-2 py-1 text-[11px] font-medium text-zinc-950 transition hover:bg-white disabled:opacity-40"
+              >
+                <Plus className="h-3 w-3" />
+                Create
+              </button>
             </form>
           )}
           <div className="flex-1 space-y-1 overflow-y-auto">
@@ -374,6 +443,21 @@ export function RoomsView({
 
       {/* Main Thread Pane */}
       <div className="flex min-w-0 flex-1 flex-col bg-zinc-950">
+        {error && (
+          <div className="mx-4 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              {error}
+            </span>
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              className="rounded p-0.5 text-rose-300 hover:text-rose-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         {activeThread ? (
           <>
             {/* Thread Header + Subscribed-Agent Transparency Strip */}
@@ -575,8 +659,63 @@ export function RoomsView({
             </div>
           </>
         ) : (
-          <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
-            Select or create a thread to start collaborating.
+          <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+            {rooms.length === 0 ? (
+              <div className="max-w-sm space-y-3 rounded-xl border border-dashed border-zinc-800 bg-zinc-900/20 p-6">
+                <Hash className="mx-auto h-6 w-6 text-zinc-500" />
+                <div className="text-sm font-medium text-zinc-200">
+                  No rooms yet
+                </div>
+                <p className="text-xs text-zinc-500">
+                  Create your first room (e.g. <span className="font-mono text-zinc-400">#general</span> or <span className="font-mono text-zinc-400">#architecture</span>) to start scoped threads with your agents.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowNewRoom(true)}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Create First Room
+                </button>
+              </div>
+            ) : (
+              <div className="w-full max-w-md space-y-3 rounded-xl border border-dashed border-zinc-800 bg-zinc-900/20 p-6">
+                <MessageSquare className="mx-auto h-6 w-6 text-zinc-500" />
+                <div className="text-sm font-medium text-zinc-200">
+                  Start a thread in{" "}
+                  <span className="font-mono text-zinc-100">
+                    #{rooms.find((r) => r.id === selectedRoomId)?.name ?? "room"}
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-500">
+                  Threads are strictly scoped — only agents you{" "}
+                  <span className="font-mono text-zinc-400">@mention</span> (or
+                  coordinator if watch is enabled) read this thread.
+                </p>
+                {selectedRoomId && (
+                  <form
+                    onSubmit={handleCreateThread}
+                    className="flex gap-2 pt-1"
+                  >
+                    <input
+                      type="text"
+                      value={newThreadTitle}
+                      onChange={(e) => setNewThreadTitle(e.target.value)}
+                      placeholder="Thread topic..."
+                      className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={creatingThread || !newThreadTitle.trim()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white disabled:opacity-40"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      New Thread
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

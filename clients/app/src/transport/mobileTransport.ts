@@ -12,6 +12,7 @@ import {
   type OutboxMutation,
 } from "../lib/offlineOutbox";
 import type {
+  AgentRoleProfile,
   AgentRosterEntry,
   AgentTelemetry,
   Approval,
@@ -19,23 +20,39 @@ import type {
   AuthMeResponse,
   AuthProvidersResponse,
   CalmInboxResponse,
+  CodeMode,
+  CreateInviteResponse,
   CreatePairResponse,
+  CredentialRecord,
+  DeliveryMode,
   EntityKind,
   Epic,
   ExchangePairResponse,
+  HarnessPresetEntry,
+  InboundTrustPolicy,
   InboxItem,
   InboxTier,
   InsightReport,
   InvitePreviewResponse,
+  JoinAgentResponse,
   Message,
   Milestone,
+  MintAgentTokenResponse,
   PickHistoryEntry,
+  PolicyLayer,
   PoolMode,
   Project,
+  ProjectHarnessResponse,
+  ProjectMembership,
   ProjectOverviewResponse,
+  ProjectRole,
+  PutHarnessLayerResponse,
   Question,
+  RevokeCredentialResponse,
   Room,
+  RunAnalystResponse,
   SearchHit,
+  ServerRole,
   Task,
   TaskSize,
   TaskStatus,
@@ -44,6 +61,7 @@ import type {
 } from "../types/estado";
 import {
   ApiHttpError,
+  normalizeInsightReports,
   type ClientCapabilities,
   type ConnectionState,
   type EstadoTransport,
@@ -329,16 +347,26 @@ export class MobileTransport implements EstadoTransport {
 
       if (!res.ok) {
         let msg = `Request failed (${res.status})`;
+        let code: string | undefined;
         try {
           const errJson = (await res.json()) as {
-            error?: string;
+            error?: string | { code?: string; message?: string };
             message?: string;
+            code?: string;
           };
-          msg = errJson.error || errJson.message || msg;
+          if (typeof errJson.error === "string") {
+            msg = errJson.error;
+          } else if (errJson.error && typeof errJson.error === "object") {
+            msg = errJson.error.message || msg;
+            code = errJson.error.code || code;
+          } else if (errJson.message) {
+            msg = errJson.message;
+          }
+          code = code || errJson.code;
         } catch {
           // ignore
         }
-        throw new ApiHttpError(res.status, msg);
+        throw new ApiHttpError(res.status, msg, code);
       }
 
       if (res.status === 204) return undefined as T;
@@ -543,6 +571,16 @@ export class MobileTransport implements EstadoTransport {
     });
   }
 
+  createProject(input: {
+    slug: string;
+    name: string;
+    description?: string;
+    code_mode?: CodeMode;
+    inbound_trust_policy?: InboundTrustPolicy;
+  }): Promise<Project> {
+    return this.request("POST", "/v1/projects", input);
+  }
+
   getProjectOverview(projectId: string): Promise<ProjectOverviewResponse> {
     return this.request(
       "GET",
@@ -568,6 +606,22 @@ export class MobileTransport implements EstadoTransport {
     return this.request(
       "GET",
       `/v1/projects/${encodeURIComponent(projectId)}/search?q=${encodeURIComponent(query)}`,
+    );
+  }
+
+  createMilestone(
+    projectId: string,
+    input: {
+      slug: string;
+      title: string;
+      description?: string;
+      target_date?: string | null;
+    },
+  ): Promise<Milestone> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/milestones`,
+      input,
     );
   }
 
@@ -700,6 +754,25 @@ export class MobileTransport implements EstadoTransport {
       `/v1/projects/${encodeURIComponent(projectId)}/questions`,
       undefined,
       { cacheKey: `questions:${projectId}` },
+    );
+  }
+
+  askQuestion(
+    projectId: string,
+    input: {
+      title: string;
+      why?: string;
+      body?: string;
+      task_id?: string | null;
+      priority?: number;
+      blocking?: boolean;
+      pick?: [string, number] | null;
+    },
+  ): Promise<Question> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/questions`,
+      input,
     );
   }
 
@@ -942,6 +1015,34 @@ export class MobileTransport implements EstadoTransport {
     );
   }
 
+  joinAgent(
+    projectId: string,
+    input: {
+      slug: string;
+      display_name?: string;
+      tool?: string;
+      role_profile?: AgentRoleProfile;
+      pool_mode?: PoolMode;
+      delivery_mode?: DeliveryMode;
+      max_concurrent_tasks?: number;
+      min_quota_pct?: number | null;
+      capabilities?: string[];
+    },
+  ): Promise<JoinAgentResponse> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/agents/join`,
+      input,
+    );
+  }
+
+  async leaveAgent(projectId: string, principalId: string): Promise<void> {
+    await this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(principalId)}/leave`,
+    );
+  }
+
   listTelemetry(projectId: string): Promise<AgentTelemetry[]> {
     return this.request(
       "GET",
@@ -988,12 +1089,117 @@ export class MobileTransport implements EstadoTransport {
     );
   }
 
+  // --- Settings / Governance: Members, Invites, Credentials, Harnesses & Analyst ---
+
+  listMembers(projectId: string): Promise<ProjectMembership[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/members`,
+    );
+  }
+
+  upsertMember(
+    projectId: string,
+    principalId: string,
+    role: ProjectRole,
+  ): Promise<ProjectMembership> {
+    return this.request(
+      "PUT",
+      `/v1/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(principalId)}`,
+      { role },
+    );
+  }
+
+  removeMember(
+    projectId: string,
+    principalId: string,
+  ): Promise<{ removed: boolean; closed_streams: number }> {
+    return this.request(
+      "DELETE",
+      `/v1/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(principalId)}`,
+    );
+  }
+
+  createInvite(input: {
+    server_role?: ServerRole;
+    project_id?: string;
+    project_role?: ProjectRole;
+    suggested_handle?: string;
+  }): Promise<CreateInviteResponse> {
+    return this.request("POST", "/v1/auth/invites", input);
+  }
+
+  listCredentials(): Promise<CredentialRecord[]> {
+    return this.request("GET", "/v1/credentials");
+  }
+
+  mintAgentPat(input: {
+    name: string;
+    project_id?: string;
+    subagent_ro?: boolean;
+  }): Promise<MintAgentTokenResponse> {
+    return this.request("POST", "/v1/credentials/agent-token", input);
+  }
+
+  revokeCredential(id: string): Promise<RevokeCredentialResponse> {
+    return this.request(
+      "DELETE",
+      `/v1/credentials/${encodeURIComponent(id)}`,
+    );
+  }
+
+  listHarnessPresets(): Promise<HarnessPresetEntry[]> {
+    return this.request("GET", "/v1/harness/presets");
+  }
+
+  getProjectHarness(projectId: string): Promise<ProjectHarnessResponse> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/harness`,
+    );
+  }
+
+  putProjectHarness(
+    projectId: string,
+    layer: PolicyLayer,
+    yaml: string,
+  ): Promise<PutHarnessLayerResponse> {
+    return this.request(
+      "PUT",
+      `/v1/projects/${encodeURIComponent(projectId)}/harness/${encodeURIComponent(layer)}`,
+      { yaml },
+    );
+  }
+
+  joinAnalyst(
+    projectId: string,
+    input: { slug: string; tool?: string },
+  ): Promise<JoinAgentResponse> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/analyst/join`,
+      input,
+    );
+  }
+
+  runAnalyst(
+    projectId: string,
+    trigger: "manual" | "scheduled" = "manual",
+  ): Promise<RunAnalystResponse> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/analyst/run`,
+      { trigger },
+    );
+  }
+
   async listInsights(projectId: string): Promise<InsightReport[]> {
     try {
-      return await this.request<InsightReport[]>(
+      const raw = await this.request<unknown>(
         "GET",
         `/v1/projects/${encodeURIComponent(projectId)}/insights`,
       );
+      return normalizeInsightReports(raw);
     } catch {
       return [];
     }

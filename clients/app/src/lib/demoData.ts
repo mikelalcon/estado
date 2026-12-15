@@ -1291,9 +1291,9 @@ export function buildDemoOverview(state: DemoState, projectId: string): ProjectO
 
   return {
     project,
-    milestones: state.milestones,
-    epics: state.epics,
-    tasks: state.tasks,
+    milestones: state.milestones.filter((m) => m.project_id === project.id),
+    epics: state.epics.filter((e) => e.project_id === project.id),
+    tasks: state.tasks.filter((t) => t.project_id === project.id),
     metrics: {
       milestone_rollups,
       epic_rollups,

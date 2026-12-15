@@ -455,10 +455,26 @@ async fn local_bootstrap(
                 owner_principal_id: None,
                 color: None,
             })?;
-            if existing_humans == 0 {
+            // In local_solo mode, promote the sole local human (whether brand-new
+            // or pre-created by `estado init`) to Admin and ensure ProjectAdmin
+            // membership on existing local projects so UI writes work out of the box.
+            if existing_humans <= 1 {
                 store.set_principal_server_role(&principal.id, ServerRole::Admin)?;
             }
             let server_role = store.get_principal_server_role(&principal.id)?;
+            if server_role == ServerRole::Admin {
+                let actor = ActorContext::human(principal.id.clone());
+                for proj in store.list_projects()? {
+                    if store.get_membership(&proj.id, &principal.id)?.is_none() {
+                        store.upsert_membership(
+                            &actor,
+                            &proj.id,
+                            &principal.id,
+                            ProjectRole::ProjectAdmin,
+                        )?;
+                    }
+                }
+            }
             let (credential, raw_token) = mint_human_credential(
                 store.as_ref(),
                 &principal.id,

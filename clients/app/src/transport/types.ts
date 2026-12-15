@@ -1,4 +1,5 @@
 import type {
+  AgentRoleProfile,
   AgentRosterEntry,
   AgentTelemetry,
   Approval,
@@ -6,22 +7,38 @@ import type {
   AuthMeResponse,
   AuthProvidersResponse,
   CalmInboxResponse,
+  CodeMode,
+  CreateInviteResponse,
   CreatePairResponse,
+  CredentialRecord,
+  DeliveryMode,
   EntityKind,
   Epic,
+  HarnessPresetEntry,
+  InboundTrustPolicy,
   InboxItem,
   InboxTier,
   InsightReport,
   InvitePreviewResponse,
+  JoinAgentResponse,
   Message,
   Milestone,
+  MintAgentTokenResponse,
   PickHistoryEntry,
+  PolicyLayer,
   PoolMode,
   Project,
+  ProjectHarnessResponse,
+  ProjectMembership,
   ProjectOverviewResponse,
+  ProjectRole,
+  PutHarnessLayerResponse,
   Question,
+  RevokeCredentialResponse,
   Room,
+  RunAnalystResponse,
   SearchHit,
+  ServerRole,
   Task,
   TaskSize,
   TaskStatus,
@@ -109,6 +126,13 @@ export interface EstadoTransport {
 
   // Projects & Overview
   listProjects(): Promise<Project[]>;
+  createProject(input: {
+    slug: string;
+    name: string;
+    description?: string;
+    code_mode?: CodeMode;
+    inbound_trust_policy?: InboundTrustPolicy;
+  }): Promise<Project>;
   getProjectOverview(projectId: string): Promise<ProjectOverviewResponse>;
   setProjectPaused(
     projectId: string,
@@ -118,6 +142,15 @@ export interface EstadoTransport {
   searchProject(projectId: string, query: string): Promise<SearchHit[]>;
 
   // Milestones, Epics, Tasks
+  createMilestone(
+    projectId: string,
+    input: {
+      slug: string;
+      title: string;
+      description?: string;
+      target_date?: string | null;
+    },
+  ): Promise<Milestone>;
   completeMilestone(
     projectId: string,
     milestoneId: string,
@@ -179,6 +212,18 @@ export interface EstadoTransport {
 
   // Questions & Approvals
   listQuestions(projectId: string): Promise<Question[]>;
+  askQuestion(
+    projectId: string,
+    input: {
+      title: string;
+      why?: string;
+      body?: string;
+      task_id?: string | null;
+      priority?: number;
+      blocking?: boolean;
+      pick?: [string, number] | null;
+    },
+  ): Promise<Question>;
   listPickHistory(
     projectId: string,
     questionId: string,
@@ -260,6 +305,21 @@ export interface EstadoTransport {
 
   // Party, Telemetry & Coordinator
   listAgents(projectId: string): Promise<AgentRosterEntry[]>;
+  joinAgent(
+    projectId: string,
+    input: {
+      slug: string;
+      display_name?: string;
+      tool?: string;
+      role_profile?: AgentRoleProfile;
+      pool_mode?: PoolMode;
+      delivery_mode?: DeliveryMode;
+      max_concurrent_tasks?: number;
+      min_quota_pct?: number | null;
+      capabilities?: string[];
+    },
+  ): Promise<JoinAgentResponse>;
+  leaveAgent(projectId: string, principalId: string): Promise<void>;
   listTelemetry(projectId: string): Promise<AgentTelemetry[]>;
   updateAgentPool(
     projectId: string,
@@ -273,6 +333,46 @@ export interface EstadoTransport {
     handoffNote?: string,
   ): Promise<void>;
   runPatrol(projectId: string): Promise<{ skipped: boolean }>;
+
+  // Settings / Governance: Members, Invites, Credentials, Harnesses & Analyst
+  listMembers(projectId: string): Promise<ProjectMembership[]>;
+  upsertMember(
+    projectId: string,
+    principalId: string,
+    role: ProjectRole,
+  ): Promise<ProjectMembership>;
+  removeMember(
+    projectId: string,
+    principalId: string,
+  ): Promise<{ removed: boolean; closed_streams: number }>;
+  createInvite(input: {
+    server_role?: ServerRole;
+    project_id?: string;
+    project_role?: ProjectRole;
+    suggested_handle?: string;
+  }): Promise<CreateInviteResponse>;
+  listCredentials(): Promise<CredentialRecord[]>;
+  mintAgentPat(input: {
+    name: string;
+    project_id?: string;
+    subagent_ro?: boolean;
+  }): Promise<MintAgentTokenResponse>;
+  revokeCredential(id: string): Promise<RevokeCredentialResponse>;
+  listHarnessPresets(): Promise<HarnessPresetEntry[]>;
+  getProjectHarness(projectId: string): Promise<ProjectHarnessResponse>;
+  putProjectHarness(
+    projectId: string,
+    layer: PolicyLayer,
+    yaml: string,
+  ): Promise<PutHarnessLayerResponse>;
+  joinAnalyst(
+    projectId: string,
+    input: { slug: string; tool?: string },
+  ): Promise<JoinAgentResponse>;
+  runAnalyst(
+    projectId: string,
+    trigger?: "manual" | "scheduled",
+  ): Promise<RunAnalystResponse>;
 
   // Optional Insights (Phase 4c conditional tab)
   listInsights?(projectId: string): Promise<InsightReport[]>;
@@ -293,4 +393,115 @@ export class ApiHttpError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+/**
+ * Normalize either live `GET /v1/projects/{id}/insights` (`{ count, reports: PerformanceReport[] }`)
+ * or pre-formatted `InsightReport[]` into the UI's `InsightReport[]` shape.
+ */
+export function normalizeInsightReports(raw: unknown): InsightReport[] {
+  const list: unknown[] = Array.isArray(raw)
+    ? raw
+    : raw &&
+        typeof raw === "object" &&
+        Array.isArray((raw as { reports?: unknown[] }).reports)
+      ? (raw as { reports: unknown[] }).reports
+      : [];
+
+  return list.map((entry, idx) => {
+    const r = (entry ?? {}) as Record<string, unknown>;
+    if (Array.isArray(r.metrics) && typeof r.title === "string") {
+      return r as unknown as InsightReport;
+    }
+    const triggerKind =
+      typeof r.trigger_kind === "string" ? r.trigger_kind : "manual";
+    const summaryMd =
+      typeof r.summary_md === "string"
+        ? r.summary_md
+        : typeof r.summary === "string"
+          ? r.summary
+          : "";
+    const firstLine =
+      summaryMd
+        .split("\n")
+        .map((s) => s.replace(/^#+\s*/, "").trim())
+        .find((s) => s.length > 0) ||
+      `Performance Review (${triggerKind})`;
+
+    const snap = (r.metrics ?? {}) as Record<string, Record<string, unknown>>;
+    const metrics: InsightReport["metrics"] = [];
+    const hs = snap.human_starvation;
+    if (hs) {
+      const openQ = Number(hs.open_blocking_questions ?? 0);
+      metrics.push({
+        label: "Open Blocking Q#",
+        value: String(openQ),
+        tone: openQ > 0 ? "warn" : "ok",
+      });
+    }
+    const bp = snap.blocked_priority;
+    if (bp) {
+      const p01 =
+        Number(bp.blocked_p0_count ?? 0) + Number(bp.blocked_p1_count ?? 0);
+      metrics.push({
+        label: "Blocked P0/P1",
+        value: String(p01),
+        tone: p01 > 0 ? "bad" : "ok",
+      });
+    }
+    const hr = snap.harness_rejections;
+    if (hr) {
+      const fpr = hr.first_pass_rate_pct;
+      metrics.push({
+        label: "First-Pass Approval",
+        value: typeof fpr === "number" ? `${fpr}%` : "n/a",
+        tone:
+          typeof fpr === "number"
+            ? fpr >= 80
+              ? "ok"
+              : fpr >= 50
+                ? "warn"
+                : "bad"
+            : "ok",
+      });
+    }
+    const sc = snap.scope_creep;
+    if (sc) {
+      const creep = Number(sc.scope_creep_pct ?? 0);
+      metrics.push({
+        label: "Scope Creep",
+        value: `${creep >= 0 ? "+" : ""}${creep}%`,
+        tone: creep > 25 ? "warn" : "ok",
+      });
+    }
+
+    const recsRaw = Array.isArray(r.recommendations) ? r.recommendations : [];
+    const recommendations: InsightReport["recommendations"] = recsRaw.map(
+      (rec, ri) => {
+        const recObj = (rec ?? {}) as Record<string, unknown>;
+        const kindRaw = String(recObj.kind ?? "task");
+        const kind =
+          kindRaw === "decision" || kindRaw === "harness_tweak"
+            ? kindRaw
+            : "task";
+        return {
+          id: String(recObj.id ?? `rec_${ri}`),
+          kind,
+          title: String(recObj.title ?? "Recommendation"),
+          rationale: String(recObj.rationale ?? ""),
+          promoted:
+            recObj.promoted === true || recObj.status === "promoted",
+        };
+      },
+    );
+
+    return {
+      id: String(r.id ?? `report_${idx}`),
+      title: firstLine,
+      summary: summaryMd,
+      created_at_ms: Number(r.created_at_ms ?? Date.now()),
+      metrics,
+      recommendations,
+    };
+  });
 }

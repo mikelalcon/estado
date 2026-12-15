@@ -9,10 +9,12 @@ import {
   Clock,
   HelpCircle,
   MessageSquare,
+  Plus,
   Server,
   ShieldAlert,
   ShieldCheck,
   ThumbsUp,
+  X,
   XCircle,
 } from "lucide-react";
 import { formatRelativeTime } from "../lib/workflow";
@@ -66,6 +68,48 @@ export function InboxView({
     {},
   );
   const [error, setError] = useState<string | null>(null);
+
+  // Ask Question inline form state
+  const [showAskForm, setShowAskForm] = useState(false);
+  const [qTitle, setQTitle] = useState("");
+  const [qWhy, setQWhy] = useState("");
+  const [qBody, setQBody] = useState("");
+  const [qBlocking, setQBlocking] = useState(true);
+  const [qPickText, setQPickText] = useState("");
+  const [qPickSure, setQPickSure] = useState(75);
+  const [asking, setAsking] = useState(false);
+
+  const handleAskQuestion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = qTitle.trim();
+    if (!projectId || !title) return;
+    setAsking(true);
+    setError(null);
+    try {
+      const pickTrim = qPickText.trim();
+      await transport.askQuestion(projectId, {
+        title,
+        why: qWhy.trim() || undefined,
+        body: qBody.trim() || undefined,
+        blocking: qBlocking,
+        pick: pickTrim
+          ? [pickTrim, Math.min(100, Math.max(0, Math.round(qPickSure)))]
+          : null,
+      });
+      setQTitle("");
+      setQWhy("");
+      setQBody("");
+      setQBlocking(true);
+      setQPickText("");
+      setQPickSure(75);
+      setShowAskForm(false);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to ask question");
+    } finally {
+      setAsking(false);
+    }
+  };
 
   const runAction = async (id: string, fn: () => Promise<void>) => {
     setBusyId(id);
@@ -594,6 +638,15 @@ export function InboxView({
     );
   };
 
+  const blockingQuestionIds = new Set(
+    inbox.blocking
+      .filter((i) => i.kind === "question.asked" || i.entity_kind === "question")
+      .map((i) => payloadStr(i, "question_id") ?? i.entity_id ?? ""),
+  );
+  const extraOpenQuestions = questions.filter(
+    (q) => q.state === "open" && !blockingQuestionIds.has(q.id),
+  );
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden">
       {/* Full-bleed App Header Bar */}
@@ -606,7 +659,7 @@ export function InboxView({
             Only blocking decisions, owner approval prompts, and ready deliverables interrupt you.
           </p>
         </div>
-        <div className="flex items-center gap-2 text-[11px] tabular-nums">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
           <span className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-300">
             {inbox.blocking.length} blocking
           </span>
@@ -616,8 +669,132 @@ export function InboxView({
           <span className="rounded-md border border-zinc-800/80 bg-zinc-950 px-2 py-0.5 text-zinc-500">
             {inbox.background.length} background
           </span>
+          {projectId && (
+            <button
+              type="button"
+              onClick={() => setShowAskForm((v) => !v)}
+              className="ml-1 inline-flex items-center gap-1 rounded-md bg-zinc-100 px-2.5 py-1 text-xs font-medium text-zinc-950 transition hover:bg-white"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Ask Question
+            </button>
+          )}
         </div>
       </div>
+
+      {showAskForm && projectId && (
+        <form
+          onSubmit={handleAskQuestion}
+          className="mx-5 mt-3 shrink-0 space-y-3 rounded-lg border border-zinc-800 bg-zinc-900/60 p-4"
+        >
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-100">
+              <HelpCircle className="h-3.5 w-3.5 text-rose-400" />
+              Ask Tracked Question (Q#)
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowAskForm(false)}
+              className="rounded p-0.5 text-zinc-500 hover:text-zinc-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="grid gap-2.5 md:grid-cols-2">
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-400">Question Title</label>
+              <input
+                type="text"
+                required
+                autoFocus
+                value={qTitle}
+                onChange={(e) => setQTitle(e.target.value)}
+                placeholder="What decision is needed?"
+                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-400">
+                Why / Impact (optional)
+              </label>
+              <input
+                type="text"
+                value={qWhy}
+                onChange={(e) => setQWhy(e.target.value)}
+                placeholder="What does this unblock or affect?"
+                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+              />
+            </div>
+          </div>
+          <div className="space-y-1">
+            <label className="text-[11px] text-zinc-400">
+              Context / Options (optional)
+            </label>
+            <textarea
+              rows={2}
+              value={qBody}
+              onChange={(e) => setQBody(e.target.value)}
+              placeholder="Background context, trade-offs, or options..."
+              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+            />
+          </div>
+          <div className="grid gap-2.5 md:grid-cols-12">
+            <div className="space-y-1 md:col-span-6">
+              <label className="text-[11px] text-zinc-400">
+                Initial Pick (optional)
+              </label>
+              <input
+                type="text"
+                value={qPickText}
+                onChange={(e) => setQPickText(e.target.value)}
+                placeholder="Your recommended default..."
+                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+              />
+            </div>
+            <div className="space-y-1 md:col-span-3">
+              <label className="text-[11px] text-zinc-400">
+                Confidence ({qPickSure}% sure)
+              </label>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                disabled={!qPickText.trim()}
+                value={qPickSure}
+                onChange={(e) => setQPickSure(Number(e.target.value))}
+                className="mt-1.5 w-full accent-emerald-400 disabled:opacity-40"
+              />
+            </div>
+            <div className="flex items-end md:col-span-3">
+              <label className="flex cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 w-full">
+                <input
+                  type="checkbox"
+                  checked={qBlocking}
+                  onChange={(e) => setQBlocking(e.target.checked)}
+                />
+                Blocking
+              </label>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAskForm(false)}
+              className="rounded-md border border-zinc-800 px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={asking || !qTitle.trim()}
+              className="rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white disabled:opacity-50"
+            >
+              {asking ? "Creating..." : "Create Q#"}
+            </button>
+          </div>
+        </form>
+      )}
 
       {error && (
         <div className="mx-5 mt-3 flex shrink-0 items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
@@ -655,6 +832,118 @@ export function InboxView({
           </div>
         )}
       </section>
+
+      {/* Open Project Questions not already in Tier 1 Blocking */}
+      {extraOpenQuestions.length > 0 && (
+        <section className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/25">
+          <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+              <HelpCircle className="h-3.5 w-3.5 text-indigo-400" />
+              Open Project Questions
+              <span className="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 tabular-nums">
+                {extraOpenQuestions.length}
+              </span>
+            </div>
+            <span className="text-[11px] text-zinc-500">
+              Tracked Q# awaiting resolution
+            </span>
+          </div>
+          <div className="divide-y divide-zinc-800/80">
+            {extraOpenQuestions.map((q) => {
+              const busy = busyId === q.id;
+              const draft = replyDrafts[q.id] ?? "";
+              return (
+                <div key={q.id} className="space-y-2 px-4 py-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-300">
+                        Q{q.num}
+                      </span>
+                      {q.blocking && (
+                        <span className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.2 text-[10px] text-rose-300">
+                          blocking
+                        </span>
+                      )}
+                      <span className="text-xs font-medium text-zinc-100">
+                        {q.title}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">
+                      {formatRelativeTime(q.created_at_ms)}
+                    </span>
+                  </div>
+                  {q.why && (
+                    <div className="text-[11px] text-zinc-400">{q.why}</div>
+                  )}
+                  {q.current_pick && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-950/80 px-2.5 py-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                          Pick ({q.current_pick_sure ?? 50}% sure):{" "}
+                        </span>
+                        <span className="text-zinc-200">{q.current_pick}</span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(q.id, async () => {
+                            await transport.answerQuestion(
+                              q.project_id || projectId,
+                              q.id,
+                              q.current_pick!,
+                            );
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2 py-1 text-[11px] font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+                      >
+                        <ThumbsUp className="h-3 w-3" />
+                        Accept Pick
+                      </button>
+                    </div>
+                  )}
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const trimmed = draft.trim();
+                      if (!trimmed) return;
+                      void runAction(q.id, async () => {
+                        await transport.answerQuestion(
+                          q.project_id || projectId,
+                          q.id,
+                          trimmed,
+                        );
+                        setReplyDrafts((prev) => ({ ...prev, [q.id]: "" }));
+                      });
+                    }}
+                    className="flex gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={draft}
+                      onChange={(e) =>
+                        setReplyDrafts((prev) => ({
+                          ...prev,
+                          [q.id]: e.target.value,
+                        }))
+                      }
+                      placeholder={`Answer Q${q.num}...`}
+                      className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busy || !draft.trim()}
+                      className="shrink-0 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-40"
+                    >
+                      Answer
+                    </button>
+                  </form>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
         </div>
 
         <div className="space-y-4 lg:col-span-5 xl:col-span-4">

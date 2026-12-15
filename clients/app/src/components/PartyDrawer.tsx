@@ -1,17 +1,24 @@
 import { useState } from "react";
 import {
   Bot,
+  Check,
+  Copy,
   Crown,
   Gauge,
+  KeyRound,
+  Plus,
   Radio,
   RefreshCw,
   ShieldAlert,
+  UserMinus,
   X,
 } from "lucide-react";
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import type {
+  AgentRoleProfile,
   AgentRosterEntry,
+  DeliveryMode,
   PoolMode,
   PresenceState,
   QuotaState,
@@ -72,6 +79,83 @@ export function PartyDrawer({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [patrolStatus, setPatrolStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Add BYOA Agent form state
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [slug, setSlug] = useState("");
+  const [tool, setTool] = useState("agy");
+  const [customTool, setCustomTool] = useState("");
+  const [roleProfile, setRoleProfile] = useState<AgentRoleProfile>("worker");
+  const [poolMode, setPoolMode] = useState<PoolMode>("owner_pool");
+  const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>("push");
+  const [maxConcurrent, setMaxConcurrent] = useState(1);
+  const [joining, setJoining] = useState(false);
+
+  // One-time minted credential banner
+  const [mintedCred, setMintedCred] = useState<{
+    handle: string;
+    token: string;
+  } | null>(null);
+  const [copiedField, setCopiedField] = useState<"token" | "export" | null>(
+    null,
+  );
+
+  const copyToClipboard = async (field: "token" | "export", value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      setTimeout(() => {
+        setCopiedField((curr) => (curr === field ? null : curr));
+      }, 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleJoinAgent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanSlug = slug.trim().toLowerCase();
+    if (!cleanSlug) return;
+    setJoining(true);
+    setError(null);
+    try {
+      const resolvedTool =
+        tool === "custom" ? customTool.trim() || "custom" : tool;
+      const res = await transport.joinAgent(projectId, {
+        slug: cleanSlug,
+        tool: resolvedTool,
+        role_profile: roleProfile,
+        pool_mode: poolMode,
+        delivery_mode: deliveryMode,
+        max_concurrent_tasks: Math.max(1, maxConcurrent),
+      });
+      setMintedCred({
+        handle: res.agent.handle,
+        token: res.token,
+      });
+      setSlug("");
+      setCustomTool("");
+      setShowAddForm(false);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to join agent");
+    } finally {
+      setJoining(false);
+    }
+  };
+
+  const handleLeaveAgent = async (agent: AgentRosterEntry) => {
+    setBusyId(agent.principal_id);
+    setError(null);
+    try {
+      await transport.leaveAgent(projectId, agent.principal_id);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove agent");
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handlePoolChange = async (
     agent: AgentRosterEntry,
@@ -144,17 +228,26 @@ export function PartyDrawer({
             {agents.length}
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowAddForm((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20"
+          >
+            <Plus className="h-3 w-3" />
+            Add Agent
+          </button>
           <button
             type="button"
             disabled={busyId === "patrol"}
             onClick={() => void handleRunPatrol()}
+            title="Run Patrol"
             className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100 disabled:opacity-50"
           >
             <RefreshCw
               className={`h-3 w-3 ${busyId === "patrol" ? "animate-spin" : ""}`}
             />
-            Run Patrol
+            Patrol
           </button>
           <button
             type="button"
@@ -179,9 +272,251 @@ export function PartyDrawer({
           </div>
         )}
 
+        {/* One-Time Agent Token Banner */}
+        {mintedCred && (
+          <div className="space-y-2 rounded-lg border border-emerald-500/40 bg-emerald-500/[0.07] p-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-200">
+                <KeyRound className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span>
+                  Joined <span className="font-mono">@{mintedCred.handle}</span>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMintedCred(null)}
+                className="rounded p-0.5 text-emerald-400/70 hover:text-emerald-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <p className="text-[11px] text-emerald-300/90">
+              One-time agent token — copy now, it won&apos;t be shown again:
+            </p>
+            <div className="break-all rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-[11px] text-emerald-300">
+              {mintedCred.token}
+            </div>
+            <div className="break-all rounded border border-zinc-800/80 bg-zinc-950/80 px-2 py-1.5 font-mono text-[10px] text-zinc-300">
+              export ESTADO_TOKEN={mintedCred.token}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void copyToClipboard("token", mintedCred.token)}
+                className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-medium text-zinc-950 hover:bg-emerald-400"
+              >
+                {copiedField === "token" ? (
+                  <>
+                    <Check className="h-3 w-3" />
+                    Copied Token
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    Copy Token
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void copyToClipboard(
+                    "export",
+                    `export ESTADO_TOKEN=${mintedCred.token}`,
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
+              >
+                {copiedField === "export" ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-400" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    Copy export
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inline + Add Agent Form */}
+        {showAddForm && (
+          <form
+            onSubmit={handleJoinAgent}
+            className="space-y-2.5 rounded-lg border border-zinc-700/80 bg-zinc-900/60 p-3"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-100">
+                Add BYOA Agent
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowAddForm(false)}
+                className="rounded p-0.5 text-zinc-500 hover:text-zinc-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-400">
+                Agent Slug (scoped under your @handle/)
+              </label>
+              <input
+                type="text"
+                required
+                value={slug}
+                onChange={(e) => setSlug(e.target.value)}
+                placeholder="agy-owl, claude-fox, codex-bear"
+                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">Tool</label>
+                <select
+                  value={tool}
+                  onChange={(e) => setTool(e.target.value)}
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                >
+                  <option value="agy">agy</option>
+                  <option value="claude">claude</option>
+                  <option value="codex">codex</option>
+                  <option value="custom">custom</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">Role</label>
+                <select
+                  value={roleProfile}
+                  onChange={(e) =>
+                    setRoleProfile(e.target.value as AgentRoleProfile)
+                  }
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                >
+                  <option value="worker">worker</option>
+                  <option value="coordinator">coordinator</option>
+                  <option value="reviewer">reviewer</option>
+                  <option value="analyst">analyst</option>
+                  <option value="generalist">generalist</option>
+                </select>
+              </div>
+            </div>
+
+            {tool === "custom" && (
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">
+                  Custom Tool Name
+                </label>
+                <input
+                  type="text"
+                  value={customTool}
+                  onChange={(e) => setCustomTool(e.target.value)}
+                  placeholder="e.g. aider, cursor-cli"
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-400">
+                Pool Consent Mode
+              </label>
+              <select
+                value={poolMode}
+                onChange={(e) => setPoolMode(e.target.value as PoolMode)}
+                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+              >
+                <option value="owner_pool">
+                  owner_pool — Auto-pull your assigned &amp; pool tasks (default)
+                </option>
+                <option value="manual">
+                  manual — Only work on tasks explicitly assigned to it
+                </option>
+                <option value="shared_pool">
+                  shared_pool — Eligible for any shared team task
+                </option>
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">
+                  Delivery Mode
+                </label>
+                <select
+                  value={deliveryMode}
+                  onChange={(e) =>
+                    setDeliveryMode(e.target.value as DeliveryMode)
+                  }
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                >
+                  <option value="push">push</option>
+                  <option value="cron">cron</option>
+                  <option value="runner">runner</option>
+                  <option value="pull_only">pull_only</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-zinc-400">
+                  Max Concurrent
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={maxConcurrent}
+                  onChange={(e) =>
+                    setMaxConcurrent(Math.max(1, Number(e.target.value) || 1))
+                  }
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowAddForm(false)}
+                className="rounded-md border border-zinc-800 px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={joining || !slug.trim()}
+                className="rounded-md bg-emerald-500 px-3 py-1.5 text-[11px] font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {joining ? "Joining..." : "Join & Mint Token"}
+              </button>
+            </div>
+          </form>
+        )}
+
         {agents.length === 0 ? (
-          <div className="py-10 text-center text-xs text-zinc-500">
-            No BYOA agents joined this project yet.
+          <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-900/20 px-4 py-8 text-center">
+            <div className="text-xs text-zinc-400">
+              No active agents joined
+            </div>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              Add your first BYOA agent to mint a scoped token and start
+              dispatching work.
+            </p>
+            {!showAddForm && (
+              <button
+                type="button"
+                onClick={() => setShowAddForm(true)}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-emerald-400"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Agent
+              </button>
+            )}
           </div>
         ) : (
           agents.map((agent) => {
@@ -315,18 +650,30 @@ export function PartyDrawer({
                     </select>
                   </div>
 
-                  {!agent.is_coordinator &&
-                    agent.role_profile !== "analyst" && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleMakeCoordinator(agent)}
-                        className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 transition hover:border-indigo-500/50 hover:text-indigo-200 disabled:opacity-50"
-                      >
-                        <Crown className="h-3 w-3 text-indigo-400" />
-                        Make Coordinator
-                      </button>
-                    )}
+                  <div className="flex items-center gap-1.5">
+                    {!agent.is_coordinator &&
+                      agent.role_profile !== "analyst" && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleMakeCoordinator(agent)}
+                          className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 transition hover:border-indigo-500/50 hover:text-indigo-200 disabled:opacity-50"
+                        >
+                          <Crown className="h-3 w-3 text-indigo-400" />
+                          Make Coordinator
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleLeaveAgent(agent)}
+                      title={`Remove @${agent.handle} from project`}
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-400 transition hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
+                    >
+                      <UserMinus className="h-3 w-3" />
+                      Remove
+                    </button>
+                  </div>
                 </div>
               </div>
             );

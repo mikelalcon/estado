@@ -392,7 +392,12 @@ fn run(cli: Cli) -> Result<(), String> {
             fresh,
         } => {
             let cwd = match cli.dir {
-                Some(p) => p,
+                Some(p) => {
+                    if !p.exists() {
+                        std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+                    }
+                    p
+                }
                 None => std::env::current_dir().map_err(|e| e.to_string())?,
             };
             let cm: CodeMode = code_mode.parse()?;
@@ -415,7 +420,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     color: Some("emerald".into()),
                 })
                 .map_err(|e| e.to_string())?;
-            let actor = ActorContext::human(owner.id);
+            use estado_core::identity::{ProjectRole, ServerRole};
+            use estado_core::storage::IdentityStore;
+            let _ = store.set_principal_server_role(&owner.id, ServerRole::Admin);
+            let actor = ActorContext::human(owner.id.clone());
 
             let proj_name = name.unwrap_or_else(|| project::name(&root));
             let slug = project::slugify(&proj_name);
@@ -438,6 +446,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     )
                     .map_err(|e| e.to_string())?
             };
+            store
+                .upsert_membership(&actor, &proj.id, &owner.id, ProjectRole::ProjectAdmin)
+                .map_err(|e| e.to_string())?;
 
             if let Some(home) = registry::home() {
                 let _ = registry::add(&home, &root);
@@ -1387,9 +1398,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 "team" => estado_server::ServerMode::Team,
                 _ => estado_server::ServerMode::LocalSolo,
             };
+            let public_base_url = format!("http://{bind}");
+            let mut allowed_origins = vec![public_base_url.clone()];
+            if let Some(port) = bind.rsplit_once(':').map(|(_, p)| p) {
+                allowed_origins.push(format!("http://127.0.0.1:{port}"));
+                allowed_origins.push(format!("http://localhost:{port}"));
+                allowed_origins.push(format!("https://127.0.0.1:{port}"));
+                allowed_origins.push(format!("https://localhost:{port}"));
+            }
             let cfg = estado_server::ServerConfig {
                 mode: server_mode,
-                public_base_url: format!("http://{bind}"),
+                public_base_url: public_base_url.clone(),
+                allowed_origins,
+                webauthn_rp_origin: public_base_url,
                 web_dist_dir: web_dir,
                 ..estado_server::ServerConfig::default()
             };
