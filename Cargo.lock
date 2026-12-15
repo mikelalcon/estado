@@ -404,6 +404,7 @@ dependencies = [
  "estado-storage-sqlite",
  "estado-sync",
  "predicates",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

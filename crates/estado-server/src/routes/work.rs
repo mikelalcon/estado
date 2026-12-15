@@ -33,6 +33,7 @@ use serde_json::json;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/projects", get(list_projects).post(create_project))
+        .route("/v1/projects/inspect-folder", post(inspect_folder))
         .route(
             "/v1/projects/{project_id}",
             get(get_project).patch(update_project),
@@ -152,7 +153,9 @@ async fn list_projects(
 
 #[derive(Deserialize)]
 struct CreateProjectReq {
+    #[serde(default)]
     slug: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     description: String,
@@ -161,6 +164,90 @@ struct CreateProjectReq {
     code_mode: CodeMode,
     #[serde(default = "default_trust_policy")]
     inbound_trust_policy: InboundTrustPolicy,
+}
+
+fn expand_tilde(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return std::path::PathBuf::from(home).join(rest);
+    }
+    if trimmed == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return std::path::PathBuf::from(home);
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+#[derive(Deserialize)]
+struct InspectFolderReq {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct FolderInspectResponse {
+    resolved_path: String,
+    exists: bool,
+    is_dir: bool,
+    is_git_repo: bool,
+    has_v1_log: bool,
+    suggested_name: String,
+    suggested_slug: String,
+    detected_commands: Vec<String>,
+}
+
+async fn inspect_folder(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Json(req): Json<InspectFolderReq>,
+) -> ApiResult<Json<FolderInspectResponse>> {
+    if auth.principal.kind != PrincipalKind::Human {
+        return Err(ApiError::Forbidden(
+            "only human principals may inspect local folders".into(),
+        ));
+    }
+    if state.config.mode != crate::state::ServerMode::LocalSolo
+        && auth.server_role != ServerRole::Admin
+    {
+        return Err(ApiError::Forbidden(
+            "folder inspection requires local solo mode or server admin".into(),
+        ));
+    }
+    let raw = req.path.trim();
+    if raw.is_empty() {
+        return Err(ApiError::BadRequest("folder path is required".into()));
+    }
+    let expanded = expand_tilde(raw);
+    let exists = expanded.exists();
+    let is_dir = expanded.is_dir();
+    let resolved = if is_dir {
+        let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        estado_core::project::main_worktree_path(&canon)
+    } else {
+        expanded
+    };
+    let is_git_repo = is_dir && resolved.join(".git").exists();
+    let has_v1_log = is_dir && resolved.join(".estado").join("log").is_file();
+    let suggested_name = estado_core::project::name(&resolved);
+    let suggested_slug = estado_core::project::slugify(&suggested_name);
+    let detected_commands = if is_dir {
+        estado_core::harness::detect_stack_commands(&resolved)
+    } else {
+        Vec::new()
+    };
+
+    Ok(Json(FolderInspectResponse {
+        resolved_path: resolved.display().to_string(),
+        exists,
+        is_dir,
+        is_git_repo,
+        has_v1_log,
+        suggested_name,
+        suggested_slug,
+        detected_commands,
+    }))
 }
 
 fn default_code_mode() -> CodeMode {
@@ -181,6 +268,42 @@ async fn create_project(
             "only human principals may create projects".into(),
         ));
     }
+    let resolved_root = match req
+        .root_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let p = expand_tilde(raw);
+            if !p.is_dir() {
+                return Err(ApiError::BadRequest(format!(
+                    "folder does not exist or is not a directory: {}",
+                    p.display()
+                )));
+            }
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            Some(estado_core::project::main_worktree_path(&canon))
+        }
+        None => None,
+    };
+
+    let name = if !req.name.trim().is_empty() {
+        req.name.trim().to_string()
+    } else if let Some(ref root) = resolved_root {
+        estado_core::project::name(root)
+    } else {
+        return Err(ApiError::BadRequest(
+            "project name (or valid root_path) is required".into(),
+        ));
+    };
+    let slug = if !req.slug.trim().is_empty() {
+        estado_core::project::slugify(&req.slug)
+    } else {
+        estado_core::project::slugify(&name)
+    };
+    let root_path_str = resolved_root.map(|p| p.display().to_string());
+
     let actor = auth.actor_context();
     let creator_id = auth.principal.id.clone();
     let project = state
@@ -188,10 +311,10 @@ async fn create_project(
             let p = store.create_project(
                 &actor,
                 CreateProjectInput {
-                    slug: req.slug,
-                    name: req.name,
+                    slug,
+                    name,
                     description: req.description,
-                    root_path: req.root_path,
+                    root_path: root_path_str,
                     code_mode: req.code_mode,
                     inbound_trust_policy: req.inbound_trust_policy,
                 },

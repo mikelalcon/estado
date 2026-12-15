@@ -19,7 +19,7 @@ use crate::harness_store::{
     VerdictInput, VerdictOutcome, WaiveOutcome,
 };
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -27,7 +27,7 @@ use axum::{Json, Router};
 use estado_core::domain::PrincipalKind;
 use estado_core::harness::{
     CompiledHarness, HarnessPolicySpec, HarnessPreset, PolicyLayer, compile_layered_policy,
-    preset_policy, to_harness_yaml,
+    preset_policy, preset_policy_for_root, to_harness_yaml,
 };
 use estado_core::ids::{ProjectId, TaskId};
 use estado_core::rbac::Action;
@@ -74,26 +74,59 @@ pub fn router() -> Router<AppState> {
 // Presets
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize, Default)]
+struct PresetsQuery {
+    project_id: Option<String>,
+}
+
 #[derive(Serialize)]
 struct PresetEntry {
     id: &'static str,
+    preset: &'static str,
+    label: &'static str,
     description: &'static str,
+    autonomous: bool,
+    recommended: bool,
     yaml: String,
     policy: HarnessPolicySpec,
+    spec: HarnessPolicySpec,
     compiled: CompiledHarness,
 }
 
-async fn list_presets() -> ApiResult<Json<Vec<PresetEntry>>> {
+async fn list_presets(
+    State(state): State<AppState>,
+    Query(q): Query<PresetsQuery>,
+) -> ApiResult<Json<Vec<PresetEntry>>> {
+    let root_path: Option<std::path::PathBuf> = if let Some(pid) = q.project_id {
+        let project_id = ProjectId(pid);
+        state
+            .blocking(move |store| {
+                Ok(store
+                    .get_project(&project_id)
+                    .ok()
+                    .and_then(|p| p.root_path)
+                    .map(std::path::PathBuf::from))
+            })
+            .await?
+    } else {
+        None
+    };
+
     let mut out = Vec::with_capacity(HarnessPreset::ALL.len());
     for &preset in HarnessPreset::ALL {
-        let policy = preset_policy(preset);
+        let policy = preset_policy_for_root(preset, root_path.as_deref());
         let yaml = to_harness_yaml(&policy).map_err(ApiError::Internal)?;
         let compiled = compile_layered_policy(&[(PolicyLayer::ServerPreset, false, policy.clone())])
             .map_err(ApiError::Internal)?;
         out.push(PresetEntry {
             id: preset.as_str(),
+            preset: preset.as_str(),
+            label: preset.label(),
             description: preset.description(),
+            autonomous: preset.is_autonomous(),
+            recommended: preset.is_recommended(),
             yaml,
+            spec: policy.clone(),
             policy,
             compiled,
         });

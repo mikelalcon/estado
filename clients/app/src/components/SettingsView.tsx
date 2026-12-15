@@ -2,27 +2,59 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
+  Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Code2,
   Copy,
+  FolderGit2,
   KeyRound,
   Link2,
   Lock,
   Play,
   Plus,
+  Save,
+  ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
+  Terminal,
   Trash2,
+  UserCheck,
   UserPlus,
   Users,
 } from "lucide-react";
+import {
+  clonePolicySpec,
+  getActiveSpecialists,
+  getVerificationCommands,
+  hasHighPriorityHumanApproval,
+  hasSensitivePathHumanApproval,
+  hasTestIntegrityGuard,
+  isSpecAutonomous,
+  parseCommandsInput,
+  SENSITIVE_PATH_GLOBS,
+  serializeHarnessYaml,
+  setAutoCompleteOnPass,
+  setMaxGateRetries,
+  setVerificationCommands,
+  SPECIALIST_OPTIONS,
+  specFromCompiled,
+  toggleHighPriorityHumanApproval,
+  toggleSensitivePathHumanApproval,
+  toggleSpecialist,
+  toggleTestIntegrityGuard,
+} from "../lib/harnessBuilder";
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import type {
   AgentRosterEntry,
   CreateInviteResponse,
   CredentialRecord,
-  HarnessPresetEntry,
+  HarnessPolicySpec,
+  HarnessPresetInfo,
   HarnessRule,
   Principal,
   Project,
@@ -65,6 +97,47 @@ function summarizeGate(rule: HarnessRule): string {
   }
 }
 
+function ToggleSwitch({
+  checked,
+  disabled,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
+        checked
+          ? "border-emerald-500/60 bg-emerald-500/80"
+          : "border-zinc-700 bg-zinc-800"
+      }`}
+    >
+      <span
+        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+          checked ? "translate-x-4" : "translate-x-0.5"
+        }`}
+      />
+    </button>
+  );
+}
+
+const EMPTY_POLICY_SPEC: HarnessPolicySpec = {
+  version: 1,
+  auto_complete_on_pass: true,
+  max_gate_retries: 3,
+  rules: [],
+};
+
 export function SettingsView({
   transport,
   project,
@@ -79,9 +152,16 @@ export function SettingsView({
   const [notice, setNotice] = useState<string | null>(null);
 
   // Harness state
-  const [presets, setPresets] = useState<HarnessPresetEntry[]>([]);
+  const [presets, setPresets] = useState<HarnessPresetInfo[]>([]);
   const [harness, setHarness] = useState<ProjectHarnessResponse | null>(null);
+  const [policyDraft, setPolicyDraft] =
+    useState<HarnessPolicySpec>(EMPTY_POLICY_SPEC);
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
+  const [commandsInput, setCommandsInput] = useState("");
   const [yamlDraft, setYamlDraft] = useState("");
+  const [yamlDirty, setYamlDirty] = useState(false);
+  const [yamlManualEdit, setYamlManualEdit] = useState(false);
+  const [advancedYamlOpen, setAdvancedYamlOpen] = useState(false);
   const [harnessLoading, setHarnessLoading] = useState(false);
   const [harnessBusy, setHarnessBusy] = useState(false);
 
@@ -140,19 +220,43 @@ export function SettingsView({
     setError(null);
     try {
       const [presetList, projHarness] = await Promise.all([
-        transport.listHarnessPresets(),
+        transport.listHarnessPresets(project.id),
         transport.getProjectHarness(project.id),
       ]);
       setPresets(presetList);
       setHarness(projHarness);
       const dbLayer = projHarness.layers.find((l) => l.layer === "project_db");
       const fallbackLayer = projHarness.layers[projHarness.layers.length - 1];
-      setYamlDraft(
+      const compiledSpec =
+        projHarness.compiled.rules.length > 0
+          ? specFromCompiled(projHarness.compiled)
+          : clonePolicySpec(
+              presetList.find((p) => p.recommended)?.spec ??
+                presetList[0]?.spec ??
+                EMPTY_POLICY_SPEC,
+            );
+
+      setPolicyDraft(compiledSpec);
+      const detectedCmds =
+        getVerificationCommands(compiledSpec).length > 0
+          ? getVerificationCommands(compiledSpec)
+          : getVerificationCommands(presetList[0]?.spec ?? EMPTY_POLICY_SPEC);
+      setCommandsInput(detectedCmds.join(", "));
+
+      const initialYaml =
         dbLayer?.yaml_text ??
-          fallbackLayer?.yaml_text ??
-          presetList[0]?.yaml ??
-          "",
+        fallbackLayer?.yaml_text ??
+        serializeHarnessYaml(compiledSpec);
+      setYamlDraft(initialYaml);
+      setYamlDirty(false);
+      setYamlManualEdit(false);
+
+      const matched = presetList.find(
+        (p) =>
+          serializeHarnessYaml(p.spec).trim() ===
+          serializeHarnessYaml(compiledSpec).trim(),
       );
+      setSelectedPresetId(matched?.preset ?? null);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Failed to load harness settings",
@@ -200,7 +304,48 @@ export function SettingsView({
     if (section === "credentials") void loadCredentials();
   }, [section, project.id, loadHarness, loadMembers, loadCredentials]);
 
-  const handleApplyPreset = async (preset: HarnessPresetEntry) => {
+  const updatePolicyDraft = (
+    updater: (prev: HarnessPolicySpec) => HarnessPolicySpec,
+    presetId: string | null = null,
+  ) => {
+    setPolicyDraft((prev) => {
+      const next = updater(prev);
+      setYamlDraft(serializeHarnessYaml(next));
+      setYamlDirty(true);
+      setYamlManualEdit(false);
+      return next;
+    });
+    setSelectedPresetId(presetId);
+    setNotice(null);
+    setError(null);
+  };
+
+  const handleSelectPreset = (preset: HarnessPresetInfo) => {
+    const nextSpec = clonePolicySpec(preset.spec);
+    setPolicyDraft(nextSpec);
+    setCommandsInput(getVerificationCommands(nextSpec).join(", "));
+    setYamlDraft(preset.yaml.trim() ? preset.yaml : serializeHarnessYaml(nextSpec));
+    setSelectedPresetId(preset.preset);
+    setYamlDirty(true);
+    setYamlManualEdit(false);
+    setError(null);
+    setNotice(
+      `Loaded "${preset.label ?? preset.preset}" into the Visual Builder. Customize gates below or click Save Harness Policy.`,
+    );
+  };
+
+  const handleCommandsChange = (raw: string) => {
+    setCommandsInput(raw);
+    const parsed = parseCommandsInput(raw);
+    updatePolicyDraft((prev) => setVerificationCommands(prev, parsed), null);
+  };
+
+  const handleSaveHarnessPolicy = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const yamlToSave = yamlManualEdit
+      ? yamlDraft
+      : serializeHarnessYaml(policyDraft);
+    if (!yamlToSave.trim()) return;
     setHarnessBusy(true);
     setError(null);
     setNotice(null);
@@ -208,7 +353,7 @@ export function SettingsView({
       const res = await transport.putProjectHarness(
         project.id,
         "project_db",
-        preset.yaml,
+        yamlToSave,
       );
       setYamlDraft(res.layer.yaml_text);
       setHarness((prev) => ({
@@ -218,43 +363,19 @@ export function SettingsView({
         ],
         compiled: res.compiled,
       }));
+      if (res.compiled.rules.length > 0 || !yamlManualEdit) {
+        const refreshedSpec = specFromCompiled(res.compiled);
+        setPolicyDraft(refreshedSpec);
+        setCommandsInput(getVerificationCommands(refreshedSpec).join(", "));
+      }
+      setYamlDirty(false);
+      setYamlManualEdit(false);
       setNotice(
-        `Applied "${preset.id}" preset to project_db (${res.compiled.rules.length} active rule${res.compiled.rules.length === 1 ? "" : "s"}).`,
+        `Saved Harness Policy to project_db (${res.compiled.rules.length} active rule${res.compiled.rules.length === 1 ? "" : "s"}).`,
       );
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Failed to apply harness preset",
-      );
-    } finally {
-      setHarnessBusy(false);
-    }
-  };
-
-  const handleSaveHarnessYaml = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!yamlDraft.trim()) return;
-    setHarnessBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await transport.putProjectHarness(
-        project.id,
-        "project_db",
-        yamlDraft,
-      );
-      setHarness((prev) => ({
-        layers: [
-          ...(prev?.layers.filter((l) => l.layer !== "project_db") ?? []),
-          res.layer,
-        ],
-        compiled: res.compiled,
-      }));
-      setNotice(
-        `Saved project_db harness policy (${res.compiled.rules.length} active rule${res.compiled.rules.length === 1 ? "" : "s"}).`,
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to save harness YAML",
+        err instanceof Error ? err.message : "Failed to save harness policy",
       );
     } finally {
       setHarnessBusy(false);
@@ -441,6 +562,15 @@ export function SettingsView({
           <div className="mt-0.5 truncate font-mono text-[10px] text-zinc-500">
             {project.name} · {project.slug}
           </div>
+          {project.root_path && (
+            <div
+              title={project.root_path}
+              className="mt-1.5 inline-flex max-w-full items-center gap-1 rounded border border-zinc-800 bg-zinc-900/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+            >
+              <FolderGit2 className="h-2.5 w-2.5 shrink-0 text-emerald-400" />
+              <span className="truncate">{project.root_path}</span>
+            </div>
+          )}
         </div>
         {subTabs.map((t) => {
           const Icon = t.icon;
@@ -484,99 +614,448 @@ export function SettingsView({
 
         {/* 1. HARNESS & GATES */}
         {section === "harness" && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 pb-3">
-              <div>
-                <h1 className="text-sm font-medium text-zinc-100">
-                  Harness &amp; Quality Gates
-                </h1>
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-800/80 pb-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-sm font-medium text-zinc-100">
+                    Harness &amp; Quality Gates
+                  </h1>
+                  {project.root_path && (
+                    <span
+                      title={`Attached local folder: ${project.root_path}`}
+                      className="inline-flex max-w-full items-center gap-1 rounded border border-zinc-800 bg-zinc-900/80 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+                    >
+                      <FolderGit2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                      <span className="truncate">{project.root_path}</span>
+                    </span>
+                  )}
+                </div>
                 <p className="mt-0.5 text-xs text-zinc-500">
-                  Configure deterministic test, independent review, specialist
-                  fan-out, and human sign-off gates for{" "}
+                  Pick a preset starting point and compose deterministic checks,
+                  specialist reviewers, and human sign-off rules visually for{" "}
                   <span className="font-mono text-zinc-300">{project.slug}</span>.
                 </p>
               </div>
-              {harness && (
-                <div className="flex items-center gap-2 font-mono text-[10px] text-zinc-400">
-                  <span className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5">
-                    max_retries={harness.compiled.max_gate_retries}
+              <div className="flex flex-wrap items-center gap-2">
+                {yamlDirty && (
+                  <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                    Unsaved changes
                   </span>
-                  <span className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5">
-                    auto_complete={String(harness.compiled.auto_complete_on_pass)}
-                  </span>
-                </div>
-              )}
+                )}
+                <button
+                  type="button"
+                  disabled={harnessBusy || !yamlDraft.trim()}
+                  onClick={() => void handleSaveHarnessPolicy()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {harnessBusy ? "Saving..." : "Save Harness Policy"}
+                </button>
+              </div>
             </div>
 
-            {/* 1-Click Built-in Presets */}
+            {/* 6-Preset Lineup Cards */}
             <section className="space-y-2.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                Built-in Presets (1-Click Apply)
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+                  Harness Presets ({presets.length})
+                </span>
+                <span className="text-[11px] text-zinc-500">
+                  Select a preset to populate the Visual Builder below
+                </span>
               </div>
               {harnessLoading && presets.length === 0 ? (
                 <div className="text-xs text-zinc-500">Loading presets...</div>
               ) : (
-                <div className="grid gap-3 md:grid-cols-2">
-                  {presets.map((preset) => (
-                    <div
-                      key={preset.id}
-                      className="flex flex-col justify-between gap-3 rounded-lg border border-zinc-800/90 bg-zinc-900/35 p-3.5"
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-xs font-semibold text-zinc-100">
-                            {preset.id}
-                          </span>
-                          <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                            {preset.compiled.rules.length} gate
-                            {preset.compiled.rules.length === 1 ? "" : "s"}
-                          </span>
+                <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                  {presets.map((preset) => {
+                    const isSelected = selectedPresetId === preset.preset;
+                    const ruleCount = preset.spec.rules.length;
+                    const isAutonomous =
+                      preset.autonomous ?? isSpecAutonomous(preset.spec);
+                    return (
+                      <div
+                        key={preset.preset}
+                        className={`flex flex-col justify-between gap-3 rounded-lg border p-3.5 transition ${
+                          isSelected
+                            ? "border-indigo-500/70 bg-indigo-500/[0.07] ring-1 ring-inset ring-indigo-500/30"
+                            : "border-zinc-800/90 bg-zinc-900/35 hover:border-zinc-700"
+                        }`}
+                      >
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-start justify-between gap-1.5">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-semibold text-zinc-100">
+                                  {preset.label ?? preset.preset}
+                                </span>
+                                {preset.recommended && (
+                                  <span className="inline-flex items-center gap-0.5 rounded-full border border-indigo-400/40 bg-indigo-500/20 px-1.5 py-0.2 text-[9px] font-semibold uppercase tracking-wide text-indigo-200">
+                                    <Sparkles className="h-2.5 w-2.5" />
+                                    Recommended
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[10px] text-zinc-500">
+                                {preset.preset}
+                              </div>
+                            </div>
+                            <span className="shrink-0 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                              {ruleCount} gate{ruleCount === 1 ? "" : "s"}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {isAutonomous ? (
+                              <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                <Bot className="h-2.5 w-2.5" />
+                                Autonomous
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                                <UserCheck className="h-2.5 w-2.5" />
+                                Human-Gated
+                              </span>
+                            )}
+                          </div>
+
+                          <p className="text-[11px] leading-relaxed text-zinc-400">
+                            {preset.description}
+                          </p>
                         </div>
-                        <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
-                          {preset.description}
-                        </p>
+
+                        <div className="flex items-center justify-end pt-1">
+                          <button
+                            type="button"
+                            disabled={harnessBusy}
+                            onClick={() => handleSelectPreset(preset)}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                              isSelected
+                                ? "border-indigo-400/60 bg-indigo-500/25 text-indigo-100"
+                                : "border-zinc-700 bg-zinc-950 text-zinc-200 hover:border-indigo-500/50 hover:bg-indigo-500/15 hover:text-indigo-200"
+                            }`}
+                          >
+                            {isSelected ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                Selected
+                              </>
+                            ) : (
+                              "Select"
+                            )}
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => setYamlDraft(preset.yaml)}
-                          className="text-[11px] text-zinc-400 hover:text-zinc-200"
-                        >
-                          Load in editor
-                        </button>
-                        <button
-                          type="button"
-                          disabled={harnessBusy}
-                          onClick={() => void handleApplyPreset(preset)}
-                          className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
-                        >
-                          <Sparkles className="h-3 w-3" />
-                          Apply Preset
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
 
+            {/* Composable Visual Harness Builder */}
+            <section className="rounded-xl border border-zinc-800/90 bg-zinc-900/30 p-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/70 pb-3">
+                <div className="flex items-center gap-2">
+                  <SlidersHorizontal className="h-4 w-4 text-indigo-400" />
+                  <div>
+                    <div className="text-xs font-semibold text-zinc-100">
+                      Visual Gate Modifiers
+                    </div>
+                    <div className="text-[11px] text-zinc-500">
+                      Toggle quality &amp; safety gates directly — YAML updates
+                      live with zero hand-editing.
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                  {isSpecAutonomous(policyDraft) ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
+                      <Bot className="h-3 w-3" />
+                      Autonomous Draft
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-amber-200">
+                      <UserCheck className="h-3 w-3" />
+                      Human-Gated Draft
+                    </span>
+                  )}
+                  <span className="rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-zinc-400">
+                    {policyDraft.rules.length} rule
+                    {policyDraft.rules.length === 1 ? "" : "s"}
+                  </span>
+                </div>
+              </div>
+
+              {/* Core Gate Toggles Grid */}
+              <div className="grid gap-3 md:grid-cols-2">
+                {/* 1. Sensitive Path Human Approval */}
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-100">
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      Human Approval on Sensitive Paths
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      Require explicit human sign-off when touched files match
+                      auth, migrations, security, or RBAC globs.
+                    </p>
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {SENSITIVE_PATH_GLOBS.map((g) => (
+                        <span
+                          key={g}
+                          className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.2 font-mono text-[9px] text-zinc-400"
+                        >
+                          {g}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={hasSensitivePathHumanApproval(policyDraft)}
+                    disabled={harnessBusy}
+                    label="Human Approval on Sensitive Paths"
+                    onChange={(enabled) =>
+                      updatePolicyDraft((prev) =>
+                        toggleSensitivePathHumanApproval(prev, enabled),
+                      )
+                    }
+                  />
+                </div>
+
+                {/* 2. P0/P1 Priority Human Approval */}
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-100">
+                      <UserCheck className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      Human Approval on P0/P1 Priority Tasks
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      Escalate critical and high-priority tasks (
+                      <span className="font-mono text-zinc-300">
+                        min_priority: 1
+                      </span>
+                      ) for human review before completion.
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={hasHighPriorityHumanApproval(policyDraft)}
+                    disabled={harnessBusy}
+                    label="Human Approval on P0/P1 Priority Tasks"
+                    onChange={(enabled) =>
+                      updatePolicyDraft((prev) =>
+                        toggleHighPriorityHumanApproval(prev, enabled),
+                      )
+                    }
+                  />
+                </div>
+
+                {/* 3. Test-Integrity Guard */}
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-100">
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      Guard Against Deleted / Skipped Tests
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      Adds a deterministic{" "}
+                      <span className="font-mono text-zinc-300">
+                        test-integrity-guard
+                      </span>{" "}
+                      check blocking newly added{" "}
+                      <span className="font-mono text-zinc-300">#[ignore]</span>,{" "}
+                      <span className="font-mono text-zinc-300">.skip()</span>,
+                      or skipped test markers.
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={hasTestIntegrityGuard(policyDraft)}
+                    disabled={harnessBusy}
+                    label="Guard Against Deleted or Skipped Tests"
+                    onChange={(enabled) =>
+                      updatePolicyDraft((prev) =>
+                        toggleTestIntegrityGuard(prev, enabled),
+                      )
+                    }
+                  />
+                </div>
+
+                {/* 4. Auto-Complete & Max Retry Cap */}
+                <div className="flex flex-col justify-between gap-2.5 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-xs font-medium text-zinc-100">
+                        Auto-Complete When All Gates Pass
+                      </div>
+                      <p className="text-[11px] text-zinc-400">
+                        Automatically transition tasks to{" "}
+                        <span className="font-mono text-zinc-300">done</span>{" "}
+                        once every required gate succeeds.
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={policyDraft.auto_complete_on_pass}
+                      disabled={harnessBusy}
+                      label="Auto-Complete When All Gates Pass"
+                      onChange={(enabled) =>
+                        updatePolicyDraft((prev) =>
+                          setAutoCompleteOnPass(prev, enabled),
+                        )
+                      }
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 border-t border-zinc-800/70 pt-2">
+                    <label
+                      htmlFor="harness-max-retries"
+                      className="text-[11px] text-zinc-400"
+                    >
+                      Max Retry Loop Cap
+                    </label>
+                    <select
+                      id="harness-max-retries"
+                      disabled={harnessBusy}
+                      value={policyDraft.max_gate_retries}
+                      onChange={(e) =>
+                        updatePolicyDraft((prev) =>
+                          setMaxGateRetries(prev, Number(e.target.value)),
+                        )
+                      }
+                      className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-100 focus:border-zinc-500 focus:outline-none disabled:opacity-50"
+                    >
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <option key={n} value={n}>
+                          {n} {n === 1 ? "retry" : "retries"}
+                          {n === 3 ? " (default)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* 5. Verification Commands */}
+              <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="harness-verify-commands"
+                    className="flex items-center gap-1.5 text-xs font-medium text-zinc-100"
+                  >
+                    <Terminal className="h-3.5 w-3.5 text-emerald-400" />
+                    Verification Commands
+                  </label>
+                  <span className="text-[10px] text-zinc-500">
+                    Comma or newline separated · updates deterministic_check rules
+                  </span>
+                </div>
+                <textarea
+                  id="harness-verify-commands"
+                  rows={2}
+                  disabled={harnessBusy}
+                  value={commandsInput}
+                  onChange={(e) => handleCommandsChange(e.target.value)}
+                  spellCheck={false}
+                  placeholder="cargo test, npm test"
+                  className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
+                />
+              </div>
+
+              {/* 6. Specialist Reviewers Chips */}
+              <div className="space-y-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-medium text-zinc-100">
+                      Specialist Reviewers
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      Click lenses to add or remove parallel{" "}
+                      <span className="font-mono text-zinc-300">
+                        specialist_pipeline
+                      </span>{" "}
+                      reviewers (auto-spawns fix subtasks on findings).
+                    </p>
+                  </div>
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    {getActiveSpecialists(policyDraft).length} active
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {SPECIALIST_OPTIONS.map((specName) => {
+                    const active =
+                      getActiveSpecialists(policyDraft).includes(specName);
+                    return (
+                      <button
+                        key={specName}
+                        type="button"
+                        disabled={harnessBusy}
+                        onClick={() =>
+                          updatePolicyDraft((prev) =>
+                            toggleSpecialist(prev, specName),
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] transition disabled:opacity-50 ${
+                          active
+                            ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                            : "border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                        }`}
+                      >
+                        {active ? (
+                          <Check className="h-3 w-3 text-indigo-300" />
+                        ) : (
+                          <Plus className="h-3 w-3 text-zinc-500" />
+                        )}
+                        {specName}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Save Footer */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] text-zinc-500">
+                  Saves to{" "}
+                  <span className="font-mono text-zinc-400">project_db</span>{" "}
+                  layer and recompiles effective rules immediately.
+                </span>
+                <button
+                  type="button"
+                  disabled={harnessBusy || !yamlDraft.trim()}
+                  onClick={() => void handleSaveHarnessPolicy()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {harnessBusy ? "Saving..." : "Save Harness Policy"}
+                </button>
+              </div>
+            </section>
+
             {/* Active Compiled Rules */}
             <section className="space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
                   Active Compiled Rules ({harness?.compiled.rules.length ?? 0})
                 </span>
-                {harness && harness.compiled.applied_layers.length > 0 && (
-                  <span className="font-mono text-[10px] text-zinc-500">
-                    layers: {harness.compiled.applied_layers.join(" → ")}
-                  </span>
+                {harness && (
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-zinc-500">
+                    <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-zinc-400">
+                      max_retries={harness.compiled.max_gate_retries}
+                    </span>
+                    <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-zinc-400">
+                      auto_complete={String(harness.compiled.auto_complete_on_pass)}
+                    </span>
+                    {harness.compiled.applied_layers.length > 0 && (
+                      <span>
+                        layers: {harness.compiled.applied_layers.join(" → ")}
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
 
               {!harness || harness.compiled.rules.length === 0 ? (
                 <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-4 py-4 text-xs text-zinc-500">
-                  No active harness gates configured yet. Apply a preset above
-                  or save custom YAML below.
+                  No active harness gates saved yet. Select a preset above,
+                  customize toggles, and click Save Harness Policy.
                 </div>
               ) : (
                 <div className="divide-y divide-zinc-800/80 overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/25">
@@ -604,10 +1083,16 @@ export function SettingsView({
                           {summarizeGate(rule)}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                           {rule.gate.kind}
                         </span>
+                        {rule.scope.path_globs.length > 0 && (
+                          <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                            {rule.scope.path_globs.length} glob
+                            {rule.scope.path_globs.length === 1 ? "" : "s"}
+                          </span>
+                        )}
                         {rule.scope.min_priority !== null && (
                           <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
                             ≤ P{rule.scope.min_priority}
@@ -620,29 +1105,65 @@ export function SettingsView({
               )}
             </section>
 
-            {/* Live YAML Editor */}
-            <form onSubmit={handleSaveHarnessYaml} className="space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                  Live Policy YAML (`project_db` layer)
-                </label>
-                <button
-                  type="submit"
-                  disabled={harnessBusy || !yamlDraft.trim()}
-                  className="rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-50"
+            {/* Collapsible Advanced YAML Editor */}
+            <section className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20">
+              <button
+                type="button"
+                onClick={() => setAdvancedYamlOpen((open) => !open)}
+                className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition hover:bg-zinc-900/60"
+              >
+                <span className="inline-flex items-center gap-2 text-xs font-medium text-zinc-300">
+                  {advancedYamlOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 text-zinc-500" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 text-zinc-500" />
+                  )}
+                  <Code2 className="h-3.5 w-3.5 text-zinc-400" />
+                  Advanced YAML Editor (`project_db` layer)
+                </span>
+                <span className="font-mono text-[10px] text-zinc-500">
+                  {yamlManualEdit
+                    ? "custom raw YAML"
+                    : advancedYamlOpen
+                      ? "hide"
+                      : "inspect or edit raw YAML"}
+                </span>
+              </button>
+
+              {advancedYamlOpen && (
+                <form
+                  onSubmit={handleSaveHarnessPolicy}
+                  className="space-y-2.5 border-t border-zinc-800/80 p-3.5"
                 >
-                  {harnessBusy ? "Saving..." : "Save Policy"}
-                </button>
-              </div>
-              <textarea
-                rows={14}
-                value={yamlDraft}
-                onChange={(e) => setYamlDraft(e.target.value)}
-                spellCheck={false}
-                placeholder="version: 1&#10;auto_complete_on_pass: true&#10;max_gate_retries: 3&#10;rules: []"
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-200 focus:border-zinc-600 focus:outline-none"
-              />
-            </form>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-zinc-500">
+                      Auto-synced from Visual Builder above. Editing raw YAML
+                      directly overrides the visual draft on save.
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={harnessBusy || !yamlDraft.trim()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs font-medium text-zinc-100 transition hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      <Save className="h-3 w-3" />
+                      {harnessBusy ? "Saving..." : "Save Raw YAML"}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={14}
+                    value={yamlDraft}
+                    onChange={(e) => {
+                      setYamlDraft(e.target.value);
+                      setYamlDirty(true);
+                      setYamlManualEdit(true);
+                    }}
+                    spellCheck={false}
+                    placeholder="version: 1&#10;auto_complete_on_pass: true&#10;max_gate_retries: 3&#10;rules: []"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-200 focus:border-zinc-600 focus:outline-none"
+                  />
+                </form>
+              )}
+            </section>
           </div>
         )}
 

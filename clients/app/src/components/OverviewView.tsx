@@ -321,10 +321,21 @@ export function OverviewView({
     <div className="w-full space-y-5 p-5">
       {/* Overview Top Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
-        <div>
-          <h1 className="text-sm font-medium text-zinc-100">
-            {project.name} — Overview
-          </h1>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-sm font-medium text-zinc-100">
+              {project.name} — Overview
+            </h1>
+            {project.root_path && (
+              <span
+                title={`Attached local folder: ${project.root_path}`}
+                className="inline-flex max-w-full items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900/80 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+              >
+                <FolderGit2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                <span className="truncate">{project.root_path}</span>
+              </span>
+            )}
+          </div>
           <p className="mt-0.5 text-xs text-zinc-500">
             Milestones, outcome-driven epics, deterministic pace, and burnup
             ledger.

@@ -6,6 +6,10 @@ import {
   DEMO_AUTH,
   type DemoState,
 } from "../lib/demoData";
+import {
+  buildDefaultHarnessPresets,
+  defaultTaskScope,
+} from "../lib/harnessBuilder";
 import type {
   AgentRoleProfile,
   AgentRosterEntry,
@@ -23,7 +27,9 @@ import type {
   DeliveryMode,
   EntityKind,
   Epic,
-  HarnessPresetEntry,
+  FolderInspectResponse,
+  HarnessPresetInfo,
+  HarnessRule,
   InboundTrustPolicy,
   InboxTier,
   InsightReport,
@@ -62,6 +68,228 @@ import {
   type ServerProfile,
   type StreamEvent,
 } from "./types";
+
+function unquoteYaml(raw: string): string {
+  const s = raw.trim();
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try {
+      return JSON.parse(s) as string;
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  if (s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+function parseDemoHarnessYaml(yaml: string, layer: PolicyLayer): CompiledHarness {
+  let version = 1;
+  let autoComplete = true;
+  let maxRetries = 3;
+  const rules: HarnessRule[] = [];
+  const lines = yaml.split(/\r?\n/);
+
+  let cur: {
+    id: string;
+    name: string;
+    path_globs: string[];
+    min_priority: number | null;
+    kind: string;
+    commands: string[];
+    require_github_ci: boolean;
+    independence: "distinct_session" | "distinct_tool" | "distinct_owner";
+    require_subagent_ro: boolean;
+    specialists: string[];
+    spawn_fix_subtasks: boolean;
+    min_approvals: number;
+    require_project_admin: boolean;
+    trigger:
+      | "manual"
+      | "auto_after_ci"
+      | "auto_after_peer_review"
+      | "human_approval_then_auto_merge";
+    require_small_pr: boolean;
+    required: boolean;
+    locked: boolean;
+  } | null = null;
+  let activeList: "path_globs" | "commands" | "specialists" | null = null;
+
+  const flushCur = () => {
+    if (!cur) return;
+    let gate: HarnessRule["gate"];
+    switch (cur.kind) {
+      case "independent_review":
+        gate = {
+          kind: "independent_review",
+          independence: cur.independence,
+          require_subagent_ro: cur.require_subagent_ro,
+        };
+        break;
+      case "specialist_pipeline":
+        gate = {
+          kind: "specialist_pipeline",
+          specialists: cur.specialists,
+          spawn_fix_subtasks: cur.spawn_fix_subtasks,
+        };
+        break;
+      case "human_approval":
+        gate = {
+          kind: "human_approval",
+          min_approvals: cur.min_approvals,
+          require_project_admin: cur.require_project_admin,
+        };
+        break;
+      case "pr_merge":
+        gate = {
+          kind: "pr_merge",
+          trigger: cur.trigger,
+          require_small_pr: cur.require_small_pr,
+        };
+        break;
+      default:
+        gate = {
+          kind: "deterministic_check",
+          commands: cur.commands,
+          require_github_ci: cur.require_github_ci,
+        };
+    }
+    rules.push({
+      id: cur.id,
+      name: cur.name || cur.id,
+      scope: defaultTaskScope({
+        path_globs: cur.path_globs,
+        min_priority: cur.min_priority,
+      }),
+      gate,
+      required: cur.required,
+      locked: cur.locked,
+    });
+    cur = null;
+    activeList = null;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
+    if (!line.startsWith(" ")) {
+      flushCur();
+      if (trimmed.startsWith("version:")) {
+        version = Number(trimmed.slice(8).trim()) || 1;
+      } else if (trimmed.startsWith("auto_complete_on_pass:")) {
+        autoComplete = trimmed.slice(22).trim() !== "false";
+      } else if (trimmed.startsWith("max_gate_retries:")) {
+        maxRetries = Number(trimmed.slice(17).trim()) || 3;
+      }
+      continue;
+    }
+
+    if (trimmed.startsWith("- id:")) {
+      flushCur();
+      cur = {
+        id: unquoteYaml(trimmed.slice(5)),
+        name: "",
+        path_globs: [],
+        min_priority: null,
+        kind: "deterministic_check",
+        commands: [],
+        require_github_ci: false,
+        independence: "distinct_session",
+        require_subagent_ro: false,
+        specialists: [],
+        spawn_fix_subtasks: true,
+        min_approvals: 1,
+        require_project_admin: false,
+        trigger: "manual",
+        require_small_pr: true,
+        required: true,
+        locked: false,
+      };
+      continue;
+    }
+
+    if (!cur) continue;
+
+    if (trimmed.startsWith("- ") && activeList) {
+      const val = unquoteYaml(trimmed.slice(2));
+      if (activeList === "path_globs") cur.path_globs.push(val);
+      if (activeList === "commands") cur.commands.push(val);
+      if (activeList === "specialists") cur.specialists.push(val);
+      continue;
+    }
+
+    activeList = null;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx === -1) continue;
+    const key = trimmed.slice(0, colonIdx).trim();
+    const valRaw = trimmed.slice(colonIdx + 1).trim();
+
+    if (key === "name") cur.name = unquoteYaml(valRaw);
+    else if (key === "min_priority" && valRaw && valRaw !== "null") {
+      const n = Number(valRaw);
+      if (Number.isFinite(n)) cur.min_priority = n;
+    } else if (key === "kind") cur.kind = unquoteYaml(valRaw);
+    else if (key === "require_github_ci") cur.require_github_ci = valRaw === "true";
+    else if (key === "independence") {
+      const v = unquoteYaml(valRaw);
+      if (
+        v === "distinct_session" ||
+        v === "distinct_tool" ||
+        v === "distinct_owner"
+      ) {
+        cur.independence = v;
+      }
+    } else if (key === "require_subagent_ro") {
+      cur.require_subagent_ro = valRaw === "true";
+    } else if (key === "spawn_fix_subtasks") {
+      cur.spawn_fix_subtasks = valRaw !== "false";
+    } else if (key === "min_approvals") {
+      cur.min_approvals = Number(valRaw) || 1;
+    } else if (key === "require_project_admin") {
+      cur.require_project_admin = valRaw === "true";
+    } else if (key === "trigger") {
+      const v = unquoteYaml(valRaw);
+      if (
+        v === "manual" ||
+        v === "auto_after_ci" ||
+        v === "auto_after_peer_review" ||
+        v === "human_approval_then_auto_merge"
+      ) {
+        cur.trigger = v;
+      }
+    } else if (key === "require_small_pr") {
+      cur.require_small_pr = valRaw !== "false";
+    } else if (key === "required") cur.required = valRaw !== "false";
+    else if (key === "locked") cur.locked = valRaw === "true";
+    else if (key === "path_globs" || key === "commands" || key === "specialists") {
+      if (valRaw.startsWith("[") && valRaw.endsWith("]")) {
+        const inner = valRaw.slice(1, -1).trim();
+        const items = inner
+          ? inner.split(",").map((s) => unquoteYaml(s)).filter(Boolean)
+          : [];
+        if (key === "path_globs") cur.path_globs = items;
+        if (key === "commands") cur.commands = items;
+        if (key === "specialists") cur.specialists = items;
+      } else {
+        activeList = key;
+      }
+    }
+  }
+  flushCur();
+
+  return {
+    version,
+    auto_complete_on_pass: autoComplete,
+    max_gate_retries: maxRetries,
+    rules,
+    locked_rule_ids: rules.filter((r) => r.locked).map((r) => r.id),
+    locked_max_gate_retries: null,
+    applied_layers: [layer],
+  };
+}
 
 export class DemoTransport implements EstadoTransport {
   readonly capabilities: ClientCapabilities;
@@ -130,423 +358,7 @@ export class DemoTransport implements EstadoTransport {
     },
   ];
   private harnessLayers: Record<string, StoredPolicyLayer[]> = {};
-  private demoPresets: HarnessPresetEntry[] = [
-    {
-      id: "minimal",
-      description: "Deterministic test verification before task completion.",
-      yaml: `version: 1\nauto_complete_on_pass: true\nmax_gate_retries: 3\nrules:\n  - id: deterministic-tests\n    name: Run test suite\n    scope:\n      entity_kinds: [task, subtask]\n    gate:\n      kind: deterministic_check\n      commands: ["cargo test"]\n      require_github_ci: false\n    required: true\n    locked: false\n`,
-      policy: {
-        version: 1,
-        auto_complete_on_pass: true,
-        max_gate_retries: 3,
-        rules: [
-          {
-            id: "deterministic-tests",
-            name: "Run test suite",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "deterministic_check",
-              commands: ["cargo test"],
-              require_github_ci: false,
-            },
-            required: true,
-            locked: false,
-          },
-        ],
-      },
-      compiled: {
-        version: 1,
-        auto_complete_on_pass: true,
-        max_gate_retries: 3,
-        rules: [
-          {
-            id: "deterministic-tests",
-            name: "Run test suite",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "deterministic_check",
-              commands: ["cargo test"],
-              require_github_ci: false,
-            },
-            required: true,
-            locked: false,
-          },
-        ],
-        locked_rule_ids: [],
-        locked_max_gate_retries: null,
-        applied_layers: ["server_preset"],
-      },
-    },
-    {
-      id: "solo_subagent_review",
-      description:
-        "Deterministic tests plus an independent distinct-session read-only subagent review.",
-      yaml: `version: 1\nauto_complete_on_pass: true\nmax_gate_retries: 3\nrules:\n  - id: deterministic-tests\n    name: Run test suite\n    scope:\n      entity_kinds: [task, subtask]\n    gate:\n      kind: deterministic_check\n      commands: ["cargo test"]\n      require_github_ci: false\n    required: true\n    locked: false\n  - id: subagent-review\n    name: Independent subagent review\n    scope:\n      entity_kinds: [task, subtask]\n    gate:\n      kind: independent_review\n      independence: distinct_session\n      require_subagent_ro: true\n    required: true\n    locked: false\n`,
-      policy: {
-        version: 1,
-        auto_complete_on_pass: true,
-        max_gate_retries: 3,
-        rules: [
-          {
-            id: "deterministic-tests",
-            name: "Run test suite",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "deterministic_check",
-              commands: ["cargo test"],
-              require_github_ci: false,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "subagent-review",
-            name: "Independent subagent review",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "independent_review",
-              independence: "distinct_session",
-              require_subagent_ro: true,
-            },
-            required: true,
-            locked: false,
-          },
-        ],
-      },
-      compiled: {
-        version: 1,
-        auto_complete_on_pass: true,
-        max_gate_retries: 3,
-        rules: [
-          {
-            id: "deterministic-tests",
-            name: "Run test suite",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "deterministic_check",
-              commands: ["cargo test"],
-              require_github_ci: false,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "subagent-review",
-            name: "Independent subagent review",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "independent_review",
-              independence: "distinct_session",
-              require_subagent_ro: true,
-            },
-            required: true,
-            locked: false,
-          },
-        ],
-        locked_rule_ids: [],
-        locked_max_gate_retries: null,
-        applied_layers: ["server_preset"],
-      },
-    },
-    {
-      id: "team_peer_review",
-      description:
-        "Deterministic CI, distinct-owner peer review, and small-PR merge gate on tasks/subtasks.",
-      yaml: `version: 1\nauto_complete_on_pass: true\nmax_gate_retries: 3\nrules:\n  - id: deterministic-ci\n    name: CI deterministic check\n    scope:\n      entity_kinds: [task, subtask]\n    gate:\n      kind: deterministic_check\n      commands: ["cargo test"]\n      require_github_ci: true\n    required: true\n    locked: false\n  - id: team-peer-review\n    name: Distinct-owner peer review\n    scope:\n      entity_kinds: [task, subtask]\n    gate:\n      kind: independent_review\n      independence: distinct_owner\n      require_subagent_ro: false\n    required: true\n    locked: false\n  - id: small-pr-merge\n    name: Small PR merge\n    scope:\n      entity_kinds: [task, subtask]\n    gate:\n      kind: pr_merge\n      trigger: manual\n      require_small_pr: true\n    required: true\n    locked: false\n`,
-      policy: {
-        version: 1,
-        auto_complete_on_pass: true,
-        max_gate_retries: 3,
-        rules: [
-          {
-            id: "deterministic-ci",
-            name: "CI deterministic check",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "deterministic_check",
-              commands: ["cargo test"],
-              require_github_ci: true,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "team-peer-review",
-            name: "Distinct-owner peer review",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "independent_review",
-              independence: "distinct_owner",
-              require_subagent_ro: false,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "small-pr-merge",
-            name: "Small PR merge",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "pr_merge",
-              trigger: "manual",
-              require_small_pr: true,
-            },
-            required: true,
-            locked: false,
-          },
-        ],
-      },
-      compiled: {
-        version: 1,
-        auto_complete_on_pass: true,
-        max_gate_retries: 3,
-        rules: [
-          {
-            id: "deterministic-ci",
-            name: "CI deterministic check",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "deterministic_check",
-              commands: ["cargo test"],
-              require_github_ci: true,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "team-peer-review",
-            name: "Distinct-owner peer review",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "independent_review",
-              independence: "distinct_owner",
-              require_subagent_ro: false,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "small-pr-merge",
-            name: "Small PR merge",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "pr_merge",
-              trigger: "manual",
-              require_small_pr: true,
-            },
-            required: true,
-            locked: false,
-          },
-        ],
-        locked_rule_ids: [],
-        locked_max_gate_retries: null,
-        applied_layers: ["server_preset"],
-      },
-    },
-    {
-      id: "multi_specialist",
-      description:
-        "Deterministic tests, parallel security/reliability/architecture specialist fan-out, and human sign-off for P0/P1 work.",
-      yaml: `version: 1\nauto_complete_on_pass: true\nmax_gate_retries: 3\nrules:\n  - id: deterministic-tests\n    name: Run test suite\n    scope:\n      entity_kinds: [task, subtask]\n    gate:\n      kind: deterministic_check\n      commands: ["cargo test"]\n      require_github_ci: false\n    required: true\n    locked: false\n  - id: specialist-pipeline\n    name: Parallel specialist review pipeline\n    scope:\n      entity_kinds: [task, subtask]\n    gate:\n      kind: specialist_pipeline\n      specialists: [security, reliability, architecture]\n      spawn_fix_subtasks: true\n    required: true\n    locked: false\n  - id: high-priority-human-approval\n    name: Human approval for P0/P1 work\n    scope:\n      entity_kinds: [task, subtask]\n      min_priority: 1\n    gate:\n      kind: human_approval\n      min_approvals: 1\n      require_project_admin: false\n    required: true\n    locked: false\n`,
-      policy: {
-        version: 1,
-        auto_complete_on_pass: true,
-        max_gate_retries: 3,
-        rules: [
-          {
-            id: "deterministic-tests",
-            name: "Run test suite",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "deterministic_check",
-              commands: ["cargo test"],
-              require_github_ci: false,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "specialist-pipeline",
-            name: "Parallel specialist review pipeline",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "specialist_pipeline",
-              specialists: ["security", "reliability", "architecture"],
-              spawn_fix_subtasks: true,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "high-priority-human-approval",
-            name: "Human approval for P0/P1 work",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: 1,
-              min_size: null,
-            },
-            gate: {
-              kind: "human_approval",
-              min_approvals: 1,
-              require_project_admin: false,
-            },
-            required: true,
-            locked: false,
-          },
-        ],
-      },
-      compiled: {
-        version: 1,
-        auto_complete_on_pass: true,
-        max_gate_retries: 3,
-        rules: [
-          {
-            id: "deterministic-tests",
-            name: "Run test suite",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "deterministic_check",
-              commands: ["cargo test"],
-              require_github_ci: false,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "specialist-pipeline",
-            name: "Parallel specialist review pipeline",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: null,
-              min_size: null,
-            },
-            gate: {
-              kind: "specialist_pipeline",
-              specialists: ["security", "reliability", "architecture"],
-              spawn_fix_subtasks: true,
-            },
-            required: true,
-            locked: false,
-          },
-          {
-            id: "high-priority-human-approval",
-            name: "Human approval for P0/P1 work",
-            scope: {
-              entity_kinds: ["task", "subtask"],
-              path_globs: [],
-              area_tags: [],
-              min_priority: 1,
-              min_size: null,
-            },
-            gate: {
-              kind: "human_approval",
-              min_approvals: 1,
-              require_project_admin: false,
-            },
-            required: true,
-            locked: false,
-          },
-        ],
-        locked_rule_ids: [],
-        locked_max_gate_retries: null,
-        applied_layers: ["server_preset"],
-      },
-    },
-  ];
+  private demoPresets: HarnessPresetInfo[] = buildDefaultHarnessPresets(["cargo test"]);
   private compiledHarnessByProject: Record<string, CompiledHarness> = {};
 
   constructor(baseCapabilities: ClientCapabilities) {
@@ -697,10 +509,60 @@ export class DemoTransport implements EstadoTransport {
     return [...this.state.projects];
   }
 
+  async inspectFolder(path: string): Promise<FolderInspectResponse> {
+    const trimmed = path.trim();
+    const resolved = trimmed.startsWith("~")
+      ? trimmed.replace(/^~/, "/Users/mikel")
+      : trimmed;
+    const normalized = resolved.replace(/\/+$/, "");
+    const seg = normalized.split("/").filter(Boolean).pop() || "my-project";
+    const missing =
+      !normalized ||
+      normalized.toLowerCase().includes("nonexistent") ||
+      normalized.toLowerCase().includes("missing");
+
+    const suggestedSlug = seg
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48);
+    const suggestedName = seg
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
+      .join(" ");
+
+    const lower = normalized.toLowerCase();
+    const detected_commands = missing
+      ? []
+      : lower.includes("web") ||
+          lower.includes("app") ||
+          lower.includes("node") ||
+          lower.includes("ts")
+        ? ["npm test"]
+        : lower.includes("py") || lower.includes("python")
+          ? ["pytest"]
+          : lower.includes("go")
+            ? ["go test ./..."]
+            : ["cargo test"];
+
+    return {
+      resolved_path: normalized || trimmed,
+      exists: !missing,
+      is_dir: !missing,
+      is_git_repo: !missing,
+      has_v1_log: !missing && lower.includes("estado"),
+      suggested_name: suggestedName || "New Project",
+      suggested_slug: suggestedSlug || "new-project",
+      detected_commands,
+    };
+  }
+
   async createProject(input: {
     slug: string;
     name: string;
     description?: string;
+    root_path?: string | null;
     code_mode?: CodeMode;
     inbound_trust_policy?: InboundTrustPolicy;
   }): Promise<Project> {
@@ -710,7 +572,7 @@ export class DemoTransport implements EstadoTransport {
       slug: input.slug,
       name: input.name,
       description: input.description ?? "",
-      root_path: null,
+      root_path: input.root_path ?? null,
       code_mode: input.code_mode ?? "local_git",
       paused: false,
       paused_reason: null,
@@ -1824,15 +1686,37 @@ export class DemoTransport implements EstadoTransport {
     return { revoked: true, closed_streams: 1 };
   }
 
-  async listHarnessPresets(): Promise<HarnessPresetEntry[]> {
+  async listHarnessPresets(projectId?: string): Promise<HarnessPresetInfo[]> {
+    const proj = projectId
+      ? this.state.projects.find((p) => p.id === projectId)
+      : undefined;
+    const rp = (proj?.root_path ?? "").toLowerCase();
+    const detected =
+      rp.includes("web") || rp.includes("app") || rp.includes("node")
+        ? ["npm test"]
+        : rp.includes("py")
+          ? ["pytest"]
+          : ["cargo test"];
+    this.demoPresets = buildDefaultHarnessPresets(detected);
     return this.demoPresets;
   }
 
   async getProjectHarness(projectId: string): Promise<ProjectHarnessResponse> {
     const layers = this.harnessLayers[projectId] ?? [];
+    const fallbackPreset =
+      this.demoPresets.find((p) => p.preset === "risk_tiered") ??
+      this.demoPresets[0];
+    const fallbackCompiled: CompiledHarness = fallbackPreset.compiled ?? {
+      version: fallbackPreset.spec.version,
+      auto_complete_on_pass: fallbackPreset.spec.auto_complete_on_pass,
+      max_gate_retries: fallbackPreset.spec.max_gate_retries,
+      rules: fallbackPreset.spec.rules,
+      locked_rule_ids: [],
+      locked_max_gate_retries: null,
+      applied_layers: ["server_preset"],
+    };
     const compiled =
-      this.compiledHarnessByProject[projectId] ??
-      this.demoPresets[1].compiled;
+      this.compiledHarnessByProject[projectId] ?? fallbackCompiled;
     return { layers: [...layers], compiled };
   }
 
@@ -1857,14 +1741,20 @@ export class DemoTransport implements EstadoTransport {
     );
     prev.push(stored);
     this.harnessLayers[projectId] = prev;
-    const matchedPreset = this.demoPresets.find((p) => p.yaml.trim() === yaml.trim());
+    const matchedPreset = this.demoPresets.find(
+      (p) => p.yaml.trim() === yaml.trim(),
+    );
     const compiled: CompiledHarness = matchedPreset
-      ? { ...matchedPreset.compiled, applied_layers: [layer] }
-      : {
-          ...(this.compiledHarnessByProject[projectId] ??
-            this.demoPresets[0].compiled),
+      ? {
+          version: matchedPreset.spec.version,
+          auto_complete_on_pass: matchedPreset.spec.auto_complete_on_pass,
+          max_gate_retries: matchedPreset.spec.max_gate_retries,
+          rules: matchedPreset.spec.rules,
+          locked_rule_ids: [],
+          locked_max_gate_retries: null,
           applied_layers: [layer],
-        };
+        }
+      : parseDemoHarnessYaml(yaml, layer);
     this.compiledHarnessByProject[projectId] = compiled;
     return { layer: stored, compiled };
   }

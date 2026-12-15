@@ -5,6 +5,7 @@
 // - Offline snapshot read-cache + FIFO idempotent outbox flushing per server on reconnect
 // - Compatible with Tauri 2 Mobile native bridge when running inside the mobile shell
 
+import { normalizeHarnessPresets } from "../lib/harnessBuilder";
 import {
   createBrowserStorage,
   OfflineOutbox,
@@ -28,7 +29,8 @@ import type {
   EntityKind,
   Epic,
   ExchangePairResponse,
-  HarnessPresetEntry,
+  FolderInspectResponse,
+  HarnessPresetInfo,
   InboundTrustPolicy,
   InboxItem,
   InboxTier,
@@ -571,10 +573,15 @@ export class MobileTransport implements EstadoTransport {
     });
   }
 
+  inspectFolder(path: string): Promise<FolderInspectResponse> {
+    return this.request("POST", "/v1/projects/inspect-folder", { path });
+  }
+
   createProject(input: {
     slug: string;
     name: string;
     description?: string;
+    root_path?: string | null;
     code_mode?: CodeMode;
     inbound_trust_policy?: InboundTrustPolicy;
   }): Promise<Project> {
@@ -1148,8 +1155,12 @@ export class MobileTransport implements EstadoTransport {
     );
   }
 
-  listHarnessPresets(): Promise<HarnessPresetEntry[]> {
-    return this.request("GET", "/v1/harness/presets");
+  async listHarnessPresets(projectId?: string): Promise<HarnessPresetInfo[]> {
+    const qs = projectId
+      ? `?project_id=${encodeURIComponent(projectId)}`
+      : "";
+    const raw = await this.request<unknown>("GET", `/v1/harness/presets${qs}`);
+    return normalizeHarnessPresets(raw);
   }
 
   getProjectHarness(projectId: string): Promise<ProjectHarnessResponse> {

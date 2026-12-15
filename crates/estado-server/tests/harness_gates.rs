@@ -239,9 +239,26 @@ async fn presets_validation_locked_org_baseline_and_untrusted_repo_yaml() {
         vec![
             "minimal",
             "solo_subagent_review",
-            "team_peer_review",
-            "multi_specialist"
+            "cross_tool_adversarial",
+            "autonomous_specialists",
+            "risk_tiered",
+            "team_peer_review"
         ]
+    );
+    // Autonomous specialists preset must NOT bundle a forced human_approval gate.
+    let auto_spec = presets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "autonomous_specialists")
+        .unwrap();
+    assert_eq!(auto_spec["autonomous"], true);
+    let auto_rules = auto_spec["policy"]["rules"].as_array().unwrap();
+    assert!(
+        !auto_rules
+            .iter()
+            .any(|r| r["gate"]["kind"] == "human_approval"),
+        "autonomous_specialists must not force human_approval"
     );
 
     // 2. Reject pr_merge scoped to epic or milestone (400).

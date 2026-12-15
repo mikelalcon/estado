@@ -14,7 +14,8 @@ import type {
   DeliveryMode,
   EntityKind,
   Epic,
-  HarnessPresetEntry,
+  FolderInspectResponse,
+  HarnessPresetInfo,
   InboundTrustPolicy,
   InboxItem,
   InboxTier,
@@ -126,10 +127,12 @@ export interface EstadoTransport {
 
   // Projects & Overview
   listProjects(): Promise<Project[]>;
+  inspectFolder?(path: string): Promise<FolderInspectResponse>;
   createProject(input: {
     slug: string;
     name: string;
     description?: string;
+    root_path?: string | null;
     code_mode?: CodeMode;
     inbound_trust_policy?: InboundTrustPolicy;
   }): Promise<Project>;
@@ -358,7 +361,7 @@ export interface EstadoTransport {
     subagent_ro?: boolean;
   }): Promise<MintAgentTokenResponse>;
   revokeCredential(id: string): Promise<RevokeCredentialResponse>;
-  listHarnessPresets(): Promise<HarnessPresetEntry[]>;
+  listHarnessPresets(projectId?: string): Promise<HarnessPresetInfo[]>;
   getProjectHarness(projectId: string): Promise<ProjectHarnessResponse>;
   putProjectHarness(
     projectId: string,

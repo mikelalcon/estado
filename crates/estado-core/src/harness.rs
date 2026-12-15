@@ -87,38 +87,70 @@ impl FromStr for PolicyLayer {
 pub enum HarnessPreset {
     Minimal,
     SoloSubagentReview,
+    CrossToolAdversarial,
+    #[serde(alias = "multi_specialist")]
+    AutonomousSpecialists,
+    RiskTiered,
     TeamPeerReview,
-    MultiSpecialist,
 }
 
 impl HarnessPreset {
     pub const ALL: &'static [HarnessPreset] = &[
         Self::Minimal,
         Self::SoloSubagentReview,
+        Self::CrossToolAdversarial,
+        Self::AutonomousSpecialists,
+        Self::RiskTiered,
         Self::TeamPeerReview,
-        Self::MultiSpecialist,
     ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Minimal => "minimal",
             Self::SoloSubagentReview => "solo_subagent_review",
+            Self::CrossToolAdversarial => "cross_tool_adversarial",
+            Self::AutonomousSpecialists => "autonomous_specialists",
+            Self::RiskTiered => "risk_tiered",
             Self::TeamPeerReview => "team_peer_review",
-            Self::MultiSpecialist => "multi_specialist",
         }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::SoloSubagentReview => "Solo Subagent Review",
+            Self::CrossToolAdversarial => "Cross-Tool Adversarial",
+            Self::AutonomousSpecialists => "Autonomous Specialists",
+            Self::RiskTiered => "Risk-Tiered",
+            Self::TeamPeerReview => "Team Peer Review",
+        }
+    }
+
+    pub const fn is_autonomous(self) -> bool {
+        !matches!(self, Self::TeamPeerReview)
+    }
+
+    pub const fn is_recommended(self) -> bool {
+        matches!(self, Self::RiskTiered)
     }
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Minimal => "Deterministic test verification before task completion.",
+            Self::Minimal => "Fast stack-detected deterministic tests before task completion.",
             Self::SoloSubagentReview => {
                 "Deterministic tests plus an independent distinct-session read-only subagent review."
             }
+            Self::CrossToolAdversarial => {
+                "Deterministic tests plus cross-tool adversarial review (e.g. Codex writes, Claude reviews)."
+            }
+            Self::AutonomousSpecialists => {
+                "Fully autonomous deterministic tests + parallel security, reliability & architecture specialist review with auto fix-subtasks (no forced human gate)."
+            }
+            Self::RiskTiered => {
+                "Token-smart path-aware pipeline: fast checks on docs/XS, independent review on code, and security/reliability specialists on sensitive paths."
+            }
             Self::TeamPeerReview => {
                 "Deterministic CI, distinct-owner peer review, and small-PR merge gate on tasks/subtasks."
-            }
-            Self::MultiSpecialist => {
-                "Deterministic tests, parallel security/reliability/architecture specialist fan-out, and human sign-off for P0/P1 work."
             }
         }
     }
@@ -130,11 +162,13 @@ impl FromStr for HarnessPreset {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "minimal" => Ok(Self::Minimal),
-            "solo_subagent_review" => Ok(Self::SoloSubagentReview),
+            "solo_subagent_review" | "solo_subagent" => Ok(Self::SoloSubagentReview),
+            "cross_tool_adversarial" => Ok(Self::CrossToolAdversarial),
+            "autonomous_specialists" | "multi_specialist" => Ok(Self::AutonomousSpecialists),
+            "risk_tiered" => Ok(Self::RiskTiered),
             "team_peer_review" => Ok(Self::TeamPeerReview),
-            "multi_specialist" => Ok(Self::MultiSpecialist),
             _ => Err(format!(
-                "invalid harness preset {s:?} (expected minimal, solo_subagent_review, team_peer_review, multi_specialist)"
+                "invalid harness preset {s:?} (expected minimal, solo_subagent_review, cross_tool_adversarial, autonomous_specialists, risk_tiered, team_peer_review)"
             )),
         }
     }
@@ -363,12 +397,45 @@ impl Default for CompiledHarness {
     }
 }
 
-/// Return the built-in declarative policy for a `HarnessPreset`.
+/// Auto-detect stack-appropriate deterministic verification commands from a project directory.
+pub fn detect_stack_commands(root_path: &std::path::Path) -> Vec<String> {
+    let mut cmds = Vec::new();
+    if root_path.join("Cargo.toml").is_file() {
+        cmds.push("cargo test".into());
+    }
+    if root_path.join("package.json").is_file() {
+        cmds.push("npm test".into());
+    }
+    if root_path.join("pyproject.toml").is_file()
+        || root_path.join("pytest.ini").is_file()
+        || root_path.join("requirements.txt").is_file()
+    {
+        cmds.push("pytest".into());
+    }
+    if root_path.join("go.mod").is_file() {
+        cmds.push("go test ./...".into());
+    }
+    cmds
+}
+
+/// Return the built-in declarative policy for a `HarnessPreset`, optionally customizing
+/// deterministic test commands using stack auto-detection on `root_path`.
 pub fn preset_policy(preset: HarnessPreset) -> HarnessPolicySpec {
+    preset_policy_for_root(preset, None)
+}
+
+pub fn preset_policy_for_root(
+    preset: HarnessPreset,
+    root_path: Option<&std::path::Path>,
+) -> HarnessPolicySpec {
     let default_task_scope = ScopeMatcherSpec {
         entity_kinds: vec!["task".into(), "subtask".into()],
         ..ScopeMatcherSpec::default()
     };
+    let detected = root_path
+        .map(detect_stack_commands)
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| vec!["cargo test".into()]);
 
     match preset {
         HarnessPreset::Minimal => HarnessPolicySpec {
@@ -380,7 +447,7 @@ pub fn preset_policy(preset: HarnessPreset) -> HarnessPolicySpec {
                 name: "Run test suite".into(),
                 scope: default_task_scope,
                 gate: GateKind::DeterministicCheck {
-                    commands: vec!["cargo test".into()],
+                    commands: detected,
                     require_github_ci: false,
                 },
                 required: true,
@@ -398,7 +465,7 @@ pub fn preset_policy(preset: HarnessPreset) -> HarnessPolicySpec {
                     name: "Run test suite".into(),
                     scope: default_task_scope.clone(),
                     gate: GateKind::DeterministicCheck {
-                        commands: vec!["cargo test".into()],
+                        commands: detected,
                         require_github_ci: false,
                     },
                     required: true,
@@ -418,6 +485,125 @@ pub fn preset_policy(preset: HarnessPreset) -> HarnessPolicySpec {
             ],
             disabled_rules: Vec::new(),
         },
+        HarnessPreset::CrossToolAdversarial => HarnessPolicySpec {
+            version: 1,
+            auto_complete_on_pass: true,
+            max_gate_retries: 3,
+            rules: vec![
+                HarnessRule {
+                    id: "deterministic-tests".into(),
+                    name: "Run test suite".into(),
+                    scope: default_task_scope.clone(),
+                    gate: GateKind::DeterministicCheck {
+                        commands: detected,
+                        require_github_ci: false,
+                    },
+                    required: true,
+                    locked: false,
+                },
+                HarnessRule {
+                    id: "cross-tool-review".into(),
+                    name: "Cross-tool adversarial review".into(),
+                    scope: default_task_scope,
+                    gate: GateKind::IndependentReview {
+                        independence: IndependenceLevel::DistinctTool,
+                        require_subagent_ro: false,
+                    },
+                    required: true,
+                    locked: false,
+                },
+            ],
+            disabled_rules: Vec::new(),
+        },
+        HarnessPreset::AutonomousSpecialists => HarnessPolicySpec {
+            version: 1,
+            auto_complete_on_pass: true,
+            max_gate_retries: 3,
+            rules: vec![
+                HarnessRule {
+                    id: "deterministic-tests".into(),
+                    name: "Run test suite".into(),
+                    scope: default_task_scope.clone(),
+                    gate: GateKind::DeterministicCheck {
+                        commands: detected,
+                        require_github_ci: false,
+                    },
+                    required: true,
+                    locked: false,
+                },
+                HarnessRule {
+                    id: "specialist-pipeline".into(),
+                    name: "Parallel specialist review pipeline".into(),
+                    scope: default_task_scope,
+                    gate: GateKind::SpecialistPipeline {
+                        specialists: vec![
+                            "security".into(),
+                            "reliability".into(),
+                            "architecture".into(),
+                        ],
+                        spawn_fix_subtasks: true,
+                    },
+                    required: true,
+                    locked: false,
+                },
+            ],
+            disabled_rules: Vec::new(),
+        },
+        HarnessPreset::RiskTiered => HarnessPolicySpec {
+            version: 1,
+            auto_complete_on_pass: true,
+            max_gate_retries: 3,
+            rules: vec![
+                HarnessRule {
+                    id: "deterministic-tests".into(),
+                    name: "Run test suite".into(),
+                    scope: default_task_scope.clone(),
+                    gate: GateKind::DeterministicCheck {
+                        commands: detected,
+                        require_github_ci: false,
+                    },
+                    required: true,
+                    locked: false,
+                },
+                HarnessRule {
+                    id: "standard-subagent-review".into(),
+                    name: "Independent review on S+ tasks".into(),
+                    scope: ScopeMatcherSpec {
+                        entity_kinds: vec!["task".into(), "subtask".into()],
+                        min_size: Some("S".into()),
+                        ..ScopeMatcherSpec::default()
+                    },
+                    gate: GateKind::IndependentReview {
+                        independence: IndependenceLevel::DistinctSession,
+                        require_subagent_ro: true,
+                    },
+                    required: true,
+                    locked: false,
+                },
+                HarnessRule {
+                    id: "sensitive-path-specialists".into(),
+                    name: "Security & reliability specialists on sensitive paths".into(),
+                    scope: ScopeMatcherSpec {
+                        entity_kinds: vec!["task".into(), "subtask".into()],
+                        path_globs: vec![
+                            "**/auth/**".into(),
+                            "**/migrations/**".into(),
+                            "**/security/**".into(),
+                            "**/*rbac*".into(),
+                            ".github/workflows/**".into(),
+                        ],
+                        ..ScopeMatcherSpec::default()
+                    },
+                    gate: GateKind::SpecialistPipeline {
+                        specialists: vec!["security".into(), "reliability".into()],
+                        spawn_fix_subtasks: true,
+                    },
+                    required: true,
+                    locked: false,
+                },
+            ],
+            disabled_rules: Vec::new(),
+        },
         HarnessPreset::TeamPeerReview => HarnessPolicySpec {
             version: 1,
             auto_complete_on_pass: true,
@@ -428,7 +614,7 @@ pub fn preset_policy(preset: HarnessPreset) -> HarnessPolicySpec {
                     name: "CI deterministic check".into(),
                     scope: default_task_scope.clone(),
                     gate: GateKind::DeterministicCheck {
-                        commands: vec!["cargo test".into()],
+                        commands: detected,
                         require_github_ci: true,
                     },
                     required: true,
@@ -452,55 +638,6 @@ pub fn preset_policy(preset: HarnessPreset) -> HarnessPolicySpec {
                     gate: GateKind::PrMerge {
                         trigger: MergeTrigger::Manual,
                         require_small_pr: true,
-                    },
-                    required: true,
-                    locked: false,
-                },
-            ],
-            disabled_rules: Vec::new(),
-        },
-        HarnessPreset::MultiSpecialist => HarnessPolicySpec {
-            version: 1,
-            auto_complete_on_pass: true,
-            max_gate_retries: 3,
-            rules: vec![
-                HarnessRule {
-                    id: "deterministic-tests".into(),
-                    name: "Run test suite".into(),
-                    scope: default_task_scope.clone(),
-                    gate: GateKind::DeterministicCheck {
-                        commands: vec!["cargo test".into()],
-                        require_github_ci: false,
-                    },
-                    required: true,
-                    locked: false,
-                },
-                HarnessRule {
-                    id: "specialist-pipeline".into(),
-                    name: "Parallel specialist review pipeline".into(),
-                    scope: default_task_scope,
-                    gate: GateKind::SpecialistPipeline {
-                        specialists: vec![
-                            "security".into(),
-                            "reliability".into(),
-                            "architecture".into(),
-                        ],
-                        spawn_fix_subtasks: true,
-                    },
-                    required: true,
-                    locked: false,
-                },
-                HarnessRule {
-                    id: "high-priority-human-approval".into(),
-                    name: "Human approval for P0/P1 work".into(),
-                    scope: ScopeMatcherSpec {
-                        entity_kinds: vec!["task".into(), "subtask".into()],
-                        min_priority: Some(1),
-                        ..ScopeMatcherSpec::default()
-                    },
-                    gate: GateKind::HumanApproval {
-                        min_approvals: 1,
-                        require_project_admin: false,
                     },
                     required: true,
                     locked: false,

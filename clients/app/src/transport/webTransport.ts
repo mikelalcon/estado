@@ -4,6 +4,7 @@
 // - SnapshotCache read-cache + FIFO idempotent OfflineOutbox flushing on reconnect
 // - Strictly ZERO `@tauri-apps/*` references!
 
+import { normalizeHarnessPresets } from "../lib/harnessBuilder";
 import {
   OfflineOutbox,
   SnapshotCache,
@@ -25,7 +26,8 @@ import type {
   DeliveryMode,
   EntityKind,
   Epic,
-  HarnessPresetEntry,
+  FolderInspectResponse,
+  HarnessPresetInfo,
   InboundTrustPolicy,
   InboxItem,
   InboxTier,
@@ -378,10 +380,15 @@ export class WebTransport implements EstadoTransport {
     });
   }
 
+  inspectFolder(path: string): Promise<FolderInspectResponse> {
+    return this.request("POST", "/v1/projects/inspect-folder", { path });
+  }
+
   createProject(input: {
     slug: string;
     name: string;
     description?: string;
+    root_path?: string | null;
     code_mode?: CodeMode;
     inbound_trust_policy?: InboundTrustPolicy;
   }): Promise<Project> {
@@ -953,8 +960,12 @@ export class WebTransport implements EstadoTransport {
     );
   }
 
-  listHarnessPresets(): Promise<HarnessPresetEntry[]> {
-    return this.request("GET", "/v1/harness/presets");
+  async listHarnessPresets(projectId?: string): Promise<HarnessPresetInfo[]> {
+    const qs = projectId
+      ? `?project_id=${encodeURIComponent(projectId)}`
+      : "";
+    const raw = await this.request<unknown>("GET", `/v1/harness/presets${qs}`);
+    return normalizeHarnessPresets(raw);
   }
 
   getProjectHarness(projectId: string): Promise<ProjectHarnessResponse> {

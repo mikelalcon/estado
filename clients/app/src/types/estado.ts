@@ -145,6 +145,17 @@ export interface InvitePreviewResponse {
   expires_at_ms: number;
 }
 
+export interface FolderInspectResponse {
+  resolved_path: string;
+  exists: boolean;
+  is_dir: boolean;
+  is_git_repo: boolean;
+  has_v1_log: boolean;
+  suggested_name: string;
+  suggested_slug: string;
+  detected_commands: string[];
+}
+
 export interface Project {
   id: string;
   slug: string;
@@ -607,6 +618,9 @@ export type PolicyLayer =
 export type HarnessPreset =
   | "minimal"
   | "solo_subagent_review"
+  | "cross_tool_adversarial"
+  | "autonomous_specialists"
+  | "risk_tiered"
   | "team_peer_review"
   | "multi_specialist";
 
@@ -694,13 +708,21 @@ export interface StoredPolicyLayer {
   updated_at_ms: number;
 }
 
-export interface HarnessPresetEntry {
-  id: HarnessPreset | string;
-  description: string;
+export interface HarnessPresetInfo {
+  preset: HarnessPreset | string;
+  label?: string;
+  description?: string;
+  autonomous?: boolean;
+  recommended?: boolean;
+  spec: HarnessPolicySpec;
   yaml: string;
-  policy: HarnessPolicySpec;
-  compiled: CompiledHarness;
+  /** Optional legacy fields returned by older server versions */
+  id?: HarnessPreset | string;
+  policy?: HarnessPolicySpec;
+  compiled?: CompiledHarness;
 }
+
+export type HarnessPresetEntry = HarnessPresetInfo;
 
 export interface ProjectHarnessResponse {
   layers: StoredPolicyLayer[];

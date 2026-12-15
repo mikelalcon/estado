@@ -53,6 +53,20 @@ enum Cmd {
         #[arg(long)]
         fresh: bool,
     },
+    /// Attach an existing local folder/git repo to the central Estado v2 DB (`~/.estado/v2/estado.db`)
+    /// without touching any v1 `.estado/log`.
+    Attach {
+        /// Folder path to attach (defaults to current directory or `-C`).
+        path: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value = "local_git")]
+        code_mode: String,
+        #[arg(long, default_value = "project_members_only")]
+        trust: String,
+    },
     /// Show project status, Milestones/Epics rollups, empirical ETA, Critical Path & tasks.
     Status {
         #[arg(long)]
@@ -216,10 +230,12 @@ enum Cmd {
         #[command(subcommand)]
         sub: InsightsCmd,
     },
-    /// Run the Estado v2 HTTP/SSE + Web PWA server against this project's SQLite database.
+    /// Run the Estado v2 HTTP/SSE + Web PWA server (defaults to central `~/.estado/v2/estado.db`).
     Serve {
         #[arg(long, default_value = "127.0.0.1:7420")]
         bind: String,
+        #[arg(long)]
+        db: Option<PathBuf>,
         #[arg(long)]
         web_dir: Option<PathBuf>,
         #[arg(long, default_value = "local_solo")]
@@ -333,6 +349,41 @@ fn default_handle() -> String {
     project::slugify(&raw)
 }
 
+fn central_v2_db_path() -> Result<PathBuf, String> {
+    if let Ok(override_path) = std::env::var("ESTADO_V2_DB")
+        && !override_path.trim().is_empty()
+    {
+        return Ok(PathBuf::from(override_path));
+    }
+    let home = registry::home()
+        .ok_or_else(|| "could not determine HOME directory for ~/.estado/v2/estado.db".to_string())?;
+    Ok(home.join(".estado").join("v2").join("estado.db"))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProjectPointer {
+    project_id: String,
+    slug: String,
+    name: String,
+    db_path: String,
+    root_path: String,
+}
+
+fn find_project_pointer(start: &Path) -> Option<ProjectPointer> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let candidate = dir.join(".estado").join("project.json");
+        if candidate.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&candidate)
+            && let Ok(ptr) = serde_json::from_str::<ProjectPointer>(&raw)
+        {
+            return Some(ptr);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 fn open_project(
     dir: Option<&Path>,
     actor_override: Option<&str>,
@@ -341,15 +392,26 @@ fn open_project(
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().map_err(|e| e.to_string())?,
     };
-    let home = registry::home();
-    let root = project::find_root(&cwd, home.as_deref())
-        .ok_or_else(|| "no `.estado/estado.db` found here or in any parent directory; run `estado init`".to_string())?;
-    let store = SqliteStorage::open(&project::db_path(&root)).map_err(|e| e.to_string())?;
-    let projects = store.list_projects().map_err(|e| e.to_string())?;
-    let proj = projects
-        .into_iter()
-        .next()
-        .ok_or_else(|| "database contains no projects".to_string())?;
+    let (store, proj) = if let Some(ptr) = find_project_pointer(&cwd) {
+        let store = SqliteStorage::open(Path::new(&ptr.db_path)).map_err(|e| e.to_string())?;
+        let proj = store
+            .get_project(&estado_core::ids::ProjectId(ptr.project_id))
+            .map_err(|e| e.to_string())?;
+        (store, proj)
+    } else {
+        let home = registry::home();
+        let root = project::find_root(&cwd, home.as_deref()).ok_or_else(|| {
+            "no `.estado/estado.db` or `.estado/project.json` found; run `estado attach` or `estado init`"
+                .to_string()
+        })?;
+        let store = SqliteStorage::open(&project::db_path(&root)).map_err(|e| e.to_string())?;
+        let projects = store.list_projects().map_err(|e| e.to_string())?;
+        let proj = projects
+            .into_iter()
+            .next()
+            .ok_or_else(|| "database contains no projects".to_string())?;
+        (store, proj)
+    };
 
     let handle = actor_override
         .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
@@ -458,6 +520,109 @@ fn run(cli: Cli) -> Result<(), String> {
                 proj.name,
                 proj.slug,
                 db.display()
+            );
+            Ok(())
+        }
+        Cmd::Attach {
+            path,
+            name,
+            db,
+            code_mode,
+            trust,
+        } => {
+            let target = match path.or(cli.dir) {
+                Some(p) => p,
+                None => std::env::current_dir().map_err(|e| e.to_string())?,
+            };
+            if !target.is_dir() {
+                return Err(format!(
+                    "folder does not exist or is not a directory: {}",
+                    target.display()
+                ));
+            }
+            let canon = std::fs::canonicalize(&target).unwrap_or(target);
+            let root = project::main_worktree_path(&canon);
+            let db_path = match db {
+                Some(p) => p,
+                None => central_v2_db_path()?,
+            };
+            let store = SqliteStorage::open(&db_path).map_err(|e| e.to_string())?;
+            let cm: CodeMode = code_mode.parse()?;
+            let tp: InboundTrustPolicy = trust.parse()?;
+
+            let handle = cli
+                .actor
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+                .unwrap_or_else(default_handle);
+            let owner = store
+                .ensure_principal(EnsurePrincipalInput {
+                    kind: PrincipalKind::Human,
+                    handle: handle.clone(),
+                    display_name: handle,
+                    owner_principal_id: None,
+                    color: Some("emerald".into()),
+                })
+                .map_err(|e| e.to_string())?;
+            use estado_core::identity::{ProjectRole, ServerRole};
+            use estado_core::storage::IdentityStore;
+            let _ = store.set_principal_server_role(&owner.id, ServerRole::Admin);
+            let actor = ActorContext::human(owner.id.clone());
+
+            let proj_name = name.unwrap_or_else(|| project::name(&root));
+            let root_str = root.display().to_string();
+            let slug = project::slugify(&proj_name);
+            let existing = store
+                .list_projects()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|p| p.root_path.as_deref() == Some(root_str.as_str()) || p.slug == slug);
+            let proj = match existing {
+                Some(p) => p,
+                None => store
+                    .create_project(
+                        &actor,
+                        CreateProjectInput {
+                            slug,
+                            name: proj_name,
+                            description: String::new(),
+                            root_path: Some(root_str.clone()),
+                            code_mode: cm,
+                            inbound_trust_policy: tp,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?,
+            };
+            store
+                .upsert_membership(&actor, &proj.id, &owner.id, ProjectRole::ProjectAdmin)
+                .map_err(|e| e.to_string())?;
+
+            // Write lightweight `.estado/project.json` pointer without touching any v1 `.estado/log`.
+            let estado_dir = root.join(".estado");
+            std::fs::create_dir_all(&estado_dir).map_err(|e| e.to_string())?;
+            let pointer = ProjectPointer {
+                project_id: proj.id.0.clone(),
+                slug: proj.slug.clone(),
+                name: proj.name.clone(),
+                db_path: db_path.display().to_string(),
+                root_path: root_str.clone(),
+            };
+            let ptr_json = serde_json::to_string_pretty(&pointer).map_err(|e| e.to_string())?;
+            std::fs::write(estado_dir.join("project.json"), ptr_json)
+                .map_err(|e| e.to_string())?;
+
+            let has_v1 = estado_dir.join("log").is_file();
+            println!(
+                "Attached '{}' ({}) -> {} (DB: {}){}",
+                proj.name,
+                proj.slug,
+                root_str,
+                db_path.display(),
+                if has_v1 {
+                    " [v1 .estado/log untouched]"
+                } else {
+                    ""
+                }
             );
             Ok(())
         }
@@ -1333,18 +1498,14 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Harness { sub } => match sub {
             HarnessCmd::Presets => {
                 use estado_core::harness::{HarnessPreset, preset_policy};
-                for preset in [
-                    HarnessPreset::Minimal,
-                    HarnessPreset::SoloSubagentReview,
-                    HarnessPreset::TeamPeerReview,
-                    HarnessPreset::MultiSpecialist,
-                ] {
+                for &preset in HarnessPreset::ALL {
                     let spec = preset_policy(preset);
                     println!(
-                        "{:?}: {} rule(s), auto_complete_on_pass={}, max_gate_retries={}",
-                        preset,
+                        "{} ({}): {} rule(s), autonomous={}, max_gate_retries={}",
+                        preset.as_str(),
+                        preset.label(),
                         spec.rules.len(),
-                        spec.auto_complete_on_pass,
+                        preset.is_autonomous(),
                         spec.max_gate_retries
                     );
                 }
@@ -1390,10 +1551,27 @@ fn run(cli: Cli) -> Result<(), String> {
         },
         Cmd::Serve {
             bind,
+            db,
             web_dir,
             mode,
         } => {
-            let (store, _, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let db_path = if let Some(explicit_db) = db {
+                explicit_db
+            } else if let Some(dir) = cli.dir.as_deref() {
+                if let Some(ptr) = find_project_pointer(dir) {
+                    PathBuf::from(ptr.db_path)
+                } else {
+                    let local_db = project::db_path(dir);
+                    if local_db.is_file() {
+                        local_db
+                    } else {
+                        central_v2_db_path()?
+                    }
+                }
+            } else {
+                central_v2_db_path()?
+            };
+            let store = SqliteStorage::open(&db_path).map_err(|e| e.to_string())?;
             let server_mode = match mode.as_str() {
                 "team" => estado_server::ServerMode::Team,
                 _ => estado_server::ServerMode::LocalSolo,
@@ -1422,7 +1600,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 let listener = tokio::net::TcpListener::bind(&bind)
                     .await
                     .map_err(|e| format!("bind {bind}: {e}"))?;
-                println!("Estado v2 server listening on http://{bind}");
+                println!(
+                    "Estado v2 server listening on http://{bind} (DB: {})",
+                    db_path.display()
+                );
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async {
                         let _ = tokio::signal::ctrl_c().await;

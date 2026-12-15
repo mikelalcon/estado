@@ -3,12 +3,16 @@ import {
   AlertTriangle,
   BarChart3,
   Bot,
+  CheckCircle2,
   CloudOff,
   Crown,
   FolderGit2,
+  FolderSearch,
+  GitBranch,
   Inbox,
   Kanban,
   LayoutDashboard,
+  Loader2,
   LogOut,
   MessageSquare,
   OctagonAlert,
@@ -42,6 +46,7 @@ import type {
   AuthMeResponse,
   CalmInboxResponse,
   CodeMode,
+  FolderInspectResponse,
   InboundTrustPolicy,
   Project,
   ProjectOverviewResponse,
@@ -86,7 +91,16 @@ export function App() {
 
   // Create Project modal state
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [newProjFolderPath, setNewProjFolderPath] = useState("");
+  const [lastInspectedPath, setLastInspectedPath] = useState("");
+  const [folderInspect, setFolderInspect] =
+    useState<FolderInspectResponse | null>(null);
+  const [folderInspectBusy, setFolderInspectBusy] = useState(false);
+  const [folderInspectError, setFolderInspectError] = useState<string | null>(
+    null,
+  );
   const [newProjName, setNewProjName] = useState("");
+  const [newProjNameEdited, setNewProjNameEdited] = useState(false);
   const [newProjSlug, setNewProjSlug] = useState("");
   const [newProjSlugEdited, setNewProjSlugEdited] = useState(false);
   const [newProjDesc, setNewProjDesc] = useState("");
@@ -97,7 +111,13 @@ export function App() {
   const [newProjError, setNewProjError] = useState<string | null>(null);
 
   const openNewProjectModal = () => {
+    setNewProjFolderPath("");
+    setLastInspectedPath("");
+    setFolderInspect(null);
+    setFolderInspectBusy(false);
+    setFolderInspectError(null);
     setNewProjName("");
+    setNewProjNameEdited(false);
     setNewProjSlug("");
     setNewProjSlugEdited(false);
     setNewProjDesc("");
@@ -105,6 +125,31 @@ export function App() {
     setNewProjTrustPolicy("project_members_only");
     setNewProjError(null);
     setNewProjectOpen(true);
+  };
+
+  const handleInspectFolder = async (overridePath?: string) => {
+    const rawPath = (overridePath ?? newProjFolderPath).trim();
+    if (!rawPath || !transport.inspectFolder) return;
+    setFolderInspectBusy(true);
+    setFolderInspectError(null);
+    try {
+      const res = await transport.inspectFolder(rawPath);
+      setFolderInspect(res);
+      setLastInspectedPath(rawPath);
+      if (!newProjNameEdited && res.suggested_name) {
+        setNewProjName(res.suggested_name);
+      }
+      if (!newProjSlugEdited && res.suggested_slug) {
+        setNewProjSlug(res.suggested_slug);
+      }
+    } catch (err) {
+      setFolderInspect(null);
+      setFolderInspectError(
+        err instanceof Error ? err.message : "Failed to inspect folder",
+      );
+    } finally {
+      setFolderInspectBusy(false);
+    }
   };
 
   const slugifyProject = (val: string) =>
@@ -126,6 +171,7 @@ export function App() {
         slug,
         name,
         description: newProjDesc.trim() || undefined,
+        root_path: newProjFolderPath.trim() || null,
         code_mode: newProjCodeMode,
         inbound_trust_policy: newProjTrustPolicy,
       });
@@ -1017,6 +1063,108 @@ export function App() {
             )}
 
             <form onSubmit={handleCreateProject} className="space-y-3">
+              <div className="space-y-1.5 rounded-lg border border-zinc-800/90 bg-zinc-900/40 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-medium text-zinc-300">
+                    Local Folder / Git Repo Path
+                  </label>
+                  <span className="text-[10px] text-zinc-500">optional</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newProjFolderPath}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setNewProjFolderPath(next);
+                      if (!next.trim()) {
+                        setFolderInspect(null);
+                        setFolderInspectError(null);
+                        setLastInspectedPath("");
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = newProjFolderPath.trim();
+                      if (
+                        trimmed &&
+                        trimmed !== lastInspectedPath &&
+                        !folderInspectBusy
+                      ) {
+                        void handleInspectFolder(trimmed);
+                      }
+                    }}
+                    placeholder="/Users/mikel/dev/my-repo"
+                    className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                  />
+                  {transport.inspectFolder && (
+                    <button
+                      type="button"
+                      disabled={folderInspectBusy || !newProjFolderPath.trim()}
+                      onClick={() => void handleInspectFolder()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800 disabled:opacity-40"
+                    >
+                      {folderInspectBusy ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <FolderSearch className="h-3 w-3 text-emerald-400" />
+                      )}
+                      Inspect
+                    </button>
+                  )}
+                </div>
+
+                {folderInspectError && (
+                  <div className="flex items-center gap-1.5 pt-0.5 text-[11px] text-amber-300">
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    <span>{folderInspectError}</span>
+                  </div>
+                )}
+
+                {folderInspect && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!folderInspect.exists || !folderInspect.is_dir ? (
+                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                          <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
+                          Folder not found on server
+                        </span>
+                      ) : (
+                        <>
+                          {folderInspect.is_git_repo && (
+                            <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                              <GitBranch className="h-2.5 w-2.5" />
+                              Git repo
+                            </span>
+                          )}
+                          {folderInspect.has_v1_log && (
+                            <span className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-300">
+                              <CheckCircle2 className="h-2.5 w-2.5" />
+                              v1 .estado/log detected (stays untouched)
+                            </span>
+                          )}
+                          {folderInspect.detected_commands.map((cmd) => (
+                            <span
+                              key={cmd}
+                              className="inline-flex items-center gap-1 rounded border border-zinc-700/80 bg-zinc-950 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+                            >
+                              <Terminal className="h-2.5 w-2.5 text-zinc-500" />
+                              {cmd}
+                            </span>
+                          ))}
+                        </>
+                      )}
+                    </div>
+                    {folderInspect.resolved_path &&
+                      folderInspect.resolved_path !== newProjFolderPath.trim() && (
+                        <div className="truncate font-mono text-[10px] text-zinc-500">
+                          → {folderInspect.resolved_path}
+                        </div>
+                      )}
+                  </div>
+                )}
+              </div>
+
               <div className="space-y-1">
                 <label className="text-[11px] text-zinc-400">
                   Project Name
@@ -1024,10 +1172,10 @@ export function App() {
                 <input
                   type="text"
                   required
-                  autoFocus
                   value={newProjName}
                   onChange={(e) => {
                     const next = e.target.value;
+                    setNewProjNameEdited(true);
                     setNewProjName(next);
                     if (!newProjSlugEdited) setNewProjSlug(slugifyProject(next));
                   }}
