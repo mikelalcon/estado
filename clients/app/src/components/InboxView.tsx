@@ -1,0 +1,730 @@
+import { useState } from "react";
+import {
+  AlertTriangle,
+  Bell,
+  Check,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  HelpCircle,
+  MessageSquare,
+  Server,
+  ShieldAlert,
+  ShieldCheck,
+  ThumbsUp,
+  XCircle,
+} from "lucide-react";
+import { formatRelativeTime } from "../lib/workflow";
+import type { EstadoTransport } from "../transport/types";
+import type {
+  ApprovalVerdict,
+  CalmInboxResponse,
+  EntityKind,
+  InboxItem,
+  PickHistoryEntry,
+  Question,
+} from "../types/estado";
+
+interface InboxViewProps {
+  transport: EstadoTransport;
+  projectId: string;
+  inbox: CalmInboxResponse;
+  questions: Question[];
+  onRefresh: () => Promise<void>;
+  onOpenThread?: (threadId: string) => void;
+  onOpenTask?: (taskId: string) => void;
+}
+
+function payloadStr(item: InboxItem, key: string): string | null {
+  const val = item.payload?.[key];
+  return typeof val === "string" && val.trim().length > 0 ? val : null;
+}
+
+function payloadNum(item: InboxItem, key: string): number | null {
+  const val = item.payload?.[key];
+  return typeof val === "number" ? val : null;
+}
+
+export function InboxView({
+  transport,
+  projectId,
+  inbox,
+  questions,
+  onRefresh,
+  onOpenThread,
+  onOpenTask,
+}: InboxViewProps) {
+  const [backgroundOpen, setBackgroundOpen] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
+  const [pickHistoryByQ, setPickHistoryByQ] = useState<
+    Record<string, PickHistoryEntry[]>
+  >({});
+  const [expandedPicks, setExpandedPicks] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [error, setError] = useState<string | null>(null);
+
+  const runAction = async (id: string, fn: () => Promise<void>) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await fn();
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Action failed");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const togglePickHistory = async (qId: string, itemProjectId: string) => {
+    const next = !expandedPicks[qId];
+    setExpandedPicks((prev) => ({ ...prev, [qId]: next }));
+    if (next && !pickHistoryByQ[qId]) {
+      try {
+        const list = await transport.listPickHistory(itemProjectId, qId);
+        setPickHistoryByQ((prev) => ({ ...prev, [qId]: list }));
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleAnswerQuestion = (
+    item: InboxItem,
+    questionId: string,
+    summary: string,
+  ) => {
+    const trimmed = summary.trim();
+    if (!trimmed) return;
+    void runAction(item.id, async () => {
+      await transport.answerQuestion(
+        item.project_id || projectId,
+        questionId,
+        trimmed,
+      );
+      setReplyDrafts((prev) => ({ ...prev, [questionId]: "" }));
+    });
+  };
+
+  const handleApproval = (
+    item: InboxItem,
+    entityKind: EntityKind,
+    entityId: string,
+    verdict: ApprovalVerdict,
+  ) => {
+    void runAction(item.id, async () => {
+      await transport.recordApproval(
+        item.project_id || projectId,
+        entityKind,
+        entityId,
+        verdict,
+        approvalNotes[item.id]?.trim() || undefined,
+      );
+      await transport.ackInboxItem(item.id, item.server_id);
+    });
+  };
+
+  const renderServerBadge = (item: InboxItem) => {
+    if (!item.server_name) return null;
+    return (
+      <span className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+        <Server className="h-2.5 w-2.5 text-zinc-500" />
+        {item.server_name}
+      </span>
+    );
+  };
+
+  const renderBlockingItem = (item: InboxItem) => {
+    const busy = busyId === item.id;
+
+    // 1. Agent Awaiting Approval owner alert (77.7 / 78.5)
+    if (item.kind === "agent.awaiting_approval") {
+      const agentHandle =
+        payloadStr(item, "agent_handle") ?? "agent";
+      const summary =
+        payloadStr(item, "summary") ??
+        "Agent paused waiting for terminal or tool permission approval.";
+      const source = payloadStr(item, "source");
+      const sinceMs = payloadNum(item, "since_ms") ?? item.created_at_ms;
+      const taskId = payloadStr(item, "current_task_id");
+
+      return (
+        <div
+          key={item.id}
+          className="relative border-l-2 border-l-amber-400 bg-amber-500/[0.04] px-4 py-3.5 transition hover:bg-amber-500/[0.06]"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-approval-pulse" />
+                Awaiting Approval
+              </span>
+              <span className="font-mono text-xs font-medium text-zinc-100">
+                @{agentHandle}
+              </span>
+              {source && (
+                <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                  {source}
+                </span>
+              )}
+              {renderServerBadge(item)}
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-zinc-500">
+              <span className="inline-flex items-center gap-1 tabular-nums">
+                <Clock className="h-3 w-3 text-amber-400/80" />
+                waiting {formatRelativeTime(sinceMs)}
+              </span>
+            </div>
+          </div>
+
+          <div className="mt-2 rounded-md border border-amber-500/25 bg-zinc-950/90 px-3 py-2 font-mono text-xs text-amber-100">
+            {summary}
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-zinc-400">
+              Approve or deny directly in the agent&apos;s local terminal/tool prompt; this alert auto-clears once the agent resumes.
+            </span>
+            <div className="flex items-center gap-2">
+              {taskId && onOpenTask && (
+                <button
+                  type="button"
+                  onClick={() => onOpenTask(taskId)}
+                  className="rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-900"
+                >
+                  Inspect Task
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  void runAction(item.id, () =>
+                    transport.ackInboxItem(item.id, item.server_id),
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+              >
+                <Check className="h-3 w-3" />
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // 2. Blocking Question (Q#) with inline current pick + % confidence + accept/answer
+    if (item.kind === "question.asked" || item.entity_kind === "question") {
+      const qId =
+        payloadStr(item, "question_id") ?? item.entity_id ?? item.id;
+      const liveQ = questions.find((q) => q.id === qId);
+      const code =
+        payloadStr(item, "code") ?? (liveQ ? `Q${liveQ.num}` : "Q#");
+      const title =
+        liveQ?.title ?? payloadStr(item, "title") ?? "Blocking question";
+      const why = liveQ?.why ?? payloadStr(item, "why");
+      const currentPick =
+        liveQ?.current_pick ?? payloadStr(item, "current_pick");
+      const pickSure =
+        liveQ?.current_pick_sure ?? payloadNum(item, "current_pick_sure");
+      const askedBy = payloadStr(item, "asked_by_handle");
+      const draft = replyDrafts[qId] ?? "";
+      const picksOpen = Boolean(expandedPicks[qId]);
+      const history = pickHistoryByQ[qId] ?? [];
+
+      return (
+        <div
+          key={item.id}
+          className="border-l-2 border-l-rose-500/80 px-4 py-3.5 transition hover:bg-zinc-900/40"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-rose-300">
+                <HelpCircle className="h-3 w-3" />
+                {code}
+              </span>
+              {askedBy && (
+                <span className="font-mono text-[11px] text-zinc-400">
+                  from @{askedBy}
+                </span>
+              )}
+              {renderServerBadge(item)}
+            </div>
+            <span className="text-[11px] text-zinc-500 tabular-nums">
+              {formatRelativeTime(item.created_at_ms)}
+            </span>
+          </div>
+
+          <div className="mt-1.5 text-xs font-medium text-zinc-100">
+            {title}
+          </div>
+          {why && (
+            <div className="mt-1 text-[11px] text-zinc-400">{why}</div>
+          )}
+
+          {currentPick && (
+            <div className="mt-2.5 rounded-md border border-zinc-800/90 bg-zinc-950/80 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                  <span className="font-medium text-zinc-300">
+                    Recommended Pick
+                  </span>
+                  {pickSure !== null && (
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-emerald-300 tabular-nums">
+                      <span className="inline-block h-1.5 w-14 overflow-hidden rounded-full bg-zinc-800">
+                        <span
+                          className="block h-full bg-emerald-400"
+                          style={{ width: `${Math.min(100, Math.max(0, pickSure))}%` }}
+                        />
+                      </span>
+                      {pickSure}% sure
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void togglePickHistory(qId, item.project_id || projectId)
+                    }
+                    className="text-[11px] text-zinc-500 hover:text-zinc-300"
+                  >
+                    {picksOpen ? "Hide picks" : "Pick history"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      handleAnswerQuestion(item, qId, currentPick)
+                    }
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-medium text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                  >
+                    <ThumbsUp className="h-3 w-3" />
+                    Accept Pick
+                  </button>
+                </div>
+              </div>
+              <div className="mt-1 text-xs text-zinc-200">{currentPick}</div>
+
+              {picksOpen && (
+                <div className="mt-2 space-y-1 border-t border-zinc-800/80 pt-2">
+                  {history.length === 0 ? (
+                    <div className="text-[11px] text-zinc-500">
+                      No earlier picks recorded.
+                    </div>
+                  ) : (
+                    history.map((h) => (
+                      <div
+                        key={h.id}
+                        className="flex items-start justify-between gap-2 text-[11px] text-zinc-400"
+                      >
+                        <div>
+                          <span className="text-zinc-200">{h.pick_text}</span>
+                          {h.rationale && (
+                            <span className="text-zinc-500">
+                              {" "}
+                              — {h.rationale}
+                            </span>
+                          )}
+                        </div>
+                        <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                          {h.sure_pct}%
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Inline custom answer reply */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleAnswerQuestion(item, qId, draft);
+            }}
+            className="mt-2.5 flex gap-2"
+          >
+            <input
+              type="text"
+              value={draft}
+              onChange={(e) =>
+                setReplyDrafts((prev) => ({ ...prev, [qId]: e.target.value }))
+              }
+              placeholder={`Reply to ${code} with your decision...`}
+              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={busy || !draft.trim()}
+              className="shrink-0 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-800 disabled:opacity-40"
+            >
+              Answer
+            </button>
+          </form>
+        </div>
+      );
+    }
+
+    // 3. Human Approval Request (Harness Gate sign-off)
+    if (item.kind === "approval.requested" && item.entity_kind && item.entity_id) {
+      const code = payloadStr(item, "code") ?? item.entity_id;
+      const title = payloadStr(item, "title") ?? "Human sign-off required";
+      const note = payloadStr(item, "note");
+      const commitSha = payloadStr(item, "commit_sha");
+      const reviewer = payloadStr(item, "reviewer_handle");
+
+      return (
+        <div
+          key={item.id}
+          className="border-l-2 border-l-violet-400 px-4 py-3.5 transition hover:bg-zinc-900/40"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1 rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[11px] font-medium text-violet-300">
+                <ShieldCheck className="h-3 w-3" />
+                Human Approval Gate
+              </span>
+              <span className="font-mono text-xs text-zinc-300">#{code}</span>
+              {commitSha && (
+                <span className="font-mono text-[10px] text-zinc-500">
+                  @{commitSha.slice(0, 7)}
+                </span>
+              )}
+              {renderServerBadge(item)}
+            </div>
+            <span className="text-[11px] text-zinc-500 tabular-nums">
+              {formatRelativeTime(item.created_at_ms)}
+            </span>
+          </div>
+
+          <div className="mt-1.5 text-xs font-medium text-zinc-100">
+            {title}
+          </div>
+          {(note || reviewer) && (
+            <div className="mt-1 text-[11px] text-zinc-400">
+              {reviewer && (
+                <span className="font-mono text-zinc-300">@{reviewer}: </span>
+              )}
+              {note}
+            </div>
+          )}
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={approvalNotes[item.id] ?? ""}
+              onChange={(e) =>
+                setApprovalNotes((prev) => ({
+                  ...prev,
+                  [item.id]: e.target.value,
+                }))
+              }
+              placeholder="Optional sign-off note..."
+              className="min-w-[180px] flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                handleApproval(
+                  item,
+                  item.entity_kind!,
+                  item.entity_id!,
+                  "approved",
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-xs font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
+            >
+              <Check className="h-3.5 w-3.5" />
+              Approve
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                handleApproval(
+                  item,
+                  item.entity_kind!,
+                  item.entity_id!,
+                  "changes_requested",
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+            >
+              Changes
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                handleApproval(
+                  item,
+                  item.entity_kind!,
+                  item.entity_id!,
+                  "rejected",
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+            >
+              <XCircle className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    // 4. Generic blocking item (e.g. direct @mention)
+    const author = payloadStr(item, "author_handle");
+    const body =
+      payloadStr(item, "body") ??
+      payloadStr(item, "title") ??
+      payloadStr(item, "summary") ??
+      item.kind;
+
+    return (
+      <div
+        key={item.id}
+        className="border-l-2 border-l-rose-500/70 px-4 py-3 transition hover:bg-zinc-900/40"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <MessageSquare className="h-3.5 w-3.5 text-rose-400" />
+            <span className="text-xs font-medium text-zinc-100">
+              {author ? `@${author} mentioned you` : item.kind}
+            </span>
+            {renderServerBadge(item)}
+          </div>
+          <span className="text-[11px] text-zinc-500 tabular-nums">
+            {formatRelativeTime(item.created_at_ms)}
+          </span>
+        </div>
+        <div className="mt-1 text-xs text-zinc-300">{body}</div>
+        <div className="mt-2 flex items-center gap-2">
+          {item.thread_id && onOpenThread && (
+            <button
+              type="button"
+              onClick={() => onOpenThread(item.thread_id!)}
+              className="rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-900"
+            >
+              Open Thread
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              void runAction(item.id, () =>
+                transport.ackInboxItem(item.id, item.server_id),
+              )
+            }
+            className="rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+          >
+            Ack
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderQuietRow = (item: InboxItem) => {
+    const busy = busyId === item.id;
+    const code = payloadStr(item, "code");
+    const title =
+      payloadStr(item, "title") ??
+      payloadStr(item, "summary") ??
+      payloadStr(item, "thread_title") ??
+      item.kind;
+    const detail =
+      payloadStr(item, "detail") ??
+      payloadStr(item, "body") ??
+      payloadStr(item, "handoff_note");
+
+    return (
+      <div
+        key={item.id}
+        className="flex items-start justify-between gap-3 px-4 py-2.5 transition hover:bg-zinc-900/40"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {code && (
+              <span className="font-mono text-[11px] text-zinc-400">
+                #{code}
+              </span>
+            )}
+            <span className="truncate text-xs font-medium text-zinc-200">
+              {title}
+            </span>
+            <span className="rounded border border-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
+              {item.kind}
+            </span>
+            {renderServerBadge(item)}
+          </div>
+          {detail && (
+            <div className="mt-0.5 line-clamp-2 text-[11px] text-zinc-400">
+              {detail}
+            </div>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="text-[11px] text-zinc-500 tabular-nums">
+            {formatRelativeTime(item.created_at_ms)}
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              void runAction(item.id, () =>
+                transport.ackInboxItem(item.id, item.server_id),
+              )
+            }
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900 disabled:opacity-50"
+          >
+            <Check className="h-3 w-3" />
+            Ack
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="mx-auto max-w-4xl space-y-6 px-4 py-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
+        <div>
+          <h1 className="text-sm font-medium text-zinc-100">
+            Needs You — Calm Inbox
+          </h1>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            Only blocking decisions, owner approval prompts, and ready deliverables interrupt you.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 text-[11px] tabular-nums">
+          <span className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-300">
+            {inbox.blocking.length} blocking
+          </span>
+          <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-zinc-300">
+            {inbox.ready_fyi.length} ready &amp; FYI
+          </span>
+        </div>
+      </div>
+
+      {error && (
+        <div className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          {error}
+        </div>
+      )}
+
+      {/* TIER 1: BLOCKING NOW */}
+      <section className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/30">
+        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/60 px-4 py-2">
+          <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+            <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
+            Tier 1 · Blocking Now
+            <span className="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 tabular-nums">
+              {inbox.blocking.length}
+            </span>
+          </div>
+          <span className="text-[11px] text-zinc-500">
+            Agents paused until resolved
+          </span>
+        </div>
+
+        {inbox.blocking.length === 0 ? (
+          <div className="flex items-center gap-2 px-4 py-6 text-xs text-zinc-500">
+            <Check className="h-4 w-4 text-emerald-500" />
+            All clear — no agents are blocked waiting on you.
+          </div>
+        ) : (
+          <div className="divide-y divide-zinc-800/80">
+            {inbox.blocking.map(renderBlockingItem)}
+          </div>
+        )}
+      </section>
+
+      {/* TIER 2: READY & FYI */}
+      <section className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20">
+        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-2">
+          <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+            <Bell className="h-3.5 w-3.5 text-emerald-400" />
+            Tier 2 · Ready &amp; FYI
+            <span className="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+              {inbox.ready_fyi.length}
+            </span>
+          </div>
+          {inbox.ready_fyi.length > 0 && (
+            <button
+              type="button"
+              disabled={busyId === "ack_all_ready"}
+              onClick={() =>
+                void runAction("ack_all_ready", () =>
+                  transport.ackAllInbox(projectId, "ready_fyi"),
+                )
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+            >
+              <CheckCheck className="h-3 w-3 text-emerald-400" />
+              Ack All
+            </button>
+          )}
+        </div>
+
+        {inbox.ready_fyi.length === 0 ? (
+          <div className="px-4 py-4 text-xs text-zinc-500">
+            No unread deliverables or review updates.
+          </div>
+        ) : (
+          <div className="divide-y divide-zinc-800/70">
+            {inbox.ready_fyi.map(renderQuietRow)}
+          </div>
+        )}
+      </section>
+
+      {/* TIER 3: BACKGROUND (Collapsed by default) */}
+      <section className="overflow-hidden rounded-lg border border-zinc-800/70 bg-zinc-950/60">
+        <button
+          type="button"
+          onClick={() => setBackgroundOpen((o) => !o)}
+          className="flex w-full items-center justify-between px-4 py-2.5 text-left transition hover:bg-zinc-900/40"
+        >
+          <div className="flex items-center gap-2 text-xs text-zinc-400">
+            {backgroundOpen ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+            <span>Tier 3 · Background</span>
+            <span className="rounded-full bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 tabular-nums">
+              {inbox.background.length}
+            </span>
+          </div>
+          <span className="text-[11px] text-zinc-600">
+            {backgroundOpen ? "Collapse" : "Quiet patrol digests & logs"}
+          </span>
+        </button>
+
+        {backgroundOpen && (
+          <div className="border-t border-zinc-800/70">
+            {inbox.background.length === 0 ? (
+              <div className="px-4 py-4 text-xs text-zinc-600">
+                No background activity.
+              </div>
+            ) : (
+              <div className="divide-y divide-zinc-900">
+                {inbox.background.map(renderQuietRow)}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

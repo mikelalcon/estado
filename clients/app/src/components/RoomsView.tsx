@@ -1,0 +1,585 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowUpRight,
+  Bell,
+  BellOff,
+  Eye,
+  Hash,
+  MessageSquare,
+  Plus,
+  Send,
+  Sparkles,
+} from "lucide-react";
+import {
+  buildMentionCandidates,
+  formatRelativeTime,
+  type MentionCandidate,
+} from "../lib/workflow";
+import type { EstadoTransport } from "../transport/types";
+import type {
+  AgentRosterEntry,
+  EntityKind,
+  Message,
+  Principal,
+  Room,
+  Thread,
+  ThreadSubscription,
+} from "../types/estado";
+
+interface RoomsViewProps {
+  transport: EstadoTransport;
+  projectId: string;
+  currentPrincipal: Principal;
+  agents: AgentRosterEntry[];
+  initialThreadId?: string | null;
+  onRefreshProject: () => Promise<void>;
+}
+
+export function RoomsView({
+  transport,
+  projectId,
+  currentPrincipal,
+  agents,
+  initialThreadId,
+  onRefreshProject,
+}: RoomsViewProps) {
+  const [rooms, setRooms] = useState<Room[]>([]);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [threads, setThreads] = useState<Thread[]>([]);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
+    initialThreadId ?? null,
+  );
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [subscriptions, setSubscriptions] = useState<ThreadSubscription[]>([]);
+
+  // Composer + @mention autocomplete
+  const [draft, setDraft] = useState("");
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+
+  // Create room / thread forms
+  const [showNewRoom, setShowNewRoom] = useState(false);
+  const [newRoomName, setNewRoomName] = useState("");
+  const [newRoomWatch, setNewRoomWatch] = useState(false);
+  const [newThreadTitle, setNewThreadTitle] = useState("");
+
+  // Promote message popover
+  const [promoteMsgId, setPromoteMsgId] = useState<string | null>(null);
+  const [promoteKind, setPromoteKind] = useState<EntityKind>("task");
+  const [promoteTitle, setPromoteTitle] = useState("");
+
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const loadRooms = async () => {
+    const list = await transport.listRooms(projectId);
+    setRooms(list);
+    if (!selectedRoomId && list.length > 0) {
+      setSelectedRoomId(list[0].id);
+    }
+  };
+
+  const loadThreads = async (roomId: string | null) => {
+    const list = await transport.listThreads(projectId, roomId ?? undefined);
+    setThreads(list);
+    if (initialThreadId && list.some((t) => t.id === initialThreadId)) {
+      setSelectedThreadId(initialThreadId);
+    } else if (
+      !selectedThreadId ||
+      !list.some((t) => t.id === selectedThreadId)
+    ) {
+      setSelectedThreadId(list[0]?.id ?? null);
+    }
+  };
+
+  const loadThreadDetails = async (threadId: string) => {
+    const [msgs, subs] = await Promise.all([
+      transport.listMessages(projectId, threadId),
+      transport.listThreadSubscriptions(projectId, threadId),
+    ]);
+    setMessages(msgs);
+    setSubscriptions(subs);
+  };
+
+  useEffect(() => {
+    void loadRooms();
+  }, [projectId, transport]);
+
+  useEffect(() => {
+    if (selectedRoomId !== null || rooms.length === 0) {
+      void loadThreads(selectedRoomId);
+    }
+  }, [projectId, selectedRoomId, rooms.length, transport]);
+
+  useEffect(() => {
+    if (initialThreadId) {
+      setSelectedThreadId(initialThreadId);
+    }
+  }, [initialThreadId]);
+
+  useEffect(() => {
+    if (!selectedThreadId) {
+      setMessages([]);
+      setSubscriptions([]);
+      return;
+    }
+    void loadThreadDetails(selectedThreadId);
+  }, [projectId, selectedThreadId, transport]);
+
+  // Auto-scroll to latest message
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length, selectedThreadId]);
+
+  const principalLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    map.set(currentPrincipal.id, `@${currentPrincipal.handle}`);
+    for (const a of agents) {
+      map.set(a.principal_id, `@${a.handle}`);
+    }
+    return map;
+  }, [agents, currentPrincipal]);
+
+  const subscribedAgents = useMemo(() => {
+    const subIds = new Set(
+      subscriptions
+        .filter((s) => s.state === "subscribed")
+        .map((s) => s.principal_id),
+    );
+    return agents.filter((a) => subIds.has(a.principal_id));
+  }, [agents, subscriptions]);
+
+  const mySub = subscriptions.find(
+    (s) => s.principal_id === currentPrincipal.id,
+  );
+  const amSubscribed = !mySub || mySub.state === "subscribed";
+
+  const mentionCandidates: MentionCandidate[] = useMemo(() => {
+    if (mentionQuery === null) return [];
+    return buildMentionCandidates(mentionQuery, agents, [
+      {
+        handle: currentPrincipal.handle,
+        display_name: currentPrincipal.display_name,
+      },
+    ]);
+  }, [mentionQuery, agents, currentPrincipal]);
+
+  const handleDraftChange = (val: string) => {
+    setDraft(val);
+    const match = val.match(/(?:^|\s)@([a-zA-Z0-9/_-]*)$/);
+    setMentionQuery(match ? match[1] : null);
+  };
+
+  const insertMention = (cand: MentionCandidate) => {
+    setDraft((prev) =>
+      prev.replace(/(^|\s)@[a-zA-Z0-9/_-]*$/, `$1${cand.token} `),
+    );
+    setMentionQuery(null);
+  };
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedThreadId || !draft.trim()) return;
+    setSending(true);
+    try {
+      await transport.postMessage(projectId, selectedThreadId, draft.trim());
+      setDraft("");
+      setMentionQuery(null);
+      await loadThreadDetails(selectedThreadId);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleCreateRoom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newRoomName.trim();
+    if (!clean) return;
+    const slug = clean
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-|-$/g, "");
+    const created = await transport.createRoom(projectId, {
+      slug: slug || "room",
+      name: clean,
+      coordinator_watch: newRoomWatch,
+    });
+    setNewRoomName("");
+    setNewRoomWatch(false);
+    setShowNewRoom(false);
+    await loadRooms();
+    setSelectedRoomId(created.id);
+  };
+
+  const handleCreateThread = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRoomId || !newThreadTitle.trim()) return;
+    const created = await transport.createRoomThread(
+      projectId,
+      selectedRoomId,
+      newThreadTitle.trim(),
+    );
+    setNewThreadTitle("");
+    await loadThreads(selectedRoomId);
+    setSelectedThreadId(created.id);
+  };
+
+  const handleToggleMySub = async () => {
+    if (!selectedThreadId) return;
+    await transport.updateThreadSubscription(
+      projectId,
+      selectedThreadId,
+      amSubscribed ? "muted" : "subscribed",
+    );
+    await loadThreadDetails(selectedThreadId);
+  };
+
+  const handlePromote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!promoteMsgId || !promoteTitle.trim()) return;
+    await transport.promoteMessage(
+      projectId,
+      promoteMsgId,
+      promoteKind,
+      promoteTitle.trim(),
+    );
+    setPromoteMsgId(null);
+    setPromoteTitle("");
+    if (selectedThreadId) await loadThreadDetails(selectedThreadId);
+    await onRefreshProject();
+  };
+
+  const activeThread = threads.find((t) => t.id === selectedThreadId) ?? null;
+
+  return (
+    <div className="flex h-full min-h-0 overflow-hidden">
+      {/* Left Rail: Rooms & Threads */}
+      <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950/80">
+        {/* Rooms List */}
+        <div className="border-b border-zinc-800/80 p-3">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+              Rooms
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowNewRoom((v) => !v)}
+              className="rounded p-0.5 text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+              title="New Room"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {showNewRoom && (
+            <form
+              onSubmit={handleCreateRoom}
+              className="mb-2 space-y-2 rounded-md border border-zinc-800 bg-zinc-900/70 p-2"
+            >
+              <input
+                type="text"
+                value={newRoomName}
+                onChange={(e) => setNewRoomName(e.target.value)}
+                placeholder="room-name"
+                className="w-full rounded border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus:outline-none"
+              />
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-400">
+                <input
+                  type="checkbox"
+                  checked={newRoomWatch}
+                  onChange={(e) => setNewRoomWatch(e.target.checked)}
+                />
+                coordinator_watch
+              </label>
+              <button
+                type="submit"
+                className="w-full rounded bg-zinc-100 py-1 text-[11px] font-medium text-zinc-950"
+              >
+                Create Room
+              </button>
+            </form>
+          )}
+
+          <div className="space-y-0.5">
+            {rooms.map((room) => (
+              <button
+                key={room.id}
+                type="button"
+                onClick={() => setSelectedRoomId(room.id)}
+                className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition ${
+                  selectedRoomId === room.id
+                    ? "bg-zinc-900 font-medium text-zinc-100"
+                    : "text-zinc-400 hover:bg-zinc-900/50 hover:text-zinc-200"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Hash className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                  <span className="truncate">{room.name}</span>
+                </span>
+                {room.coordinator_watch && (
+                  <span
+                    title="Coordinator auto-watches new threads in this room"
+                    className="inline-flex items-center gap-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 px-1 py-0.2 text-[9px] text-indigo-300"
+                  >
+                    <Eye className="h-2.5 w-2.5" />
+                    watch
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Threads List */}
+        <div className="flex min-h-0 flex-1 flex-col p-3">
+          <div className="mb-2 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+            Threads
+          </div>
+          {selectedRoomId && (
+            <form onSubmit={handleCreateThread} className="mb-2 flex gap-1">
+              <input
+                type="text"
+                value={newThreadTitle}
+                onChange={(e) => setNewThreadTitle(e.target.value)}
+                placeholder="+ New thread..."
+                className="w-full rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-700 focus:outline-none"
+              />
+            </form>
+          )}
+          <div className="flex-1 space-y-1 overflow-y-auto">
+            {threads.map((th) => (
+              <button
+                key={th.id}
+                type="button"
+                onClick={() => setSelectedThreadId(th.id)}
+                className={`w-full rounded-md px-2 py-1.5 text-left transition ${
+                  selectedThreadId === th.id
+                    ? "bg-zinc-900 text-zinc-100"
+                    : "text-zinc-400 hover:bg-zinc-900/40 hover:text-zinc-200"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <MessageSquare className="h-3 w-3 shrink-0 text-zinc-500" />
+                  <span className="truncate">{th.title}</span>
+                </div>
+                <div className="mt-0.5 pl-4 text-[10px] text-zinc-500">
+                  {th.last_message_at_ms
+                    ? formatRelativeTime(th.last_message_at_ms)
+                    : "New thread"}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Thread Pane */}
+      <div className="flex min-w-0 flex-1 flex-col bg-zinc-950">
+        {activeThread ? (
+          <>
+            {/* Thread Header + Subscribed-Agent Transparency Strip */}
+            <div className="border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="truncate text-xs font-semibold text-zinc-100">
+                  {activeThread.title}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleMySub()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700"
+                >
+                  {amSubscribed ? (
+                    <>
+                      <Bell className="h-3 w-3 text-emerald-400" />
+                      Subscribed
+                    </>
+                  ) : (
+                    <>
+                      <BellOff className="h-3 w-3 text-zinc-500" />
+                      Muted
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Subscribed-Agent Transparency Strip (78.7) */}
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-md border border-zinc-800/80 bg-zinc-900/50 px-2.5 py-1.5 text-[11px]">
+                <span className="text-zinc-400">Listening in this thread:</span>
+                {subscribedAgents.length > 0 ? (
+                  subscribedAgents.map((a) => (
+                    <span
+                      key={a.principal_id}
+                      className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.2 font-mono text-[10px] text-emerald-300"
+                    >
+                      @{a.handle}
+                    </span>
+                  ))
+                ) : (
+                  <span className="font-mono text-[10px] text-zinc-500">
+                    no agents
+                  </span>
+                )}
+                <span className="text-zinc-500">
+                  — other agents are NOT reading this room (mention{" "}
+                  <span className="font-mono text-zinc-400">@agent</span> to invite).
+                </span>
+              </div>
+            </div>
+
+            {/* Messages Timeline */}
+            <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
+              {messages.length === 0 && (
+                <div className="py-10 text-center text-xs text-zinc-500">
+                  No messages yet. Mention <span className="font-mono text-zinc-300">@coordinator</span> or an agent handle to pull them in.
+                </div>
+              )}
+
+              {messages.map((msg) => {
+                const author =
+                  (msg.author_principal_id &&
+                    principalLabelById.get(msg.author_principal_id)) ||
+                  "system";
+
+                return (
+                  <div
+                    key={msg.id}
+                    className="group rounded-lg border border-zinc-800/70 bg-zinc-900/30 px-3.5 py-2.5 transition hover:border-zinc-700/80"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-medium text-zinc-200">
+                          {author}
+                        </span>
+                        <span className="text-[10px] text-zinc-500 tabular-nums">
+                          {formatRelativeTime(msg.created_at_ms)}
+                        </span>
+                        {msg.promoted_to_kind && (
+                          <span className="inline-flex items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/10 px-1.5 py-0.2 font-mono text-[10px] text-indigo-300">
+                            <ArrowUpRight className="h-2.5 w-2.5" />
+                            Promoted → {msg.promoted_to_kind}{" "}
+                            {msg.promoted_to_id}
+                          </span>
+                        )}
+                      </div>
+
+                      {!msg.promoted_to_kind && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPromoteMsgId(msg.id);
+                            setPromoteKind("task");
+                            setPromoteTitle(msg.body.slice(0, 72));
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[10px] text-zinc-400 opacity-0 transition hover:border-indigo-500/40 hover:text-indigo-300 group-hover:opacity-100"
+                        >
+                          <Sparkles className="h-2.5 w-2.5" />
+                          Promote
+                        </button>
+                      )}
+                    </div>
+
+                    <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-zinc-200">
+                      {msg.body}
+                    </p>
+
+                    {/* Inline 1-click Promote Popover */}
+                    {promoteMsgId === msg.id && (
+                      <form
+                        onSubmit={handlePromote}
+                        className="mt-2.5 flex flex-wrap items-center gap-2 rounded-md border border-indigo-500/30 bg-zinc-950 p-2"
+                      >
+                        <select
+                          value={promoteKind}
+                          onChange={(e) =>
+                            setPromoteKind(e.target.value as EntityKind)
+                          }
+                          className="rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200"
+                        >
+                          <option value="task">Task</option>
+                          <option value="question">Question (Q#)</option>
+                          <option value="decision">Decision (D#)</option>
+                          <option value="epic">Epic (E#)</option>
+                        </select>
+                        <input
+                          type="text"
+                          required
+                          value={promoteTitle}
+                          onChange={(e) => setPromoteTitle(e.target.value)}
+                          placeholder="Canonical title..."
+                          className="min-w-[160px] flex-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-100 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="rounded bg-indigo-500 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-400"
+                        >
+                          Promote
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPromoteMsgId(null)}
+                          className="text-[11px] text-zinc-500 hover:text-zinc-300"
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                );
+              })}
+              <div ref={messagesEndRef} />
+            </div>
+
+            {/* Composer with @mention shorthand autocomplete */}
+            <div className="relative border-t border-zinc-800/80 bg-zinc-950 px-4 py-3">
+              {mentionQuery !== null && mentionCandidates.length > 0 && (
+                <div className="absolute bottom-16 left-4 z-30 w-72 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 shadow-2xl">
+                  <div className="border-b border-zinc-800/80 px-2.5 py-1 text-[10px] uppercase tracking-wider text-zinc-500">
+                    Mention shorthand
+                  </div>
+                  <div className="max-h-44 overflow-y-auto divide-y divide-zinc-900">
+                    {mentionCandidates.map((cand) => (
+                      <button
+                        key={cand.token}
+                        type="button"
+                        onClick={() => insertMention(cand)}
+                        className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-zinc-900"
+                      >
+                        <span className="font-mono text-indigo-300">
+                          {cand.label}
+                        </span>
+                        <span className="truncate text-[10px] text-zinc-500">
+                          {cand.detail}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <form onSubmit={handleSend} className="flex gap-2">
+                <input
+                  type="text"
+                  value={draft}
+                  onChange={(e) => handleDraftChange(e.target.value)}
+                  placeholder="Write a message... Type @ for shorthand mentions (@agy-owl, @coordinator, @all)"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:border-zinc-600 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !draft.trim()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-zinc-100 px-3.5 py-2 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-40"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Send
+                </button>
+              </form>
+            </div>
+          </>
+        ) : (
+          <div className="flex flex-1 items-center justify-center text-xs text-zinc-500">
+            Select or create a thread to start collaborating.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

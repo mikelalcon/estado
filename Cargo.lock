@@ -396,12 +396,17 @@ name = "estado-cli"
 version = "2.0.0-alpha.1"
 dependencies = [
  "assert_cmd",
+ "axum",
  "clap",
  "estado-core",
+ "estado-runner",
+ "estado-server",
  "estado-storage-sqlite",
+ "estado-sync",
  "predicates",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -432,6 +437,20 @@ dependencies = [
 [[package]]
 name = "estado-runner"
 version = "2.0.0-alpha.1"
+dependencies = [
+ "estado-client",
+ "estado-core",
+ "estado-server",
+ "estado-storage-sqlite",
+ "futures-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "ulid",
+]
 
 [[package]]
 name = "estado-server"
@@ -475,6 +494,19 @@ dependencies = [
 [[package]]
 name = "estado-sync"
 version = "2.0.0-alpha.1"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "estado-core",
+ "estado-storage-sqlite",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "ulid",
+]
 
 [[package]]
 name = "fallible-iterator"

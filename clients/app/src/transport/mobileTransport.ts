@@ -1,0 +1,1101 @@
+// Thin Multi-Server Mobile Shell Transport (Phase 3 / 78.4)
+// - Multi-server registry (`ServerProfile[]`)
+// - v2 5-minute single-use QR pair-code exchange (`POST /v1/auth/pair/exchange`)
+// - Cross-server aggregated "Needs You" calm inbox
+// - Offline snapshot read-cache + FIFO idempotent outbox flushing per server on reconnect
+// - Compatible with Tauri 2 Mobile native bridge when running inside the mobile shell
+
+import {
+  createBrowserStorage,
+  OfflineOutbox,
+  SnapshotCache,
+  type OutboxMutation,
+} from "../lib/offlineOutbox";
+import type {
+  AgentRosterEntry,
+  AgentTelemetry,
+  Approval,
+  ApprovalVerdict,
+  AuthMeResponse,
+  AuthProvidersResponse,
+  CalmInboxResponse,
+  CreatePairResponse,
+  EntityKind,
+  Epic,
+  ExchangePairResponse,
+  InboxItem,
+  InboxTier,
+  InsightReport,
+  InvitePreviewResponse,
+  Message,
+  Milestone,
+  PickHistoryEntry,
+  PoolMode,
+  Project,
+  ProjectOverviewResponse,
+  Question,
+  Room,
+  SearchHit,
+  Task,
+  TaskSize,
+  TaskStatus,
+  Thread,
+  ThreadSubscription,
+} from "../types/estado";
+import {
+  ApiHttpError,
+  type ClientCapabilities,
+  type ConnectionState,
+  type EstadoTransport,
+  type ServerProfile,
+  type StreamEvent,
+} from "./types";
+
+const SERVERS_STORAGE_KEY = "estado:v2:mobile_servers";
+const ACTIVE_SERVER_KEY = "estado:v2:mobile_active_server";
+
+export function parsePairInput(
+  rawUrlOrCode: string,
+  fallbackBaseUrl?: string,
+): { baseUrl: string; code: string } {
+  const trimmed = rawUrlOrCode.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const code = parsed.searchParams.get("code")?.trim() ?? "";
+    const baseUrl = `${parsed.protocol}//${parsed.host}`;
+    if (code) {
+      return { baseUrl, code };
+    }
+  } catch {
+    // Not a full URL; treat as raw pairing code with explicit baseUrl
+  }
+  const cleanBase = (fallbackBaseUrl || "").trim().replace(/\/+$/, "");
+  return { baseUrl: cleanBase, code: trimmed };
+}
+
+export class MobileTransport implements EstadoTransport {
+  readonly capabilities: ClientCapabilities = {
+    multiServer: true,
+    canConnectRemoteServer: true,
+    canGeneratePairCode: false,
+    nativeVoice: true,
+    pushNotifications: true,
+    offlineQueue: true,
+    authMethods: ["qr_pair", "device_code", "passkey"],
+  };
+
+  private storage = createBrowserStorage();
+  private outbox = new OfflineOutbox(this.storage, "estado:v2:mobile_outbox");
+  private cache = new SnapshotCache(this.storage, "estado:v2:mobile_cache:");
+  private servers: ServerProfile[] = [];
+  private activeServerId: string | null = null;
+  private connectionState: ConnectionState =
+    typeof navigator !== "undefined" && !navigator.onLine
+      ? "offline"
+      : "connected";
+  private statusListeners = new Set<() => void>();
+
+  constructor() {
+    this.loadServers();
+    this.outbox.subscribe(() => this.emitStatus());
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", () => {
+        this.setConnectionState("connected");
+        void this.flushOutbox();
+      });
+      window.addEventListener("offline", () => {
+        this.setConnectionState("offline");
+      });
+    }
+  }
+
+  private loadServers(): void {
+    try {
+      const raw = this.storage.getItem(SERVERS_STORAGE_KEY);
+      this.servers = raw ? (JSON.parse(raw) as ServerProfile[]) : [];
+    } catch {
+      this.servers = [];
+    }
+    const savedActive = this.storage.getItem(ACTIVE_SERVER_KEY);
+    if (savedActive && this.servers.some((s) => s.id === savedActive)) {
+      this.activeServerId = savedActive;
+    } else {
+      this.activeServerId = this.servers[0]?.id ?? null;
+    }
+  }
+
+  private saveServers(): void {
+    this.storage.setItem(SERVERS_STORAGE_KEY, JSON.stringify(this.servers));
+    if (this.activeServerId) {
+      this.storage.setItem(ACTIVE_SERVER_KEY, this.activeServerId);
+    } else {
+      this.storage.removeItem(ACTIVE_SERVER_KEY);
+    }
+    this.emitStatus();
+  }
+
+  private setConnectionState(next: ConnectionState): void {
+    if (this.connectionState !== next) {
+      this.connectionState = next;
+      this.emitStatus();
+    }
+  }
+
+  private emitStatus(): void {
+    for (const fn of this.statusListeners) fn();
+  }
+
+  getConnectionState(): ConnectionState {
+    return this.connectionState;
+  }
+
+  getPendingOutboxCount(): number {
+    return this.outbox.pendingCount();
+  }
+
+  subscribeStatus(listener: () => void): () => void {
+    this.statusListeners.add(listener);
+    return () => this.statusListeners.delete(listener);
+  }
+
+  // --- Multi-Server Registry ---
+
+  listServers(): ServerProfile[] {
+    return [...this.servers];
+  }
+
+  getActiveServerId(): string | null {
+    return this.activeServerId;
+  }
+
+  setActiveServer(serverId: string | null): void {
+    if (serverId === null) {
+      this.activeServerId = null;
+      this.saveServers();
+      return;
+    }
+    if (this.servers.some((s) => s.id === serverId)) {
+      this.activeServerId = serverId;
+      this.saveServers();
+    }
+  }
+
+  private requireServer(serverId?: string): ServerProfile {
+    const id = serverId ?? this.activeServerId ?? this.servers[0]?.id;
+    const found = this.servers.find((s) => s.id === id);
+    if (!found) {
+      throw new ApiHttpError(
+        401,
+        "No paired Estado server selected. Scan a QR code to pair.",
+      );
+    }
+    return found;
+  }
+
+  async pairRemoteServer(input: {
+    baseUrl: string;
+    code: string;
+    name?: string;
+    deviceName?: string;
+  }): Promise<ServerProfile> {
+    const { baseUrl, code } = parsePairInput(input.code, input.baseUrl);
+    if (!baseUrl) {
+      throw new Error("Server URL is required to pair.");
+    }
+    if (!code) {
+      throw new Error("5-minute pairing code is required.");
+    }
+
+    const res = await fetch(`${baseUrl}/v1/auth/pair/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        code,
+        device_name: input.deviceName || "Estado Mobile",
+      }),
+    });
+
+    if (!res.ok) {
+      let msg = `Pairing failed (${res.status})`;
+      try {
+        const j = (await res.json()) as { error?: string; message?: string };
+        msg = j.error || j.message || msg;
+      } catch {
+        // ignore
+      }
+      throw new ApiHttpError(res.status, msg);
+    }
+
+    const exchanged = (await res.json()) as ExchangePairResponse;
+    const hostLabel = (() => {
+      try {
+        return new URL(baseUrl).host;
+      } catch {
+        return baseUrl;
+      }
+    })();
+
+    const profile: ServerProfile = {
+      id: `srv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: input.name?.trim() || hostLabel,
+      baseUrl,
+      token: exchanged.token,
+      principalHandle: exchanged.principal.handle,
+      lastConnectedMs: Date.now(),
+    };
+
+    // Replace existing profile for same baseUrl + handle if re-pairing
+    this.servers = this.servers.filter(
+      (s) =>
+        !(
+          s.baseUrl === profile.baseUrl &&
+          s.principalHandle === profile.principalHandle
+        ),
+    );
+    this.servers.push(profile);
+    this.activeServerId = profile.id;
+    this.saveServers();
+    return profile;
+  }
+
+  removeServer(serverId: string): void {
+    this.servers = this.servers.filter((s) => s.id !== serverId);
+    if (this.activeServerId === serverId) {
+      this.activeServerId = this.servers[0]?.id ?? null;
+    }
+    this.saveServers();
+  }
+
+  async flushOutbox(): Promise<number> {
+    let total = 0;
+    for (const srv of this.servers) {
+      const report = await this.outbox.flush(async (mut: OutboxMutation) => {
+        try {
+          const res = await fetch(`${srv.baseUrl}${mut.path}`, {
+            method: mut.method,
+            headers: {
+              Authorization: `Bearer ${srv.token}`,
+              "Content-Type": "application/json",
+              "X-Idempotency-Key": mut.idempotencyKey,
+            },
+            body: mut.body !== undefined ? JSON.stringify(mut.body) : undefined,
+          });
+          if (res.ok) return { ok: true };
+          return {
+            ok: false,
+            retryable: res.status >= 500 || res.status === 429,
+            status: res.status,
+            error: `HTTP ${res.status}`,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            retryable: true,
+            error: err instanceof Error ? err.message : "Network error",
+          };
+        }
+      }, srv.id);
+      total += report.flushed;
+    }
+    return total;
+  }
+
+  private async requestServer<T>(
+    server: ServerProfile,
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+    path: string,
+    body?: unknown,
+    opts?: { cacheKey?: string; idempotencyKey?: string; queueOffline?: boolean },
+  ): Promise<T> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${server.token}`,
+    };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (opts?.idempotencyKey) {
+      headers["X-Idempotency-Key"] = opts.idempotencyKey;
+    }
+
+    try {
+      const res = await fetch(`${server.baseUrl}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+
+      this.setConnectionState("connected");
+      server.lastConnectedMs = Date.now();
+
+      if (!res.ok) {
+        let msg = `Request failed (${res.status})`;
+        try {
+          const errJson = (await res.json()) as {
+            error?: string;
+            message?: string;
+          };
+          msg = errJson.error || errJson.message || msg;
+        } catch {
+          // ignore
+        }
+        throw new ApiHttpError(res.status, msg);
+      }
+
+      if (res.status === 204) return undefined as T;
+      const data = (await res.json()) as T;
+      if (method === "GET" && opts?.cacheKey) {
+        this.cache.set(server.id, opts.cacheKey, data);
+      }
+      return data;
+    } catch (err) {
+      if (err instanceof ApiHttpError) throw err;
+      this.setConnectionState("offline");
+
+      if (method === "GET" && opts?.cacheKey) {
+        const cached = this.cache.get<T>(server.id, opts.cacheKey);
+        if (cached) return cached.value;
+      }
+
+      if (method !== "GET" && opts?.queueOffline) {
+        this.outbox.enqueue({
+          serverId: server.id,
+          idempotencyKey:
+            opts.idempotencyKey ?? `${method}:${path}:${Date.now()}`,
+          method,
+          path,
+          body,
+        });
+        return undefined as T;
+      }
+      throw err;
+    }
+  }
+
+  private request<T>(
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+    path: string,
+    body?: unknown,
+    opts?: {
+      cacheKey?: string;
+      idempotencyKey?: string;
+      queueOffline?: boolean;
+      serverId?: string;
+    },
+  ): Promise<T> {
+    const srv = this.requireServer(opts?.serverId);
+    return this.requestServer<T>(srv, method, path, body, opts);
+  }
+
+  // --- Aggregated Cross-Server "Needs You" Inbox ---
+
+  async getAggregatedInbox(): Promise<CalmInboxResponse> {
+    if (this.servers.length === 0) {
+      return {
+        blocking: [],
+        ready_fyi: [],
+        background: [],
+        counts: { blocking: 0, ready_fyi: 0, background: 0, total: 0 },
+      };
+    }
+
+    const results = await Promise.allSettled(
+      this.servers.map(async (srv) => {
+        const resp = await this.requestServer<CalmInboxResponse>(
+          srv,
+          "GET",
+          "/v1/inbox",
+          undefined,
+          { cacheKey: "inbox:all" },
+        );
+        const tag = (item: InboxItem): InboxItem => ({
+          ...item,
+          server_id: srv.id,
+          server_name: srv.name,
+        });
+        return {
+          blocking: resp.blocking.map(tag),
+          ready_fyi: resp.ready_fyi.map(tag),
+          background: resp.background.map(tag),
+        };
+      }),
+    );
+
+    const blocking: InboxItem[] = [];
+    const ready_fyi: InboxItem[] = [];
+    const background: InboxItem[] = [];
+
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        blocking.push(...r.value.blocking);
+        ready_fyi.push(...r.value.ready_fyi);
+        background.push(...r.value.background);
+      }
+    }
+
+    const byNewest = (a: InboxItem, b: InboxItem) =>
+      b.created_at_ms - a.created_at_ms;
+    blocking.sort(byNewest);
+    ready_fyi.sort(byNewest);
+    background.sort(byNewest);
+
+    return {
+      blocking,
+      ready_fyi,
+      background,
+      counts: {
+        blocking: blocking.length,
+        ready_fyi: ready_fyi.length,
+        background: background.length,
+        total: blocking.length + ready_fyi.length + background.length,
+      },
+    };
+  }
+
+  // --- Auth & Onboarding ---
+
+  async getAuthProviders(): Promise<AuthProvidersResponse> {
+    if (this.servers.length === 0) {
+      return {
+        mode: "mobile_multi_server",
+        bootstrap_required: false,
+        providers: {
+          local_auto: false,
+          qr_pairing: true,
+          device_code: true,
+          passkey: true,
+          github: false,
+          google: false,
+        },
+        enabled_providers: ["qr_pairing", "device_code"],
+      };
+    }
+    return this.request("GET", "/v1/auth/providers");
+  }
+
+  async getAuthMe(): Promise<AuthMeResponse | null> {
+    if (this.servers.length === 0) return null;
+    try {
+      return await this.request<AuthMeResponse>("GET", "/v1/auth/me", undefined, {
+        cacheKey: "auth_me",
+      });
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 401) return null;
+      throw err;
+    }
+  }
+
+  localBootstrap(): Promise<AuthMeResponse> {
+    return Promise.reject(
+      new Error("Mobile client connects via 5-minute QR pairing code."),
+    );
+  }
+
+  async logout(): Promise<void> {
+    if (!this.activeServerId) return;
+    try {
+      await this.request("POST", "/v1/auth/logout");
+    } catch {
+      // Clear local profile even if server unreachable
+    }
+    this.removeServer(this.activeServerId);
+  }
+
+  createPairingCode(): Promise<CreatePairResponse> {
+    return Promise.reject(
+      new Error("Pairing codes are generated from the Web PWA or desktop server."),
+    );
+  }
+
+  previewInvite(token: string): Promise<InvitePreviewResponse> {
+    return this.request(
+      "GET",
+      `/v1/auth/invites/preview?token=${encodeURIComponent(token)}`,
+    );
+  }
+
+  async acceptInvite(input: {
+    token: string;
+    handle?: string;
+    display_name?: string;
+  }): Promise<AuthMeResponse> {
+    await this.request("POST", "/v1/auth/invites/accept", input);
+    const me = await this.getAuthMe();
+    if (!me) throw new ApiHttpError(401, "Invite accepted but session unavailable");
+    return me;
+  }
+
+  getOAuthStartUrl(provider: "github" | "google", redirectTo = "/"): string {
+    const srv = this.requireServer();
+    return `${srv.baseUrl}/v1/auth/oauth/${provider}/start?redirect_to=${encodeURIComponent(redirectTo)}`;
+  }
+
+  loginWithPasskey(): Promise<AuthMeResponse> {
+    return Promise.reject(
+      new Error("Use QR pairing code on mobile to link your Estado server."),
+    );
+  }
+
+  // --- Projects, Overview & Work ---
+
+  listProjects(): Promise<Project[]> {
+    return this.request("GET", "/v1/projects", undefined, {
+      cacheKey: "projects",
+    });
+  }
+
+  getProjectOverview(projectId: string): Promise<ProjectOverviewResponse> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/overview`,
+      undefined,
+      { cacheKey: `overview:${projectId}` },
+    );
+  }
+
+  setProjectPaused(
+    projectId: string,
+    paused: boolean,
+    reason?: string,
+  ): Promise<Project> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/pause`,
+      { paused, reason },
+    );
+  }
+
+  searchProject(projectId: string, query: string): Promise<SearchHit[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/search?q=${encodeURIComponent(query)}`,
+    );
+  }
+
+  completeMilestone(
+    projectId: string,
+    milestoneId: string,
+    force = false,
+  ): Promise<Milestone> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/milestones/${encodeURIComponent(milestoneId)}/complete`,
+      { force },
+    );
+  }
+
+  createEpic(
+    projectId: string,
+    input: {
+      milestone_id?: string | null;
+      title: string;
+      outcome?: string;
+      priority?: number;
+    },
+  ): Promise<Epic> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/epics`,
+      input,
+    );
+  }
+
+  moveEpic(
+    projectId: string,
+    epicId: string,
+    milestoneId: string | null,
+  ): Promise<Epic> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/epics/${encodeURIComponent(epicId)}/move`,
+      { milestone_id: milestoneId },
+    );
+  }
+
+  completeEpic(
+    projectId: string,
+    epicId: string,
+    force = false,
+  ): Promise<Epic> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/epics/${encodeURIComponent(epicId)}/complete`,
+      { force },
+    );
+  }
+
+  createTask(
+    projectId: string,
+    input: {
+      epic_id?: string | null;
+      milestone_id?: string | null;
+      title: string;
+      priority?: number;
+      size?: TaskSize;
+      description?: string;
+    },
+  ): Promise<Task> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/tasks`,
+      input,
+    );
+  }
+
+  updateTask(
+    projectId: string,
+    taskId: string,
+    patch: Partial<
+      Pick<Task, "title" | "description" | "epic_id" | "priority" | "size" | "pct">
+    >,
+  ): Promise<Task> {
+    return this.request(
+      "PATCH",
+      `/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`,
+      patch,
+    );
+  }
+
+  createSubtask(
+    projectId: string,
+    parentTaskId: string,
+    input: { title: string; size?: TaskSize; priority?: number },
+  ): Promise<Task> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(parentTaskId)}/subtasks`,
+      input,
+    );
+  }
+
+  transitionTask(
+    projectId: string,
+    taskId: string,
+    status: TaskStatus,
+    note?: string,
+  ): Promise<Task> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/transition`,
+      { status, note },
+    );
+  }
+
+  completeTask(
+    projectId: string,
+    taskId: string,
+    force = false,
+  ): Promise<Task> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/complete`,
+      { force },
+    );
+  }
+
+  // --- Questions & Approvals ---
+
+  listQuestions(projectId: string): Promise<Question[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/questions`,
+      undefined,
+      { cacheKey: `questions:${projectId}` },
+    );
+  }
+
+  listPickHistory(
+    projectId: string,
+    questionId: string,
+  ): Promise<PickHistoryEntry[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/questions/${encodeURIComponent(questionId)}/picks`,
+    );
+  }
+
+  async proposePick(
+    projectId: string,
+    questionId: string,
+    pickText: string,
+    surePct: number,
+    rationale?: string,
+  ): Promise<Question> {
+    const res = await this.request<{ question: Question }>(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/questions/${encodeURIComponent(questionId)}/pick`,
+      { pick_text: pickText, sure_pct: surePct, rationale },
+    );
+    return res.question;
+  }
+
+  answerQuestion(
+    projectId: string,
+    questionId: string,
+    summary: string,
+  ): Promise<Question> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/questions/${encodeURIComponent(questionId)}/answer`,
+      { summary },
+      {
+        queueOffline: true,
+        idempotencyKey: `answer:${projectId}:${questionId}:${summary.slice(0, 32)}`,
+      },
+    );
+  }
+
+  listApprovals(
+    projectId: string,
+    entityKind: EntityKind,
+    entityId: string,
+  ): Promise<Approval[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/entities/${encodeURIComponent(entityKind)}/${encodeURIComponent(entityId)}/approvals`,
+    );
+  }
+
+  recordApproval(
+    projectId: string,
+    entityKind: EntityKind,
+    entityId: string,
+    verdict: ApprovalVerdict,
+    note?: string,
+  ): Promise<Approval> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/entities/${encodeURIComponent(entityKind)}/${encodeURIComponent(entityId)}/approvals`,
+      { verdict, note },
+      {
+        queueOffline: true,
+        idempotencyKey: `approval:${projectId}:${entityKind}:${entityId}:${verdict}`,
+      },
+    );
+  }
+
+  // --- Calm Inbox ---
+
+  getInbox(projectId?: string): Promise<CalmInboxResponse> {
+    if (!this.activeServerId && this.servers.length > 1) {
+      return this.getAggregatedInbox();
+    }
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    return this.request("GET", `/v1/inbox${qs}`, undefined, {
+      cacheKey: `inbox:${projectId ?? "all"}`,
+    });
+  }
+
+  async ackInboxItem(itemId: string, serverId?: string): Promise<void> {
+    await this.request(
+      "POST",
+      `/v1/inbox/${encodeURIComponent(itemId)}/ack`,
+      undefined,
+      {
+        serverId,
+        queueOffline: true,
+        idempotencyKey: `ack:${itemId}`,
+      },
+    );
+  }
+
+  async ackAllInbox(projectId?: string, tier?: InboxTier): Promise<void> {
+    await this.request(
+      "POST",
+      "/v1/inbox/ack-all",
+      { project_id: projectId, tier },
+      {
+        queueOffline: true,
+        idempotencyKey: `ack-all:${projectId ?? "all"}:${tier ?? "all"}`,
+      },
+    );
+  }
+
+  // --- Rooms, Threads, Messages ---
+
+  listRooms(projectId: string): Promise<Room[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/rooms`,
+      undefined,
+      { cacheKey: `rooms:${projectId}` },
+    );
+  }
+
+  createRoom(
+    projectId: string,
+    input: {
+      slug: string;
+      name: string;
+      description?: string;
+      coordinator_watch?: boolean;
+    },
+  ): Promise<Room> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/rooms`,
+      input,
+    );
+  }
+
+  listThreads(projectId: string, roomId?: string): Promise<Thread[]> {
+    const qs = roomId ? `?room_id=${encodeURIComponent(roomId)}` : "";
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/threads${qs}`,
+      undefined,
+      { cacheKey: `threads:${projectId}:${roomId ?? "all"}` },
+    );
+  }
+
+  createRoomThread(
+    projectId: string,
+    roomId: string,
+    title: string,
+  ): Promise<Thread> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/rooms/${encodeURIComponent(roomId)}/threads`,
+      { title },
+    );
+  }
+
+  ensureEntityThread(
+    projectId: string,
+    entityKind: EntityKind,
+    entityId: string,
+  ): Promise<Thread> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/entities/${encodeURIComponent(entityKind)}/${encodeURIComponent(entityId)}/thread`,
+    );
+  }
+
+  listMessages(projectId: string, threadId: string): Promise<Message[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/messages`,
+      undefined,
+      { cacheKey: `messages:${threadId}` },
+    );
+  }
+
+  postMessage(
+    projectId: string,
+    threadId: string,
+    body: string,
+    replyToMessageId?: string,
+  ): Promise<Message> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/messages`,
+      { body, reply_to_message_id: replyToMessageId },
+      {
+        queueOffline: true,
+        idempotencyKey: `msg:${threadId}:${Date.now()}:${body.slice(0, 24)}`,
+      },
+    );
+  }
+
+  listThreadSubscriptions(
+    projectId: string,
+    threadId: string,
+  ): Promise<ThreadSubscription[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/subscriptions`,
+    );
+  }
+
+  updateThreadSubscription(
+    projectId: string,
+    threadId: string,
+    state: "subscribed" | "muted",
+  ): Promise<ThreadSubscription> {
+    return this.request(
+      "PUT",
+      `/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/subscription`,
+      { state },
+    );
+  }
+
+  promoteMessage(
+    projectId: string,
+    messageId: string,
+    targetKind: EntityKind,
+    title: string,
+  ): Promise<{ entity_kind: EntityKind; entity_id: string }> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/messages/${encodeURIComponent(messageId)}/promote`,
+      { target_kind: targetKind, title },
+    );
+  }
+
+  // --- Party, Telemetry & Coordinator ---
+
+  listAgents(projectId: string): Promise<AgentRosterEntry[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/agents`,
+      undefined,
+      { cacheKey: `agents:${projectId}` },
+    );
+  }
+
+  listTelemetry(projectId: string): Promise<AgentTelemetry[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/telemetry`,
+    );
+  }
+
+  async updateAgentPool(
+    projectId: string,
+    principalId: string,
+    poolMode: PoolMode,
+    maxConcurrentTasks?: number,
+  ): Promise<void> {
+    await this.request(
+      "PATCH",
+      `/v1/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(principalId)}/pool`,
+      {
+        pool_mode: poolMode,
+        max_concurrent_tasks: maxConcurrentTasks,
+      },
+    );
+  }
+
+  async reassignCoordinator(
+    projectId: string,
+    agentPrincipalId: string,
+    handoffNote?: string,
+  ): Promise<void> {
+    await this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/coordinator`,
+      {
+        agent_principal_id: agentPrincipalId,
+        handoff_note: handoffNote,
+      },
+    );
+  }
+
+  runPatrol(projectId: string): Promise<{ skipped: boolean }> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/patrol/run`,
+      {},
+    );
+  }
+
+  async listInsights(projectId: string): Promise<InsightReport[]> {
+    try {
+      return await this.request<InsightReport[]>(
+        "GET",
+        `/v1/projects/${encodeURIComponent(projectId)}/insights`,
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  // --- Bearer-authenticated fetch SSE reader with backoff reconnect ---
+
+  subscribeEvents(
+    projectId: string | undefined,
+    onEvent: (ev: StreamEvent) => void,
+  ): () => void {
+    const active = this.servers.find((s) => s.id === this.activeServerId);
+    if (!active) return () => {};
+
+    let cancelled = false;
+    let controller = new AbortController();
+    let backoffMs = 1_000;
+
+    const pump = async () => {
+      while (!cancelled) {
+        controller = new AbortController();
+        try {
+          const qs = projectId
+            ? `?project_id=${encodeURIComponent(projectId)}`
+            : "";
+          const res = await fetch(`${active.baseUrl}/v1/events/stream${qs}`, {
+            headers: {
+              Authorization: `Bearer ${active.token}`,
+              Accept: "text/event-stream",
+            },
+            signal: controller.signal,
+          });
+          if (!res.ok || !res.body) {
+            throw new Error(`SSE HTTP ${res.status}`);
+          }
+
+          backoffMs = 1_000;
+          this.setConnectionState("connected");
+          onEvent({ type: "connected", serverId: active.id });
+          void this.flushOutbox();
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = "";
+          let eventType = "message";
+
+          while (!cancelled) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split("\n");
+            buf = lines.pop() ?? "";
+            for (const rawLine of lines) {
+              const line = rawLine.trimEnd();
+              if (line.startsWith("event:")) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                const payload = line.slice(5).trim();
+                if (eventType === "inbox_item") {
+                  try {
+                    const item = JSON.parse(payload) as InboxItem;
+                    onEvent({
+                      type: "inbox_item",
+                      item: {
+                        ...item,
+                        server_id: active.id,
+                        server_name: active.name,
+                      },
+                      serverId: active.id,
+                    });
+                  } catch {
+                    // ignore
+                  }
+                } else if (eventType === "revoked") {
+                  cancelled = true;
+                  onEvent({ type: "revoked", serverId: active.id });
+                  return;
+                }
+              } else if (line === "") {
+                eventType = "message";
+              }
+            }
+          }
+        } catch {
+          if (cancelled) return;
+          this.setConnectionState("reconnecting");
+          onEvent({ type: "reconnecting", serverId: active.id });
+          await new Promise((r) => setTimeout(r, backoffMs));
+          backoffMs = Math.min(30_000, backoffMs * 2);
+        }
+      }
+    };
+
+    void pump();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }
+}
+
+export function createPlatformTransport(): EstadoTransport {
+  return new MobileTransport();
+}
