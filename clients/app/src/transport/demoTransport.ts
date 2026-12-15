@@ -27,6 +27,8 @@ import type {
   DeliveryMode,
   EntityKind,
   Epic,
+  ExternalIdentitiesResponse,
+  ExternalIdentity,
   FolderInspectResponse,
   HarnessPresetInfo,
   HarnessRule,
@@ -43,12 +45,14 @@ import type {
   PolicyLayer,
   PoolMode,
   Project,
+  ProjectConnector,
   ProjectHarnessResponse,
   ProjectMembership,
   ProjectOverviewResponse,
   ProjectRole,
   PromoteInsightRecommendationResponse,
   PutHarnessLayerResponse,
+  QuarantineItem,
   Question,
   RevokeCredentialResponse,
   Room,
@@ -56,6 +60,7 @@ import type {
   SearchHit,
   ServerRole,
   StoredPolicyLayer,
+  SyncProvider,
   Task,
   TaskSize,
   TaskStatus,
@@ -364,6 +369,52 @@ export class DemoTransport implements EstadoTransport {
   private demoPresets: HarnessPresetInfo[] = buildDefaultHarnessPresets(["cargo test"]);
   private compiledHarnessByProject: Record<string, CompiledHarness> = {};
   private v1ImportedProjects = new Set<string>();
+  private externalIdentities: ExternalIdentity[] = [
+    {
+      id: "ext_id_demo_gh",
+      principal_id: DEMO_AUTH.principal.id,
+      provider: "github",
+      external_user_id: "10482910",
+      external_handle: "alex-dev",
+      email: "alex@example.com",
+      verified: true,
+      linked_at_ms: Date.now() - 3 * 86_400_000,
+    },
+  ];
+  private syncConnectors: ProjectConnector[] = [
+    {
+      id: "conn_demo_gh",
+      project_id: "prj_estado_v2",
+      provider: "github",
+      name: "Primary GitHub Repo",
+      config_json: { repo: "acme/estado-v2" },
+      has_secret: true,
+      inbound_trust_policy: "project_members_only",
+      enabled: true,
+      created_at_ms: Date.now() - 5 * 86_400_000,
+      updated_at_ms: Date.now() - 2 * 3_600_000,
+    },
+  ];
+  private quarantineItems: QuarantineItem[] = [
+    {
+      id: "quar_demo_1",
+      connector_id: "conn_demo_gh",
+      project_id: "prj_estado_v2",
+      external_id: "gh_comment_98124",
+      external_url: "https://github.com/acme/estado-v2/issues/42#issuecomment-98124",
+      external_author_id: "9920411",
+      external_author_handle: "external-contributor",
+      payload_kind: "issue_comment",
+      payload_json: {
+        body: "Could we also support custom webhook headers for self-hosted runners?",
+      },
+      reason: "Author GitHub ID 9920411 is not linked to an Estado project member",
+      status: "pending",
+      decided_by: null,
+      decided_at_ms: null,
+      created_at_ms: Date.now() - 45 * 60_000,
+    },
+  ];
 
   constructor(baseCapabilities: ClientCapabilities) {
     this.capabilities = { ...baseCapabilities };
@@ -2024,6 +2075,174 @@ export class DemoTransport implements EstadoTransport {
       return { recommendation: { ...rec } };
     }
     throw new ApiHttpError(404, `Recommendation ${recId} not found`);
+  }
+
+  // --- Linked External Identities & External Sync / Quarantine (Demo Mode) ---
+
+  async listMyIdentities(): Promise<ExternalIdentitiesResponse> {
+    return {
+      identities: this.externalIdentities.map((id) => ({ ...id })),
+      gh_cli_available: true,
+    };
+  }
+
+  async linkExternalIdentity(input: {
+    provider: "github" | "linear";
+    token?: string;
+    external_user_id?: string;
+    external_handle?: string;
+    email?: string;
+  }): Promise<ExternalIdentity> {
+    const now = Date.now();
+    const verified = Boolean(input.token?.trim());
+    const resolvedUserId =
+      input.external_user_id?.trim() ||
+      (input.provider === "github"
+        ? String(10000000 + (now % 8999999))
+        : `lin_usr_${now.toString(36)}`);
+    const resolvedHandle =
+      input.external_handle?.trim() ||
+      (verified
+        ? input.provider === "github"
+          ? "alex-dev"
+          : "alex-linear"
+        : null);
+
+    const existing = this.externalIdentities.find(
+      (i) =>
+        i.provider === input.provider &&
+        i.external_user_id === resolvedUserId,
+    );
+    if (existing) {
+      existing.external_handle = resolvedHandle ?? existing.external_handle;
+      existing.email = input.email?.trim() || existing.email;
+      existing.verified = existing.verified || verified;
+      existing.linked_at_ms = now;
+      return { ...existing };
+    }
+
+    const created: ExternalIdentity = {
+      id: `ext_id_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      principal_id: DEMO_AUTH.principal.id,
+      provider: input.provider,
+      external_user_id: resolvedUserId,
+      external_handle: resolvedHandle,
+      email: input.email?.trim() || null,
+      verified,
+      linked_at_ms: now,
+    };
+    this.externalIdentities.push(created);
+    return { ...created };
+  }
+
+  async linkGithubViaCli(): Promise<ExternalIdentity> {
+    return this.linkExternalIdentity({
+      provider: "github",
+      token: "gh_cli_verified",
+      external_user_id: "10482910",
+      external_handle: "alex-dev",
+      email: "alex@example.com",
+    });
+  }
+
+  async unlinkExternalIdentity(id: string): Promise<{ unlinked: boolean }> {
+    const before = this.externalIdentities.length;
+    this.externalIdentities = this.externalIdentities.filter((i) => i.id !== id);
+    return { unlinked: this.externalIdentities.length < before };
+  }
+
+  async listSyncConnectors(projectId: string): Promise<ProjectConnector[]> {
+    return this.syncConnectors
+      .filter((c) => c.project_id === projectId)
+      .map((c) => ({ ...c, config_json: { ...c.config_json } }));
+  }
+
+  async createSyncConnector(
+    projectId: string,
+    input: {
+      provider: SyncProvider;
+      name: string;
+      repo?: string;
+      team_key?: string;
+      inbound_trust_policy?: InboundTrustPolicy;
+      enabled?: boolean;
+      token?: string;
+    },
+  ): Promise<ProjectConnector> {
+    const now = Date.now();
+    const config_json: Record<string, unknown> = {};
+    if (input.repo?.trim()) config_json.repo = input.repo.trim();
+    if (input.team_key?.trim()) config_json.team_key = input.team_key.trim();
+    const created: ProjectConnector = {
+      id: `conn_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      project_id: projectId,
+      provider: input.provider,
+      name: input.name.trim(),
+      config_json,
+      has_secret: Boolean(input.token?.trim()),
+      inbound_trust_policy: input.inbound_trust_policy ?? "project_members_only",
+      enabled: input.enabled ?? true,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    this.syncConnectors.push(created);
+    return { ...created, config_json: { ...created.config_json } };
+  }
+
+  async updateSyncConnectorPolicy(
+    projectId: string,
+    connectorId: string,
+    input: {
+      inbound_trust_policy: InboundTrustPolicy;
+      enabled: boolean;
+    },
+  ): Promise<ProjectConnector> {
+    const conn = this.syncConnectors.find(
+      (c) => c.project_id === projectId && c.id === connectorId,
+    );
+    if (!conn) throw new ApiHttpError(404, "Connector not found");
+    conn.inbound_trust_policy = input.inbound_trust_policy;
+    conn.enabled = input.enabled;
+    conn.updated_at_ms = Date.now();
+    return { ...conn, config_json: { ...conn.config_json } };
+  }
+
+  async deleteSyncConnector(
+    projectId: string,
+    connectorId: string,
+  ): Promise<{ deleted: boolean }> {
+    const before = this.syncConnectors.length;
+    this.syncConnectors = this.syncConnectors.filter(
+      (c) => !(c.project_id === projectId && c.id === connectorId),
+    );
+    return { deleted: this.syncConnectors.length < before };
+  }
+
+  async listSyncQuarantine(
+    projectId: string,
+    status?: "pending" | "promoted" | "dismissed",
+  ): Promise<QuarantineItem[]> {
+    return this.quarantineItems
+      .filter(
+        (q) =>
+          q.project_id === projectId && (!status || q.status === status),
+      )
+      .map((q) => ({ ...q, payload_json: { ...q.payload_json } }));
+  }
+
+  async decideSyncQuarantine(
+    projectId: string,
+    itemId: string,
+    decision: "promoted" | "dismissed",
+  ): Promise<QuarantineItem> {
+    const item = this.quarantineItems.find(
+      (q) => q.project_id === projectId && q.id === itemId,
+    );
+    if (!item) throw new ApiHttpError(404, "Quarantine item not found");
+    item.status = decision;
+    item.decided_by = DEMO_AUTH.principal.id;
+    item.decided_at_ms = Date.now();
+    return { ...item, payload_json: { ...item.payload_json } };
   }
 
   subscribeEvents(

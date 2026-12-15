@@ -488,6 +488,19 @@ impl SyncStore {
         self.get_connector(connector_id)
     }
 
+    pub fn delete_connector(
+        &self,
+        project_id: &ProjectId,
+        connector_id: &str,
+    ) -> SyncResult<bool> {
+        let conn = self.lock_conn();
+        let changed = conn.execute(
+            "DELETE FROM project_connectors WHERE id = ?1 AND project_id = ?2",
+            params![connector_id, project_id.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
     // -----------------------------------------------------------------------
     // external_links
     // -----------------------------------------------------------------------

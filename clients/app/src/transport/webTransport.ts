@@ -26,6 +26,8 @@ import type {
   DeliveryMode,
   EntityKind,
   Epic,
+  ExternalIdentitiesResponse,
+  ExternalIdentity,
   FolderInspectResponse,
   HarnessPresetInfo,
   ImportV1Options,
@@ -42,18 +44,21 @@ import type {
   PolicyLayer,
   PoolMode,
   Project,
+  ProjectConnector,
   ProjectHarnessResponse,
   ProjectMembership,
   ProjectOverviewResponse,
   ProjectRole,
   PromoteInsightRecommendationResponse,
   PutHarnessLayerResponse,
+  QuarantineItem,
   Question,
   RevokeCredentialResponse,
   Room,
   RunAnalystResponse,
   SearchHit,
   ServerRole,
+  SyncProvider,
   Task,
   TaskSize,
   TaskStatus,
@@ -1055,6 +1060,107 @@ export class WebTransport implements EstadoTransport {
       "POST",
       `/v1/projects/${encodeURIComponent(projectId)}/insights/recommendations/${encodeURIComponent(recId)}/dismiss`,
       {},
+    );
+  }
+
+  // --- Linked External Identities & External Sync / Quarantine ---
+
+  listMyIdentities(): Promise<ExternalIdentitiesResponse> {
+    return this.request("GET", "/v1/auth/me/identities");
+  }
+
+  linkExternalIdentity(input: {
+    provider: "github" | "linear";
+    token?: string;
+    external_user_id?: string;
+    external_handle?: string;
+    email?: string;
+  }): Promise<ExternalIdentity> {
+    return this.request("POST", "/v1/auth/me/identities/link", input);
+  }
+
+  linkGithubViaCli(): Promise<ExternalIdentity> {
+    return this.request("POST", "/v1/auth/me/identities/link-gh-cli", {});
+  }
+
+  unlinkExternalIdentity(id: string): Promise<{ unlinked: boolean }> {
+    return this.request(
+      "DELETE",
+      `/v1/auth/me/identities/${encodeURIComponent(id)}`,
+    );
+  }
+
+  listSyncConnectors(projectId: string): Promise<ProjectConnector[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/sync/connectors`,
+    );
+  }
+
+  createSyncConnector(
+    projectId: string,
+    input: {
+      provider: SyncProvider;
+      name: string;
+      repo?: string;
+      team_key?: string;
+      inbound_trust_policy?: InboundTrustPolicy;
+      enabled?: boolean;
+      token?: string;
+    },
+  ): Promise<ProjectConnector> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/sync/connectors`,
+      input,
+    );
+  }
+
+  updateSyncConnectorPolicy(
+    projectId: string,
+    connectorId: string,
+    input: {
+      inbound_trust_policy: InboundTrustPolicy;
+      enabled: boolean;
+    },
+  ): Promise<ProjectConnector> {
+    return this.request(
+      "PATCH",
+      `/v1/projects/${encodeURIComponent(projectId)}/sync/connectors/${encodeURIComponent(connectorId)}`,
+      input,
+    );
+  }
+
+  deleteSyncConnector(
+    projectId: string,
+    connectorId: string,
+  ): Promise<{ deleted: boolean }> {
+    return this.request(
+      "DELETE",
+      `/v1/projects/${encodeURIComponent(projectId)}/sync/connectors/${encodeURIComponent(connectorId)}`,
+    );
+  }
+
+  listSyncQuarantine(
+    projectId: string,
+    status?: "pending" | "promoted" | "dismissed",
+  ): Promise<QuarantineItem[]> {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/sync/quarantine${qs}`,
+    );
+  }
+
+  decideSyncQuarantine(
+    projectId: string,
+    itemId: string,
+    decision: "promoted" | "dismissed",
+  ): Promise<QuarantineItem> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/sync/quarantine/${encodeURIComponent(itemId)}/decide`,
+      { decision },
     );
   }
 

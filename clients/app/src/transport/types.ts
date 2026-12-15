@@ -14,6 +14,8 @@ import type {
   DeliveryMode,
   EntityKind,
   Epic,
+  ExternalIdentitiesResponse,
+  ExternalIdentity,
   FolderInspectResponse,
   HarnessPresetInfo,
   ImportV1Options,
@@ -30,18 +32,21 @@ import type {
   PolicyLayer,
   PoolMode,
   Project,
+  ProjectConnector,
   ProjectHarnessResponse,
   ProjectMembership,
   ProjectOverviewResponse,
   ProjectRole,
   PromoteInsightRecommendationResponse,
   PutHarnessLayerResponse,
+  QuarantineItem,
   Question,
   RevokeCredentialResponse,
   Room,
   RunAnalystResponse,
   SearchHit,
   ServerRole,
+  SyncProvider,
   Task,
   TaskSize,
   TaskStatus,
@@ -395,6 +400,52 @@ export interface EstadoTransport {
     projectId: string,
     recId: string,
   ): Promise<{ recommendation: InsightReport["recommendations"][number] }>;
+
+  // Linked External Identities & External Sync / Quarantine
+  listMyIdentities?(): Promise<ExternalIdentitiesResponse>;
+  linkExternalIdentity?(input: {
+    provider: "github" | "linear";
+    token?: string;
+    external_user_id?: string;
+    external_handle?: string;
+    email?: string;
+  }): Promise<ExternalIdentity>;
+  linkGithubViaCli?(): Promise<ExternalIdentity>;
+  unlinkExternalIdentity?(id: string): Promise<{ unlinked: boolean }>;
+  listSyncConnectors?(projectId: string): Promise<ProjectConnector[]>;
+  createSyncConnector?(
+    projectId: string,
+    input: {
+      provider: SyncProvider;
+      name: string;
+      repo?: string;
+      team_key?: string;
+      inbound_trust_policy?: InboundTrustPolicy;
+      enabled?: boolean;
+      token?: string;
+    },
+  ): Promise<ProjectConnector>;
+  updateSyncConnectorPolicy?(
+    projectId: string,
+    connectorId: string,
+    input: {
+      inbound_trust_policy: InboundTrustPolicy;
+      enabled: boolean;
+    },
+  ): Promise<ProjectConnector>;
+  deleteSyncConnector?(
+    projectId: string,
+    connectorId: string,
+  ): Promise<{ deleted: boolean }>;
+  listSyncQuarantine?(
+    projectId: string,
+    status?: "pending" | "promoted" | "dismissed",
+  ): Promise<QuarantineItem[]>;
+  decideSyncQuarantine?(
+    projectId: string,
+    itemId: string,
+    decision: "promoted" | "dismissed",
+  ): Promise<QuarantineItem>;
 
   // Real-time SSE stream
   subscribeEvents(

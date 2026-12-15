@@ -7,6 +7,7 @@ pub mod auth_onboarding;
 pub mod collab_inbox;
 pub mod harness;
 pub mod party;
+pub mod sync_identities;
 pub mod webhooks_push;
 pub mod work;
 
@@ -48,6 +49,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(work::router())
         .merge(harness::router())
         .merge(analyst::router())
+        .merge(sync_identities::router())
         .merge(webhooks_push::router())
         .fallback(crate::static_web::serve_web_fallback)
         .with_state(state)

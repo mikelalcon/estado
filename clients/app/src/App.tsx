@@ -175,7 +175,10 @@ export function App() {
         description: newProjDesc.trim() || undefined,
         root_path: newProjFolderPath.trim() || null,
         code_mode: newProjCodeMode,
-        inbound_trust_policy: newProjTrustPolicy,
+        inbound_trust_policy:
+          newProjCodeMode === "github"
+            ? newProjTrustPolicy
+            : "project_members_only",
         import_v1_log: Boolean(folderInspect?.has_v1_log && newProjImportV1),
       });
       setNewProjectOpen(false);
@@ -1241,7 +1244,11 @@ export function App() {
                 />
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div
+                className={`grid grid-cols-1 gap-2.5 ${
+                  newProjCodeMode === "github" ? "sm:grid-cols-2" : ""
+                }`}
+              >
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-zinc-300">
                     Code Mode
@@ -1254,45 +1261,59 @@ export function App() {
                     className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
                   >
                     <option value="local_git">Local Git</option>
-                    <option value="github">GitHub (PRs & branches)</option>
+                    <option value="github">GitHub (PRs &amp; branches)</option>
                   </select>
                   <p className="text-[10px] leading-snug text-zinc-500">
                     {newProjCodeMode === "local_git"
-                      ? "Work stays on local git branches/worktrees (optional manual push)."
+                      ? "Work stays on local git branches/worktrees (optional manual push). GitHub/Linear sync & trust settings can be configured anytime in Settings."
                       : "Agents push task branches and open Draft PRs on GitHub for collaboration."}
                   </p>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-300">
-                    External Sync Trust
-                  </label>
-                  <select
-                    value={newProjTrustPolicy}
-                    onChange={(e) =>
-                      setNewProjTrustPolicy(
-                        e.target.value as InboundTrustPolicy,
-                      )
-                    }
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
-                  >
-                    <option value="project_members_only">
-                      Project members only (Safe)
-                    </option>
-                    <option value="repo_collaborators">
-                      Repo collaborators &amp; owners
-                    </option>
-                    <option value="outbound_only">
-                      Outbound push only (ignore inbound)
-                    </option>
-                  </select>
-                  <p className="text-[10px] leading-snug text-zinc-500">
-                    {newProjTrustPolicy === "project_members_only"
-                      ? "Prompt-injection guard: agents only read GitHub/Linear edits from Estado members; others are quarantined."
-                      : newProjTrustPolicy === "repo_collaborators"
-                        ? "Agents may read GitHub/Linear edits from repo collaborators & owners; outside commenters are quarantined."
-                        : "Estado pushes status out to GitHub/Linear but never imports external comments back to agents."}
-                  </p>
-                </div>
+
+                {newProjCodeMode === "github" && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-zinc-300">
+                      External Sync Trust
+                    </label>
+                    <select
+                      value={newProjTrustPolicy}
+                      onChange={(e) =>
+                        setNewProjTrustPolicy(
+                          e.target.value as InboundTrustPolicy,
+                        )
+                      }
+                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                    >
+                      <option value="project_members_only">
+                        Project members only (Safe)
+                      </option>
+                      <option value="repo_collaborators">
+                        Repo collaborators &amp; owners
+                      </option>
+                      <option value="outbound_only">
+                        Outbound push only (ignore inbound)
+                      </option>
+                    </select>
+                    <p className="text-[10px] leading-snug text-zinc-500">
+                      {newProjTrustPolicy === "project_members_only"
+                        ? "Prompt-injection guard: agents only read GitHub/Linear edits from Estado members; others are quarantined."
+                        : newProjTrustPolicy === "repo_collaborators"
+                          ? "Agents may read GitHub/Linear edits from repo collaborators & owners; outside commenters are quarantined."
+                          : "Estado pushes status out to GitHub/Linear but never imports external comments back to agents."}
+                    </p>
+                    <p className="text-[10px] leading-snug text-zinc-400">
+                      Link your GitHub account in{" "}
+                      <span className="font-medium text-zinc-300">
+                        Settings → Linked Accounts
+                      </span>{" "}
+                      so{" "}
+                      <span className="font-mono text-zinc-300">
+                        Project members only
+                      </span>{" "}
+                      recognizes your edits.
+                    </p>
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-1">

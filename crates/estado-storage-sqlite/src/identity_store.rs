@@ -330,6 +330,48 @@ impl IdentityStore for SqliteStorage {
         let now_ms = clock::now_ms();
         let id = format!("ext_{}", ulid::Ulid::new());
         self.inner.pool.write_tx(|tx| {
+            // If this exact (provider, external_user_id) is already linked:
+            // - to the same principal -> update handle/email/verified idempotently
+            // - to a different principal -> return Conflict
+            if let Some((existing_id, existing_pid)) = tx
+                .query_row(
+                    "SELECT id, principal_id FROM external_identities
+                     WHERE provider = ?1 AND external_user_id = ?2",
+                    params![input.provider, input.external_user_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+            {
+                if existing_pid != input.principal_id.0 {
+                    return Err(StorageError::AlreadyExists(format!(
+                        "{} identity {} is already linked to another principal",
+                        input.provider, input.external_user_id
+                    )));
+                }
+                tx.execute(
+                    "UPDATE external_identities
+                     SET external_handle = COALESCE(?2, external_handle),
+                         email = COALESCE(?3, email),
+                         verified = MAX(verified, ?4)
+                     WHERE id = ?1",
+                    params![
+                        existing_id,
+                        input.external_handle,
+                        input.email,
+                        i64::from(input.verified),
+                    ],
+                )
+                .map_err(map_sql_err)?;
+                return tx
+                    .query_row(
+                        "SELECT * FROM external_identities WHERE id = ?1",
+                        [&existing_id],
+                        row_to_external_identity,
+                    )
+                    .map_err(map_sql_err);
+            }
+
             tx.execute(
                 "INSERT INTO external_identities (
                     id, principal_id, provider, external_user_id, external_handle,
@@ -390,6 +432,22 @@ impl IdentityStore for SqliteStorage {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sql_err)?;
             Ok(out)
+        })
+    }
+
+    fn unlink_external_identity(
+        &self,
+        principal_id: &PrincipalId,
+        external_identity_id: &str,
+    ) -> StorageResult<bool> {
+        self.inner.pool.write_tx(|tx| {
+            let changed = tx
+                .execute(
+                    "DELETE FROM external_identities WHERE id = ?1 AND principal_id = ?2",
+                    params![external_identity_id, principal_id.0],
+                )
+                .map_err(map_sql_err)?;
+            Ok(changed > 0)
         })
     }
 

@@ -786,3 +786,53 @@ export interface RunAnalystResponse {
   meaningful_events?: number;
   report: unknown | null;
 }
+
+// --- Linked External Identities & External Sync / Quarantine ---
+
+export interface ExternalIdentity {
+  id: string;
+  principal_id: string;
+  provider: string; // "github" | "linear" | "google"
+  external_user_id: string;
+  external_handle: string | null;
+  email: string | null;
+  verified: boolean;
+  linked_at_ms: number;
+}
+
+export interface ExternalIdentitiesResponse {
+  identities: ExternalIdentity[];
+  gh_cli_available: boolean;
+}
+
+export type SyncProvider = "github" | "linear";
+
+export interface ProjectConnector {
+  id: string;
+  project_id: string;
+  provider: SyncProvider;
+  name: string;
+  config_json: Record<string, unknown>;
+  has_secret: boolean;
+  inbound_trust_policy: InboundTrustPolicy;
+  enabled: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface QuarantineItem {
+  id: string;
+  connector_id: string;
+  project_id: string;
+  external_id: string;
+  external_url: string;
+  external_author_id: string;
+  external_author_handle: string | null;
+  payload_kind: string;
+  payload_json: Record<string, unknown>;
+  reason: string;
+  status: "pending" | "promoted" | "dismissed";
+  decided_by: string | null;
+  decided_at_ms: number | null;
+  created_at_ms: number;
+}

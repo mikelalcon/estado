@@ -160,6 +160,11 @@ pub trait IdentityStore: Send + Sync {
         &self,
         principal_id: &PrincipalId,
     ) -> StorageResult<Vec<ExternalIdentity>>;
+    fn unlink_external_identity(
+        &self,
+        principal_id: &PrincipalId,
+        external_identity_id: &str,
+    ) -> StorageResult<bool>;
 
     fn insert_passkey(&self, cred: PasskeyCredential) -> StorageResult<()>;
     fn list_passkeys(&self, principal_id: &PrincipalId) -> StorageResult<Vec<PasskeyCredential>>;
