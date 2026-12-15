@@ -793,6 +793,68 @@ export function OverviewView({
             </div>
           </div>
         )}
+
+        {(() => {
+          const ungrouped = tasks.filter(
+            (t) =>
+              t.parent_task_id === null &&
+              t.epic_id === null &&
+              t.deleted_at_ms === null,
+          );
+          if (ungrouped.length === 0) return null;
+          const rollupByTaskId = new Map(
+            metrics.task_rollups.map((r) => [r.task_id, r]),
+          );
+          return (
+            <div className="overflow-hidden rounded-lg border border-zinc-800/70 bg-zinc-950/60">
+              <div className="flex items-center justify-between border-b border-zinc-800/70 px-4 py-2 text-xs text-zinc-400">
+                <span>Ungrouped Tasks (No Epic)</span>
+                <span className="font-mono text-[10px] text-zinc-500">
+                  {ungrouped.length} top-level
+                </span>
+              </div>
+              <div className="divide-y divide-zinc-900">
+                {ungrouped.map((t) => {
+                  const r = rollupByTaskId.get(t.id);
+                  const pct = r?.pct ?? t.pct;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => onOpenTask(t.id)}
+                      className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-xs transition hover:bg-zinc-900/50"
+                    >
+                      <div className="min-w-0 flex-1 truncate">
+                        <span className="mr-2 font-mono text-zinc-500">
+                          #{t.code}
+                        </span>
+                        <span className="text-zinc-200">{t.title}</span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2.5 font-mono text-[11px] tabular-nums">
+                        {r && r.total_subtasks > 0 && (
+                          <span className="text-zinc-500">
+                            {r.done_subtasks}/{r.total_subtasks} sub
+                          </span>
+                        )}
+                        <span
+                          className={
+                            pct === 100
+                              ? "text-emerald-400"
+                              : pct > 0
+                                ? "text-sky-300"
+                                : "text-zinc-500"
+                          }
+                        >
+                          {pct}%
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
       {/* CREATE MILESTONE MODAL */}

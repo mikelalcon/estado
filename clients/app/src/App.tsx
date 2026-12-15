@@ -79,7 +79,7 @@ export function App() {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [agents, setAgents] = useState<AgentRosterEntry[]>([]);
 
-  const [activeTab, setActiveTab] = useState<TabKey>("inbox");
+  const [activeTab, setActiveTab] = useState<TabKey>("board");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [focusThreadId, setFocusThreadId] = useState<string | null>(null);
 
@@ -183,6 +183,8 @@ export function App() {
       });
       setNewProjectOpen(false);
       setActiveProjectId(created.id);
+      setSelectedTaskId(null);
+      setActiveTab("board");
       await refreshWorkspace(created.id);
     } catch (err) {
       setNewProjError(
@@ -428,13 +430,40 @@ export function App() {
     );
   }
 
+  const openTopTasksCount = useMemo(
+    () =>
+      (overview?.tasks ?? []).filter(
+        (t) =>
+          t.parent_task_id === null &&
+          t.deleted_at_ms === null &&
+          t.status !== "done" &&
+          t.status !== "cancelled",
+      ).length,
+    [overview],
+  );
+
+  const selectProject = (projectId: string) => {
+    setActiveProjectId(projectId);
+    setSelectedTaskId(null);
+    if (activeTab === "inbox" || activeTab === "settings") {
+      setActiveTab("board");
+    }
+  };
+
   const navItems: Array<{
     key: TabKey;
     label: string;
     icon: typeof Inbox;
     badge?: number;
-    badgeTone?: "rose" | "indigo";
+    badgeTone?: "rose" | "indigo" | "zinc";
   }> = [
+    {
+      key: "board",
+      label: "Board",
+      icon: Kanban,
+      badge: openTopTasksCount > 0 ? openTopTasksCount : undefined,
+      badgeTone: "zinc",
+    },
     {
       key: "inbox",
       label: "Needs You",
@@ -443,7 +472,6 @@ export function App() {
       badgeTone: "rose",
     },
     { key: "overview", label: "Overview", icon: LayoutDashboard },
-    { key: "board", label: "Board", icon: Kanban },
     { key: "rooms", label: "Rooms", icon: MessageSquare },
     ...(insightsCount > 0
       ? [
@@ -527,90 +555,13 @@ export function App() {
           </div>
         )}
 
-        {/* Quick Command / Search trigger */}
-        {activeProjectId && (
-          <div className="px-2 pt-2">
-            <button
-              type="button"
-              onClick={() => setSearchOpen(true)}
-              title="Search project (/)"
-              className={`flex w-full items-center rounded-md border border-zinc-800/90 bg-zinc-900/60 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200 ${
-                sidebarCollapsed ? "justify-center px-0" : "justify-between px-2.5"
-              }`}
-            >
-              <span className="inline-flex items-center gap-2">
-                <Search className="h-3.5 w-3.5 shrink-0" />
-                {!sidebarCollapsed && <span>Search</span>}
-              </span>
-              {!sidebarCollapsed && (
-                <kbd className="rounded border border-zinc-800 bg-zinc-950 px-1 py-0.2 font-mono text-[10px] text-zinc-500">
-                  /
-                </kbd>
-              )}
-            </button>
-          </div>
-        )}
-
-        {/* Primary Workspace Navigation */}
-        <nav className="space-y-0.5 px-2 pt-3">
-          {!sidebarCollapsed && (
-            <div className="px-2 pb-1 text-[10px] font-medium uppercase tracking-wider text-zinc-600">
-              Workspace
-            </div>
-          )}
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => setActiveTab(item.key)}
-                title={item.label}
-                className={`relative flex w-full items-center rounded-md py-1.5 text-xs font-medium transition ${
-                  sidebarCollapsed ? "justify-center px-0" : "justify-between px-2.5"
-                } ${
-                  active
-                    ? "bg-zinc-800/90 text-zinc-100"
-                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
-                }`}
-              >
-                <span className="inline-flex min-w-0 items-center gap-2">
-                  <Icon
-                    className={`h-3.5 w-3.5 shrink-0 ${
-                      item.key === "insights" ? "text-indigo-400" : ""
-                    }`}
-                  />
-                  {!sidebarCollapsed && (
-                    <span className="truncate">{item.label}</span>
-                  )}
-                </span>
-                {!sidebarCollapsed && item.badge !== undefined && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
-                      item.badgeTone === "indigo"
-                        ? "bg-indigo-500/20 text-indigo-300"
-                        : "bg-rose-500/20 text-rose-300"
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
-                {sidebarCollapsed && item.badge !== undefined && (
-                  <span className="absolute right-1.5 top-1 h-1.5 w-1.5 rounded-full bg-rose-400" />
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Scrollable Middle: Projects + Live Party Roster */}
-        <div className="mt-3 min-h-0 flex-1 space-y-4 overflow-y-auto px-2 pb-3">
-          {/* Projects */}
+        {/* Scrollable Sidebar Body: Projects FIRST -> Active Project Views -> Party Roster */}
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2 py-2.5">
+          {/* 1. Projects Selector (Top-level context) */}
           {!sidebarCollapsed && (
             <div>
               <div className="flex items-center justify-between px-2 pb-1">
-                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-600">
+                <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                   Projects
                 </span>
                 <button
@@ -639,14 +590,19 @@ export function App() {
                       <button
                         key={p.id}
                         type="button"
-                        onClick={() => setActiveProjectId(p.id)}
+                        onClick={() => selectProject(p.id)}
                         className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
                           isActive
-                            ? "bg-zinc-900 text-zinc-100 ring-1 ring-inset ring-zinc-800"
-                            : "text-zinc-400 hover:bg-zinc-900/60 hover:text-zinc-200"
+                            ? "bg-zinc-800/90 font-medium text-zinc-100 ring-1 ring-inset ring-zinc-700/80"
+                            : "text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-200"
                         }`}
                       >
                         <span className="inline-flex min-w-0 items-center gap-2">
+                          <span
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              isActive ? "bg-emerald-400" : "bg-zinc-700"
+                            }`}
+                          />
                           <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                           <span className="truncate">{p.name}</span>
                         </span>
@@ -662,6 +618,78 @@ export function App() {
               )}
             </div>
           )}
+
+          {/* 2. Active Project Views (Nested under selected project) */}
+          <nav className="space-y-0.5">
+            {!sidebarCollapsed && (
+              <div className="flex items-center justify-between px-2 pb-1">
+                <span className="truncate text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                  {activeProject ? activeProject.name : "Views"}
+                </span>
+                {activeProjectId && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchOpen(true)}
+                    title="Search project (/)"
+                    className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900/60 px-1.5 py-0.2 text-[10px] text-zinc-500 transition hover:border-zinc-700 hover:text-zinc-200"
+                  >
+                    <Search className="h-2.5 w-2.5" />
+                    <span className="font-mono">/</span>
+                  </button>
+                )}
+              </div>
+            )}
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setActiveTab(item.key)}
+                  title={item.label}
+                  className={`relative flex w-full items-center rounded-md py-1.5 text-xs font-medium transition ${
+                    sidebarCollapsed
+                      ? "justify-center px-0"
+                      : "justify-between px-2.5"
+                  } ${
+                    active
+                      ? "bg-zinc-800/90 text-zinc-100"
+                      : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                  }`}
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <Icon
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        item.key === "insights" ? "text-indigo-400" : ""
+                      }`}
+                    />
+                    {!sidebarCollapsed && (
+                      <span className="truncate">{item.label}</span>
+                    )}
+                  </span>
+                  {!sidebarCollapsed && item.badge !== undefined && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
+                        item.badgeTone === "indigo"
+                          ? "bg-indigo-500/20 text-indigo-300"
+                          : item.badgeTone === "zinc"
+                            ? "bg-zinc-800 text-zinc-300"
+                            : "bg-rose-500/20 text-rose-300"
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                  {sidebarCollapsed &&
+                    item.badge !== undefined &&
+                    item.badgeTone !== "zinc" && (
+                      <span className="absolute right-1.5 top-1 h-1.5 w-1.5 rounded-full bg-rose-400" />
+                    )}
+                </button>
+              );
+            })}
+          </nav>
 
           {/* Live Agents & Party Roster */}
           {activeProjectId && (
@@ -840,7 +868,7 @@ export function App() {
           {projects.length > 0 ? (
             <select
               value={activeProjectId ?? ""}
-              onChange={(e) => setActiveProjectId(e.target.value)}
+              onChange={(e) => selectProject(e.target.value)}
               className="max-w-[130px] truncate rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 text-xs text-zinc-200"
             >
               {projects.map((p) => (

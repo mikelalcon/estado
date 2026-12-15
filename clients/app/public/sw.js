@@ -3,8 +3,8 @@
 // - Stale-while-revalidate for safe, read-only GET /v1/* endpoints
 // - NEVER caches /v1/auth/*, /v1/events/stream, or mutating requests (zero auth/token leaks)
 
-const SHELL_CACHE = "estado-shell-v2";
-const DATA_CACHE = "estado-data-v2";
+const SHELL_CACHE = "estado-shell-v3";
+const DATA_CACHE = "estado-data-v3";
 const SHELL_ASSETS = ["/", "/index.html", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
@@ -48,28 +48,32 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Stale-while-revalidate for safe read-only API GETs (only cache 200 OK).
+  // Network-first with offline cache fallback for safe read-only API GETs.
+  // Never serve stale cached state before fresh server data after mutations.
   if (isSafeCacheableApi(url)) {
     event.respondWith(
       caches.open(DATA_CACHE).then(async (cache) => {
-        const cached = await cache.match(req);
-        const networkPromise = fetch(req)
-          .then((res) => {
-            if (res.ok && res.status === 200) {
-              // Strip Set-Cookie before storing just in case.
-              const headers = new Headers(res.headers);
-              headers.delete("set-cookie");
-              const safeRes = new Response(res.clone().body, {
-                status: res.status,
-                statusText: res.statusText,
-                headers,
-              });
-              cache.put(req, safeRes);
-            }
-            return res;
-          })
-          .catch(() => cached);
-        return cached || networkPromise;
+        try {
+          const res = await fetch(req);
+          if (res.ok && res.status === 200) {
+            const headers = new Headers(res.headers);
+            headers.delete("set-cookie");
+            const safeRes = new Response(res.clone().body, {
+              status: res.status,
+              statusText: res.statusText,
+              headers,
+            });
+            cache.put(req, safeRes);
+          }
+          return res;
+        } catch {
+          const cached = await cache.match(req);
+          if (cached) return cached;
+          return new Response(
+            JSON.stringify({ error: { code: "offline", message: "Offline and no cached response" } }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          );
+        }
       }),
     );
     return;
