@@ -132,68 +132,91 @@ function getRecommendedDeliveryForTool(toolKey: string): DeliveryMode {
   return opts.find((o) => o.recommended)?.value ?? opts[0].value;
 }
 
+interface StartWorkStep {
+  command: string;
+  note: string;
+}
+
 function buildConnectInstructions(params: {
   serverUrl: string;
   projectId: string;
   projectName?: string;
-  projectRootPath?: string | null;
   handle: string;
   token: string;
   tool: string;
   deliveryMode: DeliveryMode;
 }) {
-  const {
-    serverUrl,
-    projectId,
-    projectName,
-    projectRootPath,
-    handle,
-    token,
-    tool,
-    deliveryMode,
-  } = params;
-  const envBlock = [
-    `export ESTADO_URL="${serverUrl}"`,
-    `export ESTADO_PROJECT="${projectId}"`,
-    `export ESTADO_TOKEN="${token}"`,
-  ].join("\n");
+  const { serverUrl, projectId, projectName, handle, token, tool, deliveryMode } =
+    params;
 
-  const presenceState =
-    deliveryMode === "pull_only" ? "pull_only" : "listening";
+  const connectCmd = `estado-v2 connect --server ${serverUrl} --project ${projectId} --token ${token} --delivery ${deliveryMode}`;
+  const cleanTool = tool.trim();
+  const localJoinCmd =
+    cleanTool && cleanTool !== "custom"
+      ? `estado-v2 join --tool ${cleanTool}`
+      : "estado-v2 join";
 
-  const heartbeatCmd = `curl -sS -X PUT "$ESTADO_URL/v1/projects/$ESTADO_PROJECT/agents/me/telemetry" \\
-  -H "Authorization: Bearer $ESTADO_TOKEN" \\
-  -H "Content-Type: application/json" \\
-  -d '{"presence_state":"${presenceState}","delivery_mode":"${deliveryMode}"}'`;
+  const startSteps: StartWorkStep[] =
+    deliveryMode === "push"
+      ? [
+          {
+            command: "estado-v2 wait",
+            note: "auto-heartbeats online and wakes on replies, @mentions, or dispatches",
+          },
+          {
+            command: "estado-v2 next",
+            note: "pull the highest-priority eligible task",
+          },
+        ]
+      : deliveryMode === "cron"
+        ? [
+            {
+              command: "estado-v2 next",
+              note:
+                cleanTool === "claude"
+                  ? "or pair with Claude /loop 5m running estado-v2 wait --once"
+                  : "or pair with a scheduled timer running estado-v2 wait --once",
+            },
+          ]
+        : deliveryMode === "runner"
+          ? [
+              {
+                command: "estado-v2 next",
+                note: "or launch a headless runner loop for isolated worktrees",
+              },
+            ]
+          : [
+              {
+                command: "estado-v2 heartbeat --state pull_only && estado-v2 next",
+                note: "mark pull-only online and claim the next eligible task",
+              },
+            ];
 
-  const toolStep =
-    tool === "codex" && deliveryMode === "runner"
-      ? "Run Codex headlessly via an Estado runner daemon (or paste the prompt below into a Codex session to pull its first task):"
-      : tool === "codex"
-        ? "Interactive Codex TUI cannot wake while idle. Open Codex in your repo with the env vars loaded and paste the prompt below to go online & pull a task:"
-        : tool === "claude" && deliveryMode === "cron"
-          ? "Start Claude Code in your repo with the env vars above, then paste the prompt below (and optionally pair with `/loop 5m` to poll automatically):"
-          : tool === "claude"
-            ? "Start Claude Code in your repo with the env vars above and paste the prompt below so it heartbeats online and pulls work:"
-            : "Open your Antigravity (agy) session in the repo and paste the prompt below so it registers online and starts working:";
+  const promptStep2 =
+    deliveryMode === "pull_only"
+      ? "2) Pull work with: estado-v2 heartbeat --state pull_only && estado-v2 next"
+      : deliveryMode === "cron"
+        ? "2) Pull work with: estado-v2 next (or poll with: estado-v2 wait --once)"
+        : deliveryMode === "runner"
+          ? "2) Pull work with: estado-v2 next (or run via headless runner)"
+          : "2) Pull work with: estado-v2 next (or listen with: estado-v2 wait)";
 
-  const repoHint = projectRootPath ? ` (repo: ${projectRootPath})` : "";
   const agentPrompt = [
-    `Connect to Estado v2 as @${handle} for project "${projectName || projectId}"${repoHint}.`,
-    `Server: ${serverUrl}`,
-    `Project ID: ${projectId}`,
-    `Token: ${token}`,
-    ``,
-    `1) Mark yourself online immediately with a telemetry heartbeat:`,
-    `   PUT ${serverUrl}/v1/projects/${projectId}/agents/me/telemetry`,
-    `   Header: Authorization: Bearer ${token}`,
-    `   Body: {"presence_state":"${presenceState}","delivery_mode":"${deliveryMode}"}`,
-    `2) Pull the next eligible task:`,
-    `   POST ${serverUrl}/v1/projects/${projectId}/tasks/next`,
-    `3) Check inbox / stream events at GET ${serverUrl}/v1/events/stream?project_id=${projectId} and send heartbeats every ~60s while active.`,
+    `Join Estado v2 project "${projectName || projectId}" as @${handle}:`,
+    `1) Run: ${connectCmd}`,
+    promptStep2,
+    `3) Log updates with estado-v2 start / progress / checkpoint / done / ask.`,
   ].join("\n");
 
-  return { envBlock, heartbeatCmd, toolStep, agentPrompt };
+  const startCommandsCopy = startSteps.map((s) => s.command).join("\n");
+
+  return {
+    connectCmd,
+    localJoinCmd,
+    startSteps,
+    startCommandsCopy,
+    agentPrompt,
+  };
 }
 
 function InfoTooltip({
@@ -263,7 +286,6 @@ export function PartyDrawer({
   transport,
   projectId,
   projectName,
-  projectRootPath,
   agents,
   onClose,
   onRefresh,
@@ -314,14 +336,9 @@ export function PartyDrawer({
     tool: string;
     deliveryMode: DeliveryMode;
   } | null>(null);
-  const [copiedField, setCopiedField] = useState<
-    "token" | "export" | "prompt" | "heartbeat" | null
-  >(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
 
-  const copyToClipboard = async (
-    field: "token" | "export" | "prompt" | "heartbeat",
-    value: string,
-  ) => {
+  const copyToClipboard = async (field: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedField(field);
@@ -489,6 +506,16 @@ export function PartyDrawer({
 
       {/* Body */}
       <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
+        <div className="rounded-md border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
+          Local agents on this machine auto-connect with{" "}
+          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-emerald-300">
+            estado-v2 join
+          </code>{" "}
+          (no tokens needed). Use{" "}
+          <strong className="font-medium text-zinc-200">+ Add Agent</strong>{" "}
+          for remote machines or explicit BYOA tokens.
+        </div>
+
         {error && (
           <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
             {error}
@@ -500,14 +527,13 @@ export function PartyDrawer({
           </div>
         )}
 
-        {/* One-Time Agent Token & Step-by-Step Connect Instructions */}
+        {/* One-Time Agent Token & CLI Connect Guide */}
         {mintedCred &&
           (() => {
             const guide = buildConnectInstructions({
               serverUrl: serverOrigin,
               projectId,
               projectName,
-              projectRootPath,
               handle: mintedCred.handle,
               token: mintedCred.token,
               tool: mintedCred.tool,
@@ -536,18 +562,18 @@ export function PartyDrawer({
                   One-time token (save now — won&apos;t be shown again):
                 </p>
 
-                {/* Step 1: Env vars */}
+                {/* Step 1: 1-line CLI connect */}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                    <span>1. Shell env vars</span>
+                    <span>1. Connect (1-line CLI command)</span>
                     <button
                       type="button"
                       onClick={() =>
-                        void copyToClipboard("export", guide.envBlock)
+                        void copyToClipboard("minted-connect", guide.connectCmd)
                       }
                       className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200"
                     >
-                      {copiedField === "export" ? (
+                      {copiedField === "minted-connect" ? (
                         <>
                           <Check className="h-2.5 w-2.5" />
                           Copied
@@ -555,34 +581,77 @@ export function PartyDrawer({
                       ) : (
                         <>
                           <Copy className="h-2.5 w-2.5" />
-                          Copy env
+                          Copy
                         </>
                       )}
                     </button>
                   </div>
                   <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-[10px] text-emerald-300">
-                    {guide.envBlock}
+                    {guide.connectCmd}
                   </pre>
                 </div>
 
-                {/* Step 2: Tell the agent to come online */}
-                <div className="space-y-1">
-                  <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                    2. Bring @{mintedCred.handle} online ({mintedCred.tool} ·{" "}
-                    {mintedCred.deliveryMode})
+                {/* Step 2: Start working / stay online */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    <span>
+                      2. Start working ({mintedCred.tool} ·{" "}
+                      {mintedCred.deliveryMode})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyToClipboard(
+                          "minted-start",
+                          guide.startCommandsCopy,
+                        )
+                      }
+                      className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200"
+                    >
+                      {copiedField === "minted-start" ? (
+                        <>
+                          <Check className="h-2.5 w-2.5" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-2.5 w-2.5" />
+                          Copy
+                        </>
+                      )}
+                    </button>
                   </div>
-                  <p className="text-[11px] leading-snug text-zinc-300">
-                    {guide.toolStep}
-                  </p>
+                  <div className="space-y-1 rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5">
+                    {guide.startSteps.map((step) => (
+                      <div key={step.command} className="space-y-0.5">
+                        <code className="block break-all font-mono text-[10px] text-zinc-100">
+                          {step.command}
+                        </code>
+                        <div className="text-[10px] italic text-zinc-500">
+                          {step.note}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Short Agent Prompt + Token copy */}
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    Or paste into your agent session
+                  </div>
+                  <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-950/90 px-2 py-1.5 font-mono text-[10px] text-zinc-300">
+                    {guide.agentPrompt}
+                  </pre>
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                     <button
                       type="button"
                       onClick={() =>
-                        void copyToClipboard("prompt", guide.agentPrompt)
+                        void copyToClipboard("minted-prompt", guide.agentPrompt)
                       }
                       className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-medium text-zinc-950 hover:bg-emerald-400"
                     >
-                      {copiedField === "prompt" ? (
+                      {copiedField === "minted-prompt" ? (
                         <>
                           <Check className="h-3 w-3" />
                           Copied Agent Prompt
@@ -597,11 +666,11 @@ export function PartyDrawer({
                     <button
                       type="button"
                       onClick={() =>
-                        void copyToClipboard("token", mintedCred.token)
+                        void copyToClipboard("minted-token", mintedCred.token)
                       }
                       className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
                     >
-                      {copiedField === "token" ? (
+                      {copiedField === "minted-token" ? (
                         <>
                           <Check className="h-3 w-3 text-emerald-400" />
                           Token
@@ -615,35 +684,6 @@ export function PartyDrawer({
                     </button>
                   </div>
                 </div>
-
-                {/* Quick verify online heartbeat */}
-                <details className="rounded border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5">
-                  <summary className="cursor-pointer text-[10px] font-medium text-zinc-400 hover:text-zinc-200">
-                    Test online dot via curl (optional)
-                  </summary>
-                  <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap break-all font-mono text-[10px] text-zinc-300">
-                    {guide.heartbeatCmd}
-                  </pre>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void copyToClipboard("heartbeat", guide.heartbeatCmd)
-                    }
-                    className="mt-1.5 inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-300 hover:text-zinc-100"
-                  >
-                    {copiedField === "heartbeat" ? (
-                      <>
-                        <Check className="h-2.5 w-2.5 text-emerald-400" />
-                        Copied curl
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-2.5 w-2.5" />
-                        Copy curl
-                      </>
-                    )}
-                  </button>
-                </details>
               </div>
             );
           })()}
@@ -1112,37 +1152,123 @@ export function PartyDrawer({
                       serverUrl: serverOrigin,
                       projectId,
                       projectName,
-                      projectRootPath,
                       handle: agent.handle,
                       token: "<YOUR_ESTADO_TOKEN>",
                       tool: agent.tool || "custom",
                       deliveryMode: delivery,
                     });
+                    const localCopyKey = `local-${agent.principal_id}`;
+                    const connectCopyKey = `connect-${agent.principal_id}`;
+                    const promptCopyKey = `prompt-${agent.principal_id}`;
                     return (
-                      <div className="space-y-1.5 rounded-md border border-zinc-800 bg-zinc-950/90 p-2.5 text-[11px]">
-                        <p className="text-zinc-400">{g.toolStep}</p>
-                        <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1.5 font-mono text-[10px] text-zinc-300">
-                          {g.agentPrompt}
-                        </pre>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void copyToClipboard("prompt", g.agentPrompt)
-                          }
-                          className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-200 hover:bg-zinc-800"
-                        >
-                          {copiedField === "prompt" ? (
-                            <>
-                              <Check className="h-2.5 w-2.5 text-emerald-400" />
-                              Copied prompt
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-2.5 w-2.5" />
-                              Copy connect prompt
-                            </>
-                          )}
-                        </button>
+                      <div className="space-y-2 rounded-md border border-zinc-800 bg-zinc-950/90 p-2.5 text-[11px]">
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                            <span>Local (same machine, zero-token)</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void copyToClipboard(
+                                  localCopyKey,
+                                  g.localJoinCmd,
+                                )
+                              }
+                              className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200"
+                            >
+                              {copiedField === localCopyKey ? (
+                                <>
+                                  <Check className="h-2.5 w-2.5" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-2.5 w-2.5" />
+                                  Copy
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1 font-mono text-[10px] text-emerald-300">
+                            {g.localJoinCmd}
+                          </pre>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                            <span>Remote / BYOA token</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void copyToClipboard(
+                                  connectCopyKey,
+                                  g.connectCmd,
+                                )
+                              }
+                              className="inline-flex items-center gap-1 text-zinc-300 hover:text-zinc-100"
+                            >
+                              {copiedField === connectCopyKey ? (
+                                <>
+                                  <Check className="h-2.5 w-2.5 text-emerald-400" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-2.5 w-2.5" />
+                                  Copy
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1 font-mono text-[10px] text-zinc-300">
+                            {g.connectCmd}
+                          </pre>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                            Start working ({delivery})
+                          </div>
+                          <div className="space-y-1 rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1">
+                            {g.startSteps.map((step) => (
+                              <div key={step.command} className="space-y-0.5">
+                                <code className="block break-all font-mono text-[10px] text-zinc-200">
+                                  {step.command}
+                                </code>
+                                <div className="text-[10px] italic text-zinc-500">
+                                  {step.note}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                            Agent prompt
+                          </div>
+                          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1.5 font-mono text-[10px] text-zinc-300">
+                            {g.agentPrompt}
+                          </pre>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void copyToClipboard(promptCopyKey, g.agentPrompt)
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-200 hover:bg-zinc-800"
+                          >
+                            {copiedField === promptCopyKey ? (
+                              <>
+                                <Check className="h-2.5 w-2.5 text-emerald-400" />
+                                Copied prompt
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-2.5 w-2.5" />
+                                Copy connect prompt
+                              </>
+                            )}
+                          </button>
+                        </div>
                       </div>
                     );
                   })()}

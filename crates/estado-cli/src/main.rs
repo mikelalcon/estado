@@ -1,4 +1,6 @@
-//! Estado v2 CLI (Phase 1: direct local SQLite WAL + FTS5 workflow).
+//! Estado v2 CLI (local SQLite WAL + FTS5 + zero-friction local & remote BYOA agent verbs).
+
+mod agent_cmd;
 
 use clap::{Parser, Subcommand};
 use estado_core::clock;
@@ -233,6 +235,74 @@ enum Cmd {
         #[command(subcommand)]
         sub: InsightsCmd,
     },
+    /// Zero-setup local agent join: auto-picks a `<tool>-<animal>` handle and marks online in SQLite WAL.
+    Join {
+        #[arg(long)]
+        tool: Option<String>,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long, default_value = "worker")]
+        role: String,
+        #[arg(long, default_value = "owner_pool")]
+        pool: String,
+        #[arg(long)]
+        delivery: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        max_concurrent: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign off an active local agent and mark it offline.
+    Leave {
+        /// Optional agent handle or slug (defaults to active local session).
+        handle: Option<String>,
+    },
+    /// One-line remote BYOA agent connect (saves `~/.estado/v2/remote.json` and verifies online heartbeat).
+    Connect {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long, default_value = "push")]
+        delivery: String,
+    },
+    /// Send an ephemeral online/quota/awaiting-approval telemetry heartbeat (local WAL or remote HTTP).
+    Heartbeat {
+        #[arg(long, default_value = "listening")]
+        state: String,
+        #[arg(long)]
+        short_quota: Option<u8>,
+        #[arg(long)]
+        long_quota: Option<u8>,
+        #[arg(long)]
+        approval: Option<String>,
+        #[arg(long)]
+        remote: bool,
+    },
+    /// Atomically claim the next highest-priority eligible task (respecting pool consent & soft area-collision penalty).
+    Next {
+        #[arg(long, default_value_t = 180)]
+        ttl: i64,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        remote: bool,
+    },
+    /// Reactive listener: auto-heartbeats every 45s and exits when an inbox wakeup arrives.
+    Wait {
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long, default_value_t = 500)]
+        poll_ms: u64,
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        remote: bool,
+    },
     /// Run the Estado v2 HTTP/SSE + Web PWA server (defaults to central `~/.estado/v2/estado.db`).
     Serve {
         #[arg(long, default_value = "127.0.0.1:7420")]
@@ -401,12 +471,10 @@ fn open_project(
             .get_project(&estado_core::ids::ProjectId(ptr.project_id))
             .map_err(|e| e.to_string())?;
         (store, proj)
-    } else {
+    } else if let Some(root) = {
         let home = registry::home();
-        let root = project::find_root(&cwd, home.as_deref()).ok_or_else(|| {
-            "no `.estado/estado.db` or `.estado/project.json` found; run `estado attach` or `estado init`"
-                .to_string()
-        })?;
+        project::find_root(&cwd, home.as_deref())
+    } {
         let store = SqliteStorage::open(&project::db_path(&root)).map_err(|e| e.to_string())?;
         let projects = store.list_projects().map_err(|e| e.to_string())?;
         let proj = projects
@@ -414,6 +482,15 @@ fn open_project(
             .next()
             .ok_or_else(|| "database contains no projects".to_string())?;
         (store, proj)
+    } else if let Ok(central_db) = central_v2_db_path()
+        && let Some(found) = agent_cmd::find_project_in_central_db(&cwd, &central_db)?
+    {
+        found
+    } else {
+        return Err(
+            "no Estado v2 project found for this folder; run `estado-v2 attach` or create it in the web UI"
+                .to_string(),
+        );
     };
 
     let handle = actor_override
@@ -1576,6 +1653,108 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+        Cmd::Join {
+            tool,
+            slug,
+            role,
+            pool,
+            delivery,
+            max_concurrent,
+            json,
+        } => {
+            let (store, proj, owner_actor) =
+                open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let owner_handle = cli
+                .actor
+                .as_deref()
+                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+                .unwrap_or_else(default_handle);
+            agent_cmd::cmd_join(
+                &store,
+                &proj,
+                &owner_actor,
+                &owner_handle,
+                agent_cmd::JoinArgs {
+                    tool,
+                    slug,
+                    role,
+                    pool,
+                    delivery,
+                    max_concurrent,
+                    json,
+                },
+            )
+        }
+        Cmd::Leave { handle } => {
+            let (store, proj, owner_actor) =
+                open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            agent_cmd::cmd_leave(
+                &store,
+                &proj,
+                &owner_actor,
+                handle.as_deref().or(cli.actor.as_deref()),
+            )
+        }
+        Cmd::Connect {
+            server,
+            project,
+            token,
+            delivery,
+        } => agent_cmd::cmd_connect(server, project, token, delivery),
+        Cmd::Heartbeat {
+            state,
+            short_quota,
+            long_quota,
+            approval,
+            remote,
+        } => {
+            let local = if remote {
+                None
+            } else {
+                open_project(cli.dir.as_deref(), None).ok()
+            };
+            let local_ref = local
+                .as_ref()
+                .map(|(s, p, _)| (s, p, cli.actor.as_deref()));
+            agent_cmd::cmd_heartbeat(
+                local_ref,
+                agent_cmd::HeartbeatArgs {
+                    state,
+                    short_quota,
+                    long_quota,
+                    approval,
+                    remote,
+                },
+            )
+        }
+        Cmd::Next { ttl, json, remote } => {
+            let local = if remote {
+                None
+            } else {
+                open_project(cli.dir.as_deref(), None).ok()
+            };
+            let local_ref = local
+                .as_ref()
+                .map(|(s, p, _)| (s, p, cli.actor.as_deref()));
+            agent_cmd::cmd_next(local_ref, ttl, json, remote)
+        }
+        Cmd::Wait {
+            timeout,
+            poll_ms,
+            once,
+            json,
+            remote,
+        } => {
+            let local = if remote {
+                None
+            } else {
+                open_project(cli.dir.as_deref(), None).ok()
+            };
+            let local_ref = local
+                .as_ref()
+                .map(|(s, p, _)| (s, p, cli.actor.as_deref()));
+            agent_cmd::cmd_wait(local_ref, timeout, poll_ms, once, json, remote)
+        }
         Cmd::Serve {
             bind,
             db,

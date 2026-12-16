@@ -209,3 +209,67 @@ fn init_refuses_legacy_v1_log_without_fresh_flag() {
         .success();
     assert!(repo.path().join(".estado/estado.db").is_file());
 }
+
+#[test]
+fn zero_setup_local_agent_join_next_wait_heartbeat_leave_via_central_db() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let central_db = home.path().join(".estado").join("v2").join("estado.db");
+
+    // 1. Attach repo into central DB, then REMOVE .estado/project.json to prove root_path auto-discovery works!
+    estado(repo.path(), home.path())
+        .env("ESTADO_V2_DB", &central_db)
+        .args(["attach", repo.path().to_str().unwrap(), "--name", "Voxel Demo"])
+        .assert()
+        .success();
+    let _ = fs::remove_file(repo.path().join(".estado").join("project.json"));
+
+    // 2. Add a task via auto-discovered project
+    estado(repo.path(), home.path())
+        .env("ESTADO_V2_DB", &central_db)
+        .args(["add", "Implement chunk lighting", "--priority", "P1"])
+        .assert()
+        .success()
+        .stdout("1\n");
+
+    // 3. Zero-setup local join (auto-generates agy-<animal> handle & marks online!)
+    estado(repo.path(), home.path())
+        .env("ESTADO_V2_DB", &central_db)
+        .args(["join", "--tool", "agy"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Joined 'Voxel Demo'"))
+        .stdout(predicate::str::contains("online"));
+
+    // 4. Heartbeat & wait --once (uses saved local session, no --as needed!)
+    estado(repo.path(), home.path())
+        .env("ESTADO_V2_DB", &central_db)
+        .args(["heartbeat", "--state", "listening", "--short-quota", "85"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Heartbeat recorded"));
+
+    estado(repo.path(), home.path())
+        .env("ESTADO_V2_DB", &central_db)
+        .args(["wait", "--once"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No pending inbox items"));
+
+    // 5. Pull next eligible task atomically
+    estado(repo.path(), home.path())
+        .env("ESTADO_V2_DB", &central_db)
+        .args(["next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Claimed #1"))
+        .stdout(predicate::str::contains("Implement chunk lighting"));
+
+    // 6. Clean leave
+    estado(repo.path(), home.path())
+        .env("ESTADO_V2_DB", &central_db)
+        .args(["leave"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Left 'Voxel Demo'"));
+}
