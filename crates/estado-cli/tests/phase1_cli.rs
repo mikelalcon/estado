@@ -80,7 +80,7 @@ impl TestServer {
             .unwrap_err();
         assert!(unauth.is_auth_rejected(), "expected 403, got {unauth}");
 
-        // Complete hardened single-use bootstrap as human admin `@mikel`.
+        // Complete hardened single-use bootstrap as human admin `@maya`.
         let (status, boot) = client
             .request_json(
                 "POST",
@@ -88,8 +88,8 @@ impl TestServer {
                 None,
                 Some(&json!({
                     "secret": raw_secret,
-                    "handle": "mikel",
-                    "display_name": "Mikel",
+                    "handle": "maya",
+                    "display_name": "Maya",
                 })),
                 None,
             )
@@ -271,7 +271,7 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .unwrap();
     let entry = cfg.default_entry().unwrap();
     assert!(entry.enroll_token.starts_with("est_e_"));
-    assert_eq!(entry.owner_handle, "mikel");
+    assert_eq!(entry.owner_handle, "maya");
 
     // `estado servers` lists server without ever printing tokens.
     estado_cmd(repo.path(), v2_home.path())
@@ -279,7 +279,7 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .assert()
         .success()
         .stdout(predicate::str::contains("* local"))
-        .stdout(predicate::str::contains("@mikel"))
+        .stdout(predicate::str::contains("@maya"))
         .stdout(predicate::str::contains("est_e_").not());
 
     // `estado status` works read-only via `est_e_` + zero-file `root_path` auto-discovery without spawning a ghost agent!
@@ -296,14 +296,14 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .args(["join", "--tool", "agy", "--slug", "agy-alpha"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Joined 'Voxel Game' as @mikel/agy-alpha"));
+        .stdout(predicate::str::contains("Joined 'Voxel Game' as @maya/agy-alpha"));
 
     estado_cmd(repo.path(), v2_home.path())
         .env("ESTADO_SESSION", "pane-beta")
         .args(["join", "--tool", "claude", "--slug", "claude-beta"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Joined 'Voxel Game' as @mikel/claude-beta"));
+        .stdout(predicate::str::contains("Joined 'Voxel Game' as @maya/claude-beta"));
 
     // Verify each session resolves its own distinct handle.
     estado_cmd(repo.path(), v2_home.path())
@@ -311,7 +311,7 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .args(["auth", "status"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("@mikel/agy-alpha"))
+        .stdout(predicate::str::contains("@maya/agy-alpha"))
         .stdout(predicate::str::contains("est_a_").not());
 
     estado_cmd(repo.path(), v2_home.path())
@@ -319,7 +319,7 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .args(["auth", "status"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("@mikel/claude-beta"));
+        .stdout(predicate::str::contains("@maya/claude-beta"));
 
     // Layer 6 guard: when >1 sessions exist and no deterministic session key matches, fail fast listing handles!
     estado_cmd(repo.path(), v2_home.path())
@@ -534,7 +534,7 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .args(["leave"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Left 'Voxel Game' (@mikel/agy-alpha offline)"));
+        .stdout(predicate::str::contains("Left 'Voxel Game' (@maya/agy-alpha offline)"));
 
     // 6. Live SSE `wait` for Agent B (`pane-beta`): revoking its credential causes exit code `41` & clears session file!
     let sess_files: Vec<_> = walk_json_files(&v2_home.path().join("sessions"));

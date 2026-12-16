@@ -439,7 +439,7 @@ mod tests {
         ProjectAgent {
             project_id: ProjectId::from("prj_1"),
             principal_id: pid,
-            handle: "mikel/coord".into(),
+            handle: "maya/coord".into(),
             display_name: "Coord".into(),
             owner_principal_id: None,
             tool: Some("agy".into()),

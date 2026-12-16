@@ -68,17 +68,17 @@ async fn setup_env() -> TestEnv {
     let db = dir.path().join("harness_gates.db");
     let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::open(&db).unwrap());
 
-    let mikel = storage
+    let maya = storage
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
         .unwrap();
     storage
-        .set_principal_server_role(&mikel.id, ServerRole::Admin)
+        .set_principal_server_role(&maya.id, ServerRole::Admin)
         .unwrap();
 
     let john = storage
@@ -92,18 +92,18 @@ async fn setup_env() -> TestEnv {
         .unwrap();
 
     let now = clock::now_ms();
-    let mikel_tok = mint_user_token();
+    let maya_tok = mint_user_token();
     storage
         .create_credential(CreateCredentialInput {
-            principal_id: mikel.id.clone(),
+            principal_id: maya.id.clone(),
             owner_principal_id: None,
             kind: CredentialKind::UserDevice,
-            token_prefix: mikel_tok.prefix,
-            token_hash: mikel_tok.hash,
-            name: "mikel-laptop".into(),
+            token_prefix: maya_tok.prefix,
+            token_hash: maya_tok.hash,
+            name: "maya-laptop".into(),
             scopes: vec!["project:read".into(), "project:write".into()],
             project_id: None,
-            session_id: Some("sess-mikel".into()),
+            session_id: Some("sess-maya".into()),
             parent_session_id: None,
             parent_credential_id: None,
             policy_json: None,
@@ -137,12 +137,12 @@ async fn setup_env() -> TestEnv {
     let state = AppState::new(Arc::clone(&storage), ServerConfig::default());
     let app = build_router(state);
 
-    // Create project as mikel (becomes ProjectAdmin automatically).
+    // Create project as maya (becomes ProjectAdmin automatically).
     let (st, proj) = send_json(
         &app,
         Method::POST,
         "/v1/projects",
-        Some(&mikel_tok.raw),
+        Some(&maya_tok.raw),
         Some(json!({ "slug": "harness-proj", "name": "Harness Test Project" })),
     )
     .await;
@@ -154,7 +154,7 @@ async fn setup_env() -> TestEnv {
         &app,
         Method::PUT,
         &format!("/v1/projects/{project_id}/members/{}", john.id.0),
-        Some(&mikel_tok.raw),
+        Some(&maya_tok.raw),
         Some(json!({ "role": ProjectRole::Member })),
     )
     .await;
@@ -165,8 +165,8 @@ async fn setup_env() -> TestEnv {
         app,
         storage,
         project_id,
-        admin_tok: mikel_tok.raw,
-        admin_id: mikel.id,
+        admin_tok: maya_tok.raw,
+        admin_id: maya.id,
         member_tok: john_tok.raw,
         member_id: john.id,
     }
@@ -750,7 +750,7 @@ rules:
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 2. Same-owner reviewer (mikel/rev-claude reviewing mikel/author-codex) -> 403 under distinct_owner.
+    // 2. Same-owner reviewer (maya/rev-claude reviewing maya/author-codex) -> 403 under distinct_owner.
     let (st, _) = send_json(
         &env.app,
         Method::POST,
@@ -1031,7 +1031,7 @@ async fn waive_gate_enforces_project_admin_human_and_triggers_auto_complete() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // 3. ProjectAdmin human (mikel) waives -> 200 OK & auto-completes task to Done (100%)!
+    // 3. ProjectAdmin human (maya) waives -> 200 OK & auto-completes task to Done (100%)!
     let (st, waived) = send_json(
         &env.app,
         Method::POST,

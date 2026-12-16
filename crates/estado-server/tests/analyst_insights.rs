@@ -39,8 +39,8 @@ struct TestFixture {
     db_path: PathBuf,
     state: AppState,
     project_id: ProjectId,
-    mikel_id: PrincipalId,
-    mikel_tok: String,
+    maya_id: PrincipalId,
+    maya_tok: String,
     john_id: PrincipalId,
     john_tok: String,
 }
@@ -50,17 +50,17 @@ fn setup_fixture() -> TestFixture {
     let db_path = dir.path().join("analyst_test.db");
     let store: Arc<dyn Storage> = Arc::new(SqliteStorage::open(&db_path).unwrap());
 
-    let mikel = store
+    let maya = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
         .unwrap();
     store
-        .set_principal_server_role(&mikel.id, ServerRole::Admin)
+        .set_principal_server_role(&maya.id, ServerRole::Admin)
         .unwrap();
 
     let john = store
@@ -73,7 +73,7 @@ fn setup_fixture() -> TestFixture {
         })
         .unwrap();
 
-    let actor = ActorContext::human(mikel.id.clone());
+    let actor = ActorContext::human(maya.id.clone());
     let proj = store
         .create_project(
             &actor,
@@ -89,22 +89,22 @@ fn setup_fixture() -> TestFixture {
         )
         .unwrap();
     store
-        .upsert_membership(&actor, &proj.id, &mikel.id, ProjectRole::ProjectAdmin)
+        .upsert_membership(&actor, &proj.id, &maya.id, ProjectRole::ProjectAdmin)
         .unwrap();
     store
         .upsert_membership(&actor, &proj.id, &john.id, ProjectRole::Member)
         .unwrap();
 
     let now = clock::now_ms();
-    let mikel_tok = mint_user_token();
+    let maya_tok = mint_user_token();
     store
         .create_credential(CreateCredentialInput {
-            principal_id: mikel.id.clone(),
+            principal_id: maya.id.clone(),
             owner_principal_id: None,
             kind: CredentialKind::UserDevice,
-            token_prefix: mikel_tok.prefix,
-            token_hash: mikel_tok.hash,
-            name: "mikel-cli".into(),
+            token_prefix: maya_tok.prefix,
+            token_hash: maya_tok.hash,
+            name: "maya-cli".into(),
             scopes: vec!["project:read".into(), "project:write".into()],
             project_id: None,
             session_id: None,
@@ -144,8 +144,8 @@ fn setup_fixture() -> TestFixture {
         db_path,
         state,
         project_id: proj.id,
-        mikel_id: mikel.id,
-        mikel_tok: mikel_tok.raw,
+        maya_id: maya.id,
+        maya_tok: maya_tok.raw,
         john_id: john.id,
         john_tok: john_tok.raw,
     }
@@ -208,7 +208,7 @@ async fn analyst_join_scopes_claim_block_and_coordinator_mutual_exclusion() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "agy-coord",
             "tool": "agy",
@@ -223,7 +223,7 @@ async fn analyst_join_scopes_claim_block_and_coordinator_mutual_exclusion() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/coordinator"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "agent_principal_id": coord_pid }),
     )
     .await;
@@ -235,7 +235,7 @@ async fn analyst_join_scopes_claim_block_and_coordinator_mutual_exclusion() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/analyst/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "agy-coord", "tool": "agy" }),
     )
     .await;
@@ -245,7 +245,7 @@ async fn analyst_join_scopes_claim_block_and_coordinator_mutual_exclusion() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/analyst/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "principal_id": coord_pid }),
     )
     .await;
@@ -256,7 +256,7 @@ async fn analyst_join_scopes_claim_block_and_coordinator_mutual_exclusion() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/analyst/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "retro-owl",
             "display_name": "Retro Analyst",
@@ -294,7 +294,7 @@ async fn analyst_join_scopes_claim_block_and_coordinator_mutual_exclusion() {
         .state
         .storage
         .create_task(
-            &ActorContext::human(fx.mikel_id.clone()),
+            &ActorContext::human(fx.maya_id.clone()),
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -332,7 +332,7 @@ async fn quiet_skip_zero_events_milestone_hook_and_conditional_insights_visibili
 
     // 1. Before any run, GET /insights returns count: 0 (UI strictly hides Insights tab).
     let (status, list_before) =
-        send_get(&app, &format!("/v1/projects/{pid}/insights"), &fx.mikel_tok).await;
+        send_get(&app, &format!("/v1/projects/{pid}/insights"), &fx.maya_tok).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list_before["count"], 0);
     assert_eq!(list_before["reports"].as_array().unwrap().len(), 0);
@@ -342,7 +342,7 @@ async fn quiet_skip_zero_events_milestone_hook_and_conditional_insights_visibili
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/analyst/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "quiet-analyst", "tool": "agy" }),
     )
     .await;
@@ -364,12 +364,12 @@ async fn quiet_skip_zero_events_milestone_hook_and_conditional_insights_visibili
     assert!(skip_resp["report"].is_null());
 
     let (_, list_after_skip) =
-        send_get(&app, &format!("/v1/projects/{pid}/insights"), &fx.mikel_tok).await;
+        send_get(&app, &format!("/v1/projects/{pid}/insights"), &fx.maya_tok).await;
     assert_eq!(list_after_skip["count"], 0);
     let inbox_after_skip = fx
         .state
         .storage
-        .list_inbox_items(&fx.mikel_id, Some(&fx.project_id), None, false, 50)
+        .list_inbox_items(&fx.maya_id, Some(&fx.project_id), None, false, 50)
         .unwrap();
     assert!(
         inbox_after_skip.is_empty(),
@@ -394,7 +394,7 @@ async fn quiet_skip_zero_events_milestone_hook_and_conditional_insights_visibili
 
     // 5. GET /insights now returns count: 1, and human received quiet ReadyFyi inbox notification.
     let (status, list_after_run) =
-        send_get(&app, &format!("/v1/projects/{pid}/insights"), &fx.mikel_tok).await;
+        send_get(&app, &format!("/v1/projects/{pid}/insights"), &fx.maya_tok).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list_after_run["count"], 1);
     let report_id = list_after_run["reports"][0]["id"].as_str().unwrap();
@@ -402,7 +402,7 @@ async fn quiet_skip_zero_events_milestone_hook_and_conditional_insights_visibili
     let (status, single) = send_get(
         &app,
         &format!("/v1/projects/{pid}/insights/{report_id}"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -411,7 +411,7 @@ async fn quiet_skip_zero_events_milestone_hook_and_conditional_insights_visibili
     let inbox = fx
         .state
         .storage
-        .list_inbox_items(&fx.mikel_id, Some(&fx.project_id), Some(InboxTier::ReadyFyi), false, 50)
+        .list_inbox_items(&fx.maya_id, Some(&fx.project_id), Some(InboxTier::ReadyFyi), false, 50)
         .unwrap();
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].kind, "insight.published");
@@ -434,7 +434,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     let fx = setup_fixture();
     let app = build_router(fx.state.clone());
     let pid = &fx.project_id.0;
-    let mikel_actor = ActorContext::human(fx.mikel_id.clone());
+    let maya_actor = ActorContext::human(fx.maya_id.clone());
     let john_actor = ActorContext::human(fx.john_id.clone());
 
     // Register two worker agents so Suite 7 tracks cross-agent/tool effectiveness.
@@ -443,9 +443,9 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .storage
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Agent,
-            handle: "mikel/codex-fox".into(),
+            handle: "maya/codex-fox".into(),
             display_name: "Codex Fox".into(),
-            owner_principal_id: Some(fx.mikel_id.clone()),
+            owner_principal_id: Some(fx.maya_id.clone()),
             color: None,
         })
         .unwrap();
@@ -454,9 +454,9 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .storage
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Agent,
-            handle: "mikel/claude-lynx".into(),
+            handle: "maya/claude-lynx".into(),
             display_name: "Claude Lynx".into(),
-            owner_principal_id: Some(fx.mikel_id.clone()),
+            owner_principal_id: Some(fx.maya_id.clone()),
             color: None,
         })
         .unwrap();
@@ -465,11 +465,11 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         fx.state
             .storage
             .upsert_project_agent(
-                &mikel_actor,
+                &maya_actor,
                 UpsertProjectAgentInput {
                     project_id: fx.project_id.clone(),
                     principal_id: w.id.clone(),
-                    owner_principal_id: Some(fx.mikel_id.clone()),
+                    owner_principal_id: Some(fx.maya_id.clone()),
                     tool: Some(tool.into()),
                     role_profile: AgentRoleProfile::Worker,
                     pool_mode: PoolMode::OwnerPool,
@@ -489,7 +489,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/analyst/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "metrics-analyst", "tool": "agy" }),
     )
     .await;
@@ -503,7 +503,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -521,7 +521,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .state
         .storage
         .ask_question(
-            &mikel_actor,
+            &maya_actor,
             AskQuestionInput {
                 project_id: fx.project_id.clone(),
                 task_id: Some(t_p0.id.clone()),
@@ -538,12 +538,12 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .unwrap();
     fx.state
         .storage
-        .transition_task(&mikel_actor, &t_p0.id, TaskTransition::Start, None)
+        .transition_task(&maya_actor, &t_p0.id, TaskTransition::Start, None)
         .unwrap();
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_p0.id,
             TaskTransition::Stall {
                 reason: "Waiting on Q1".into(),
@@ -559,7 +559,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -576,7 +576,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     fx.state
         .storage
         .update_task(
-            &mikel_actor,
+            &maya_actor,
             &t_p1.id,
             UpdateTaskPatch {
                 size: Some(TaskSize::XL),
@@ -587,12 +587,12 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .unwrap();
     fx.state
         .storage
-        .transition_task(&mikel_actor, &t_p1.id, TaskTransition::Start, None)
+        .transition_task(&maya_actor, &t_p1.id, TaskTransition::Start, None)
         .unwrap();
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_p1.id,
             TaskTransition::Stall {
                 reason: "Upstream dependency".into(),
@@ -608,7 +608,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -624,12 +624,12 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .unwrap();
     fx.state
         .storage
-        .transition_task(&mikel_actor, &t_done_m.id, TaskTransition::Start, None)
+        .transition_task(&maya_actor, &t_done_m.id, TaskTransition::Start, None)
         .unwrap();
     fx.state
         .storage
         .record_approval(
-            &mikel_actor,
+            &maya_actor,
             RecordApprovalInput {
                 project_id: fx.project_id.clone(),
                 entity_kind: EntityKind::Task,
@@ -642,7 +642,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .unwrap();
     fx.state
         .storage
-        .complete_task(&mikel_actor, &t_done_m.id, Some("done".into()), false)
+        .complete_task(&maya_actor, &t_done_m.id, Some("done".into()), false)
         .unwrap();
 
     // Task 4 (L, worker_b): oscillated in review + commit thrashing + changes_requested rejections (Suites 3, 4, 5, 7).
@@ -650,7 +650,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -666,14 +666,14 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .unwrap();
     fx.state
         .storage
-        .transition_task(&mikel_actor, &t_loop.id, TaskTransition::Start, None)
+        .transition_task(&maya_actor, &t_loop.id, TaskTransition::Start, None)
         .unwrap();
     // 4 checkpoints to trigger commit thrashing (>= 4).
     for i in 0..4 {
         fx.state
             .storage
             .record_checkpoint(
-                &mikel_actor,
+                &maya_actor,
                 CheckpointInput {
                     project_id: fx.project_id.clone(),
                     entity_kind: CapsuleEntityKind::Task,
@@ -695,7 +695,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_loop.id,
             TaskTransition::EnterReview { msg: None },
             None,
@@ -703,12 +703,12 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .unwrap();
     fx.state
         .storage
-        .transition_task(&mikel_actor, &t_loop.id, TaskTransition::Start, None)
+        .transition_task(&maya_actor, &t_loop.id, TaskTransition::Start, None)
         .unwrap();
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_loop.id,
             TaskTransition::EnterReview { msg: None },
             None,
@@ -717,7 +717,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     fx.state
         .storage
         .record_approval(
-            &mikel_actor,
+            &maya_actor,
             RecordApprovalInput {
                 project_id: fx.project_id.clone(),
                 entity_kind: EntityKind::Task,
@@ -744,7 +744,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .unwrap();
     fx.state
         .storage
-        .complete_task(&mikel_actor, &t_loop.id, Some("eventually done".into()), false)
+        .complete_task(&maya_actor, &t_loop.id, Some("eventually done".into()), false)
         .unwrap();
 
     // Task 5 (S): cancelled to populate `removed_weight` in Suite 6.
@@ -752,7 +752,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -769,7 +769,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_cancel.id,
             TaskTransition::Cancel {
                 reason: "out of scope".into(),
@@ -968,7 +968,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
             "/v1/projects/{pid}/insights/recommendations/{}/promote",
             task_rec.id
         ),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({}),
     )
     .await;
@@ -982,7 +982,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
             "/v1/projects/{pid}/insights/recommendations/{}/dismiss",
             task_rec.id
         ),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({}),
     )
     .await;
@@ -1052,7 +1052,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "resp={agent_forbid}");
 
-    // - `project_admin` (`mikel`) succeeds -> creates Proposed `[HarnessTweak]` Decision!
+    // - `project_admin` (`maya`) succeeds -> creates Proposed `[HarnessTweak]` Decision!
     let (status, prom_ht) = send_json(
         &app,
         Method::POST,
@@ -1060,7 +1060,7 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
             "/v1/projects/{pid}/insights/recommendations/{}/promote",
             harness_rec.id
         ),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({}),
     )
     .await;
@@ -1082,13 +1082,13 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
     let fx = setup_fixture();
     let app = build_router(fx.state.clone());
     let pid = &fx.project_id.0;
-    let mikel_actor = ActorContext::human(fx.mikel_id.clone());
+    let maya_actor = ActorContext::human(fx.maya_id.clone());
 
     let (status, analyst_resp) = send_json(
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/analyst/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "prune-analyst", "tool": "claude" }),
     )
     .await;
@@ -1100,7 +1100,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -1116,18 +1116,18 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .unwrap();
     fx.state
         .storage
-        .transition_task(&mikel_actor, &t_done.id, TaskTransition::Start, None)
+        .transition_task(&maya_actor, &t_done.id, TaskTransition::Start, None)
         .unwrap();
     fx.state
         .storage
-        .complete_task(&mikel_actor, &t_done.id, Some("shipped".into()), false)
+        .complete_task(&maya_actor, &t_done.id, Some("shipped".into()), false)
         .unwrap();
 
     let t_dup = fx
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -1147,7 +1147,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -1167,7 +1167,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -1187,7 +1187,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -1207,7 +1207,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -1223,12 +1223,12 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .unwrap();
     fx.state
         .storage
-        .transition_task(&mikel_actor, &t_abandoned.id, TaskTransition::Start, None)
+        .transition_task(&maya_actor, &t_abandoned.id, TaskTransition::Start, None)
         .unwrap();
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_abandoned.id,
             TaskTransition::Stall {
                 reason: "Waiting on vague external thing".into(),
@@ -1244,7 +1244,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -1262,7 +1262,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .state
         .storage
         .ask_question(
-            &mikel_actor,
+            &maya_actor,
             AskQuestionInput {
                 project_id: fx.project_id.clone(),
                 task_id: Some(t_legit_stalled.id.clone()),
@@ -1280,7 +1280,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_legit_stalled.id,
             TaskTransition::Start,
             None,
@@ -1289,7 +1289,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_legit_stalled.id,
             TaskTransition::Stall {
                 reason: "Awaiting Q1".into(),
@@ -1305,7 +1305,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .state
         .storage
         .create_task(
-            &mikel_actor,
+            &maya_actor,
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -1322,7 +1322,7 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
     fx.state
         .storage
         .transition_task(
-            &mikel_actor,
+            &maya_actor,
             &t_cancelled.id,
             TaskTransition::Cancel {
                 reason: "redundant".into(),
@@ -1538,7 +1538,7 @@ fn analyst_store_migrates_legacy_insight_recommendations_table_safely() {
                 id, project_id, trigger_kind, window_start_ms, window_end_ms,
                 last_event_seq, summary_md, metrics_json, created_by, created_at_ms
              ) VALUES ('rpt_legacy', ?1, 'manual', 0, ?2, 1, 'Legacy summary', ?3, ?4, ?2)",
-            params![pid, now, legacy_metrics_json, fx.mikel_id.0],
+            params![pid, now, legacy_metrics_json, fx.maya_id.0],
         )
         .unwrap();
         conn.execute(
@@ -1580,7 +1580,7 @@ fn analyst_store_migrates_legacy_insight_recommendations_table_safely() {
                 severity: "low".into(),
                 target_entity_id: Some("tsk_stale_9".into()),
             }],
-            created_by: fx.mikel_id.0.clone(),
+            created_by: fx.maya_id.0.clone(),
             created_at_ms: now,
         })
         .expect("inserting prune recommendation after migration must succeed");

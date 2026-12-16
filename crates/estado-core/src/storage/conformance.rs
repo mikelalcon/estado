@@ -11,8 +11,8 @@ fn seed_actor_and_project(store: &dyn Storage) -> (ActorContext, Principal, Proj
     let owner = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: Some("emerald".into()),
         })
@@ -309,7 +309,7 @@ fn test_atomic_lease_race_renew_release_and_pause(store: Arc<dyn Storage>) {
         let agent = s
             .ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Agent,
-                handle: format!("mikel/worker-{i}-{}", ulid::Ulid::new().to_string().to_lowercase()),
+                handle: format!("maya/worker-{i}-{}", ulid::Ulid::new().to_string().to_lowercase()),
                 display_name: format!("Worker {i}"),
                 owner_principal_id: Some(owner_id.clone()),
                 color: Some("sky".into()),
@@ -471,7 +471,7 @@ fn test_collab_questions_decisions_rooms_threads_and_promote(store: &dyn Storage
     let peer = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Agent,
-            handle: format!("mikel/peer-{}", ulid::Ulid::new().to_string().to_lowercase()),
+            handle: format!("maya/peer-{}", ulid::Ulid::new().to_string().to_lowercase()),
             display_name: "Peer".into(),
             owner_principal_id: Some(owner.id.clone()),
             color: Some("cyan".into()),

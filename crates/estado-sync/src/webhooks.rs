@@ -1126,7 +1126,7 @@ mod tests {
                 "body": "Details",
                 "state": "open",
                 "author_association": "MEMBER",
-                "user": { "id": 42, "login": "mikel" },
+                "user": { "id": 42, "login": "maya" },
                 "labels": [{ "name": "security" }]
             }
         }))
@@ -1142,7 +1142,7 @@ mod tests {
         let lin_body = serde_json::to_vec(&json!({
             "action": "create",
             "type": "Comment",
-            "actor": { "id": "lin_usr_42", "name": "Mikel" },
+            "actor": { "id": "lin_usr_42", "name": "Maya" },
             "url": "https://linear.app/estado/comment/c1",
             "webhookTimestamp": 1700000000000i64,
             "data": {

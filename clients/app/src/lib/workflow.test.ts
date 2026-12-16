@@ -256,8 +256,8 @@ describe("formatting & mention autocomplete helpers", () => {
 
   it("resolves unambiguous agent shorthands and keeps special mentions", () => {
     const cands = buildMentionCandidates("owl", [
-      { handle: "mikel/agy-owl", role_profile: "coordinator", is_coordinator: true },
-      { handle: "mikel/codex-fox", role_profile: "worker", is_coordinator: false },
+      { handle: "maya/agy-owl", role_profile: "coordinator", is_coordinator: true },
+      { handle: "maya/codex-fox", role_profile: "worker", is_coordinator: false },
     ]);
     assert.equal(cands.length, 1);
     assert.equal(cands[0].token, "@agy-owl");
@@ -472,7 +472,7 @@ describe("resolveActiveWorkingAgent (#121 active agent pill)", () => {
   it("returns active agent only when task/subtask is in_progress and agent is online", () => {
     const hare = mkAgent({
       principal_id: "pr_hare",
-      handle: "mikel/agy-hare",
+      handle: "maya/agy-hare",
     });
     const activeTask = mkTask({
       id: "t_121",
@@ -480,7 +480,7 @@ describe("resolveActiveWorkingAgent (#121 active agent pill)", () => {
       status: "in_progress",
       assignee_principal_id: "pr_hare",
     });
-    assert.equal(resolveActiveWorkingAgent(activeTask, [hare])?.handle, "mikel/agy-hare");
+    assert.equal(resolveActiveWorkingAgent(activeTask, [hare])?.handle, "maya/agy-hare");
 
     // Works identically for subtasks
     const activeSub = mkTask({
@@ -490,7 +490,7 @@ describe("resolveActiveWorkingAgent (#121 active agent pill)", () => {
       status: "in_progress",
       assignee_principal_id: "pr_hare",
     });
-    assert.equal(resolveActiveWorkingAgent(activeSub, [hare])?.handle, "mikel/agy-hare");
+    assert.equal(resolveActiveWorkingAgent(activeSub, [hare])?.handle, "maya/agy-hare");
 
     // Hides badge on every non-in_progress status
     for (const status of [
@@ -514,12 +514,12 @@ describe("resolveActiveWorkingAgent (#121 active agent pill)", () => {
   it("hides badge when agent left or is offline, and supports telemetry current_task_id fallback", () => {
     const leftAgent = mkAgent({
       principal_id: "pr_left",
-      handle: "mikel/agy-left",
+      handle: "maya/agy-left",
       active: false,
     });
     const offlineAgent = mkAgent({
       principal_id: "pr_off",
-      handle: "mikel/agy-off",
+      handle: "maya/agy-off",
       telemetry: {
         principal_id: "pr_off",
         project_id: "prj_1",
@@ -540,7 +540,7 @@ describe("resolveActiveWorkingAgent (#121 active agent pill)", () => {
     });
     const telemetryAgent = mkAgent({
       principal_id: "pr_tel",
-      handle: "mikel/agy-fox",
+      handle: "maya/agy-fox",
       telemetry: {
         principal_id: "pr_tel",
         project_id: "prj_1",
@@ -596,7 +596,7 @@ describe("resolveActiveWorkingAgent (#121 active agent pill)", () => {
         }),
         [telemetryAgent],
       )?.handle,
-      "mikel/agy-fox",
+      "maya/agy-fox",
     );
   });
 });

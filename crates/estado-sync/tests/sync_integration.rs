@@ -58,8 +58,8 @@ fn setup_env() -> (
     let owner = storage
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
@@ -87,8 +87,8 @@ fn setup_env() -> (
             principal_id: owner.id.clone(),
             provider: "github".into(),
             external_user_id: "42".into(),
-            external_handle: Some("mikel".into()),
-            email: Some("mikel@example.com".into()),
+            external_handle: Some("maya".into()),
+            email: Some("maya@example.com".into()),
             verified: true,
         })
         .unwrap();
@@ -248,7 +248,7 @@ fn test_3_managed_block_splicer_and_comment_dedupe() {
     assert!(capped.contains("… (truncated)"));
 
     // Comment marker roundtrip
-    let comment = format_comment_with_marker("msg_01XYZ987", "mikel", "Shipped fix!");
+    let comment = format_comment_with_marker("msg_01XYZ987", "maya", "Shipped fix!");
     assert_eq!(
         extract_estado_message_id(&comment).as_deref(),
         Some("msg_01XYZ987")
@@ -264,7 +264,7 @@ async fn test_4_strict_inbound_trust_and_human_only_quarantine_air_gap() {
     let agent_principal = storage
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Agent,
-            handle: "mikel/agy-hare".into(),
+            handle: "maya/agy-hare".into(),
             display_name: "Agy Hare".into(),
             owner_principal_id: Some(owner.id.clone()),
             color: None,
@@ -275,7 +275,7 @@ async fn test_4_strict_inbound_trust_and_human_only_quarantine_air_gap() {
     let trusted_author = InboundAuthor {
         provider: "github".into(),
         external_user_id: "42".into(),
-        external_handle: Some("mikel".into()),
+        external_handle: Some("maya".into()),
         editor_external_user_id: Some("42".into()),
         is_repo_collaborator: true,
     };
@@ -294,7 +294,7 @@ async fn test_4_strict_inbound_trust_and_human_only_quarantine_air_gap() {
     let hijacked_author = InboundAuthor {
         provider: "github".into(),
         external_user_id: "42".into(),
-        external_handle: Some("mikel".into()),
+        external_handle: Some("maya".into()),
         editor_external_user_id: Some("9999".into()),
         is_repo_collaborator: true,
     };
@@ -337,7 +337,7 @@ async fn test_4_strict_inbound_trust_and_human_only_quarantine_air_gap() {
         state: "open".into(),
         labels: vec![],
         author_id: 42,
-        author_login: "mikel".into(),
+        author_login: "maya".into(),
         author_association: "OWNER".into(),
         last_editor_id: Some(9999), // untrusted editor!
         updated_at: "2026-12-15T17:00:00Z".into(),
@@ -438,7 +438,7 @@ async fn test_4_strict_inbound_trust_and_human_only_quarantine_air_gap() {
         state: "open".into(),
         labels: vec![],
         author_id: 42,
-        author_login: "mikel".into(),
+        author_login: "maya".into(),
         author_association: "OWNER".into(),
         last_editor_id: Some(42),
         updated_at: "2026-12-15T17:05:00Z".into(),
@@ -557,7 +557,7 @@ async fn test_5_github_push_poll_redaction_304_echo_conflict_and_harness_clamp()
             &gh,
             &parent_task.id,
             "msg_self_01",
-            "mikel",
+            "maya",
             "Deployed canary build",
         )
         .await

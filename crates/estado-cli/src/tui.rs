@@ -1774,7 +1774,7 @@ mod tests {
             agent: ProjectAgent {
                 project_id: ProjectId("prj_test".into()),
                 principal_id: PrincipalId("prn_worker1".into()),
-                handle: "mikel/agy-owl".into(),
+                handle: "maya/agy-owl".into(),
                 display_name: "Agy Owl".into(),
                 owner_principal_id: None,
                 tool: Some("agy".into()),
@@ -1985,7 +1985,7 @@ mod tests {
         assert!(!screen.trim().is_empty());
         assert!(screen.contains("Estado v2"));
         assert!(screen.contains("PAUSED"));
-        assert!(screen.contains("@mikel/agy-owl"));
+        assert!(screen.contains("@maya/agy-owl"));
         assert!(screen.contains("1. Tasks (3/5) [open]"));
         assert!(screen.contains("2. Open Questions (1)"));
         assert!(screen.contains("3. Decisions (2)"));

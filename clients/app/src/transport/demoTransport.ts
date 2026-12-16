@@ -392,7 +392,7 @@ export class DemoTransport implements EstadoTransport {
       entity_kind: "task",
       entity_id: "tsk_demo_2",
       actor_principal_id: "pr_demo_claude",
-      actor_handle: "mikel/claude-1",
+      actor_handle: "maya/claude-1",
       owner_principal_id: DEMO_AUTH.principal.id,
       credential_id: null,
       origin_connector_id: null,

@@ -26,8 +26,8 @@ fn setup_state() -> (tempfile::TempDir, AppState, String, String, String) {
     let admin = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
@@ -146,7 +146,7 @@ async fn bearer_and_cookie_auth_with_csrf_enforcement() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = read_json(resp).await;
-    assert_eq!(body["principal"]["handle"], "mikel");
+    assert_eq!(body["principal"]["handle"], "maya");
     assert_eq!(body["server_role"], "admin");
 
     // 3. Cookie auth on POST without X-Estado-CSRF -> 403 Forbidden

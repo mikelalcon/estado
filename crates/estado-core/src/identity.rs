@@ -81,7 +81,7 @@ pub fn format_bot_handle(slug: &str) -> StorageResult<String> {
     Ok(format!("bot/{slug}"))
 }
 
-/// Smart shorthand resolution across a set of candidate canonical handles (e.g. `@agy-owl` -> `mikel/agy-owl`).
+/// Smart shorthand resolution across a set of candidate canonical handles (e.g. `@agy-owl` -> `maya/agy-owl`).
 pub fn resolve_handle_shorthand(
     query: &str,
     candidates: &[String],
@@ -94,7 +94,7 @@ pub fn resolve_handle_shorthand(
     if let Some(exact) = candidates.iter().find(|c| *c == &q) {
         return Ok(exact.clone());
     }
-    // 2. Unambiguous agent suffix match (`agy-owl` -> `mikel/agy-owl`)
+    // 2. Unambiguous agent suffix match (`agy-owl` -> `maya/agy-owl`)
     let suffix_matches: Vec<&String> = candidates
         .iter()
         .filter(|c| c.split_once('/').is_some_and(|(_, slug)| slug == q))
@@ -112,7 +112,7 @@ pub fn resolve_handle_shorthand(
                 .join(", ")
         ));
     }
-    // 3. Unambiguous `<owner>/<tool>` or `<tool>` prefix match (`mikel/codex` -> `mikel/codex-fox`)
+    // 3. Unambiguous `<owner>/<tool>` or `<tool>` prefix match (`maya/codex` -> `maya/codex-fox`)
     let prefix_matches: Vec<&String> = candidates
         .iter()
         .filter(|c| {
@@ -780,13 +780,13 @@ mod tests {
 
     #[test]
     fn handle_validation_and_namespace_rules() {
-        assert_eq!(validate_human_handle("@Mikel").unwrap(), "mikel");
+        assert_eq!(validate_human_handle("@Maya").unwrap(), "maya");
         assert!(validate_human_handle("bot").is_err());
         assert!(validate_human_handle("1bad").is_err());
         assert!(validate_agent_slug("john/fox").is_err());
         assert_eq!(
-            format_byoa_handle("mikel", "agy-owl").unwrap(),
-            "mikel/agy-owl"
+            format_byoa_handle("maya", "agy-owl").unwrap(),
+            "maya/agy-owl"
         );
         assert_eq!(format_bot_handle("ci").unwrap(), "bot/ci");
     }
@@ -794,21 +794,21 @@ mod tests {
     #[test]
     fn shorthand_resolution_handles_exact_suffix_prefix_and_ambiguity() {
         let roster = vec![
-            "mikel".into(),
-            "mikel/agy-owl".into(),
-            "mikel/codex-fox".into(),
+            "maya".into(),
+            "maya/agy-owl".into(),
+            "maya/codex-fox".into(),
             "john/codex-bear".into(),
         ];
-        assert_eq!(resolve_handle_shorthand("@mikel", &roster).unwrap(), "mikel");
+        assert_eq!(resolve_handle_shorthand("@maya", &roster).unwrap(), "maya");
         assert_eq!(
             resolve_handle_shorthand("@agy-owl", &roster).unwrap(),
-            "mikel/agy-owl"
+            "maya/agy-owl"
         );
         assert_eq!(
-            resolve_handle_shorthand("@mikel/codex", &roster).unwrap(),
-            "mikel/codex-fox"
+            resolve_handle_shorthand("@maya/codex", &roster).unwrap(),
+            "maya/codex-fox"
         );
-        // `@codex` matches both mikel/codex-fox and john/codex-bear -> ambiguous
+        // `@codex` matches both maya/codex-fox and john/codex-bear -> ambiguous
         assert!(resolve_handle_shorthand("@codex", &roster).is_err());
     }
 

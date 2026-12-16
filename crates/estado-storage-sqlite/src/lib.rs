@@ -76,8 +76,8 @@ mod tests {
         let owner = store
             .ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Human,
-                handle: "mikel".into(),
-                display_name: "Mikel".into(),
+                handle: "maya".into(),
+                display_name: "Maya".into(),
                 owner_principal_id: None,
                 color: None,
             })
@@ -136,8 +136,8 @@ mod tests {
         let owner = s1
             .ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Human,
-                handle: "mikel".into(),
-                display_name: "Mikel".into(),
+                handle: "maya".into(),
+                display_name: "Maya".into(),
                 owner_principal_id: None,
                 color: None,
             })
@@ -206,37 +206,37 @@ mod tests {
         let now = clock::now_ms();
 
         // 1. Principals, server roles, memberships, external identities
-        let mikel = store
+        let maya = store
             .ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Human,
-                handle: "mikel".into(),
-                display_name: "Mikel".into(),
+                handle: "maya".into(),
+                display_name: "Maya".into(),
                 owner_principal_id: None,
                 color: None,
             })
             .unwrap();
         store
-            .set_principal_server_role(&mikel.id, ServerRole::Admin)
+            .set_principal_server_role(&maya.id, ServerRole::Admin)
             .unwrap();
         assert_eq!(
-            store.get_principal_server_role(&mikel.id).unwrap(),
+            store.get_principal_server_role(&maya.id).unwrap(),
             ServerRole::Admin
         );
 
         store
             .link_external_identity(LinkExternalIdentityInput {
-                principal_id: mikel.id.clone(),
+                principal_id: maya.id.clone(),
                 provider: "github".into(),
                 external_user_id: "gh-123".into(),
-                external_handle: Some("mikel".into()),
-                email: Some("mikel@example.com".into()),
+                external_handle: Some("maya".into()),
+                email: Some("maya@example.com".into()),
                 verified: true,
             })
             .unwrap();
         // Same-principal re-link updates idempotently; duplicate (provider, external_user_id) for another principal must fail
         store
             .link_external_identity(LinkExternalIdentityInput {
-                principal_id: mikel.id.clone(),
+                principal_id: maya.id.clone(),
                 provider: "github".into(),
                 external_user_id: "gh-123".into(),
                 external_handle: None,
@@ -271,10 +271,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .id,
-            mikel.id
+            maya.id
         );
 
-        let actor = ActorContext::human(mikel.id.clone());
+        let actor = ActorContext::human(maya.id.clone());
         let proj = store
             .create_project(
                 &actor,
@@ -290,11 +290,11 @@ mod tests {
             )
             .unwrap();
         store
-            .upsert_membership(&actor, &proj.id, &mikel.id, ProjectRole::ProjectAdmin)
+            .upsert_membership(&actor, &proj.id, &maya.id, ProjectRole::ProjectAdmin)
             .unwrap();
         assert_eq!(
             store
-                .get_membership(&proj.id, &mikel.id)
+                .get_membership(&proj.id, &maya.id)
                 .unwrap()
                 .unwrap()
                 .role,
@@ -304,7 +304,7 @@ mod tests {
         // 2. Credentials, pairing codes, invites, device codes (atomic single-use)
         let cred = store
             .create_credential(CreateCredentialInput {
-                principal_id: mikel.id.clone(),
+                principal_id: maya.id.clone(),
                 owner_principal_id: None,
                 kind: CredentialKind::UserDevice,
                 token_prefix: "est_u_test1234".into(),
@@ -326,14 +326,14 @@ mod tests {
         store
             .create_pairing_code(
                 b"pairhash",
-                &mikel.id,
+                &maya.id,
                 &cred.id,
                 Some("Pixel".into()),
                 now + 300_000,
             )
             .unwrap();
         let consumed = store.consume_pairing_code(b"pairhash", now).unwrap();
-        assert_eq!(consumed, Some((mikel.id.clone(), Some("Pixel".into()))));
+        assert_eq!(consumed, Some((maya.id.clone(), Some("Pixel".into()))));
         // Second consume must return None (single-use)
         assert!(store.consume_pairing_code(b"pairhash", now).unwrap().is_none());
 
@@ -345,12 +345,12 @@ mod tests {
                 project_role: Some(ProjectRole::Member),
                 suggested_handle: Some("john".into()),
                 email_hint: None,
-                created_by: mikel.id.clone(),
+                created_by: maya.id.clone(),
                 expires_at_ms: now + 3_600_000,
             })
             .unwrap();
-        store.consume_invite(&inv.id, &mikel.id, now).unwrap();
-        assert!(store.consume_invite(&inv.id, &mikel.id, now).is_err());
+        store.consume_invite(&inv.id, &maya.id, now).unwrap();
+        assert!(store.consume_invite(&inv.id, &maya.id, now).is_err());
 
         store
             .create_device_code(CreateDeviceCodeInput {
@@ -370,7 +370,7 @@ mod tests {
             DeviceCodeStatus::Pending
         );
         store
-            .decide_device_code("ABCD-EFGH", &mikel.id, true, now)
+            .decide_device_code("ABCD-EFGH", &maya.id, true, now)
             .unwrap()
             .unwrap();
         assert!(
@@ -387,25 +387,25 @@ mod tests {
         );
 
         // Revoking credential immediately invalidates auth
-        store.revoke_credential(&cred.id, &mikel.id, now).unwrap();
+        store.revoke_credential(&cred.id, &maya.id, now).unwrap();
         assert!(store.authenticate_token(&[1, 2, 3, 4], now).unwrap().is_none());
 
         // 3. BYOA party & single active coordinator transfer
         let owl = store
             .ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Agent,
-                handle: "mikel/agy-owl".into(),
+                handle: "maya/agy-owl".into(),
                 display_name: "Owl".into(),
-                owner_principal_id: Some(mikel.id.clone()),
+                owner_principal_id: Some(maya.id.clone()),
                 color: None,
             })
             .unwrap();
         let fox = store
             .ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Agent,
-                handle: "mikel/codex-fox".into(),
+                handle: "maya/codex-fox".into(),
                 display_name: "Fox".into(),
-                owner_principal_id: Some(mikel.id.clone()),
+                owner_principal_id: Some(maya.id.clone()),
                 color: None,
             })
             .unwrap();
@@ -416,7 +416,7 @@ mod tests {
                     UpsertProjectAgentInput {
                         project_id: proj.id.clone(),
                         principal_id: a.id.clone(),
-                        owner_principal_id: Some(mikel.id.clone()),
+                        owner_principal_id: Some(maya.id.clone()),
                         tool: Some("agy".into()),
                         role_profile: AgentRoleProfile::Worker,
                         pool_mode: PoolMode::OwnerPool,
@@ -476,7 +476,7 @@ mod tests {
         let first = store
             .enqueue_inbox_item(EnqueueInboxInput {
                 project_id: proj.id.clone(),
-                recipient_principal_id: mikel.id.clone(),
+                recipient_principal_id: maya.id.clone(),
                 tier: InboxTier::Blocking,
                 kind: "question.asked".into(),
                 entity_kind: None,
@@ -491,7 +491,7 @@ mod tests {
         let dup = store
             .enqueue_inbox_item(EnqueueInboxInput {
                 project_id: proj.id.clone(),
-                recipient_principal_id: mikel.id.clone(),
+                recipient_principal_id: maya.id.clone(),
                 tier: InboxTier::Blocking,
                 kind: "question.asked".into(),
                 entity_kind: None,
@@ -505,13 +505,13 @@ mod tests {
         assert!(dup.is_none(), "active dedupe_key must suppress duplicate inbox item");
 
         let items = store
-            .list_inbox_items(&mikel.id, Some(&proj.id), None, false, 50)
+            .list_inbox_items(&maya.id, Some(&proj.id), None, false, 50)
             .unwrap();
         assert_eq!(items.len(), 1);
-        assert!(store.ack_inbox_item(&mikel.id, &items[0].id, now).unwrap());
+        assert!(store.ack_inbox_item(&maya.id, &items[0].id, now).unwrap());
         assert!(
             store
-                .list_inbox_items(&mikel.id, Some(&proj.id), None, false, 50)
+                .list_inbox_items(&maya.id, Some(&proj.id), None, false, 50)
                 .unwrap()
                 .is_empty()
         );
@@ -561,7 +561,7 @@ mod tests {
             }
             conn.execute(
                 "INSERT INTO principals (id, kind, handle, display_name, active, created_at_ms, updated_at_ms)
-                 VALUES ('pri_human', 'human', 'mikel', 'Mikel', 1, ?1, ?1)",
+                 VALUES ('pri_human', 'human', 'maya', 'Maya', 1, ?1, ?1)",
                 [now],
             )
             .unwrap();
@@ -678,7 +678,7 @@ mod tests {
         let agent = store
             .ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Agent,
-                handle: "mikel/claude-owl".into(),
+                handle: "maya/claude-owl".into(),
                 display_name: "Claude Owl".into(),
                 owner_principal_id: Some(human.id.clone()),
                 color: None,

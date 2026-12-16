@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn comment_marker_roundtrip_and_content_hash() {
-        let formatted = format_comment_with_marker("msg_01ABC", "@mikel", "Looks good!");
+        let formatted = format_comment_with_marker("msg_01ABC", "@maya", "Looks good!");
         assert_eq!(
             extract_estado_message_id(&formatted).as_deref(),
             Some("msg_01ABC")

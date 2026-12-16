@@ -37,8 +37,9 @@ export function AuthScreen({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(connectionError ?? null);
 
-  // Local Solo bootstrap state
+  // First-time admin bootstrap state
   const [handle, setHandle] = useState("");
+  const [displayName, setDisplayName] = useState("");
   const [bootstrapSecret, setBootstrapSecret] = useState(
     initialBootstrapSecret ?? "",
   );
@@ -118,16 +119,24 @@ export function AuthScreen({
 
   const handleLocalBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedHandle = handle.trim().replace(/^@+/, "");
+    if (!trimmedHandle) {
+      setError("Choose an admin handle (e.g. alex) to continue.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
       const me = await transport.localBootstrap({
-        handle: handle.trim() || undefined,
+        handle: trimmedHandle,
+        display_name: displayName.trim() || undefined,
         secret: bootstrapSecret.trim() || undefined,
       });
       onAuthenticated(me);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Local bootstrap failed");
+      setError(
+        err instanceof Error ? err.message : "First-time admin setup failed",
+      );
     } finally {
       setBusy(false);
     }
@@ -355,44 +364,84 @@ export function AuthScreen({
                 </div>
               ) : (
                 <>
-                  {/* Local Solo 1-Click Bootstrap */}
-                  {(!providers || providers.providers.local_auto) && (
+                  {/* First-Time Admin Setup (both Local Solo and Team modes when 0 humans exist) */}
+                  {(providers?.bootstrap_required ||
+                    Boolean(initialBootstrapSecret)) && (
                     <form onSubmit={handleLocalBootstrap} className="space-y-2.5">
                       <div className="flex items-center justify-between">
                         <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
                           <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                          Local Solo Session
+                          First-Time Admin Setup
                         </span>
                         <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
-                          loopback
+                          {providers?.mode === "team" ? "team admin" : "local"}
                         </span>
                       </div>
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={handle}
-                          onChange={(e) => setHandle(e.target.value)}
-                          placeholder="@handle"
-                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-                        />
-                        <button
-                          type="submit"
-                          disabled={busy}
-                          className="shrink-0 rounded-lg bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-50"
-                        >
-                          {busy ? "..." : "Continue"}
-                        </button>
+                      <p className="text-[11px] text-zinc-400">
+                        Choose the handle and display name for the first admin
+                        account on this server.
+                      </p>
+                      <div className="space-y-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] text-zinc-400">
+                            Admin Handle <span className="text-rose-400">*</span>
+                          </label>
+                          <div className="flex items-center rounded-lg border border-zinc-800 bg-zinc-950 focus-within:border-zinc-600">
+                            <span className="pl-2.5 text-xs text-zinc-500">@</span>
+                            <input
+                              type="text"
+                              value={handle}
+                              onChange={(e) => setHandle(e.target.value)}
+                              placeholder="your-handle"
+                              autoFocus
+                              required
+                              className="w-full bg-transparent px-1.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] text-zinc-400">
+                            Display Name{" "}
+                            <span className="text-zinc-600">(optional)</span>
+                          </label>
+                          <input
+                            type="text"
+                            value={displayName}
+                            onChange={(e) => setDisplayName(e.target.value)}
+                            placeholder="Your Name"
+                            className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                          />
+                        </div>
+                        {initialBootstrapSecret ? (
+                          <div className="flex items-center justify-between rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                            <span>One-time setup token loaded from URL</span>
+                            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                          </div>
+                        ) : (
+                          <div>
+                            <label className="mb-1 block text-[11px] text-zinc-400">
+                              One-Time Setup Secret{" "}
+                              <span className="text-rose-400">*</span>
+                            </label>
+                            <input
+                              type="password"
+                              value={bootstrapSecret}
+                              onChange={(e) => setBootstrapSecret(e.target.value)}
+                              placeholder="Paste secret from server startup log"
+                              required
+                              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                            />
+                          </div>
+                        )}
                       </div>
-                      {(providers?.bootstrap_required ||
-                        Boolean(initialBootstrapSecret)) && (
-                        <input
-                          type="password"
-                          value={bootstrapSecret}
-                          onChange={(e) => setBootstrapSecret(e.target.value)}
-                          placeholder="One-time bootstrap secret (if configured)"
-                          className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-                        />
-                      )}
+                      <button
+                        type="submit"
+                        disabled={busy || !handle.trim()}
+                        className="flex w-full items-center justify-center gap-2 rounded-lg bg-zinc-100 px-3.5 py-2 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-50"
+                      >
+                        {busy ? "Creating admin account..." : "Create Admin Account"}
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
                     </form>
                   )}
 

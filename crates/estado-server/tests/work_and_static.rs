@@ -35,17 +35,17 @@ fn setup_human_state(web_dist_dir: Option<std::path::PathBuf>) -> (tempfile::Tem
     let db = dir.path().join("work_test.db");
     let store: Arc<dyn Storage> = Arc::new(SqliteStorage::open(&db).unwrap());
 
-    let mikel = store
+    let maya = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
         .unwrap();
     store
-        .set_principal_server_role(&mikel.id, ServerRole::Admin)
+        .set_principal_server_role(&maya.id, ServerRole::Admin)
         .unwrap();
 
     let john = store
@@ -59,14 +59,14 @@ fn setup_human_state(web_dist_dir: Option<std::path::PathBuf>) -> (tempfile::Tem
         .unwrap();
 
     let now = clock::now_ms();
-    let mikel_tok = mint_user_token();
+    let maya_tok = mint_user_token();
     store
         .create_credential(CreateCredentialInput {
-            principal_id: mikel.id,
+            principal_id: maya.id,
             owner_principal_id: None,
             kind: CredentialKind::UserDevice,
-            token_prefix: mikel_tok.prefix,
-            token_hash: mikel_tok.hash,
+            token_prefix: maya_tok.prefix,
+            token_hash: maya_tok.hash,
             name: "laptop".into(),
             scopes: vec!["project:read".into(), "project:write".into()],
             project_id: None,
@@ -105,12 +105,12 @@ fn setup_human_state(web_dist_dir: Option<std::path::PathBuf>) -> (tempfile::Tem
         web_dist_dir,
         ..ServerConfig::default()
     };
-    (dir, AppState::new(store, cfg), mikel_tok.raw, john_tok.raw)
+    (dir, AppState::new(store, cfg), maya_tok.raw, john_tok.raw)
 }
 
 #[tokio::test]
 async fn work_crud_overview_metrics_search_and_emergency_brake() {
-    let (_dir, state, mikel_tok, _john_tok) = setup_human_state(None);
+    let (_dir, state, maya_tok, _john_tok) = setup_human_state(None);
     let app = build_router(state);
 
     // 1. Create project
@@ -120,7 +120,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
             Request::builder()
                 .method(Method::POST)
                 .uri("/v1/projects")
-                .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "slug": "v2-app", "name": "Estado v2" }).to_string(),
@@ -140,7 +140,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
                 Request::builder()
                     .method(Method::POST)
                     .uri(format!("/v1/projects/{pid}/milestones"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({ "slug": "m1", "title": "Milestone 1" }).to_string(),
@@ -159,7 +159,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
                 Request::builder()
                     .method(Method::POST)
                     .uri(format!("/v1/projects/{pid}/epics"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
@@ -184,7 +184,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
                 Request::builder()
                     .method(Method::POST)
                     .uri(format!("/v1/projects/{pid}/tasks"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({
@@ -210,7 +210,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
                 Request::builder()
                     .method(Method::POST)
                     .uri(format!("/v1/projects/{pid}/tasks/{tid}/subtasks"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({ "title": "Sign count check", "size": "S" }).to_string(),
@@ -230,7 +230,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/projects/{pid}/tasks/{sub_id}/complete"))
-                .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -243,7 +243,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
         app.clone()
             .oneshot(
                 Request::get(format!("/v1/projects/{pid}/overview"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -264,7 +264,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
         app.clone()
             .oneshot(
                 Request::get(format!("/v1/projects/{pid}/search?q=WebAuthn"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -281,7 +281,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
                 Request::builder()
                     .method(Method::POST)
                     .uri(format!("/v1/projects/{pid}/pause"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         json!({ "paused": true, "reason": "human review" }).to_string(),
@@ -297,13 +297,13 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
 
 #[tokio::test]
 async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_alert() {
-    let (_dir, state, mikel_tok, john_tok) = setup_human_state(None);
+    let (_dir, state, maya_tok, john_tok) = setup_human_state(None);
     let app = build_router(state.clone());
 
     // Create project and add John as Member
-    let mikel = state
+    let maya = state
         .storage
-        .get_principal_by_handle("mikel")
+        .get_principal_by_handle("maya")
         .unwrap()
         .unwrap();
     let john = state
@@ -311,7 +311,7 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
         .get_principal_by_handle("john")
         .unwrap()
         .unwrap();
-    let actor = ActorContext::human(mikel.id.clone());
+    let actor = ActorContext::human(maya.id.clone());
     let proj = state
         .storage
         .create_project(
@@ -329,21 +329,21 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
         .unwrap();
     state
         .storage
-        .upsert_membership(&actor, &proj.id, &mikel.id, ProjectRole::ProjectAdmin)
+        .upsert_membership(&actor, &proj.id, &maya.id, ProjectRole::ProjectAdmin)
         .unwrap();
     state
         .storage
         .upsert_membership(&actor, &proj.id, &john.id, ProjectRole::Member)
         .unwrap();
 
-    // Mikel joins BYOA agent @mikel/claude-fox
+    // Maya joins BYOA agent @maya/claude-fox
     let joined = read_json(
         app.clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri(format!("/v1/projects/{}/agents/join", proj.id.0))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(json!({ "slug": "claude-fox" }).to_string()))
                     .unwrap(),
@@ -383,12 +383,12 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
         "run_command (BypassSandbox): cargo test"
     );
 
-    // Owner (Mikel) sees 1 Blocking inbox item; non-owner (John) sees 0!
-    let mikel_inbox = read_json(
+    // Owner (Maya) sees 1 Blocking inbox item; non-owner (John) sees 0!
+    let maya_inbox = read_json(
         app.clone()
             .oneshot(
                 Request::get("/v1/inbox")
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -396,9 +396,9 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
             .unwrap(),
     )
     .await;
-    assert_eq!(mikel_inbox["counts"]["blocking"], 1);
+    assert_eq!(maya_inbox["counts"]["blocking"], 1);
     assert_eq!(
-        mikel_inbox["blocking"][0]["kind"],
+        maya_inbox["blocking"][0]["kind"],
         "agent.awaiting_approval"
     );
 
@@ -416,9 +416,9 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
     .await;
     assert_eq!(john_inbox["counts"]["blocking"], 0);
 
-    // Subscribe to Mikel's live inbox notifier before the agent resumes so we verify
+    // Subscribe to Maya's live inbox notifier before the agent resumes so we verify
     // that cancelling the approval alert wakes live SSE streams (#122).
-    let mut mikel_notif_rx = state.inbox_notifier.subscribe(&mikel.id);
+    let mut maya_notif_rx = state.inbox_notifier.subscribe(&maya.id);
 
     // Agent resumes (`active`) -> owner's Blocking alert MUST auto-clear to 0 and notify SSE!
     let resp = app
@@ -435,7 +435,7 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let notif = tokio::time::timeout(std::time::Duration::from_secs(1), mikel_notif_rx.recv())
+    let notif = tokio::time::timeout(std::time::Duration::from_secs(1), maya_notif_rx.recv())
         .await
         .expect("clearing awaiting_approval must wake owner inbox SSE stream")
         .expect("broadcast channel should stay open");
@@ -444,10 +444,10 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
         "expected cleared approval signal, got {notif:?}"
     );
 
-    let mikel_after = read_json(
+    let maya_after = read_json(
         app.oneshot(
             Request::get("/v1/inbox")
-                .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -455,7 +455,7 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
         .unwrap(),
     )
     .await;
-    assert_eq!(mikel_after["counts"]["blocking"], 0);
+    assert_eq!(maya_after["counts"]["blocking"], 0);
 }
 
 #[tokio::test]
@@ -467,7 +467,7 @@ async fn static_pwa_serving_csp_spa_fallback_and_traversal_defense() {
     std::fs::write(web_dir.path().join("sw.js"), "self.addEventListener('fetch',()=>{});").unwrap();
     std::fs::write(web_dir.path().join("assets/app-123.js"), "console.log('ok');").unwrap();
 
-    let (_dir, state, _mikel_tok, _john_tok) = setup_human_state(Some(web_dir.path().to_path_buf()));
+    let (_dir, state, _maya_tok, _john_tok) = setup_human_state(Some(web_dir.path().to_path_buf()));
     let app = build_router(state);
 
     // 1. Root serves index.html with CSP & no-cache
@@ -550,7 +550,7 @@ async fn static_pwa_serving_csp_spa_fallback_and_traversal_defense() {
 
 #[tokio::test]
 async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
-    let (_dir, state, mikel_tok, _john_tok) = setup_human_state(None);
+    let (_dir, state, maya_tok, _john_tok) = setup_human_state(None);
     let app = build_router(state);
 
     let repo_dir = tempfile::tempdir().unwrap();
@@ -579,7 +579,7 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
         .oneshot(json_req(
             Method::POST,
             "/v1/projects/inspect-folder",
-            &mikel_tok,
+            &maya_tok,
             json!({ "path": repo_dir.path().display().to_string() }),
         ))
         .await
@@ -599,7 +599,7 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
         .oneshot(json_req(
             Method::POST,
             "/v1/projects",
-            &mikel_tok,
+            &maya_tok,
             json!({
                 "name": "Voxel",
                 "slug": "voxel",
@@ -618,7 +618,7 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
         app.clone()
             .oneshot(
                 Request::get(format!("/v1/projects/{pid}/overview"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -639,7 +639,7 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
         app.clone()
             .oneshot(
                 Request::get(format!("/v1/projects/{pid}/questions"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -657,7 +657,7 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
         app.clone()
             .oneshot(
                 Request::get(format!("/v1/projects/{pid}/decisions"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -673,7 +673,7 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
         .oneshot(json_req(
             Method::POST,
             &format!("/v1/projects/{pid}/import-v1"),
-            &mikel_tok,
+            &maya_tok,
             json!({}),
         ))
         .await
@@ -692,16 +692,16 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
 
 #[tokio::test]
 async fn project_delete_events_timeline_patch_task_and_release_routes() {
-    let (_dir, state, mikel_tok, john_tok) = setup_human_state(None);
+    let (_dir, state, maya_tok, john_tok) = setup_human_state(None);
     let app = build_router(state.clone());
 
-    // 1. Create project as human admin Mikel
+    // 1. Create project as human admin Maya
     let resp = app
         .clone()
         .oneshot(json_req(
             Method::POST,
             "/v1/projects",
-            &mikel_tok,
+            &maya_tok,
             json!({ "slug": "parity-proj", "name": "Parity Project" }),
         ))
         .await
@@ -716,28 +716,28 @@ async fn project_delete_events_timeline_patch_task_and_release_routes() {
         .get_principal_by_handle("john")
         .unwrap()
         .unwrap();
-    let mikel = state
+    let maya = state
         .storage
-        .get_principal_by_handle("mikel")
+        .get_principal_by_handle("maya")
         .unwrap()
         .unwrap();
     state
         .storage
         .upsert_membership(
-            &ActorContext::human(mikel.id.clone()),
+            &ActorContext::human(maya.id.clone()),
             &estado_core::ids::ProjectId(pid.clone()),
             &john.id,
             ProjectRole::Member,
         )
         .unwrap();
 
-    // Join an agent owned by Mikel
+    // Join an agent owned by Maya
     let join_resp = app
         .clone()
         .oneshot(json_req(
             Method::POST,
             &format!("/v1/projects/{pid}/agents/join"),
-            &mikel_tok,
+            &maya_tok,
             json!({ "slug": "dev-fox", "tool": "claude", "role_profile": "worker" }),
         ))
         .await
@@ -850,7 +850,7 @@ async fn project_delete_events_timeline_patch_task_and_release_routes() {
         app.clone()
             .oneshot(
                 Request::get(format!("/v1/projects/{pid}/events?since_seq=0&limit=3"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -870,7 +870,7 @@ async fn project_delete_events_timeline_patch_task_and_release_routes() {
         app.clone()
             .oneshot(
                 Request::get(format!("/v1/projects/{pid}/events?since_seq=1&limit=50"))
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -920,7 +920,7 @@ async fn project_delete_events_timeline_patch_task_and_release_routes() {
             Request::builder()
                 .method(Method::DELETE)
                 .uri(format!("/v1/projects/{pid}"))
-                .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -935,7 +935,7 @@ async fn project_delete_events_timeline_patch_task_and_release_routes() {
         app.clone()
             .oneshot(
                 Request::get("/v1/projects")
-                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {maya_tok}"))
                     .body(Body::empty())
                     .unwrap(),
             )

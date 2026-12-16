@@ -748,7 +748,7 @@ mod tests {
             agent_effectiveness: AgentToolEffectivenessMetrics {
                 rows: vec![PrincipalEffectiveness {
                     principal_id: "prn_1".into(),
-                    handle: "mikel/codex-fox".into(),
+                    handle: "maya/codex-fox".into(),
                     tool: Some("codex".into()),
                     completed_tasks: 3,
                     approved_first_pass: 1,

@@ -403,8 +403,10 @@ async fn local_bootstrap(
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let now_ms = clock::now_ms();
 
-    // Always require a valid, unexpired, single-use staged bootstrap secret.
-    {
+    // Verify the staged single-use bootstrap secret first (never leak validation errors to
+    // unauthenticated callers), and only consume it after the handle validates so typos never
+    // burn the setup link.
+    let provided_secret = {
         let mut guard = state
             .bootstrap_secret
             .lock()
@@ -427,16 +429,51 @@ async fn local_bootstrap(
         if !matches_raw && !matches_hash {
             return Err(ApiError::Forbidden("invalid bootstrap secret".into()));
         }
-        // Single-use: consume on valid match.
-        *guard = None;
-    }
+        provided.to_string()
+    };
 
-    let raw_handle = req.handle.unwrap_or_else(|| "mikel".into());
+    let raw_handle = match req
+        .handle
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => h,
+        None if state.config.mode == ServerMode::LocalSolo => "owner".to_string(),
+        None => {
+            return Err(ApiError::BadRequest(
+                "handle is required for first-time admin setup".into(),
+            ));
+        }
+    };
     let handle = validate_human_handle(&raw_handle)?;
     let display_name = req
         .display_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| capitalize_handle(&handle));
+
+    // Re-verify & atomically consume the single-use secret now that input is valid.
+    {
+        let mut guard = state
+            .bootstrap_secret
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((expected, expires_at_ms)) = guard.as_ref() else {
+            return Err(ApiError::Forbidden(
+                "local bootstrap requires a staged bootstrap secret".into(),
+            ));
+        };
+        if now_ms > *expires_at_ms {
+            *guard = None;
+            return Err(ApiError::Forbidden("bootstrap secret expired".into()));
+        }
+        let hashed = hash_token(&provided_secret);
+        let matches_raw = constant_time_eq(provided_secret.as_bytes(), expected);
+        let matches_hash = constant_time_eq(&hashed, expected);
+        if !matches_raw && !matches_hash {
+            return Err(ApiError::Forbidden("invalid bootstrap secret".into()));
+        }
+        *guard = None;
+    }
     let (cred_kind, cred_ttl, cookie_max_age, default_cred_name) = match state.config.mode {
         ServerMode::LocalSolo => (
             CredentialKind::LocalAuto,

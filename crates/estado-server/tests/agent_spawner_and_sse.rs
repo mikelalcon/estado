@@ -102,7 +102,7 @@ async fn local_bootstrap_rejects_missing_wrong_expired_and_post_setup() {
         Method::POST,
         "/v1/auth/local-bootstrap",
         None,
-        Some(json!({ "handle": "mikel" })),
+        Some(json!({ "handle": "maya" })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -117,7 +117,7 @@ async fn local_bootstrap_rejects_missing_wrong_expired_and_post_setup() {
         Method::POST,
         "/v1/auth/local-bootstrap",
         None,
-        Some(json!({ "secret": "expired-secret", "handle": "mikel" })),
+        Some(json!({ "secret": "expired-secret", "handle": "maya" })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -132,7 +132,7 @@ async fn local_bootstrap_rejects_missing_wrong_expired_and_post_setup() {
         Method::POST,
         "/v1/auth/local-bootstrap",
         None,
-        Some(json!({ "handle": "mikel" })),
+        Some(json!({ "handle": "maya" })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -142,7 +142,7 @@ async fn local_bootstrap_rejects_missing_wrong_expired_and_post_setup() {
         Method::POST,
         "/v1/auth/local-bootstrap",
         None,
-        Some(json!({ "secret": "wrong-secret", "handle": "mikel" })),
+        Some(json!({ "secret": "wrong-secret", "handle": "maya" })),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -153,7 +153,7 @@ async fn local_bootstrap_rejects_missing_wrong_expired_and_post_setup() {
         Method::POST,
         "/v1/auth/local-bootstrap",
         None,
-        Some(json!({ "secret": "valid-secret-123", "handle": "mikel" })),
+        Some(json!({ "secret": "valid-secret-123", "handle": "maya" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -191,7 +191,7 @@ async fn agent_spawner_device_flow_policy_caps_and_hard_rbac_ceiling() {
     let (_dir, store) = open_temp_storage();
     let state = AppState::new(store, ServerConfig::default());
     let app = build_router(state.clone());
-    let (admin_tok, admin_pid) = bootstrap_admin(&state, &app, "mikel").await;
+    let (admin_tok, admin_pid) = bootstrap_admin(&state, &app, "maya").await;
 
     // Create a project as admin
     let (st, proj) = send_json(
@@ -385,7 +385,7 @@ async fn agent_spawner_device_flow_policy_caps_and_hard_rbac_ceiling() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // First auto-join (omitting slug!) -> succeeds with `mikel/claude-owl`, TTL clamped to 3600, parent_credential_id set
+    // First auto-join (omitting slug!) -> succeeds with `maya/claude-owl`, TTL clamped to 3600, parent_credential_id set
     let (st, join1) = send_json(
         &app,
         Method::POST,
@@ -398,7 +398,7 @@ async fn agent_spawner_device_flow_policy_caps_and_hard_rbac_ceiling() {
     let h1 = join1["principal"]["handle"].as_str().unwrap().to_string();
     let a1_pid = join1["principal"]["id"].as_str().unwrap().to_string();
     let a1_tok = join1["token"].as_str().unwrap().to_string();
-    assert!(h1.starts_with("mikel/claude-"), "got handle {h1}");
+    assert!(h1.starts_with("maya/claude-"), "got handle {h1}");
     assert_eq!(join1["credential"]["parent_credential_id"], spawner_cred_id);
     assert_eq!(join1["credential"]["sliding_ttl_secs"], 3600);
 
@@ -432,7 +432,7 @@ async fn agent_spawner_device_flow_policy_caps_and_hard_rbac_ceiling() {
     assert_eq!(st, StatusCode::CREATED);
     let h2 = join2["principal"]["handle"].as_str().unwrap().to_string();
     assert_ne!(h1, h2);
-    assert!(h2.starts_with("mikel/claude-"));
+    assert!(h2.starts_with("maya/claude-"));
 
     // Third join exceeds `max_active_sessions: 2` -> 403 Forbidden!
     let (st, _) = send_json(
@@ -562,7 +562,7 @@ async fn revoking_spawner_cascade_revokes_children_and_closes_sse_streams() {
     let (_dir, store) = open_temp_storage();
     let state = AppState::new(store, ServerConfig::default());
     let app = build_router(state.clone());
-    let (admin_tok, _) = bootstrap_admin(&state, &app, "mikel").await;
+    let (admin_tok, _) = bootstrap_admin(&state, &app, "maya").await;
 
     let (st, proj) = send_json(
         &app,
@@ -712,7 +712,7 @@ async fn sse_server_shutdown_event_and_undelivered_only_prevents_duplicates() {
     let (_dir, store) = open_temp_storage();
     let state = AppState::new(store, ServerConfig::default());
     let app = build_router(state.clone());
-    let (admin_tok, _) = bootstrap_admin(&state, &app, "mikel").await;
+    let (admin_tok, _) = bootstrap_admin(&state, &app, "maya").await;
 
     // Also verify git_remote auto-detection from a real local temp git repo!
     let repo_dir = tempfile::tempdir().unwrap();

@@ -413,7 +413,7 @@ mod tests {
 
         let manual = DispatchCandidate {
             agent: mk_agent(
-                "mikel/manual",
+                "maya/manual",
                 Some(owner.clone()),
                 AgentRoleProfile::Worker,
                 PoolMode::Manual,
@@ -431,7 +431,7 @@ mod tests {
             AgentRoleProfile::Analyst,
         ] {
             let cand = DispatchCandidate {
-                agent: mk_agent("mikel/other", Some(owner.clone()), role, PoolMode::SharedPool),
+                agent: mk_agent("maya/other", Some(owner.clone()), role, PoolMode::SharedPool),
                 telemetry: None,
                 active_lease_count: 0,
                 same_epic_bonus: false,
@@ -442,7 +442,7 @@ mod tests {
 
         let generalist = DispatchCandidate {
             agent: mk_agent(
-                "mikel/gen",
+                "maya/gen",
                 Some(owner),
                 AgentRoleProfile::Generalist,
                 PoolMode::OwnerPool,
@@ -508,7 +508,7 @@ mod tests {
 
         // Quota floor violation (short_term_pct 25 < min_quota_pct 30)
         let mut agent_q = mk_agent(
-            "mikel/lowq",
+            "maya/lowq",
             Some(owner.clone()),
             AgentRoleProfile::Worker,
             PoolMode::OwnerPool,
@@ -532,7 +532,7 @@ mod tests {
 
         // Concurrency cap reached
         let mut agent_c = mk_agent(
-            "mikel/busy",
+            "maya/busy",
             Some(owner.clone()),
             AgentRoleProfile::Worker,
             PoolMode::OwnerPool,
@@ -549,7 +549,7 @@ mod tests {
 
         // Stale heartbeat (> 120s)
         let agent_s = mk_agent(
-            "mikel/stale",
+            "maya/stale",
             Some(owner.clone()),
             AgentRoleProfile::Worker,
             PoolMode::OwnerPool,
@@ -572,7 +572,7 @@ mod tests {
 
         // PullOnly blocked on push dispatch, allowed on pull fallback
         let agent_p = mk_agent(
-            "mikel/tui",
+            "maya/tui",
             Some(owner),
             AgentRoleProfile::Worker,
             PoolMode::OwnerPool,
@@ -602,7 +602,7 @@ mod tests {
         let task = mk_task(Some(owner.clone()), None, vec!["rust", "sqlite"]);
 
         let mut a_rust = mk_agent(
-            "mikel/zebra",
+            "maya/zebra",
             Some(owner.clone()),
             AgentRoleProfile::Worker,
             PoolMode::OwnerPool,
@@ -617,13 +617,13 @@ mod tests {
         );
 
         let a_tie1 = mk_agent(
-            "mikel/beta",
+            "maya/beta",
             Some(owner.clone()),
             AgentRoleProfile::Worker,
             PoolMode::OwnerPool,
         );
         let a_tie2 = mk_agent(
-            "mikel/alpha",
+            "maya/alpha",
             Some(owner),
             AgentRoleProfile::Worker,
             PoolMode::OwnerPool,
@@ -655,12 +655,12 @@ mod tests {
 
         let ranked = score_candidates(&task, &candidates, now);
         assert_eq!(ranked.len(), 3);
-        assert_eq!(ranked[0].handle, "mikel/zebra");
+        assert_eq!(ranked[0].handle, "maya/zebra");
         assert!(ranked[0].score > ranked[1].score);
         // Tie-breaker: alpha before beta deterministically
         assert_eq!(ranked[1].score, ranked[2].score);
-        assert_eq!(ranked[1].handle, "mikel/alpha");
-        assert_eq!(ranked[2].handle, "mikel/beta");
+        assert_eq!(ranked[1].handle, "maya/alpha");
+        assert_eq!(ranked[2].handle, "maya/beta");
     }
 
     #[test]
@@ -726,7 +726,7 @@ mod tests {
         // Overlapping candidate MUST remain eligible for both push and pull (D54 non-blocking).
         let colliding = DispatchCandidate {
             agent: mk_agent(
-                "mikel/alpha",
+                "maya/alpha",
                 Some(owner.clone()),
                 AgentRoleProfile::Worker,
                 PoolMode::SharedPool,
@@ -753,7 +753,7 @@ mod tests {
         // even when colliding candidate has a lexicographically earlier handle ("alpha" < "zeta").
         let non_colliding = DispatchCandidate {
             agent: mk_agent(
-                "mikel/zeta",
+                "maya/zeta",
                 Some(owner),
                 AgentRoleProfile::Worker,
                 PoolMode::SharedPool,
@@ -765,8 +765,8 @@ mod tests {
         };
         let ranked = score_candidates(&auth_task, &[colliding, non_colliding], now);
         assert_eq!(ranked.len(), 2);
-        assert_eq!(ranked[0].handle, "mikel/zeta");
-        assert_eq!(ranked[1].handle, "mikel/alpha");
+        assert_eq!(ranked[0].handle, "maya/zeta");
+        assert_eq!(ranked[1].handle, "maya/alpha");
         assert_eq!(ranked[0].score - ranked[1].score, 15);
     }
 }

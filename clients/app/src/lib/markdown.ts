@@ -7,7 +7,7 @@
  *   and paragraphs (preserving single newlines as line breaks).
  * - Inline nodes: inline code pills (`...`), bold (**...**), italic (*...*),
  *   strikethrough (~~...~~), safe http:/https: links ([label](url) & bare URLs),
- *   and highlighted @mentions (e.g. @mikel/agy-hare, @coordinator).
+ *   and highlighted @mentions (e.g. @maya/agy-hare, @coordinator).
  */
 
 export type InlineNode =

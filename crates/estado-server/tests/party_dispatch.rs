@@ -34,8 +34,8 @@ struct TestFixture {
     _dir: tempfile::TempDir,
     state: AppState,
     project_id: ProjectId,
-    mikel_id: PrincipalId,
-    mikel_tok: String,
+    maya_id: PrincipalId,
+    maya_tok: String,
     john_id: PrincipalId,
     john_tok: String,
 }
@@ -45,17 +45,17 @@ fn setup_fixture() -> TestFixture {
     let db = dir.path().join("party_test.db");
     let store: Arc<dyn Storage> = Arc::new(SqliteStorage::open(&db).unwrap());
 
-    let mikel = store
+    let maya = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
         .unwrap();
     store
-        .set_principal_server_role(&mikel.id, ServerRole::Admin)
+        .set_principal_server_role(&maya.id, ServerRole::Admin)
         .unwrap();
 
     let john = store
@@ -68,7 +68,7 @@ fn setup_fixture() -> TestFixture {
         })
         .unwrap();
 
-    let actor = ActorContext::human(mikel.id.clone());
+    let actor = ActorContext::human(maya.id.clone());
     let proj = store
         .create_project(
             &actor,
@@ -84,22 +84,22 @@ fn setup_fixture() -> TestFixture {
         )
         .unwrap();
     store
-        .upsert_membership(&actor, &proj.id, &mikel.id, ProjectRole::ProjectAdmin)
+        .upsert_membership(&actor, &proj.id, &maya.id, ProjectRole::ProjectAdmin)
         .unwrap();
     store
         .upsert_membership(&actor, &proj.id, &john.id, ProjectRole::Member)
         .unwrap();
 
     let now = clock::now_ms();
-    let mikel_tok = mint_user_token();
+    let maya_tok = mint_user_token();
     store
         .create_credential(CreateCredentialInput {
-            principal_id: mikel.id.clone(),
+            principal_id: maya.id.clone(),
             owner_principal_id: None,
             kind: CredentialKind::UserDevice,
-            token_prefix: mikel_tok.prefix,
-            token_hash: mikel_tok.hash,
-            name: "mikel-cli".into(),
+            token_prefix: maya_tok.prefix,
+            token_hash: maya_tok.hash,
+            name: "maya-cli".into(),
             scopes: vec!["project:read".into(), "project:write".into()],
             project_id: None,
             session_id: None,
@@ -138,8 +138,8 @@ fn setup_fixture() -> TestFixture {
         _dir: dir,
         state,
         project_id: proj.id,
-        mikel_id: mikel.id,
-        mikel_tok: mikel_tok.raw,
+        maya_id: maya.id,
+        maya_tok: maya_tok.raw,
         john_id: john.id,
         john_tok: john_tok.raw,
     }
@@ -200,18 +200,18 @@ async fn byoa_join_namespace_default_pool_and_subagent_ro_isolation() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "john/spoofed" }),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 2. Normal BYOA join enforces @mikel/<slug> and defaults to owner_pool
+    // 2. Normal BYOA join enforces @maya/<slug> and defaults to owner_pool
     let (status, joined) = send_json(
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "agy-owl",
             "tool": "agy",
@@ -220,7 +220,7 @@ async fn byoa_join_namespace_default_pool_and_subagent_ro_isolation() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(joined["agent"]["handle"], "mikel/agy-owl");
+    assert_eq!(joined["agent"]["handle"], "maya/agy-owl");
     assert_eq!(joined["agent"]["pool_mode"], "owner_pool");
     assert_eq!(joined["subagent_ro"], false);
     let owl_tok = joined["token"].as_str().unwrap().to_string();
@@ -242,7 +242,7 @@ async fn byoa_join_namespace_default_pool_and_subagent_ro_isolation() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "research-sub",
             "subagent_ro": true,
@@ -252,23 +252,23 @@ async fn byoa_join_namespace_default_pool_and_subagent_ro_isolation() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(sub["subagent_ro"], true);
-    assert_eq!(sub["principal"]["handle"], "mikel/research-sub");
+    assert_eq!(sub["principal"]["handle"], "maya/research-sub");
     assert_eq!(sub["credential"]["kind"], "subagent_ro");
     let sub_tok = sub["token"].as_str().unwrap().to_string();
 
-    // subagent_ro CAN read GET /agents -> 200 OK (and sees only mikel/agy-owl, not itself)
+    // subagent_ro CAN read GET /agents -> 200 OK (and sees only maya/agy-owl, not itself)
     let (status, roster) = send_get(&app, &format!("/v1/projects/{pid}/agents"), &sub_tok).await;
     assert_eq!(status, StatusCode::OK);
     let arr = roster.as_array().unwrap();
     assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["handle"], "mikel/agy-owl");
+    assert_eq!(arr[0]["handle"], "maya/agy-owl");
 
     // Create a task and verify subagent_ro gets 403 Forbidden on POST /tasks/{id}/claim
     let task = fx
         .state
         .storage
         .create_task(
-            &ActorContext::human(fx.mikel_id.clone()),
+            &ActorContext::human(fx.maya_id.clone()),
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -293,7 +293,7 @@ async fn byoa_join_namespace_default_pool_and_subagent_ro_isolation() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // 4. Non-owner member (John) cannot mutate Mikel's agent pool or force it to leave (403)
+    // 4. Non-owner member (John) cannot mutate Maya's agent pool or force it to leave (403)
     let owl_id = joined["agent"]["principal_id"].as_str().unwrap().to_string();
     let (status, _) = send_json(
         &app,
@@ -305,12 +305,12 @@ async fn byoa_join_namespace_default_pool_and_subagent_ro_isolation() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Owner (Mikel) CAN update pool settings and remove the agent (closing active SSE streams)
+    // Owner (Maya) CAN update pool settings and remove the agent (closing active SSE streams)
     let (status, updated) = send_json(
         &app,
         Method::PATCH,
         &format!("/v1/projects/{pid}/agents/{owl_id}/pool"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "pool_mode": "shared_pool",
             "max_concurrent_tasks": 3,
@@ -333,7 +333,7 @@ async fn byoa_join_namespace_default_pool_and_subagent_ro_isolation() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/{owl_id}/leave"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({}),
     )
     .await;
@@ -349,14 +349,14 @@ async fn owner_pool_vs_shared_pool_quota_floor_and_dispatch_recommend() {
     let app = build_router(fx.state.clone());
     let pid = &fx.project_id.0;
 
-    // Mikel joins two workers:
-    // - mikel/rust-pro (owner_pool, capabilities: ["rust"], min_quota_pct: 30)
-    // - mikel/shared-fox (shared_pool, capabilities: ["rust", "sql"])
+    // Maya joins two workers:
+    // - maya/rust-pro (owner_pool, capabilities: ["rust"], min_quota_pct: 30)
+    // - maya/shared-fox (shared_pool, capabilities: ["rust", "sql"])
     let (s, w1) = send_json(
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "rust-pro",
             "pool_mode": "owner_pool",
@@ -372,7 +372,7 @@ async fn owner_pool_vs_shared_pool_quota_floor_and_dispatch_recommend() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "shared-fox",
             "pool_mode": "shared_pool",
@@ -404,8 +404,8 @@ async fn owner_pool_vs_shared_pool_quota_floor_and_dispatch_recommend() {
     .await;
     assert_eq!(s, StatusCode::OK);
 
-    // Task created by John: mikel/rust-pro is excluded (both owner_pool mismatch AND below min_quota);
-    // mikel/shared-fox IS eligible.
+    // Task created by John: maya/rust-pro is excluded (both owner_pool mismatch AND below min_quota);
+    // maya/shared-fox IS eligible.
     let johns_task = fx
         .state
         .storage
@@ -429,28 +429,28 @@ async fn owner_pool_vs_shared_pool_quota_floor_and_dispatch_recommend() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/dispatch/recommend"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "task_id": johns_task.id.0 }),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
     let cands = rec["candidates"].as_array().unwrap();
     assert_eq!(cands.len(), 1);
-    assert_eq!(cands[0]["handle"], "mikel/shared-fox");
+    assert_eq!(cands[0]["handle"], "maya/shared-fox");
     assert_eq!(rec["ineligible_count"], 1);
 
-    // Task created by Mikel: once rust-pro recovers quota to 90%, BOTH are eligible,
+    // Task created by Maya: once rust-pro recovers quota to 90%, BOTH are eligible,
     // and shared-fox still wins due to matching both ["rust", "sql"] tags!
-    let mikels_task = fx
+    let mayas_task = fx
         .state
         .storage
         .create_task(
-            &ActorContext::human(fx.mikel_id.clone()),
+            &ActorContext::human(fx.maya_id.clone()),
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
                 milestone_id: None,
-                title: "Mikel's Rust+SQL task".into(),
+                title: "Maya's Rust+SQL task".into(),
                 description: String::new(),
                 priority: 1,
                 size: TaskSize::M,
@@ -465,8 +465,8 @@ async fn owner_pool_vs_shared_pool_quota_floor_and_dispatch_recommend() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/dispatch/recommend"),
-        &fx.mikel_tok,
-        json!({ "task_id": mikels_task.id.0 }),
+        &fx.maya_tok,
+        json!({ "task_id": mayas_task.id.0 }),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -487,15 +487,15 @@ async fn owner_pool_vs_shared_pool_quota_floor_and_dispatch_recommend() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/dispatch/recommend"),
-        &fx.mikel_tok,
-        json!({ "task_id": mikels_task.id.0 }),
+        &fx.maya_tok,
+        json!({ "task_id": mayas_task.id.0 }),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
     let both = rec_both["candidates"].as_array().unwrap();
     assert_eq!(both.len(), 2);
-    assert_eq!(both[0]["handle"], "mikel/shared-fox");
-    assert_eq!(both[1]["handle"], "mikel/rust-pro");
+    assert_eq!(both[0]["handle"], "maya/shared-fox");
+    assert_eq!(both[1]["handle"], "maya/rust-pro");
 }
 
 #[tokio::test]
@@ -508,7 +508,7 @@ async fn pull_next_atomic_lease_contention_renew_handoff_and_sweeper() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "worker-1", "pool_mode": "shared_pool" }),
     )
     .await;
@@ -518,7 +518,7 @@ async fn pull_next_atomic_lease_contention_renew_handoff_and_sweeper() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "worker-2", "pool_mode": "shared_pool" }),
     )
     .await;
@@ -529,7 +529,7 @@ async fn pull_next_atomic_lease_contention_renew_handoff_and_sweeper() {
         .state
         .storage
         .create_task(
-            &ActorContext::human(fx.mikel_id.clone()),
+            &ActorContext::human(fx.maya_id.clone()),
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -547,7 +547,7 @@ async fn pull_next_atomic_lease_contention_renew_handoff_and_sweeper() {
         .state
         .storage
         .create_task(
-            &ActorContext::human(fx.mikel_id.clone()),
+            &ActorContext::human(fx.maya_id.clone()),
             CreateTaskInput {
                 project_id: fx.project_id.clone(),
                 epic_id: None,
@@ -651,7 +651,7 @@ async fn ephemeral_telemetry_derives_quota_state_and_writes_zero_events() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "tel-bot" }),
     )
     .await;
@@ -686,7 +686,7 @@ async fn ephemeral_telemetry_derives_quota_state_and_writes_zero_events() {
     );
 
     // GET /telemetry returns the latest snapshot
-    let (s, list) = send_get(&app, &format!("/v1/projects/{pid}/telemetry"), &fx.mikel_tok).await;
+    let (s, list) = send_get(&app, &format!("/v1/projects/{pid}/telemetry"), &fx.maya_tok).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["quota_state"], "exhausted");
@@ -702,7 +702,7 @@ async fn coordinator_assignment_is_human_only_and_enqueues_handoff_inboxes() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "coord-1", "role_profile": "coordinator" }),
     )
     .await;
@@ -713,7 +713,7 @@ async fn coordinator_assignment_is_human_only_and_enqueues_handoff_inboxes() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "coord-2", "role_profile": "coordinator" }),
     )
     .await;
@@ -731,7 +731,7 @@ async fn coordinator_assignment_is_human_only_and_enqueues_handoff_inboxes() {
     assert_eq!(s, StatusCode::FORBIDDEN);
 
     // Initially no coordinator -> null
-    let (s, current) = send_get(&app, &format!("/v1/projects/{pid}/coordinator"), &fx.mikel_tok).await;
+    let (s, current) = send_get(&app, &format!("/v1/projects/{pid}/coordinator"), &fx.maya_tok).await;
     assert_eq!(s, StatusCode::OK);
     assert!(current.is_null());
 
@@ -740,7 +740,7 @@ async fn coordinator_assignment_is_human_only_and_enqueues_handoff_inboxes() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/coordinator"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "agent_principal_id": a1_id }),
     )
     .await;
@@ -753,7 +753,7 @@ async fn coordinator_assignment_is_human_only_and_enqueues_handoff_inboxes() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/coordinator"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "agent_principal_id": a2_id,
             "handoff_note": "coord-1 low quota"
@@ -797,7 +797,7 @@ async fn coordinator_patrol_quiet_skips_when_clean_and_delivers_compact_digest_o
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "patrol-coord", "role_profile": "coordinator" }),
     )
     .await;
@@ -808,7 +808,7 @@ async fn coordinator_patrol_quiet_skips_when_clean_and_delivers_compact_digest_o
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/coordinator"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "agent_principal_id": coord_id.0 }),
     )
     .await;
@@ -845,7 +845,7 @@ async fn coordinator_patrol_quiet_skips_when_clean_and_delivers_compact_digest_o
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/patrol/run"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({}),
     )
     .await;
@@ -861,7 +861,7 @@ async fn coordinator_patrol_quiet_skips_when_clean_and_delivers_compact_digest_o
     assert!(inbox_empty.is_empty(), "quiet-skip must write zero inbox items");
 
     // Introduce anomalies: an unanswered blocking question + a stalled task
-    let actor = ActorContext::human(fx.mikel_id.clone());
+    let actor = ActorContext::human(fx.maya_id.clone());
     let task = fx
         .state
         .storage
@@ -961,7 +961,7 @@ async fn pull_next_prefers_non_overlapping_area_and_never_hard_blocks() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "slug": "area-w1", "pool_mode": "shared_pool" }),
     )
     .await;
@@ -972,7 +972,7 @@ async fn pull_next_prefers_non_overlapping_area_and_never_hard_blocks() {
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "area-w2",
             "pool_mode": "shared_pool",
@@ -983,7 +983,7 @@ async fn pull_next_prefers_non_overlapping_area_and_never_hard_blocks() {
     assert_eq!(s, StatusCode::CREATED);
     let w2_tok = w2["token"].as_str().unwrap().to_string();
 
-    let actor = ActorContext::human(fx.mikel_id.clone());
+    let actor = ActorContext::human(fx.maya_id.clone());
     // Active task in area "auth" held by worker-1.
     let auth_active = fx
         .state
@@ -1094,7 +1094,7 @@ async fn dispatch_recommend_applies_soft_area_collision_penalty_and_surfaces_rea
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "holder",
             "pool_mode": "shared_pool",
@@ -1110,7 +1110,7 @@ async fn dispatch_recommend_applies_soft_area_collision_penalty_and_surfaces_rea
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/agents/join"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({
             "slug": "peer",
             "pool_mode": "shared_pool",
@@ -1134,7 +1134,7 @@ async fn dispatch_recommend_applies_soft_area_collision_penalty_and_surfaces_rea
         assert_eq!(s, StatusCode::OK);
     }
 
-    let actor = ActorContext::human(fx.mikel_id.clone());
+    let actor = ActorContext::human(fx.maya_id.clone());
     let leased_auth = fx
         .state
         .storage
@@ -1209,7 +1209,7 @@ async fn dispatch_recommend_applies_soft_area_collision_penalty_and_surfaces_rea
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/dispatch/recommend"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "task_id": target_auth.id.0 }),
     )
     .await;
@@ -1217,8 +1217,8 @@ async fn dispatch_recommend_applies_soft_area_collision_penalty_and_surfaces_rea
     assert_eq!(rec_auth["ineligible_count"], 0);
     let cands_auth = rec_auth["candidates"].as_array().unwrap();
     assert_eq!(cands_auth.len(), 2);
-    assert_eq!(cands_auth[0]["handle"], "mikel/holder");
-    assert_eq!(cands_auth[1]["handle"], "mikel/peer");
+    assert_eq!(cands_auth[0]["handle"], "maya/holder");
+    assert_eq!(cands_auth[1]["handle"], "maya/peer");
 
     let holder_score_auth = cands_auth[0]["score"].as_i64().unwrap();
     let peer_score_auth = cands_auth[1]["score"].as_i64().unwrap();
@@ -1253,7 +1253,7 @@ async fn dispatch_recommend_applies_soft_area_collision_penalty_and_surfaces_rea
         &app,
         Method::POST,
         &format!("/v1/projects/{pid}/dispatch/recommend"),
-        &fx.mikel_tok,
+        &fx.maya_tok,
         json!({ "task_id": target_ui.id.0 }),
     )
     .await;
@@ -1262,7 +1262,7 @@ async fn dispatch_recommend_applies_soft_area_collision_penalty_and_surfaces_rea
         .as_array()
         .unwrap()
         .iter()
-        .find(|c| c["handle"] == "mikel/peer")
+        .find(|c| c["handle"] == "maya/peer")
         .unwrap();
     assert_eq!(peer_ui["score"].as_i64().unwrap() - peer_score_auth, 15);
 }

@@ -41,13 +41,13 @@ describe("live blocking notifications (#131)", () => {
           id: "ibx_1",
           kind: "agent.awaiting_approval",
           payload: {
-            agent_handle: "mikel/agy-owl",
+            agent_handle: "maya/agy-owl",
             summary: "Run cargo install --path crates/estado-cli",
           },
         }),
       ),
       {
-        title: "Approval needed · @mikel/agy-owl",
+        title: "Approval needed · @maya/agy-owl",
         body: "Run cargo install --path crates/estado-cli",
       },
     );
@@ -72,11 +72,11 @@ describe("live blocking notifications (#131)", () => {
         mkInboxItem({
           id: "ibx_3",
           kind: "message.mention",
-          payload: { author_handle: "mikel/agy-owl", body: "Please claim #130" },
+          payload: { author_handle: "maya/agy-owl", body: "Please claim #130" },
         }),
       ),
       {
-        title: "@mikel/agy-owl mentioned you",
+        title: "@maya/agy-owl mentioned you",
         body: "Please claim #130",
       },
     );
@@ -95,7 +95,7 @@ describe("live blocking notifications (#131)", () => {
     const liveItem = mkInboxItem({
       id: "ibx_live",
       kind: "message.mention",
-      payload: { author_handle: "mikel/agy-owl", body: "Ping!" },
+      payload: { author_handle: "maya/agy-owl", body: "Ping!" },
     });
 
     // Before hydration -> skipped
@@ -120,7 +120,7 @@ describe("live blocking notifications (#131)", () => {
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0], {
       cmd: "v2_notify",
-      args: { title: "@mikel/agy-owl mentioned you", body: "Ping!" },
+      args: { title: "@maya/agy-owl mentioned you", body: "Ping!" },
     });
 
     // Duplicate ID -> suppressed

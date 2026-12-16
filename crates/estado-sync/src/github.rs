@@ -631,7 +631,7 @@ impl MockGitHubTransport {
                 next_number: 1,
                 etag_version: 1,
                 default_author_id: 42,
-                default_author_login: "mikel".into(),
+                default_author_login: "maya".into(),
                 ..MockState::default()
             })),
         }

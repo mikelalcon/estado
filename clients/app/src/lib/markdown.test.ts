@@ -43,8 +43,8 @@ describe("parseInline", () => {
     ]);
 
     // Mentions and bold inside inline code stay literal
-    assert.deepEqual(parseInline("`**not bold** @mikel/agy-hare`"), [
-      { type: "code", text: "**not bold** @mikel/agy-hare" },
+    assert.deepEqual(parseInline("`**not bold** @maya/agy-hare`"), [
+      { type: "code", text: "**not bold** @maya/agy-hare" },
     ]);
   });
 
@@ -124,10 +124,10 @@ describe("parseInline", () => {
 
   it("highlights @mentions including owner/agent handles without matching emails", () => {
     assert.deepEqual(
-      parseInline("Hey @mikel/agy-owl and @coordinator, mail dev@example.com!"),
+      parseInline("Hey @maya/agy-owl and @coordinator, mail dev@example.com!"),
       [
         { type: "text", text: "Hey " },
-        { type: "mention", handle: "mikel/agy-owl", raw: "@mikel/agy-owl" },
+        { type: "mention", handle: "maya/agy-owl", raw: "@maya/agy-owl" },
         { type: "text", text: " and " },
         { type: "mention", handle: "coordinator", raw: "@coordinator" },
         { type: "text", text: ", mail dev@example.com!" },
@@ -151,7 +151,7 @@ describe("parseMarkdown", () => {
       "Before:",
       "```rust",
       "fn main() {",
-      '    println!("**not bold** @mikel/agy-hare <script>");',
+      '    println!("**not bold** @maya/agy-hare <script>");',
       "}",
       "```",
       "After.",
@@ -162,7 +162,7 @@ describe("parseMarkdown", () => {
       {
         type: "code_block",
         lang: "rust",
-        code: 'fn main() {\n    println!("**not bold** @mikel/agy-hare <script>");\n}',
+        code: 'fn main() {\n    println!("**not bold** @maya/agy-hare <script>");\n}',
       },
       { type: "paragraph", children: [{ type: "text", text: "After." }] },
     ]);
@@ -204,7 +204,7 @@ describe("parseMarkdown", () => {
       "* Second `code`",
       "",
       "1. Step one",
-      "2. Step two @mikel/agy-hare",
+      "2. Step two @maya/agy-hare",
       "",
       "> Quoted line 1",
       "> Quoted *line 2*",
@@ -234,7 +234,7 @@ describe("parseMarkdown", () => {
           [{ type: "text", text: "Step one" }],
           [
             { type: "text", text: "Step two " },
-            { type: "mention", handle: "mikel/agy-hare", raw: "@mikel/agy-hare" },
+            { type: "mention", handle: "maya/agy-hare", raw: "@maya/agy-hare" },
           ],
         ],
       },

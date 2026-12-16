@@ -164,7 +164,7 @@ async fn local_solo_bootstrap_secret_and_team_mode_rejection() {
                 .uri("/v1/auth/local-bootstrap")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "secret": secret, "handle": "mikel" }).to_string(),
+                    json!({ "secret": secret, "handle": "maya" }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -173,7 +173,7 @@ async fn local_solo_bootstrap_secret_and_team_mode_rejection() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(has_session_cookie(&resp));
     let body = read_json(resp).await;
-    assert_eq!(body["principal"]["handle"], "mikel");
+    assert_eq!(body["principal"]["handle"], "maya");
     assert_eq!(body["server_role"], "admin");
     assert_eq!(body["credential"]["kind"], "local_auto");
     let tok = body["token"].as_str().unwrap().to_string();
@@ -269,7 +269,7 @@ async fn qr_pairing_single_use_exchange_and_replay_rejection() {
     let (_dir, store) = open_temp_storage();
     let state = AppState::new(store, ServerConfig::default());
     let app = build_router(state.clone());
-    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "maya").await;
 
     // Mint an agent PAT and ensure agent cannot create pairing codes (403)
     let resp = app
@@ -341,7 +341,7 @@ async fn qr_pairing_single_use_exchange_and_replay_rejection() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let exchanged = read_json(resp).await;
-    assert_eq!(exchanged["principal"]["handle"], "mikel");
+    assert_eq!(exchanged["principal"]["handle"], "maya");
     assert_eq!(exchanged["credential"]["kind"], "user_device");
     assert_eq!(exchanged["credential"]["name"], "Pixel 9");
     let dev_tok = exchanged["token"].as_str().unwrap().to_string();
@@ -384,7 +384,7 @@ async fn admin_invite_create_preview_accept_and_membership_grant() {
     let (_dir, store) = open_temp_storage();
     let state = AppState::new(Arc::clone(&store), ServerConfig::default());
     let app = build_router(state.clone());
-    let (admin_tok, admin_pid) = bootstrap_solo_admin(&state, &app, "mikel").await;
+    let (admin_tok, admin_pid) = bootstrap_solo_admin(&state, &app, "maya").await;
 
     let proj = store
         .create_project(
@@ -544,7 +544,7 @@ async fn rfc8628_device_code_approval_consumption_and_denial() {
     let (_dir, store) = open_temp_storage();
     let state = AppState::new(store, ServerConfig::default());
     let app = build_router(state.clone());
-    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "maya").await;
 
     // 1. Start device flow
     let resp = app
@@ -802,9 +802,9 @@ async fn oauth_github_pkce_and_google_oidc_full_lifecycle() {
         OAuthUserProfile {
             provider: "github".into(),
             external_user_id: "gh_1001".into(),
-            handle_hint: Some("Mikel-Dev".into()),
-            display_name: "Mikel Dev".into(),
-            email: Some("mikel@example.com".into()),
+            handle_hint: Some("Maya-Dev".into()),
+            display_name: "Maya Dev".into(),
+            email: Some("maya@example.com".into()),
             email_verified: true,
             avatar_url: None,
         },
@@ -925,7 +925,7 @@ async fn oauth_github_pkce_and_google_oidc_full_lifecycle() {
     assert_eq!(cb.status(), StatusCode::OK);
     assert!(has_session_cookie(&cb));
     let cb_json = read_json(cb).await;
-    assert_eq!(cb_json["principal"]["handle"], "mikel-dev");
+    assert_eq!(cb_json["principal"]["handle"], "maya-dev");
     assert_eq!(cb_json["server_role"], "admin");
     let admin_tok = cb_json["token"].as_str().unwrap().to_string();
     let admin_pid = cb_json["principal"]["id"].as_str().unwrap().to_string();
@@ -1149,7 +1149,7 @@ async fn passkey_register_ed25519_login_sign_count_replay_and_delete() {
     let rp_id = cfg.webauthn_rp_id.clone();
     let state = AppState::new(store, cfg);
     let app = build_router(state.clone());
-    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "maya").await;
 
     // Also create a second user to verify cross-user passkey deletion is rejected (403)
     let inv = read_json(
@@ -1252,7 +1252,7 @@ async fn passkey_register_ed25519_login_sign_count_replay_and_delete() {
     )
     .await;
     assert_eq!(start_ok["rp"]["id"], rp_id);
-    assert_eq!(start_ok["user"]["name"], "mikel");
+    assert_eq!(start_ok["user"]["name"], "maya");
 
     let finish_ok = app
         .clone()
@@ -1312,7 +1312,7 @@ async fn passkey_register_ed25519_login_sign_count_replay_and_delete() {
                         .method(Method::POST)
                         .uri("/v1/auth/passkey/login/start")
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(json!({ "handle": "mikel" }).to_string()))
+                        .body(Body::from(json!({ "handle": "maya" }).to_string()))
                         .unwrap(),
                 )
                 .await
@@ -1362,7 +1362,7 @@ async fn passkey_register_ed25519_login_sign_count_replay_and_delete() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(has_session_cookie(&resp));
     let login_json = read_json(resp).await;
-    assert_eq!(login_json["principal"]["handle"], "mikel");
+    assert_eq!(login_json["principal"]["handle"], "maya");
     let pk_tok = login_json["token"].as_str().unwrap().to_string();
     assert!(pk_tok.starts_with("est_u_"));
 
@@ -1414,7 +1414,7 @@ async fn passkey_register_ed25519_login_sign_count_replay_and_delete() {
     .await;
     assert_eq!(ok2.status(), StatusCode::OK);
 
-    // 8. Another user (@bob) cannot delete @mikel's passkey -> 403
+    // 8. Another user (@bob) cannot delete @maya's passkey -> 403
     let cross_del = app
         .clone()
         .oneshot(
@@ -1507,7 +1507,7 @@ async fn team_mode_first_boot_admin_bootstrap_and_post_setup_lockout() {
                 .uri("/v1/auth/local-bootstrap")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "secret": secret, "handle": "mikel" }).to_string(),
+                    json!({ "secret": secret, "handle": "maya" }).to_string(),
                 ))
                 .unwrap(),
         )
@@ -1523,7 +1523,7 @@ async fn team_mode_first_boot_admin_bootstrap_and_post_setup_lockout() {
         .expect("should set Secure HttpOnly session cookie");
     assert!(cookie_hdr.contains("HttpOnly") && cookie_hdr.contains("Secure"));
     let body = read_json(resp).await;
-    assert_eq!(body["principal"]["handle"], "mikel");
+    assert_eq!(body["principal"]["handle"], "maya");
     assert_eq!(body["server_role"], "admin");
     assert_eq!(body["credential"]["kind"], "web_session");
     let tok = body["token"].as_str().unwrap().to_string();
@@ -1542,7 +1542,7 @@ async fn team_mode_first_boot_admin_bootstrap_and_post_setup_lockout() {
         .unwrap();
     assert_eq!(me.status(), StatusCode::OK);
     let me_body = read_json(me).await;
-    assert_eq!(me_body["principal"]["handle"], "mikel");
+    assert_eq!(me_body["principal"]["handle"], "maya");
     assert_eq!(me_body["server_role"], "admin");
 
     // 4. Once 1 human exists, even staging a fresh secret MUST reject with 403!
@@ -1599,7 +1599,7 @@ async fn pair_endpoint_supports_lan_tls_public_https_and_localhost_hint() {
         };
         let state = AppState::new(store, cfg);
         let app = build_router(state.clone());
-        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "maya").await;
 
         let resp = app
             .clone()
@@ -1654,7 +1654,7 @@ async fn pair_endpoint_supports_lan_tls_public_https_and_localhost_hint() {
         };
         let state = AppState::new(store, cfg);
         let app = build_router(state.clone());
-        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "maya").await;
 
         let resp = app
             .oneshot(
@@ -1693,7 +1693,7 @@ async fn pair_endpoint_supports_lan_tls_public_https_and_localhost_hint() {
         };
         let state = AppState::new(store, cfg);
         let app = build_router(state.clone());
-        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "maya").await;
 
         let resp = app
             .oneshot(

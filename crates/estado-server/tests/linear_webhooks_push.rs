@@ -64,8 +64,8 @@ fn setup_env() -> TestEnv {
     let owner = storage
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
@@ -87,7 +87,7 @@ fn setup_env() -> TestEnv {
     let agent = storage
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Agent,
-            handle: "mikel/agy-owl".into(),
+            handle: "maya/agy-owl".into(),
             display_name: "Owl".into(),
             owner_principal_id: Some(owner.id.clone()),
             color: None,
@@ -116,14 +116,14 @@ fn setup_env() -> TestEnv {
         .upsert_membership(&actor, &project.id, &other.id, ProjectRole::Member)
         .unwrap();
 
-    // Link immutable external IDs for trusted member `mikel` on GitHub & Linear.
+    // Link immutable external IDs for trusted member `maya` on GitHub & Linear.
     storage
         .link_external_identity(LinkExternalIdentityInput {
             principal_id: owner.id.clone(),
             provider: "github".into(),
             external_user_id: "4242".into(),
-            external_handle: Some("mikel".into()),
-            email: Some("mikel@example.com".into()),
+            external_handle: Some("maya".into()),
+            email: Some("maya@example.com".into()),
             verified: true,
         })
         .unwrap();
@@ -131,9 +131,9 @@ fn setup_env() -> TestEnv {
         .link_external_identity(LinkExternalIdentityInput {
             principal_id: owner.id.clone(),
             provider: "linear".into(),
-            external_user_id: "lin_usr_mikel".into(),
-            external_handle: Some("Mikel".into()),
-            email: Some("mikel@example.com".into()),
+            external_user_id: "lin_usr_maya".into(),
+            external_handle: Some("Maya".into()),
+            email: Some("maya@example.com".into()),
             verified: true,
         })
         .unwrap();
@@ -147,7 +147,7 @@ fn setup_env() -> TestEnv {
             kind: CredentialKind::UserDevice,
             token_prefix: owner_tok.prefix,
             token_hash: owner_tok.hash,
-            name: "mikel-phone".into(),
+            name: "maya-phone".into(),
             scopes: vec!["project:read".into(), "project:write".into()],
             project_id: None,
             session_id: None,
@@ -247,7 +247,7 @@ async fn linear_connector_push_redaction_subtasks_comments_pull_and_complexity_t
         .unwrap();
 
     let transport = MockLinearTransport::new("ENG");
-    transport.set_default_user("lin_usr_mikel", "Mikel");
+    transport.set_default_user("lin_usr_maya", "Maya");
     let cfg = LinearConfig::new("team_eng", "ENG", "lin_api_test_key_1234567890");
     let connector = LinearConnector::new(cfg, transport.clone());
 
@@ -329,7 +329,7 @@ async fn linear_connector_push_redaction_subtasks_comments_pull_and_complexity_t
             &connector,
             &parent.id,
             "msg_01LINEAR_ECHO",
-            "@mikel",
+            "@maya",
             "Deployed to staging with ghp_1234567890abcdefghijklmnop",
         )
         .await
@@ -368,8 +368,8 @@ async fn linear_connector_push_redaction_subtasks_comments_pull_and_complexity_t
         id: "lin_cmt_trusted_human".into(),
         issue_id: push_parent.external_id.clone(),
         body: "Looks solid from Linear!".into(),
-        user_id: "lin_usr_mikel".into(),
-        user_name: "Mikel".into(),
+        user_id: "lin_usr_maya".into(),
+        user_name: "Maya".into(),
         created_at: "2026-12-15T18:11:00Z".into(),
     });
 
@@ -600,7 +600,7 @@ async fn hosted_webhooks_enforce_hmac_quarantine_untrusted_dedupe_and_clamp() {
     // 3. Valid HMAC from TRUSTED project member -> creates canonical task + idempotent dedupe!
     let gh_payload_trusted = serde_json::to_vec(&json!({
         "action": "opened",
-        "sender": { "id": 4242, "login": "mikel" },
+        "sender": { "id": 4242, "login": "maya" },
         "issue": {
             "id": 6001,
             "node_id": "I_trusted_6001",
@@ -610,7 +610,7 @@ async fn hosted_webhooks_enforce_hmac_quarantine_untrusted_dedupe_and_clamp() {
             "body": "Trusted spec from GitHub",
             "state": "open",
             "author_association": "OWNER",
-            "user": { "id": 4242, "login": "mikel" },
+            "user": { "id": 4242, "login": "maya" },
             "labels": [{ "name": "auth" }]
         }
     }))
@@ -670,7 +670,7 @@ async fn hosted_webhooks_enforce_hmac_quarantine_untrusted_dedupe_and_clamp() {
     let lin_close_body = serde_json::to_vec(&json!({
         "action": "create",
         "type": "Issue",
-        "actor": { "id": "lin_usr_mikel", "name": "Mikel" },
+        "actor": { "id": "lin_usr_maya", "name": "Maya" },
         "url": "https://linear.app/acme/issue/ENG-77",
         "webhookTimestamp": 1700000000000i64,
         "data": {
@@ -678,7 +678,7 @@ async fn hosted_webhooks_enforce_hmac_quarantine_untrusted_dedupe_and_clamp() {
             "number": 77,
             "title": "Gated Release Task",
             "description": "Closed remotely on Linear",
-            "creatorId": "lin_usr_mikel",
+            "creatorId": "lin_usr_maya",
             "state": { "name": "Done", "type": "completed" }
         }
     }))
@@ -750,7 +750,7 @@ async fn mobile_push_rbac_calm_tiers_sse_suppression_quiet_hours_and_private_wak
         .unwrap();
     assert_eq!(agent_reg.status(), StatusCode::FORBIDDEN);
 
-    // 2. Register FCM (standard, quiet hours 22..7 UTC), APNs (private_push=true), and Relay devices for mikel!
+    // 2. Register FCM (standard, quiet hours 22..7 UTC), APNs (private_push=true), and Relay devices for maya!
     let fcm_resp = app
         .clone()
         .oneshot(
@@ -763,7 +763,7 @@ async fn mobile_push_rbac_calm_tiers_sse_suppression_quiet_hours_and_private_wak
                     json!({
                         "platform": "fcm",
                         "device_token": "fcm_token_pixel_9",
-                        "device_name": "Mikel Pixel 9",
+                        "device_name": "Maya Pixel 9",
                         "private_push": false,
                         "quiet_start_hour": 22,
                         "quiet_end_hour": 7
@@ -791,7 +791,7 @@ async fn mobile_push_rbac_calm_tiers_sse_suppression_quiet_hours_and_private_wak
                     json!({
                         "platform": "apns",
                         "device_token": "apns_token_iphone_16",
-                        "device_name": "Mikel iPhone",
+                        "device_name": "Maya iPhone",
                         "private_push": true
                     })
                     .to_string(),

@@ -1814,7 +1814,7 @@ mod tests {
                 server_url: "http://127.0.0.1:7421".into(),
                 tls_fingerprint: None,
                 allow_insecure_http: false,
-                owner_handle: "mikel".into(),
+                owner_handle: "maya".into(),
                 enroll_token: "est_e_testtoken".into(),
                 credential_id: "cred_1".into(),
             },
@@ -1837,7 +1837,7 @@ mod tests {
                 .get_by_alias_or_url("http://127.0.0.1:7421/")
                 .unwrap()
                 .owner_handle,
-            "mikel"
+            "maya"
         );
 
         let removed = store

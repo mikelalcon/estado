@@ -60,7 +60,7 @@ fn sample_task(id: &str, code: &str, title: &str) -> Task {
         stall_reason: None,
         stall_question_id: None,
         assignee_principal_id: Some(PrincipalId("prn_agent".into())),
-        created_by_principal_id: Some(PrincipalId("prn_mikel".into())),
+        created_by_principal_id: Some(PrincipalId("prn_maya".into())),
         active_ms_accum: 10_000,
         blocked_ms_accum: 0,
         pace_drift_level: 0,
@@ -879,9 +879,9 @@ async fn runner_daemon_end_to_end_capsule_approval_resume_reset_pause_and_revoke
     let mut cfg = RunnerConfig::new(
         ProjectId("prj_test".into()),
         PrincipalId("prn_agent".into()),
-        "@mikel/codex-fox",
+        "@maya/codex-fox",
         PathBuf::from("/tmp"),
-        TosGuardrailConfig::from_handle("@mikel/codex-fox", PoolMode::OwnerPool, false, false),
+        TosGuardrailConfig::from_handle("@maya/codex-fox", PoolMode::OwnerPool, false, false),
     );
     cfg.lease_renew_interval = Duration::from_millis(25);
     cfg.pull_poll_interval = Duration::from_millis(200);

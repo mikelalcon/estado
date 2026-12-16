@@ -23,8 +23,8 @@ fn build_test_router(dir: &std::path::Path) -> (axum::Router, String) {
     let user = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
@@ -129,7 +129,7 @@ async fn serve_https_pinned_tls_pair_url_and_graceful_shutdown() {
     .unwrap()
     .expect("authenticated GET /v1/auth/me over pinned HTTPS should succeed");
     assert_eq!(me_status, 200);
-    assert_eq!(me_body["principal"]["handle"], serde_json::json!("mikel"));
+    assert_eq!(me_body["principal"]["handle"], serde_json::json!("maya"));
 
     // Unauthenticated call still traverses TLS and gets 401 AuthRejected.
     let unauth_client = good_client.clone();
@@ -196,8 +196,8 @@ async fn serve_dual_http_and_pinned_https_share_state_and_shut_down_cleanly() {
     let user = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: None,
         })
@@ -314,7 +314,7 @@ async fn serve_dual_http_and_pinned_https_share_state_and_shut_down_cleanly() {
     assert_eq!(ex_status, 200);
     let phone_tok = ex_body["token"].as_str().unwrap().to_string();
     assert!(phone_tok.starts_with("est_u_"));
-    assert_eq!(ex_body["principal"]["handle"], serde_json::json!("mikel"));
+    assert_eq!(ex_body["principal"]["handle"], serde_json::json!("maya"));
 
     // 3. Verify the phone's newly minted token works on GET /v1/auth/me over pinned HTTPS.
     let (me_status, me_body) = tokio::task::spawn_blocking(move || {
@@ -326,7 +326,7 @@ async fn serve_dual_http_and_pinned_https_share_state_and_shut_down_cleanly() {
     .unwrap()
     .expect("GET /v1/auth/me over pinned HTTPS should succeed");
     assert_eq!(me_status, 200);
-    assert_eq!(me_body["principal"]["handle"], serde_json::json!("mikel"));
+    assert_eq!(me_body["principal"]["handle"], serde_json::json!("maya"));
 
     // 4. Graceful shutdown terminates both HTTP and HTTPS listeners cleanly.
     shutdown_tx.send(true).unwrap();

@@ -50,8 +50,8 @@ fn setup_fixture() -> TestFixture {
     let admin = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Human,
-            handle: "mikel".into(),
-            display_name: "Mikel".into(),
+            handle: "maya".into(),
+            display_name: "Maya".into(),
             owner_principal_id: None,
             color: Some("emerald".into()),
         })
@@ -83,7 +83,7 @@ fn setup_fixture() -> TestFixture {
     let agent = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Agent,
-            handle: "mikel/agy-owl".into(),
+            handle: "maya/agy-owl".into(),
             display_name: "Agy Owl".into(),
             owner_principal_id: Some(admin.id.clone()),
             color: Some("violet".into()),
@@ -93,7 +93,7 @@ fn setup_fixture() -> TestFixture {
     let coord = store
         .ensure_principal(EnsurePrincipalInput {
             kind: PrincipalKind::Agent,
-            handle: "mikel/agy-coord".into(),
+            handle: "maya/agy-coord".into(),
             display_name: "Agy Coordinator".into(),
             owner_principal_id: Some(admin.id.clone()),
             color: Some("rose".into()),
@@ -319,7 +319,7 @@ async fn zero_agent_room_firehose_and_thread_subscription_lifecycle() {
     assert_eq!(st, StatusCode::CREATED);
     let thread_id = thread["id"].as_str().unwrap();
 
-    // 2. Post message without mentioning @mikel/agy-owl (even with @all -> humans only!).
+    // 2. Post message without mentioning @maya/agy-owl (even with @all -> humans only!).
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -341,7 +341,7 @@ async fn zero_agent_room_firehose_and_thread_subscription_lifecycle() {
     assert_eq!(alex_inbox["counts"]["blocking"], 1);
     assert_eq!(alex_inbox["blocking"][0]["kind"], "message.mention");
 
-    // 3. Post message mentioning @agy-owl via shorthand -> resolves to @mikel/agy-owl, auto-subscribes & delivers!
+    // 3. Post message mentioning @agy-owl via shorthand -> resolves to @maya/agy-owl, auto-subscribes & delivers!
     let (st, msg2) = send_json(
         &app,
         Method::POST,
@@ -354,7 +354,7 @@ async fn zero_agent_room_firehose_and_thread_subscription_lifecycle() {
     let mentions = msg2["mentions"].as_array().unwrap();
     assert!(
         mentions.iter().any(|m| m.as_str() == Some(&fx.agent.id.0)),
-        "shorthand @agy-owl must resolve to mikel/agy-owl principal_id"
+        "shorthand @agy-owl must resolve to maya/agy-owl principal_id"
     );
 
     let (st, owl_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
@@ -363,7 +363,7 @@ async fn zero_agent_room_firehose_and_thread_subscription_lifecycle() {
     assert_eq!(owl_inbox["counts"]["total"], 1);
     let first_item_id = owl_inbox["blocking"][0]["id"].as_str().unwrap().to_string();
 
-    // 4. Subsequent unmentioned reply in THAT SAME thread delivers to @mikel/agy-owl (ready_fyi).
+    // 4. Subsequent unmentioned reply in THAT SAME thread delivers to @maya/agy-owl (ready_fyi).
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -380,7 +380,7 @@ async fn zero_agent_room_firehose_and_thread_subscription_lifecycle() {
     assert_eq!(owl_inbox["counts"]["ready_fyi"], 1);
     assert_eq!(owl_inbox["counts"]["total"], 2);
 
-    // 5. @mikel/agy-owl leaves the thread -> further unmentioned replies do NOT enter its inbox!
+    // 5. @maya/agy-owl leaves the thread -> further unmentioned replies do NOT enter its inbox!
     let (st, sub) = send_json(
         &app,
         Method::PUT,

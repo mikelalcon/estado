@@ -91,7 +91,6 @@ function consumeBootstrapFragment(): string | null {
 }
 
 let pendingBootstrapSecret: string | null = consumeBootstrapFragment();
-let activeBootstrapPromise: Promise<AuthMeResponse> | null = null;
 
 export function App() {
   const [liveTransport] = useState<EstadoTransport>(() => createTransport());
@@ -99,12 +98,9 @@ export function App() {
 
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const [booting, setBooting] = useState(true);
-  const [bootstrapping, setBootstrapping] = useState(
-    Boolean(pendingBootstrapSecret),
-  );
   const [bootstrapSecretFallback, setBootstrapSecretFallback] = useState<
     string | null
-  >(null);
+  >(() => pendingBootstrapSecret);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isDeviceRoute, setIsDeviceRoute] = useState<boolean>(
     () =>
@@ -289,53 +285,19 @@ export function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, [projects]);
 
-  // Initial auth probe & automatic /bootstrap#secret=<raw> fragment exchange
+  // Initial auth probe (never auto-submit /bootstrap#secret without letting the admin choose a handle)
   const checkAuth = useCallback(
     async (activeTransport: EstadoTransport) => {
       setBooting(true);
       setAuthError(null);
-      const fragmentSecret = pendingBootstrapSecret;
-      if (fragmentSecret && !activeTransport.isDemo) {
-        setBootstrapping(true);
-        try {
-          activeBootstrapPromise ??= activeTransport.localBootstrap({
-            secret: fragmentSecret,
-          });
-          const me = await activeBootstrapPromise;
-          pendingBootstrapSecret = null;
-          activeBootstrapPromise = null;
-          setBootstrapSecretFallback(null);
-          setAuth(me);
-          return;
-        } catch (err) {
-          pendingBootstrapSecret = null;
-          activeBootstrapPromise = null;
-          // If already authenticated, proceed cleanly; otherwise fall back to AuthScreen
-          try {
-            const existing = await activeTransport.getAuthMe();
-            if (existing) {
-              setAuth(existing);
-              return;
-            }
-          } catch {
-            // Fall through to show bootstrap error
-          }
-          setAuth(null);
-          setBootstrapSecretFallback(fragmentSecret);
-          setAuthError(
-            err instanceof Error
-              ? err.message
-              : "First-time server bootstrap failed.",
-          );
-          return;
-        } finally {
-          setBootstrapping(false);
-          setBooting(false);
-        }
-      }
-
       try {
         const me = await activeTransport.getAuthMe();
+        if (me) {
+          pendingBootstrapSecret = null;
+          setBootstrapSecretFallback(null);
+        } else if (pendingBootstrapSecret && !activeTransport.isDemo) {
+          setBootstrapSecretFallback(pendingBootstrapSecret);
+        }
         setAuth(me);
       } catch (err) {
         setAuth(null);
@@ -693,15 +655,11 @@ export function App() {
     setAuth(null);
   };
 
-  if (booting || bootstrapping) {
+  if (booting) {
     return (
       <div className="flex h-full min-h-screen w-full flex-col items-center justify-center gap-2.5 bg-zinc-950 text-xs text-zinc-400">
         <Loader2 className="h-5 w-5 animate-spin text-emerald-400" />
-        <span>
-          {bootstrapping
-            ? "Completing first-time server setup..."
-            : "Connecting to Estado..."}
-        </span>
+        <span>Connecting to Estado...</span>
       </div>
     );
   }
