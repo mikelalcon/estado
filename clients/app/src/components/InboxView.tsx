@@ -19,12 +19,15 @@ import {
 } from "lucide-react";
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
+import { EntityChatPanel } from "./EntityChatPanel";
 import type {
+  AgentRosterEntry,
   ApprovalVerdict,
   CalmInboxResponse,
   EntityKind,
   InboxItem,
   PickHistoryEntry,
+  Principal,
   Question,
 } from "../types/estado";
 
@@ -33,6 +36,9 @@ interface InboxViewProps {
   projectId: string;
   inbox: CalmInboxResponse;
   questions: Question[];
+  currentPrincipal: Principal;
+  agents: AgentRosterEntry[];
+  liveTick?: number;
   onRefresh: () => Promise<void>;
   onOpenThread?: (threadId: string) => void;
   onOpenTask?: (taskId: string) => void;
@@ -53,10 +59,16 @@ export function InboxView({
   projectId,
   inbox,
   questions,
+  currentPrincipal,
+  agents,
+  liveTick = 0,
   onRefresh,
   onOpenThread,
   onOpenTask,
 }: InboxViewProps) {
+  const [openQuestionChatIds, setOpenQuestionChatIds] = useState<
+    Record<string, boolean>
+  >({});
   const [backgroundOpen, setBackgroundOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
@@ -937,7 +949,38 @@ export function InboxView({
                     >
                       Answer
                     </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenQuestionChatIds((prev) => ({
+                          ...prev,
+                          [q.id]: !prev[q.id],
+                        }))
+                      }
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs transition ${
+                        openQuestionChatIds[q.id]
+                          ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                          : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                      }`}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5" />
+                      Chat
+                    </button>
                   </form>
+                  {openQuestionChatIds[q.id] && (
+                    <EntityChatPanel
+                      transport={transport}
+                      projectId={q.project_id || projectId}
+                      entityKind="question"
+                      entityId={q.id}
+                      entityLabel={`Q${q.num}`}
+                      currentPrincipal={currentPrincipal}
+                      agents={agents}
+                      liveTick={liveTick}
+                      compact
+                      onMessageSent={() => void onRefresh()}
+                    />
+                  )}
                 </div>
               );
             })}

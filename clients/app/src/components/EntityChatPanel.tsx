@@ -1,0 +1,274 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Loader2, MessageSquare, Send } from "lucide-react";
+import { participantTheme } from "../lib/chatColors";
+import {
+  buildMentionCandidates,
+  formatRelativeTime,
+  type MentionCandidate,
+} from "../lib/workflow";
+import type { EstadoTransport } from "../transport/types";
+import type {
+  AgentRosterEntry,
+  EntityKind,
+  Message,
+  Principal,
+  Thread,
+} from "../types/estado";
+
+interface EntityChatPanelProps {
+  transport: EstadoTransport;
+  projectId: string;
+  entityKind: EntityKind;
+  entityId: string;
+  entityLabel: string;
+  currentPrincipal: Principal;
+  agents: AgentRosterEntry[];
+  liveTick?: number;
+  compact?: boolean;
+  onMessageSent?: () => void;
+}
+
+export function EntityChatPanel({
+  transport,
+  projectId,
+  entityKind,
+  entityId,
+  entityLabel,
+  currentPrincipal,
+  agents,
+  liveTick = 0,
+  compact = false,
+  onMessageSent,
+}: EntityChatPanelProps) {
+  const [thread, setThread] = useState<Thread | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [draft, setDraft] = useState("");
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    void (async () => {
+      try {
+        const th = await transport.ensureEntityThread(
+          projectId,
+          entityKind,
+          entityId,
+        );
+        if (cancelled) return;
+        setThread(th);
+        const msgs = await transport.listMessages(projectId, th.id);
+        if (cancelled) return;
+        setMessages(msgs);
+      } catch (err) {
+        if (!cancelled) {
+          setError(
+            err instanceof Error ? err.message : "Failed to load entity chat",
+          );
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [transport, projectId, entityKind, entityId]);
+
+  useEffect(() => {
+    if (!thread || liveTick === 0) return;
+    void transport
+      .listMessages(projectId, thread.id)
+      .then((msgs) => setMessages(msgs))
+      .catch(() => {});
+  }, [transport, projectId, thread, liveTick]);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages.length]);
+
+  const principalLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    map.set(currentPrincipal.id, `@${currentPrincipal.handle}`);
+    for (const a of agents) {
+      map.set(a.principal_id, `@${a.handle}`);
+    }
+    return map;
+  }, [agents, currentPrincipal]);
+
+  const mentionCandidates: MentionCandidate[] = useMemo(() => {
+    if (mentionQuery === null) return [];
+    return buildMentionCandidates(mentionQuery, agents, [
+      {
+        handle: currentPrincipal.handle,
+        display_name: currentPrincipal.display_name,
+      },
+    ]).slice(0, 6);
+  }, [mentionQuery, agents, currentPrincipal]);
+
+  const handleDraftChange = (val: string) => {
+    setDraft(val);
+    const match = val.match(/(?:^|\s)@([a-zA-Z0-9_/-]*)$/);
+    setMentionQuery(match ? match[1] : null);
+  };
+
+  const insertMention = (token: string) => {
+    setDraft((prev) => prev.replace(/(^|\s)@[a-zA-Z0-9_/-]*$/, `$1${token} `));
+    setMentionQuery(null);
+  };
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const body = draft.trim();
+    if (!body || !thread) return;
+    setSending(true);
+    setError(null);
+    try {
+      await transport.postMessage(projectId, thread.id, body);
+      setDraft("");
+      setMentionQuery(null);
+      const msgs = await transport.listMessages(projectId, thread.id);
+      setMessages(msgs);
+      onMessageSent?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to send message");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <div className="rounded-lg border border-zinc-800/90 bg-zinc-950/80">
+      <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2">
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+          <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
+          Chat on {entityLabel}
+          {messages.length > 0 && (
+            <span className="rounded-full bg-zinc-800 px-1.5 py-0.2 font-mono text-[10px] text-zinc-400 tabular-nums">
+              {messages.length}
+            </span>
+          )}
+        </span>
+        <span className="text-[10px] text-zinc-500">
+          Mention <span className="font-mono text-zinc-400">@coordinator</span>{" "}
+          or <span className="font-mono text-zinc-400">@agent</span>
+        </span>
+      </div>
+
+      {error && (
+        <div className="border-b border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-200">
+          {error}
+        </div>
+      )}
+
+      <div
+        className={`space-y-2 overflow-y-auto px-3 py-2.5 ${
+          compact ? "max-h-48" : "max-h-72"
+        }`}
+      >
+        {loading ? (
+          <div className="flex items-center gap-2 py-4 text-xs text-zinc-500">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            Loading thread...
+          </div>
+        ) : messages.length === 0 ? (
+          <div className="py-3 text-center text-[11px] text-zinc-500">
+            No messages on {entityLabel} yet. Start a discussion or{" "}
+            <span className="font-mono text-zinc-400">@mention</span> an agent.
+          </div>
+        ) : (
+          messages.map((msg) => {
+            const author =
+              (msg.author_principal_id &&
+                principalLabelById.get(msg.author_principal_id)) ||
+              "system";
+            const isSelf = msg.author_principal_id === currentPrincipal.id;
+            const theme = participantTheme(
+              msg.author_principal_id,
+              currentPrincipal.id,
+            );
+            return (
+              <div
+                key={msg.id}
+                className={`rounded-md border px-2.5 py-2 ${theme.card}`}
+              >
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`font-mono text-[11px] font-semibold ${theme.handle}`}
+                  >
+                    {author}
+                  </span>
+                  {isSelf && (
+                    <span className="rounded bg-sky-500/15 px-1 py-0.2 text-[9px] font-medium uppercase tracking-wider text-sky-300">
+                      you
+                    </span>
+                  )}
+                  <span className="text-[10px] text-zinc-500 tabular-nums">
+                    {formatRelativeTime(msg.created_at_ms)}
+                  </span>
+                </div>
+                <p
+                  className={`mt-1 whitespace-pre-wrap text-xs leading-relaxed ${theme.body}`}
+                >
+                  {msg.body}
+                </p>
+              </div>
+            );
+          })
+        )}
+        <div ref={endRef} />
+      </div>
+
+      <div className="relative border-t border-zinc-800/80 p-2.5">
+        {mentionQuery !== null && mentionCandidates.length > 0 && (
+          <div className="absolute bottom-14 left-2.5 z-30 w-64 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 shadow-2xl">
+            <div className="divide-y divide-zinc-900">
+              {mentionCandidates.map((cand) => (
+                <button
+                  key={cand.token}
+                  type="button"
+                  onClick={() => insertMention(cand.token)}
+                  className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs hover:bg-zinc-900"
+                >
+                  <span className="font-mono text-emerald-300">
+                    {cand.token}
+                  </span>
+                  <span className="truncate pl-2 text-[10px] text-zinc-500">
+                    {cand.label}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <form onSubmit={handleSend} className="flex items-end gap-2">
+          <textarea
+            rows={2}
+            value={draft}
+            onChange={(e) => handleDraftChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void handleSend(e);
+              }
+            }}
+            placeholder={`Message ${entityLabel}... (Enter to send, @ to mention)`}
+            className="min-h-[42px] max-h-28 flex-1 resize-y rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={sending || !draft.trim() || !thread}
+            className="inline-flex h-[42px] shrink-0 items-center gap-1 rounded-md bg-zinc-100 px-3 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-40"
+          >
+            <Send className="h-3.5 w-3.5" />
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}

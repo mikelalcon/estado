@@ -20,9 +20,11 @@ import {
   type BucketedTask,
 } from "../lib/workflow";
 import { ApiHttpError, type EstadoTransport } from "../transport/types";
+import { EntityChatPanel } from "./EntityChatPanel";
 import type {
   AgentRosterEntry,
   Epic,
+  Principal,
   Question,
   Task,
   TaskSize,
@@ -36,6 +38,8 @@ interface BoardViewProps {
   epics: Epic[];
   questions: Question[];
   agents: AgentRosterEntry[];
+  currentPrincipal: Principal;
+  liveTick?: number;
   selectedTaskId: string | null;
   onSelectTask: (taskId: string | null) => void;
   onRefresh: () => Promise<void>;
@@ -85,6 +89,8 @@ export function BoardView({
   epics,
   questions,
   agents,
+  currentPrincipal,
+  liveTick = 0,
   selectedTaskId,
   onSelectTask,
   onRefresh,
@@ -910,19 +916,32 @@ export function BoardView({
               </div>
             )}
 
-            {/* Entity Thread shortcut */}
-            <div className="border-t border-zinc-800/80 pt-3 flex items-center justify-between">
-              <span className="text-[11px] text-zinc-500">
-                Updated {formatRelativeTime(activeDetailTask.updated_at_ms)}
-              </span>
-              <button
-                type="button"
-                onClick={() => onOpenEntityThread(activeDetailTask)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
-              >
-                <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
-                Open Task Thread
-              </button>
+            {/* Inline Task Entity Chat */}
+            <div className="border-t border-zinc-800/80 pt-3 space-y-2">
+              <EntityChatPanel
+                transport={transport}
+                projectId={projectId}
+                entityKind="task"
+                entityId={activeDetailTask.id}
+                entityLabel={`Task #${activeDetailTask.code}`}
+                currentPrincipal={currentPrincipal}
+                agents={agents}
+                liveTick={liveTick}
+                onMessageSent={() => void onRefresh()}
+              />
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-[11px] text-zinc-500">
+                  Updated {formatRelativeTime(activeDetailTask.updated_at_ms)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onOpenEntityThread(activeDetailTask)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1 text-[11px] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                >
+                  <MessageSquare className="h-3 w-3 text-indigo-400" />
+                  Pop out to Rooms
+                </button>
+              </div>
             </div>
           </div>
         </div>

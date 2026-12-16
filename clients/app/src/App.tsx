@@ -1265,6 +1265,9 @@ export function App() {
                 projectId={activeProjectId ?? ""}
                 inbox={inbox}
                 questions={questions}
+                currentPrincipal={auth.principal}
+                agents={agents}
+                liveTick={liveInboxTick}
                 onRefresh={() => refreshWorkspace()}
                 onOpenThread={(tid) => {
                   setFocusThreadId(tid);
@@ -1297,6 +1300,8 @@ export function App() {
                 epics={overview.epics}
                 questions={questions}
                 agents={agents}
+                currentPrincipal={auth.principal}
+                liveTick={liveInboxTick}
                 selectedTaskId={selectedTaskId}
                 onSelectTask={setSelectedTaskId}
                 onRefresh={() => refreshWorkspace()}
