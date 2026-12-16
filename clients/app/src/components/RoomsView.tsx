@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { participantTheme } from "../lib/chatColors";
+import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
   buildMentionCandidates,
   formatRelativeTime,
@@ -250,6 +250,18 @@ export function RoomsView({
     }
     return map;
   }, [agents, currentPrincipal]);
+
+  const themeByPrincipalId = useMemo(
+    () =>
+      buildParticipantThemeMap(
+        [
+          ...agents.map((a) => a.principal_id),
+          ...messages.map((m) => m.author_principal_id),
+        ],
+        currentPrincipal.id,
+      ),
+    [agents, messages, currentPrincipal.id],
+  );
 
   const subscribedAgents = useMemo(() => {
     const subIds = new Set(
@@ -625,6 +637,7 @@ export function RoomsView({
                     const chipTheme = participantTheme(
                       a.principal_id,
                       currentPrincipal.id,
+                      themeByPrincipalId,
                     );
                     return (
                       <span
@@ -664,6 +677,7 @@ export function RoomsView({
                 const theme = participantTheme(
                   msg.author_principal_id,
                   currentPrincipal.id,
+                  themeByPrincipalId,
                 );
 
                 return (
@@ -679,7 +693,7 @@ export function RoomsView({
                           {author}
                         </span>
                         {isSelf && (
-                          <span className="rounded bg-sky-500/15 px-1 py-0.2 text-[9px] font-medium uppercase tracking-wider text-sky-300">
+                          <span className="rounded bg-blue-500/20 px-1 py-0.2 text-[9px] font-medium uppercase tracking-wider text-blue-200">
                             you
                           </span>
                         )}

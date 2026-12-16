@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, MessageSquare, Send } from "lucide-react";
-import { participantTheme } from "../lib/chatColors";
+import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
   buildMentionCandidates,
   formatRelativeTime,
@@ -101,6 +101,18 @@ export function EntityChatPanel({
     return map;
   }, [agents, currentPrincipal]);
 
+  const themeByPrincipalId = useMemo(
+    () =>
+      buildParticipantThemeMap(
+        [
+          ...agents.map((a) => a.principal_id),
+          ...messages.map((m) => m.author_principal_id),
+        ],
+        currentPrincipal.id,
+      ),
+    [agents, messages, currentPrincipal.id],
+  );
+
   const mentionCandidates: MentionCandidate[] = useMemo(() => {
     if (mentionQuery === null) return [];
     return buildMentionCandidates(mentionQuery, agents, [
@@ -191,6 +203,7 @@ export function EntityChatPanel({
             const theme = participantTheme(
               msg.author_principal_id,
               currentPrincipal.id,
+              themeByPrincipalId,
             );
             return (
               <div
@@ -204,7 +217,7 @@ export function EntityChatPanel({
                     {author}
                   </span>
                   {isSelf && (
-                    <span className="rounded bg-sky-500/15 px-1 py-0.2 text-[9px] font-medium uppercase tracking-wider text-sky-300">
+                    <span className="rounded bg-blue-500/20 px-1 py-0.2 text-[9px] font-medium uppercase tracking-wider text-blue-200">
                       you
                     </span>
                   )}
