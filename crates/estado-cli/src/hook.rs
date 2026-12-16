@@ -236,10 +236,17 @@ pub fn run_hook(agent_raw: &str, event_raw: &str) {
         }
     };
 
-    // Reuse an existing session for this conversation or enroll a fresh est_a_ session.
+    let auto_join_enabled = std::env::var("ESTADO_AUTO_JOIN")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    // Opt-in by default: resume an already-joined conversation session, or auto-enroll
+    // ONLY when ESTADO_AUTO_JOIN=1 is explicitly set. That prevents ghost agents when
+    // opening an agent for a quick question, and lets users explicitly say
+    // "join estado project <slug> as <role>" from any folder.
     let session = match find_agent_session(&resolved, &opts, None) {
         Ok(Some((_, sess))) => sess,
-        Ok(None) => match enroll_agent_session(
+        Ok(None) if auto_join_enabled => match enroll_agent_session(
             &resolved,
             &opts,
             EnrollParams {
@@ -259,6 +266,7 @@ pub fn run_hook(agent_raw: &str, event_raw: &str) {
                 return;
             }
         },
+        Ok(None) => return,
         Err(e) => {
             if debug {
                 eprintln!("[estado hook] find_agent_session failed: {}", e.message);

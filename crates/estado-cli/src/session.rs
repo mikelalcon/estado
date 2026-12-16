@@ -1111,9 +1111,11 @@ pub fn enroll_agent_session(
         .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
         .map(|p| p.display().to_string());
 
+    let role_lower = params.role.trim().to_ascii_lowercase();
     let mut payload = json!({
         "tool": tool,
-        "role_profile": params.role.trim().to_ascii_lowercase(),
+        "role_profile": role_lower,
+        "claim_coordinator": role_lower == "coordinator",
         "pool_mode": normalize_pool_mode_str(&params.pool)?,
         "max_concurrent_tasks": params.max_concurrent.max(1),
         "capabilities": [tool],

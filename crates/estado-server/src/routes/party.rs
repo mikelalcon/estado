@@ -167,6 +167,8 @@ struct JoinAgentReq {
     worktree_path: Option<String>,
     #[serde(default)]
     subagent_ro: bool,
+    #[serde(default)]
+    claim_coordinator: bool,
     parent_session_id: Option<String>,
     #[serde(default)]
     scopes: Vec<String>,
@@ -308,7 +310,7 @@ async fn join_agent(
             let max_concurrent_tasks = req.max_concurrent_tasks.unwrap_or(1);
             let delivery_mode = req.delivery_mode.unwrap_or(DeliveryMode::Push);
 
-            let agent = store.upsert_project_agent(
+            let mut agent = store.upsert_project_agent(
                 &actor,
                 UpsertProjectAgentInput {
                     project_id: pid.clone(),
@@ -325,6 +327,12 @@ async fn join_agent(
                     worktree_path: req.worktree_path,
                 },
             )?;
+            if req.claim_coordinator && role_profile == AgentRoleProfile::Coordinator {
+                let _ = store.set_project_coordinator(&actor, &pid, &principal.id, None)?;
+                if let Some(promoted) = store.get_project_agent(&pid, &principal.id)? {
+                    agent = promoted;
+                }
+            }
 
             let raw_scopes = if req.scopes.is_empty() {
                 match role_profile {

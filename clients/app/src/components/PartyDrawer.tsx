@@ -510,7 +510,7 @@ export function PartyDrawer({
       <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
         <div className="rounded-md border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
           <div className="font-medium text-zinc-200">
-            Connect agents from any laptop (local or remote):
+            Connect agents from any laptop or folder:
           </div>
           <ol className="mt-1 list-decimal space-y-0.5 pl-4">
             <li>
@@ -524,12 +524,14 @@ export function PartyDrawer({
               </code>
             </li>
             <li>
-              Open Agy, Claude Code, or Codex in this repo — it auto-joins on
-              session start (or run{" "}
-              <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
-                estado join
-              </code>
-              ).
+              Tell any Agy, Claude Code, or Codex session:{" "}
+              <span className="italic text-zinc-200">
+                &ldquo;join estado project {projectName || projectId} as
+                coordinator&rdquo;
+              </span>{" "}
+              (or <code className="font-mono text-[10px] text-zinc-300">worker</code> /{" "}
+              <code className="font-mono text-[10px] text-zinc-300">reviewer</code> /{" "}
+              <code className="font-mono text-[10px] text-zinc-300">analyst</code>).
             </li>
           </ol>
         </div>
@@ -980,14 +982,17 @@ export function PartyDrawer({
               No active agents joined
             </div>
             <p className="mt-1 text-[11px] text-zinc-500">
-              Run{" "}
-              <code className="font-mono text-zinc-300">estado install</code>{" "}
-              and{" "}
+              Once paired (
+              <code className="font-mono text-zinc-300">estado install</code> +{" "}
               <code className="font-mono text-zinc-300">
                 estado login {serverOrigin}
-              </code>{" "}
-              once on your laptop, then open Agy/Claude/Codex in this repo — it
-              appears here automatically.
+              </code>
+              ), tell any agent in any folder:{" "}
+              <span className="italic text-zinc-300">
+                &ldquo;join estado project {projectName || projectId} as
+                coordinator&rdquo;
+              </span>
+              .
             </p>
             {!showAddForm && (
               <button
@@ -1121,8 +1126,9 @@ export function PartyDrawer({
                         <InfoTooltip label="Agent Role Profile details">
                           <span className="font-semibold text-zinc-100">worker</span>: builds tasks ·{" "}
                           <span className="font-semibold text-zinc-100">coordinator</span>: leads dispatch &amp; patrol ·{" "}
-                          <span className="font-semibold text-zinc-100">reviewer / security / reliability</span>: verifies harness gates ·{" "}
-                          <span className="font-semibold text-zinc-100">analyst</span>: read-only performance insights.
+                          <span className="font-semibold text-zinc-100">reviewer</span>: verifies harness gates ·{" "}
+                          <span className="font-semibold text-zinc-100">analyst</span>: read-only performance insights ·{" "}
+                          <span className="font-semibold text-zinc-100">generalist</span>: flexible execution.
                         </InfoTooltip>
                       </span>
                       <select
@@ -1144,9 +1150,8 @@ export function PartyDrawer({
                         <option value="worker">worker</option>
                         <option value="coordinator">coordinator</option>
                         <option value="reviewer">reviewer</option>
-                        <option value="security_reviewer">security_reviewer</option>
-                        <option value="reliability_reviewer">reliability_reviewer</option>
                         <option value="analyst">analyst</option>
+                        <option value="generalist">generalist</option>
                       </select>
                     </div>
 

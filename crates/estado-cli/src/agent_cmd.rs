@@ -159,9 +159,9 @@ pub fn cmd_login(
     );
     println!();
     println!("Next steps:");
-    println!("  1. Run `estado install` once to wire up Agy, Claude Code, and Codex.");
-    println!("  2. Open an agent in any tracked project folder — it joins automatically,");
-    println!("     or run `estado join --tool <agy|claude|codex>` manually.");
+    println!("  1. Run `estado install` once so Agy, Claude Code, and Codex know the `estado` skill.");
+    println!("  2. Tell any agent (from any folder): \"join estado project <slug> as <worker|coordinator|reviewer|analyst>\"");
+    println!("     (or set ESTADO_AUTO_JOIN=1 to auto-join on session start).");
     Ok(())
 }
 
@@ -337,9 +337,27 @@ pub fn cmd_join(opts: &GlobalOpts, args: JoinArgs) -> CliResult<()> {
             .pointer("/agent/pool_mode")
             .and_then(Value::as_str)
             .unwrap_or("owner_pool");
+        let is_coord = resp
+            .pointer("/agent/is_coordinator")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let coord_tag = if is_coord { " [coordinator]" } else { "" };
         println!(
-            "Joined '{}' as @{} ({role}, {pool}, {:?}, session={}) — online",
+            "Joined '{}' as @{}{coord_tag} ({role}, {pool}, {:?}, session={}) — online",
             resolved.name, sess.handle, sess.delivery_mode, sess.session_key
+        );
+        let proj_flag = if opts.project.is_some() {
+            format!(" --project {}", resolved.slug)
+        } else {
+            String::new()
+        };
+        let srv_flag = match opts.server.as_deref() {
+            Some(s) => format!(" --server {s}"),
+            None => String::new(),
+        };
+        println!(
+            "Next: estado{srv_flag}{proj_flag} wait --as {}  (or `estado{srv_flag}{proj_flag} next --as {}`)",
+            sess.handle, sess.handle
         );
     }
     Ok(())

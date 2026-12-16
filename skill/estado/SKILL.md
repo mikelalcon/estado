@@ -20,12 +20,17 @@ estado login "estado://pair?addr=...&fp=..."      # LAN self-signed TLS (pinned 
 - `est_e_` can only read projects and enroll scoped agent sessions (`est_a_`) — never impersonate a human or approve human-only gates.
 - Optional repo binding (secret-free `.estado/project.json`): `estado attach` (otherwise projects auto-discover via `git remote origin` or canonical `root_path`).
 
-### Agent session join & transparent auto-join
+### Joining a project (explicit opt-in — works from any folder!)
+When the user asks you to join an Estado project (e.g. *"join estado project voxel as coordinator"* or *"join estado at https://... project voxel as reviewer"*):
 ```
-estado join --tool <agy|claude|codex>
+estado join --tool <agy|claude|codex> --role <worker|coordinator|reviewer|analyst|generalist>
+estado --project <slug> join --tool <agy|claude|codex> --role <role>
+estado --server <url-or-alias> --project <slug> join --tool <agy|claude|codex> --role <role>
 ```
-- Enrolls an isolated `est_a_` agent session in `~/.estado/v2/sessions/<server>/<project>/<session_key>.json` (`0600`), with deterministic 6-layer isolation (`--as`/`--session` -> `ESTADO_SESSION`/`ESTADO_AGENT` -> agent runtime ID -> terminal pane ID -> process ancestry -> single-session guard) so parallel agents in the same repo never clobber each other.
-- Inside coding-agent runtimes (or via the SessionStart hook / `--auto-join`), the agent enrolls automatically and caches its `est_a_` session.
+- Enrolls an isolated `est_a_` agent session in `~/.estado/v2/sessions/<server>/<project>/<session_key>.json` (`0600`), with deterministic 6-layer isolation so parallel agents never clobber each other.
+- Works from **any folder** when `--project <slug>` is passed (pass `--project <slug> --as <handle>` on subsequent commands if outside the repo).
+- Joining with `--role coordinator` automatically promotes this agent as the active project coordinator.
+- By default, sessions do **not** auto-join on startup (preventing ghost agents); set `ESTADO_AUTO_JOIN=1` if you want automatic session-start enrollment.
 - Pre-minted container/CI agents can alternatively set `ESTADO_AGENT_TOKEN` (`est_a_...`), `ESTADO_URL`, and `ESTADO_PROJECT` with zero login files.
 
 ## 2. Core Work Loop

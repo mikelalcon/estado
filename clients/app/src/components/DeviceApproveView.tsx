@@ -57,7 +57,7 @@ const ALL_POOLS: Array<{ value: PoolMode; label: string; hint: string }> = [
 ];
 
 const DEFAULT_SPAWNER_POLICY: SpawnerPolicy = {
-  allowed_roles: ["worker", "reviewer", "coordinator", "generalist"],
+  allowed_roles: ["worker", "coordinator", "reviewer", "analyst", "generalist"],
   allowed_pools: ["owner_pool", "manual"],
   max_session_ttl_secs: 43_200,
   max_active_sessions: 10,

@@ -452,8 +452,9 @@ impl FromStr for CredentialKind {
 fn default_spawner_allowed_roles() -> Vec<AgentRoleProfile> {
     vec![
         AgentRoleProfile::Worker,
-        AgentRoleProfile::Reviewer,
         AgentRoleProfile::Coordinator,
+        AgentRoleProfile::Reviewer,
+        AgentRoleProfile::Analyst,
         AgentRoleProfile::Generalist,
     ]
 }
