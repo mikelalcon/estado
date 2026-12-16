@@ -10,6 +10,20 @@ use std::path::{Component, Path, PathBuf};
 
 const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
+include!(concat!(env!("OUT_DIR"), "/embedded_web_assets.rs"));
+
+/// True when `clients/app/dist-web` assets were compiled into this binary.
+pub fn has_embedded_web_assets() -> bool {
+    !EMBEDDED_WEB_ASSETS.is_empty()
+}
+
+fn find_embedded_asset(rel_slash: &str) -> Option<&'static [u8]> {
+    EMBEDDED_WEB_ASSETS
+        .iter()
+        .find(|(path, _)| *path == rel_slash)
+        .map(|(_, bytes)| *bytes)
+}
+
 /// Resolve the active Web PWA dist directory (`ESTADO_WEB_DIR` env override -> `config.web_dist_dir`).
 pub fn resolve_web_root(state: &AppState) -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("ESTADO_WEB_DIR") {
@@ -120,46 +134,70 @@ pub async fn serve_web_fallback(State(state): State<AppState>, req: Request<Body
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
 
-    let Some(root) = resolve_web_root(&state) else {
+    if state.config.disable_web {
         return (
             StatusCode::NOT_FOUND,
-            "Estado Web PWA assets are not configured (set ESTADO_WEB_DIR or build clients/app)",
+            "Estado Web UI is disabled (--no-web)",
         )
             .into_response();
-    };
-
-    let Ok(canon_root) = std::fs::canonicalize(&root) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    }
 
     let Some(rel) = sanitize_relative_path(raw_path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-
-    let candidate = canon_root.join(&rel);
-    if let Ok(canon_cand) = std::fs::canonicalize(&candidate)
-        && canon_cand.starts_with(&canon_root)
-        && canon_cand.is_file()
-        && let Ok(bytes) = std::fs::read(&canon_cand)
-    {
-        let rel_str = rel.to_string_lossy();
-        return build_file_response(bytes, &canon_cand, &rel_str);
-    }
-
-    // SPA client-side route fallback (only when path does not look like a missing static asset file)
+    let rel_str = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
     let has_file_ext = rel
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.contains('.'));
-    if !has_file_ext {
-        let index = canon_root.join("index.html");
-        if let Ok(canon_index) = std::fs::canonicalize(&index)
-            && canon_index.starts_with(&canon_root)
-            && let Ok(bytes) = std::fs::read(&canon_index)
+
+    if let Some(root) = resolve_web_root(&state) {
+        let Ok(canon_root) = std::fs::canonicalize(&root) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+
+        let candidate = canon_root.join(&rel);
+        if let Ok(canon_cand) = std::fs::canonicalize(&candidate)
+            && canon_cand.starts_with(&canon_root)
+            && canon_cand.is_file()
+            && let Ok(bytes) = std::fs::read(&canon_cand)
         {
-            return build_file_response(bytes, &canon_index, "index.html");
+            return build_file_response(bytes, &canon_cand, &rel_str);
         }
+
+        // SPA client-side route fallback (only when path does not look like a missing static asset file)
+        if !has_file_ext {
+            let index = canon_root.join("index.html");
+            if let Ok(canon_index) = std::fs::canonicalize(&index)
+                && canon_index.starts_with(&canon_root)
+                && let Ok(bytes) = std::fs::read(&canon_index)
+            {
+                return build_file_response(bytes, &canon_index, "index.html");
+            }
+        }
+
+        return StatusCode::NOT_FOUND.into_response();
     }
 
-    StatusCode::NOT_FOUND.into_response()
+    if !EMBEDDED_WEB_ASSETS.is_empty() {
+        if let Some(bytes) = find_embedded_asset(&rel_str) {
+            return build_file_response(bytes.to_vec(), Path::new(&rel_str), &rel_str);
+        }
+        if !has_file_ext
+            && let Some(bytes) = find_embedded_asset("index.html")
+        {
+            return build_file_response(bytes.to_vec(), Path::new("index.html"), "index.html");
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        "Estado Web PWA assets are not configured (set ESTADO_WEB_DIR, pass --web-dir, or build clients/app)",
+    )
+        .into_response()
 }

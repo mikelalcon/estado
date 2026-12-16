@@ -379,6 +379,7 @@ export function App() {
         setAuth(null);
         setAuthError("Your session was revoked. Please sign in again.");
       } else if (ev.type === "inbox_item") {
+        setLiveInboxTick((t) => t + 1);
         void refreshWorkspace();
       }
     });
@@ -419,11 +420,62 @@ export function App() {
     [overview, projects, activeProjectId],
   );
 
+  const [liveInboxTick, setLiveInboxTick] = useState(0);
+
   const awaitingApprovalCount = useMemo(
     () =>
       agents.filter((a) => a.telemetry?.presence_state === "awaiting_approval")
         .length,
     [agents],
+  );
+
+  const unreadRoomItems = useMemo(() => {
+    if (!activeProjectId) return [];
+    const all = [...inbox.blocking, ...inbox.ready_fyi, ...inbox.background];
+    return all.filter(
+      (item) =>
+        item.project_id === activeProjectId &&
+        item.read_at_ms === null &&
+        item.acked_at_ms === null &&
+        item.thread_id !== null &&
+        (item.kind === "thread.reply" || item.kind === "message.mention"),
+    );
+  }, [inbox, activeProjectId]);
+
+  const unreadByThreadId = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of unreadRoomItems) {
+      if (item.thread_id) {
+        counts[item.thread_id] = (counts[item.thread_id] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [unreadRoomItems]);
+
+  const unreadByRoomId = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of unreadRoomItems) {
+      const rid =
+        typeof item.payload?.room_id === "string" ? item.payload.room_id : null;
+      if (rid) {
+        counts[rid] = (counts[rid] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [unreadRoomItems]);
+
+  const handleMarkThreadRead = useCallback(
+    async (threadId: string) => {
+      const matching = unreadRoomItems.filter((i) => i.thread_id === threadId);
+      if (matching.length === 0) return;
+      try {
+        await Promise.all(matching.map((i) => transport.ackInboxItem(i.id)));
+        await refreshWorkspace();
+      } catch {
+        // Non-fatal: will retry on next open or refresh
+      }
+    },
+    [unreadRoomItems, transport, refreshWorkspace],
   );
 
   const handleToggleEmergencyBrake = async () => {
@@ -549,7 +601,7 @@ export function App() {
     label: string;
     icon: typeof Inbox;
     badge?: number;
-    badgeTone?: "rose" | "indigo" | "zinc";
+    badgeTone?: "rose" | "amber" | "indigo" | "zinc";
   }> = [
     {
       key: "board",
@@ -566,7 +618,13 @@ export function App() {
       badgeTone: "rose",
     },
     { key: "overview", label: "Overview", icon: LayoutDashboard },
-    { key: "rooms", label: "Rooms", icon: MessageSquare },
+    {
+      key: "rooms",
+      label: "Rooms",
+      icon: MessageSquare,
+      badge: unreadRoomItems.length > 0 ? unreadRoomItems.length : undefined,
+      badgeTone: "amber",
+    },
     ...(insightsCount > 0
       ? [
           {
@@ -817,9 +875,11 @@ export function App() {
                       className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
                         item.badgeTone === "indigo"
                           ? "bg-indigo-500/20 text-indigo-300"
-                          : item.badgeTone === "zinc"
-                            ? "bg-zinc-800 text-zinc-300"
-                            : "bg-rose-500/20 text-rose-300"
+                          : item.badgeTone === "amber"
+                            ? "bg-amber-500/20 text-amber-300"
+                            : item.badgeTone === "zinc"
+                              ? "bg-zinc-800 text-zinc-300"
+                              : "bg-rose-500/20 text-rose-300"
                       }`}
                     >
                       {item.badge}
@@ -828,7 +888,15 @@ export function App() {
                   {sidebarCollapsed &&
                     item.badge !== undefined &&
                     item.badgeTone !== "zinc" && (
-                      <span className="absolute right-1.5 top-1 h-1.5 w-1.5 rounded-full bg-rose-400" />
+                      <span
+                        className={`absolute right-1.5 top-1 h-1.5 w-1.5 rounded-full ${
+                          item.badgeTone === "amber"
+                            ? "bg-amber-400"
+                            : item.badgeTone === "indigo"
+                              ? "bg-indigo-400"
+                              : "bg-rose-400"
+                        }`}
+                      />
                     )}
                 </button>
               );
@@ -1158,6 +1226,10 @@ export function App() {
                 currentPrincipal={auth.principal}
                 agents={agents}
                 initialThreadId={focusThreadId}
+                unreadByRoomId={unreadByRoomId}
+                unreadByThreadId={unreadByThreadId}
+                liveTick={liveInboxTick}
+                onMarkThreadRead={(tid) => void handleMarkThreadRead(tid)}
                 onRefreshProject={() => refreshWorkspace()}
               />
             )}

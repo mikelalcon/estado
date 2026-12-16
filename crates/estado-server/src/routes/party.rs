@@ -121,11 +121,16 @@ fn pick_auto_agent_slug(
     tool: Option<&str>,
 ) -> ApiResult<String> {
     let prefix = sanitize_tool_prefix(tool);
-    let active_handles: HashSet<String> = store
+    let mut active_handles: HashSet<String> = store
         .list_project_agents(project_id, true)?
         .into_iter()
         .map(|a| a.handle.to_ascii_lowercase())
         .collect();
+    // Avoid colliding with handles currently active in OTHER projects on the same server
+    // so running agents across multiple projects always get distinct, unambiguous handles.
+    for h in store.list_all_active_agent_handles()? {
+        active_handles.insert(h.to_ascii_lowercase());
+    }
 
     for animal in AUTO_AGENT_ANIMALS {
         let slug = format!("{prefix}-{animal}");

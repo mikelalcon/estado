@@ -11,6 +11,7 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase2_identity_party.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_awaiting_approval.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_agent_spawner_git_remote.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_telemetry_composite_pk.sql");
 
 pub fn map_sql_err(e: rusqlite::Error) -> StorageError {
     match e {
@@ -64,6 +65,7 @@ fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
         (2, "0002_phase2_identity_party", MIGRATION_0002),
         (3, "0003_awaiting_approval", MIGRATION_0003),
         (4, "0004_agent_spawner_git_remote", MIGRATION_0004),
+        (5, "0005_telemetry_composite_pk", MIGRATION_0005),
     ];
 
     for &(version, name, sql) in migrations {

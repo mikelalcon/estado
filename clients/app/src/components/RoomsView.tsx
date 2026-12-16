@@ -34,6 +34,10 @@ interface RoomsViewProps {
   currentPrincipal: Principal;
   agents: AgentRosterEntry[];
   initialThreadId?: string | null;
+  unreadByRoomId?: Record<string, number>;
+  unreadByThreadId?: Record<string, number>;
+  liveTick?: number;
+  onMarkThreadRead?: (threadId: string) => void;
   onRefreshProject: () => Promise<void>;
 }
 
@@ -43,6 +47,10 @@ export function RoomsView({
   currentPrincipal,
   agents,
   initialThreadId,
+  unreadByRoomId = {},
+  unreadByThreadId = {},
+  liveTick = 0,
+  onMarkThreadRead,
   onRefreshProject,
 }: RoomsViewProps) {
   const [rooms, setRooms] = useState<Room[]>([]);
@@ -147,7 +155,17 @@ export function RoomsView({
       return;
     }
     void loadThreadDetails(selectedThreadId);
-  }, [projectId, selectedThreadId, transport]);
+    if ((unreadByThreadId[selectedThreadId] ?? 0) > 0) {
+      onMarkThreadRead?.(selectedThreadId);
+    }
+  }, [projectId, selectedThreadId, transport, liveTick]);
+
+  // Also refresh thread list live when new room messages arrive over SSE
+  useEffect(() => {
+    if (liveTick > 0 && (selectedRoomId !== null || rooms.length === 0)) {
+      void loadThreads(selectedRoomId);
+    }
+  }, [liveTick]);
 
   // Auto-scroll to latest message
   useEffect(() => {
@@ -376,15 +394,22 @@ export function RoomsView({
                   <Hash className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                   <span className="truncate">{room.name}</span>
                 </span>
-                {room.coordinator_watch && (
-                  <span
-                    title="Coordinator auto-watches new threads in this room"
-                    className="inline-flex items-center gap-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 px-1 py-0.2 text-[9px] text-indigo-300"
-                  >
-                    <Eye className="h-2.5 w-2.5" />
-                    watch
-                  </span>
-                )}
+                <span className="flex shrink-0 items-center gap-1">
+                  {(unreadByRoomId[room.id] ?? 0) > 0 && (
+                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] font-medium text-amber-300 tabular-nums">
+                      {unreadByRoomId[room.id]}
+                    </span>
+                  )}
+                  {room.coordinator_watch && (
+                    <span
+                      title="Coordinator auto-watches new threads in this room"
+                      className="inline-flex items-center gap-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 px-1 py-0.2 text-[9px] text-indigo-300"
+                    >
+                      <Eye className="h-2.5 w-2.5" />
+                      watch
+                    </span>
+                  )}
+                </span>
               </button>
             ))}
           </div>
@@ -426,9 +451,16 @@ export function RoomsView({
                     : "text-zinc-400 hover:bg-zinc-900/40 hover:text-zinc-200"
                 }`}
               >
-                <div className="flex items-center gap-1.5 text-xs font-medium">
-                  <MessageSquare className="h-3 w-3 shrink-0 text-zinc-500" />
-                  <span className="truncate">{th.title}</span>
+                <div className="flex items-center justify-between gap-1.5 text-xs font-medium">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <MessageSquare className="h-3 w-3 shrink-0 text-zinc-500" />
+                    <span className="truncate">{th.title}</span>
+                  </span>
+                  {(unreadByThreadId[th.id] ?? 0) > 0 && (
+                    <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] text-amber-300 tabular-nums">
+                      {unreadByThreadId[th.id]}
+                    </span>
+                  )}
                 </div>
                 <div className="mt-0.5 pl-4 text-[10px] text-zinc-500">
                   {th.last_message_at_ms

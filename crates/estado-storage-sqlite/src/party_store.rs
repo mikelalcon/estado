@@ -260,6 +260,25 @@ impl PartyStore for SqliteStorage {
         })
     }
 
+    fn list_all_active_agent_handles(&self) -> StorageResult<Vec<String>> {
+        self.inner.pool.read(|conn| {
+            let mut st = conn
+                .prepare(
+                    "SELECT DISTINCT p.handle
+                     FROM project_agents pa
+                     JOIN principals p ON p.id = pa.principal_id
+                     WHERE pa.active = 1",
+                )
+                .map_err(map_sql_err)?;
+            let out = st
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            Ok(out)
+        })
+    }
+
     fn set_project_agent_pool(
         &self,
         actor: &ActorContext,
@@ -599,8 +618,7 @@ impl PartyStore for SqliteStorage {
                     approval_summary, approval_since_ms, approval_source,
                     last_heartbeat_at_ms, updated_at_ms
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
-                 ON CONFLICT(principal_id) DO UPDATE SET
-                    project_id = excluded.project_id,
+                 ON CONFLICT(project_id, principal_id) DO UPDATE SET
                     presence_state = excluded.presence_state,
                     delivery_mode = excluded.delivery_mode,
                     short_term_pct = excluded.short_term_pct,
@@ -633,8 +651,8 @@ impl PartyStore for SqliteStorage {
             )
             .map_err(map_sql_err)?;
             tx.query_row(
-                "SELECT * FROM agent_telemetry WHERE principal_id = ?1",
-                [&input.principal_id.0],
+                "SELECT * FROM agent_telemetry WHERE project_id = ?1 AND principal_id = ?2",
+                params![input.project_id.0, input.principal_id.0],
                 row_to_telemetry,
             )
             .map_err(map_sql_err)

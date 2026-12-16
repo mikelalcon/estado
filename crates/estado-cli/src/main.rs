@@ -250,12 +250,20 @@ enum Cmd {
         #[command(subcommand)]
         sub: RoomCmd,
     },
-    /// Post a message to a room thread.
+    /// Post a message to a room thread (reuses an existing thread matching `--thread` or `--thread-title`).
     Msg {
         room: String,
         text: String,
+        /// Post directly into an existing thread ID (`thr_...`) instead of looking up/creating by title.
+        #[arg(long)]
+        thread: Option<String>,
         #[arg(long, default_value = "Discussion")]
         thread_title: String,
+    },
+    /// Reply inline to an existing room or entity thread (`thr_...`).
+    Reply {
+        thread_id: String,
+        text: String,
     },
     /// Full-text FTS5 search across Epics, Tasks, Questions, Decisions, Capsules & Messages.
     Search {
@@ -386,8 +394,12 @@ enum Cmd {
         bind: String,
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Override embedded Web UI assets with a local directory (for frontend dev).
         #[arg(long)]
         web_dir: Option<PathBuf>,
+        /// Disable serving the Web UI (headless API/SSE server only).
+        #[arg(long)]
+        no_web: bool,
         #[arg(long, default_value = "local_solo")]
         mode: String,
     },
@@ -1664,42 +1676,79 @@ fn run(cli: Cli) -> CliResult<()> {
         Cmd::Msg {
             room,
             text,
+            thread,
             thread_title,
         } => {
             let resolved = resolve_project(&opts)?;
             let auth = acquire_work_auth(&resolved, &opts, "post message")?;
             let slug = room.trim().trim_start_matches('#');
-            let rooms_val = api_request(
-                &resolved,
-                "GET",
-                &format!("/v1/projects/{}/rooms", resolved.project_id),
-                &auth.token,
-                None,
-                None,
-                auth.session_path.as_deref(),
-            )?;
-            let rooms: Vec<Room> =
-                serde_json::from_value(rooms_val).map_err(|e| CliError::msg(e.to_string()))?;
-            let rm = rooms
-                .into_iter()
-                .find(|r| r.slug == slug)
-                .ok_or_else(|| CliError::msg(format!("room #{slug} not found")))?;
 
-            let thread_val = api_request(
-                &resolved,
-                "POST",
-                &format!(
-                    "/v1/projects/{}/rooms/{}/threads",
-                    resolved.project_id, rm.id.0
-                ),
-                &auth.token,
-                Some(&json!({ "title": thread_title })),
-                Some(&new_idempotency_key()),
-                auth.session_path.as_deref(),
-            )?;
-            let thread_id = thread_val["id"]
-                .as_str()
-                .ok_or_else(|| CliError::msg("server /threads response missing id"))?;
+            let thread_id = if let Some(tid) = thread.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tid.to_string()
+            } else {
+                let rooms_val = api_request(
+                    &resolved,
+                    "GET",
+                    &format!("/v1/projects/{}/rooms", resolved.project_id),
+                    &auth.token,
+                    None,
+                    None,
+                    auth.session_path.as_deref(),
+                )?;
+                let rooms: Vec<Room> =
+                    serde_json::from_value(rooms_val).map_err(|e| CliError::msg(e.to_string()))?;
+                let rm = rooms
+                    .into_iter()
+                    .find(|r| r.slug == slug)
+                    .ok_or_else(|| CliError::msg(format!("room #{slug} not found")))?;
+
+                // Reuse an existing open thread with the same title instead of duplicating it.
+                let existing_threads = api_request(
+                    &resolved,
+                    "GET",
+                    &format!(
+                        "/v1/projects/{}/rooms/{}/threads",
+                        resolved.project_id, rm.id.0
+                    ),
+                    &auth.token,
+                    None,
+                    None,
+                    auth.session_path.as_deref(),
+                )
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+
+                let want_title = thread_title.trim();
+                if let Some(found_id) = existing_threads.iter().find_map(|t| {
+                    let is_open = t["status"].as_str().unwrap_or("open") == "open";
+                    let title = t["title"].as_str().unwrap_or("").trim();
+                    if is_open && title.eq_ignore_ascii_case(want_title) {
+                        t["id"].as_str().map(String::from)
+                    } else {
+                        None
+                    }
+                }) {
+                    found_id
+                } else {
+                    let thread_val = api_request(
+                        &resolved,
+                        "POST",
+                        &format!(
+                            "/v1/projects/{}/rooms/{}/threads",
+                            resolved.project_id, rm.id.0
+                        ),
+                        &auth.token,
+                        Some(&json!({ "title": thread_title })),
+                        Some(&new_idempotency_key()),
+                        auth.session_path.as_deref(),
+                    )?;
+                    thread_val["id"]
+                        .as_str()
+                        .ok_or_else(|| CliError::msg("server /threads response missing id"))?
+                        .to_string()
+                }
+            };
 
             let msg_val = api_request(
                 &resolved,
@@ -1714,7 +1763,28 @@ fn run(cli: Cli) -> CliResult<()> {
                 auth.session_path.as_deref(),
             )?;
             let msg_id = msg_val["id"].as_str().unwrap_or("msg");
-            println!("{msg_id} posted in #{}", rm.slug);
+            println!("{msg_id} posted in #{slug} (thread={thread_id})");
+            Ok(())
+        }
+
+        Cmd::Reply { thread_id, text } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "reply to thread")?;
+            let tid = thread_id.trim();
+            let msg_val = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/threads/{tid}/messages",
+                    resolved.project_id
+                ),
+                &auth.token,
+                Some(&json!({ "body": text })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let msg_id = msg_val["id"].as_str().unwrap_or("msg");
+            println!("{msg_id} replied in {tid}");
             Ok(())
         }
 
@@ -2139,6 +2209,7 @@ fn run(cli: Cli) -> CliResult<()> {
             bind,
             db,
             web_dir,
+            no_web,
             mode,
         } => {
             let db_path = central_serve_db_path(db)?;
@@ -2163,12 +2234,22 @@ fn run(cli: Cli) -> CliResult<()> {
                 allowed_origins.push(format!("https://127.0.0.1:{port}"));
                 allowed_origins.push(format!("https://localhost:{port}"));
             }
+            let web_status = if no_web {
+                "disabled (--no-web)".to_string()
+            } else if let Some(ref d) = web_dir {
+                format!("dir {}", d.display())
+            } else if estado_server::static_web::has_embedded_web_assets() {
+                "embedded".to_string()
+            } else {
+                "none (build clients/app or pass --web-dir)".to_string()
+            };
             let cfg = estado_server::ServerConfig {
                 mode: server_mode,
                 public_base_url: public_base_url.clone(),
                 allowed_origins,
                 webauthn_rp_origin: public_base_url,
                 web_dist_dir: web_dir,
+                disable_web: no_web,
                 ..estado_server::ServerConfig::default()
             };
             let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
@@ -2200,7 +2281,7 @@ fn run(cli: Cli) -> CliResult<()> {
                     .await
                     .map_err(|e| CliError::msg(format!("bind {bind}: {e}")))?;
                 println!(
-                    "Estado v2 server listening on http://{bind} (DB: {})",
+                    "Estado server listening on http://{bind} (DB: {}, Web UI: {web_status})",
                     db_path.display()
                 );
                 if let Some(url) = bootstrap_url {

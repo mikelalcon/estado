@@ -518,10 +518,19 @@ pub fn cmd_next(opts: &GlobalOpts, ttl_secs: i64, json_out: bool) -> CliResult<(
     Ok(())
 }
 
-fn format_inbox_item_line(item: &Value) -> String {
+fn format_inbox_item_line(
+    item: &Value,
+    project_flag: &str,
+    as_flag: &str,
+) -> String {
     let tier = item["tier"].as_str().unwrap_or("fyi");
     let kind = item["kind"].as_str().unwrap_or("event");
     let id = item["id"].as_str().unwrap_or("");
+    let thread_id = item
+        .pointer("/payload/thread_id")
+        .or_else(|| item.get("thread_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let summary = item
         .pointer("/payload/body")
         .or_else(|| item.pointer("/payload/title"))
@@ -529,6 +538,29 @@ fn format_inbox_item_line(item: &Value) -> String {
         .or_else(|| item.pointer("/payload/summary"))
         .and_then(Value::as_str)
         .unwrap_or("");
+
+    if let Some(tid) = thread_id {
+        let room = item
+            .pointer("/payload/room_slug")
+            .and_then(Value::as_str)
+            .map(|s| format!(" in #{s}"))
+            .unwrap_or_default();
+        let title = item
+            .pointer("/payload/thread_title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|t| format!(" \"{t}\""))
+            .unwrap_or_default();
+        let author = item
+            .pointer("/payload/author_handle")
+            .and_then(Value::as_str)
+            .map(|h| format!("@{h}: "))
+            .unwrap_or_default();
+        return format!(
+            "[{tier}] {kind}{room}{title} (thread={tid}, {id}):\n  {author}{summary}\n  Reply with: estado{project_flag}{as_flag} reply {tid} \"<your reply>\""
+        );
+    }
+
     if summary.is_empty() {
         format!("[{tier}] {kind} ({id})")
     } else {
@@ -550,6 +582,17 @@ pub fn cmd_wait(
 ) -> CliResult<()> {
     let resolved = resolve_project(opts)?;
     let auth = acquire_work_auth(&resolved, opts, "wait")?;
+
+    let project_flag = if opts.project.is_some() {
+        format!(" --project {}", resolved.slug)
+    } else {
+        String::new()
+    };
+    let as_flag = auth
+        .session
+        .as_ref()
+        .map(|s| format!(" --as {}", s.handle))
+        .unwrap_or_default();
 
     if once {
         let path = format!(
@@ -594,7 +637,7 @@ pub fn cmd_wait(
             println!("No pending inbox items");
         } else {
             for item in items {
-                println!("{}", format_inbox_item_line(item));
+                println!("{}", format_inbox_item_line(item, &project_flag, &as_flag));
             }
         }
         return Ok(());
@@ -682,7 +725,10 @@ pub fn cmd_wait(
                                         .unwrap_or(frame.data)
                                 );
                             } else {
-                                println!("{}", format_inbox_item_line(&parsed));
+                                println!(
+                                    "{}",
+                                    format_inbox_item_line(&parsed, &project_flag, &as_flag)
+                                );
                             }
                             return Ok(());
                         }

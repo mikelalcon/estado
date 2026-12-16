@@ -324,6 +324,7 @@ pub trait PartyStore: Send + Sync {
         project_id: &ProjectId,
         active_only: bool,
     ) -> StorageResult<Vec<ProjectAgent>>;
+    fn list_all_active_agent_handles(&self) -> StorageResult<Vec<String>>;
     fn set_project_agent_pool(
         &self,
         actor: &ActorContext,

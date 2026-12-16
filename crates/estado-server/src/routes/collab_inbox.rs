@@ -504,10 +504,18 @@ async fn post_message(
                     (InboxTier::ReadyFyi, "thread.reply")
                 };
 
+                let room_slug = thread.room_id.as_ref().and_then(|room_id| {
+                    store
+                        .list_rooms(&pid)
+                        .ok()
+                        .and_then(|rs| rs.into_iter().find(|r| &r.id == room_id).map(|r| r.slug))
+                });
+
                 let payload = json!({
                     "thread_id": tid.0,
                     "thread_title": thread.title,
                     "room_id": thread.room_id.as_ref().map(|r| r.0.as_str()),
+                    "room_slug": room_slug,
                     "message_id": msg.id.0,
                     "seq_in_thread": msg.seq_in_thread,
                     "author_principal_id": actor.actor_principal_id.0,
