@@ -333,6 +333,13 @@ pub trait PartyStore: Send + Sync {
         max_concurrent_tasks: Option<u32>,
         min_quota_pct: Option<Option<u8>>,
     ) -> StorageResult<ProjectAgent>;
+    fn set_project_agent_role(
+        &self,
+        actor: &ActorContext,
+        project_id: &ProjectId,
+        principal_id: &PrincipalId,
+        role_profile: AgentRoleProfile,
+    ) -> StorageResult<ProjectAgent>;
     fn leave_project_agent(
         &self,
         actor: &ActorContext,

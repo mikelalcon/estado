@@ -1777,6 +1777,21 @@ export class DemoTransport implements EstadoTransport {
     }
   }
 
+  async updateAgentRole(
+    _projectId: string,
+    principalId: string,
+    roleProfile: AgentRoleProfile,
+  ): Promise<void> {
+    if (roleProfile === "coordinator") {
+      await this.reassignCoordinator(_projectId, principalId);
+      return;
+    }
+    const ag = this.state.agents.find((a) => a.principal_id === principalId);
+    if (!ag) return;
+    ag.role_profile = roleProfile;
+    ag.is_coordinator = false;
+  }
+
   async reassignCoordinator(
     _projectId: string,
     agentPrincipalId: string,

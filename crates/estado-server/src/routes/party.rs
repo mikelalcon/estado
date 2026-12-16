@@ -40,6 +40,10 @@ pub fn router() -> Router<AppState> {
             patch(update_agent_pool),
         )
         .route(
+            "/v1/projects/{project_id}/agents/{principal_id}/role",
+            patch(update_agent_role),
+        )
+        .route(
             "/v1/projects/{project_id}/agents/{principal_id}/leave",
             post(leave_agent),
         )
@@ -493,6 +497,52 @@ async fn update_agent_pool(
                 req.max_concurrent_tasks,
                 req.min_quota_pct,
             )?;
+            Ok(agent)
+        })
+        .await?;
+
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct UpdateRoleReq {
+    role_profile: AgentRoleProfile,
+}
+
+async fn update_agent_role(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, principal_id)): Path<(String, String)>,
+    Json(req): Json<UpdateRoleReq>,
+) -> ApiResult<Json<ProjectAgent>> {
+    let pid = ProjectId(project_id);
+    let target = PrincipalId(principal_id);
+    let actor = auth.actor_context();
+
+    let updated = state
+        .blocking(move |store| {
+            let Some(existing) = store.get_project_agent(&pid, &target)? else {
+                return Err(ApiError::NotFound(format!(
+                    "project agent {} not found",
+                    target.0
+                )));
+            };
+
+            let is_admin = auth
+                .authorize(store.as_ref(), Some(&pid), Action::ManageProjectMembers)
+                .is_ok();
+            let is_owner = existing.owner_principal_id.as_ref() == Some(&auth.principal.id)
+                && auth
+                    .authorize(store.as_ref(), Some(&pid), Action::JoinOwnByoaAgent)
+                    .is_ok();
+
+            if !is_admin && !is_owner {
+                return Err(ApiError::Forbidden(
+                    "only the agent's owner or a project_admin may update an agent's role".into(),
+                ));
+            }
+
+            let agent = store.set_project_agent_role(&actor, &pid, &target, req.role_profile)?;
             Ok(agent)
         })
         .await?;

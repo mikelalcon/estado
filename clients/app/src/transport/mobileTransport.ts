@@ -1110,6 +1110,20 @@ export class MobileTransport implements EstadoTransport {
     );
   }
 
+  async updateAgentRole(
+    projectId: string,
+    principalId: string,
+    roleProfile: AgentRoleProfile,
+  ): Promise<void> {
+    await this.request(
+      "PATCH",
+      `/v1/projects/${encodeURIComponent(projectId)}/agents/${encodeURIComponent(principalId)}/role`,
+      {
+        role_profile: roleProfile,
+      },
+    );
+  }
+
   async reassignCoordinator(
     projectId: string,
     agentPrincipalId: string,

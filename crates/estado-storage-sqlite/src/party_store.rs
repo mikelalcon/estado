@@ -8,7 +8,7 @@ use estado_core::clock;
 use estado_core::domain::{ActorContext, EntityKind};
 use estado_core::error::{StorageError, StorageResult};
 use estado_core::identity::{
-    AgentTelemetry, EntityParticipant, ParticipantRole, PoolMode, ProjectAgent,
+    AgentRoleProfile, AgentTelemetry, EntityParticipant, ParticipantRole, PoolMode, ProjectAgent,
 };
 use estado_core::ids::{PrincipalId, ProjectId, TaskId};
 use estado_core::storage::{
@@ -327,6 +327,86 @@ impl PartyStore for SqliteStorage {
                 }),
                 now_ms,
             )?;
+            let updated = tx
+                .query_row(
+                    &format!("{SELECT_AGENT_JOIN} WHERE pa.project_id = ?1 AND pa.principal_id = ?2"),
+                    params![project_id.0, principal_id.0],
+                    row_to_project_agent,
+                )
+                .map_err(map_sql_err)?;
+            Ok((updated, seq))
+        })?;
+        self.inner.hub.notify(project_id, seq);
+        Ok(agent)
+    }
+
+    fn set_project_agent_role(
+        &self,
+        actor: &ActorContext,
+        project_id: &ProjectId,
+        principal_id: &PrincipalId,
+        role_profile: AgentRoleProfile,
+    ) -> StorageResult<ProjectAgent> {
+        let now_ms = clock::now_ms();
+        let (agent, seq) = self.inner.pool.write_tx(|tx| {
+            let cur = tx
+                .query_row(
+                    &format!("{SELECT_AGENT_JOIN} WHERE pa.project_id = ?1 AND pa.principal_id = ?2 AND pa.active = 1"),
+                    params![project_id.0, principal_id.0],
+                    row_to_project_agent,
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .ok_or_else(|| StorageError::NotFound("active project agent not found".into()))?;
+
+            if role_profile == AgentRoleProfile::Coordinator {
+                // Demote any prior coordinator first to preserve the partial unique index.
+                tx.execute(
+                    "UPDATE project_agents
+                     SET is_coordinator = 0,
+                         role_profile = CASE WHEN role_profile = 'coordinator' THEN 'worker' ELSE role_profile END
+                     WHERE project_id = ?1 AND is_coordinator = 1 AND principal_id != ?2",
+                    params![project_id.0, principal_id.0],
+                )
+                .map_err(map_sql_err)?;
+                tx.execute(
+                    "UPDATE project_agents
+                     SET role_profile = 'coordinator', is_coordinator = 1
+                     WHERE project_id = ?1 AND principal_id = ?2",
+                    params![project_id.0, principal_id.0],
+                )
+                .map_err(map_sql_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE project_agents
+                     SET role_profile = ?3,
+                         is_coordinator = CASE WHEN ?4 = 1 THEN 0 ELSE is_coordinator END
+                     WHERE project_id = ?1 AND principal_id = ?2",
+                    params![
+                        project_id.0,
+                        principal_id.0,
+                        role_profile.as_str(),
+                        i64::from(cur.is_coordinator),
+                    ],
+                )
+                .map_err(map_sql_err)?;
+            }
+
+            let seq = append_event(
+                tx,
+                project_id,
+                actor,
+                "agent.role_updated",
+                None,
+                Some(&principal_id.0),
+                &json!({
+                    "principal_id": principal_id.0,
+                    "previous_role": cur.role_profile.as_str(),
+                    "role_profile": role_profile.as_str(),
+                }),
+                now_ms,
+            )?;
+
             let updated = tx
                 .query_row(
                     &format!("{SELECT_AGENT_JOIN} WHERE pa.project_id = ?1 AND pa.principal_id = ?2"),

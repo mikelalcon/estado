@@ -422,19 +422,18 @@ export function PartyDrawer({
     }
   };
 
-  const handleMakeCoordinator = async (agent: AgentRosterEntry) => {
+  const handleRoleChange = async (
+    agent: AgentRosterEntry,
+    nextRole: AgentRoleProfile,
+  ) => {
     setBusyId(agent.principal_id);
     setError(null);
     try {
-      await transport.reassignCoordinator(
-        projectId,
-        agent.principal_id,
-        `Reassigned to @${agent.handle} via UI`,
-      );
+      await transport.updateAgentRole(projectId, agent.principal_id, nextRole);
       await onRefresh();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Coordinator handoff failed",
+        err instanceof Error ? err.message : "Failed to update agent role",
       );
     } finally {
       setBusyId(null);
@@ -1113,29 +1112,67 @@ export function PartyDrawer({
                     </div>
                   )}
 
-                {/* Interactive Pool Consent Selector & Coordinator Handoff */}
+                {/* Interactive Role & Pool Selectors + Actions */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                  <div className="flex items-center gap-1.5">
-                    <span className="inline-flex items-center gap-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
-                      Pool
-                      <InfoTooltip label="Pool Consent Mode details">
-                        <span className="font-semibold text-zinc-100">owner_pool</span>: your tasks only ·{" "}
-                        <span className="font-semibold text-zinc-100">shared_pool</span>: team unassigned tasks ·{" "}
-                        <span className="font-semibold text-zinc-100">manual</span>: explicit assignment only.
-                      </InfoTooltip>
-                    </span>
-                    <select
-                      disabled={busy}
-                      value={agent.pool_mode}
-                      onChange={(e) =>
-                        void handlePoolChange(agent, e.target.value as PoolMode)
-                      }
-                      className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
-                    >
-                      <option value="manual">manual</option>
-                      <option value="owner_pool">owner_pool</option>
-                      <option value="shared_pool">shared_pool</option>
-                    </select>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
+                        Role
+                        <InfoTooltip label="Agent Role Profile details">
+                          <span className="font-semibold text-zinc-100">worker</span>: builds tasks ·{" "}
+                          <span className="font-semibold text-zinc-100">coordinator</span>: leads dispatch &amp; patrol ·{" "}
+                          <span className="font-semibold text-zinc-100">reviewer / security / reliability</span>: verifies harness gates ·{" "}
+                          <span className="font-semibold text-zinc-100">analyst</span>: read-only performance insights.
+                        </InfoTooltip>
+                      </span>
+                      <select
+                        disabled={busy}
+                        aria-label={`Role for ${agent.handle}`}
+                        value={
+                          agent.is_coordinator
+                            ? "coordinator"
+                            : agent.role_profile
+                        }
+                        onChange={(e) =>
+                          void handleRoleChange(
+                            agent,
+                            e.target.value as AgentRoleProfile,
+                          )
+                        }
+                        className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
+                      >
+                        <option value="worker">worker</option>
+                        <option value="coordinator">coordinator</option>
+                        <option value="reviewer">reviewer</option>
+                        <option value="security_reviewer">security_reviewer</option>
+                        <option value="reliability_reviewer">reliability_reviewer</option>
+                        <option value="analyst">analyst</option>
+                      </select>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
+                        Pool
+                        <InfoTooltip label="Pool Consent Mode details">
+                          <span className="font-semibold text-zinc-100">owner_pool</span>: your tasks only ·{" "}
+                          <span className="font-semibold text-zinc-100">shared_pool</span>: team unassigned tasks ·{" "}
+                          <span className="font-semibold text-zinc-100">manual</span>: explicit assignment only.
+                        </InfoTooltip>
+                      </span>
+                      <select
+                        disabled={busy}
+                        aria-label={`Pool mode for ${agent.handle}`}
+                        value={agent.pool_mode}
+                        onChange={(e) =>
+                          void handlePoolChange(agent, e.target.value as PoolMode)
+                        }
+                        className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
+                      >
+                        <option value="manual">manual</option>
+                        <option value="owner_pool">owner_pool</option>
+                        <option value="shared_pool">shared_pool</option>
+                      </select>
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-1.5">
@@ -1154,18 +1191,6 @@ export function PartyDrawer({
                       <Terminal className="h-3 w-3" />
                       Connect
                     </button>
-                    {!agent.is_coordinator &&
-                      agent.role_profile !== "analyst" && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleMakeCoordinator(agent)}
-                          className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-200 transition hover:border-indigo-500/50 hover:text-indigo-200 disabled:opacity-50"
-                        >
-                          <Crown className="h-3 w-3 text-indigo-400" />
-                          Make Coordinator
-                        </button>
-                      )}
                     <button
                       type="button"
                       disabled={busy}

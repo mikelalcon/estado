@@ -351,6 +351,11 @@ export interface EstadoTransport {
     poolMode: PoolMode,
     maxConcurrentTasks?: number,
   ): Promise<void>;
+  updateAgentRole(
+    projectId: string,
+    principalId: string,
+    roleProfile: AgentRoleProfile,
+  ): Promise<void>;
   reassignCoordinator(
     projectId: string,
     agentPrincipalId: string,
