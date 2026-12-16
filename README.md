@@ -17,14 +17,17 @@ On a long project with **Antigravity**, **Claude Code**, or **Codex**, asking ag
 
 ## Quick Start
 
-Prerequisites: `git` and **Rust 1.89+** ([rustup](https://rustup.rs)). Runs on macOS and Linux.
+Prerequisites: `git`, **Rust 1.89+** ([rustup](https://rustup.rs)), and **Node.js / npm** (for the embedded Web UI; pass `ESTADO_NO_WEB=1` for a headless API-only build). Runs on macOS and Linux.
 
-### 1. Install the CLI & agent skills/hooks
+### 1. Build & install the CLI & agent skills/hooks
 
 ```bash
-cargo install --path crates/estado-cli
-estado install
+./scripts/install.sh               # builds embedded Web UI + release binary, installs hooks
+# or on a server-only VM (e.g. exe.dev):
+./scripts/install.sh --server-only
 ```
+
+You can also run `cargo install --path crates/estado-cli` directly — release builds automatically build `clients/app/dist-web` when missing or stale (and fail loudly rather than silently producing a headless binary).
 
 `estado install` installs the embedded `estado` skill, always-on rules, and hooks for **Antigravity**, **Claude Code**, and **Codex** (use `--antigravity`, `--claude`, `--codex`, or `--dry-run` to target/preview; backups are saved automatically). Add `--service` to register `estado serve` as a user service (`launchd` on macOS / `systemd` on Linux).
 
