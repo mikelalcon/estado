@@ -387,7 +387,12 @@ enum Cmd {
     },
     /// Internal hook entrypoint invoked by Claude Code, Codex, and Antigravity.
     #[command(hide = true)]
-    Hook { agent: String, event: String },
+    Hook {
+        agent: String,
+        event: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra: Vec<String>,
+    },
     /// Run the Estado v2 HTTP/SSE + Web PWA server (the ONLY command that opens SQLite).
     Serve {
         #[arg(long, default_value = "127.0.0.1:7421")]
@@ -2200,8 +2205,12 @@ fn run(cli: Cli) -> CliResult<()> {
             dry_run,
         } => install::run_install(false, claude, codex, antigravity, service, dry_run),
 
-        Cmd::Hook { agent, event } => {
-            hook::run_hook(&agent, &event);
+        Cmd::Hook {
+            agent,
+            event,
+            extra,
+        } => {
+            hook::run_hook(&agent, &event, &extra);
             Ok(())
         }
 

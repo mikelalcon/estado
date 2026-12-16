@@ -10,10 +10,14 @@ use std::path::{Path, PathBuf};
 
 const HOOK_NAME: &str = "estado";
 const ALLOW: &str = "command(estado)";
-const EVENTS: [(&str, &str); 3] = [
+const FLAT_EVENTS: [(&str, &str); 3] = [
     ("SessionStart", "session-start"),
     ("PreInvocation", "prompt"),
     ("Stop", "stop"),
+];
+const TOOL_EVENTS: [(&str, &str, &str); 2] = [
+    ("PreToolUse", "run_command|ask_question", "pre-tool-use"),
+    ("PostToolUse", "*", "post-tool-use"),
 ];
 
 fn config(home: &Path) -> PathBuf {
@@ -121,10 +125,19 @@ pub(super) fn hooks_install(v: &mut Value, exe: &Path) -> Result<(), String> {
         }
     }
     let exe = quote_exe(exe);
-    for (event, arg) in EVENTS {
+    for (event, arg) in FLAT_EVENTS {
         ours.insert(
             event.into(),
             json!([{"type": "command", "command": format!("{exe} hook antigravity {arg}")}]),
+        );
+    }
+    for (event, matcher, arg) in TOOL_EVENTS {
+        ours.insert(
+            event.into(),
+            json!([{
+                "matcher": matcher,
+                "hooks": [{"type": "command", "command": format!("{exe} hook antigravity {arg}")}]
+            }]),
         );
     }
     root.insert(HOOK_NAME.into(), Value::Object(ours));

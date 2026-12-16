@@ -113,11 +113,13 @@ interface RoomsViewProps {
   projectId: string;
   currentPrincipal: Principal;
   agents: AgentRosterEntry[];
+  initialRoomSlug?: string | null;
   initialThreadId?: string | null;
   unreadByRoomId?: Record<string, number>;
   unreadByThreadId?: Record<string, number>;
   liveTick?: number;
   onMarkThreadRead?: (threadId: string) => void;
+  onLocationChange?: (roomSlug: string | null, threadId: string | null) => void;
   onRefreshProject: () => Promise<void>;
 }
 
@@ -126,11 +128,13 @@ export function RoomsView({
   projectId,
   currentPrincipal,
   agents,
+  initialRoomSlug,
   initialThreadId,
   unreadByRoomId = {},
   unreadByThreadId = {},
   liveTick = 0,
   onMarkThreadRead,
+  onLocationChange,
   onRefreshProject,
 }: RoomsViewProps) {
   const [rooms, setRooms] = useState<Room[]>([]);
@@ -167,13 +171,18 @@ export function RoomsView({
     try {
       const list = await transport.listRooms(projectId);
       setRooms(list);
-      if (
-        list.length > 0 &&
-        (!selectedRoomId || !list.some((r) => r.id === selectedRoomId))
-      ) {
-        setSelectedRoomId(list[0].id);
-      } else if (list.length === 0) {
+      if (list.length === 0) {
         setSelectedRoomId(null);
+      } else if (
+        initialRoomSlug &&
+        list.some((r) => r.slug === initialRoomSlug || r.id === initialRoomSlug)
+      ) {
+        const matched = list.find(
+          (r) => r.slug === initialRoomSlug || r.id === initialRoomSlug,
+        )!;
+        setSelectedRoomId(matched.id);
+      } else if (!selectedRoomId || !list.some((r) => r.id === selectedRoomId)) {
+        setSelectedRoomId(list[0].id);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load rooms");
@@ -223,10 +232,29 @@ export function RoomsView({
   }, [projectId, selectedRoomId, rooms.length, transport]);
 
   useEffect(() => {
+    if (initialRoomSlug && rooms.length > 0) {
+      const matched = rooms.find(
+        (r) => r.slug === initialRoomSlug || r.id === initialRoomSlug,
+      );
+      if (matched && matched.id !== selectedRoomId) {
+        setSelectedRoomId(matched.id);
+      }
+    }
+  }, [initialRoomSlug, rooms]);
+
+  useEffect(() => {
     if (initialThreadId) {
       setSelectedThreadId(initialThreadId);
     }
   }, [initialThreadId]);
+
+  // Keep parent URL synced with active room slug & thread ID
+  useEffect(() => {
+    if (!onLocationChange) return;
+    const activeRoom = rooms.find((r) => r.id === selectedRoomId) ?? null;
+    if (!activeRoom && selectedRoomId !== null) return;
+    onLocationChange(activeRoom?.slug ?? null, selectedThreadId);
+  }, [rooms, selectedRoomId, selectedThreadId]);
 
   const activeThreadUnread = selectedThreadId
     ? (unreadByThreadId[selectedThreadId] ?? 0)

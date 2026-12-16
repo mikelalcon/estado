@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 
 const RULE: &str =
     "# managed by estado install\nprefix_rule(pattern=[\"estado\"], decision=\"allow\")\n";
-const EVENTS: [(&str, &str, bool); 4] = [
+const EVENTS: [(&str, &str, bool); 5] = [
     ("SessionStart", "session-start", true),
     ("UserPromptSubmit", "prompt", false),
+    ("PermissionRequest", "permission-request", false),
     ("PostToolUse", "post-tool-use", false),
     ("Stop", "stop", false),
 ];

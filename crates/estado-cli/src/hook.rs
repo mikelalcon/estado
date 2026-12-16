@@ -1,19 +1,29 @@
-//! `estado hook <claude|codex|antigravity> <session-start|prompt|post-tool-use|stop>`:
+//! `estado hook <claude|codex|antigravity> <event>`:
 //! fast, silent, never-failing HTTP hook glue for AI coding agents.
 //!
-//! On `session-start` (main agent only — subagents are ignored), resolves the project over
-//! HTTP using the paired `est_e_` spawner, transparently joins or reuses the conversation's
-//! isolated `est_a_` session, and injects compact project context + presence instructions.
+//! Supported events:
+//! - `session-start`: resumes an already-joined conversation (or auto-joins if `ESTADO_AUTO_JOIN=1`).
+//! - `permission-request`: (Claude Code / Codex) immediately reports `awaiting_approval` telemetry
+//!   so the owner sees a pulsing amber indicator + `Needs You` blocking alert.
+//! - `pre-tool-use`: (Antigravity) watches `run_command` (with `BypassSandbox: true`) and
+//!   `ask_question` via a 2.5s detached check against `transcriptPath` to detect console approval
+//!   prompts with zero false positives on long-running approved commands.
+//! - `post-tool-use` / `prompt` / `stop`: fast O(1) marker-file check that clears any active
+//!   `awaiting_approval` alert back to `active` / `listening` as soon as the agent resumes.
 
 use crate::session::{
-    EnrollParams, GlobalOpts, enroll_agent_session, find_agent_session, resolve_project,
+    AgentSessionFile, EnrollParams, GlobalOpts, ResolvedProject, enroll_agent_session,
+    find_agent_session, resolve_project,
 };
 use estado_core::domain::{Project, Question, QuestionState, Task, TaskStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookAgent {
@@ -54,9 +64,12 @@ impl FromStr for HookAgent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookEvent {
     SessionStart,
+    PermissionRequest,
+    PreToolUse,
     Prompt,
     PostToolUse,
     Stop,
+    ApprovalWatchdog,
 }
 
 impl FromStr for HookEvent {
@@ -64,9 +77,12 @@ impl FromStr for HookEvent {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "session-start" => Ok(HookEvent::SessionStart),
+            "permission-request" => Ok(HookEvent::PermissionRequest),
+            "pre-tool-use" => Ok(HookEvent::PreToolUse),
             "prompt" => Ok(HookEvent::Prompt),
             "post-tool-use" => Ok(HookEvent::PostToolUse),
             "stop" => Ok(HookEvent::Stop),
+            "approval-watchdog" => Ok(HookEvent::ApprovalWatchdog),
             other => Err(format!("unknown hook event {other:?}")),
         }
     }
@@ -77,6 +93,8 @@ struct HookInput {
     session_id: Option<String>,
     cwd: PathBuf,
     is_subagent: bool,
+    transcript_path: Option<PathBuf>,
+    raw_json: Value,
 }
 
 fn first_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -154,6 +172,7 @@ fn parse_input(raw: &str, fallback_cwd: &Path) -> HookInput {
     let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
     let cwd = extract_cwd(&v, fallback_cwd);
     let is_subagent = is_subagent_payload(&v, &cwd);
+    let transcript_path = first_str(&v, &["transcriptPath", "transcript_path"]).map(PathBuf::from);
     HookInput {
         session_id: first_str(
             &v,
@@ -166,6 +185,8 @@ fn parse_input(raw: &str, fallback_cwd: &Path) -> HookInput {
         ),
         cwd,
         is_subagent,
+        transcript_path,
+        raw_json: v,
     }
 }
 
@@ -184,6 +205,307 @@ fn session_start_json(agent: HookAgent, context: &str) -> String {
     v.to_string()
 }
 
+fn truncate_summary(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn extract_approval_summary(v: &Value) -> String {
+    // Claude Code / Codex PermissionRequest shapes:
+    // { "tool_name": "Bash", "tool_input": { "command": "..." }, "message": "..." }
+    // Antigravity PreToolUse shape:
+    // { "toolCall": { "name": "run_command", "args": { "CommandLine": "...", "toolSummary": "..." } } }
+    let tool_name = first_str(v, &["tool_name", "toolName"])
+        .or_else(|| {
+            v.pointer("/toolCall/name")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "tool".to_string());
+
+    let detail = v
+        .pointer("/tool_input/command")
+        .or_else(|| v.pointer("/tool_input/cmd"))
+        .or_else(|| v.pointer("/tool_input/file_path"))
+        .or_else(|| v.pointer("/tool_input/path"))
+        .or_else(|| v.pointer("/toolCall/args/toolSummary"))
+        .or_else(|| v.pointer("/toolCall/args/CommandLine"))
+        .or_else(|| v.pointer("/toolCall/args/command"))
+        .or_else(|| v.get("message"))
+        .or_else(|| v.get("reason"))
+        .or_else(|| v.get("description"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match detail {
+        Some(d) => truncate_summary(&format!("Approval needed ({tool_name}): {d}"), 160),
+        None => truncate_summary(
+            &format!("Waiting for {tool_name} permission approval in terminal"),
+            160,
+        ),
+    }
+}
+
+fn awaiting_marker_path(session_path: &Path) -> PathBuf {
+    let mut p = session_path.as_os_str().to_os_string();
+    p.push(".awaiting_approval");
+    PathBuf::from(p)
+}
+
+fn pending_tool_marker_path(session_path: &Path, tool_id: &str) -> PathBuf {
+    let safe_id: String = tool_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let suffix = if safe_id.is_empty() {
+        "pending".to_string()
+    } else {
+        safe_id
+    };
+    let mut p = session_path.as_os_str().to_os_string();
+    p.push(format!(".pending.{suffix}"));
+    PathBuf::from(p)
+}
+
+fn clear_all_pending_markers(session_path: &Path) {
+    let Some(parent) = session_path.parent() else {
+        return;
+    };
+    let Some(base) = session_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let prefix = format!("{base}.pending.");
+    if let Ok(rd) = fs::read_dir(parent) {
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with(&prefix)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn send_telemetry(
+    resolved: &ResolvedProject,
+    sess: &AgentSessionFile,
+    presence_state: &str,
+    approval_summary: Option<&str>,
+    approval_source: Option<&str>,
+) {
+    let mut payload = json!({
+        "presence_state": presence_state,
+        "delivery_mode": sess.delivery_mode.as_str(),
+    });
+    if let Some(summary) = approval_summary {
+        payload["approval_summary"] = json!(summary);
+    }
+    if let Some(source) = approval_source {
+        payload["approval_source"] = json!(source);
+    }
+    let path = format!("/v1/projects/{}/agents/me/telemetry", resolved.project_id);
+    let _ = resolved
+        .server
+        .client
+        .request_json("PUT", &path, Some(&sess.agent_token), Some(&payload), None);
+}
+
+fn mark_awaiting_approval(
+    resolved: &ResolvedProject,
+    session_path: &Path,
+    sess: &AgentSessionFile,
+    summary: &str,
+    source: &str,
+) {
+    let _ = fs::write(awaiting_marker_path(session_path), summary.as_bytes());
+    send_telemetry(
+        resolved,
+        sess,
+        "awaiting_approval",
+        Some(summary),
+        Some(source),
+    );
+}
+
+fn clear_awaiting_if_needed(
+    resolved: &ResolvedProject,
+    session_path: &Path,
+    sess: &AgentSessionFile,
+    next_state: &str,
+) {
+    clear_all_pending_markers(session_path);
+    let marker = awaiting_marker_path(session_path);
+    if !marker.exists() {
+        return;
+    }
+    let _ = fs::remove_file(&marker);
+    send_telemetry(resolved, sess, next_state, None, None);
+}
+
+fn last_transcript_step_is_planner_response(transcript_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(transcript_path) else {
+        return false;
+    };
+    let Some(last_line) = raw.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(last_line) else {
+        return false;
+    };
+    matches!(
+        v.get("type").and_then(Value::as_str),
+        Some("PLANNER_RESPONSE")
+    )
+}
+
+fn handle_antigravity_pre_tool_use(
+    input: &HookInput,
+    opts: &GlobalOpts,
+) {
+    let tool_name = input
+        .raw_json
+        .pointer("/toolCall/name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let bypass_sandbox = input
+        .raw_json
+        .pointer("/toolCall/args/BypassSandbox")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_ask = tool_name == "ask_question";
+    let is_unsandboxed_cmd = tool_name == "run_command" && bypass_sandbox;
+    if !is_ask && !is_unsandboxed_cmd {
+        return;
+    }
+
+    let Ok(resolved) = resolve_project(opts) else {
+        return;
+    };
+    let Ok(Some((session_path, sess))) = find_agent_session(&resolved, opts, None) else {
+        return;
+    };
+
+    let summary = if is_ask {
+        "Agent asked a question and is waiting for your input in console".to_string()
+    } else {
+        extract_approval_summary(&input.raw_json)
+    };
+
+    if is_ask {
+        mark_awaiting_approval(
+            &resolved,
+            &session_path,
+            &sess,
+            &summary,
+            "antigravity_ask_question",
+        );
+        return;
+    }
+
+    // For `run_command` with `BypassSandbox: true`, spawn a tiny detached 2.5s watchdog.
+    // If PostToolUse clears the marker first, OR if the transcript already moved past
+    // PLANNER_RESPONSE into a RUNNING GENERIC step (meaning it was auto-approved), exit
+    // silently with zero false positives.
+    let tool_id = input
+        .raw_json
+        .pointer("/toolCall/id")
+        .and_then(Value::as_str)
+        .unwrap_or("cmd");
+    let marker = pending_tool_marker_path(&session_path, tool_id);
+    if fs::write(&marker, summary.as_bytes()).is_err() {
+        return;
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "hook",
+        "antigravity",
+        "approval-watchdog",
+        &input.cwd.display().to_string(),
+        input.session_id.as_deref().unwrap_or(""),
+        &marker.display().to_string(),
+        &input
+            .transcript_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        &summary,
+    ]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = cmd.spawn();
+}
+
+fn handle_approval_watchdog(extra: &[String]) {
+    if extra.len() < 5 {
+        return;
+    }
+    let cwd = PathBuf::from(&extra[0]);
+    let session_id = (!extra[1].is_empty()).then(|| extra[1].clone());
+    let marker = PathBuf::from(&extra[2]);
+    let transcript = (!extra[3].is_empty()).then(|| PathBuf::from(&extra[3]));
+    let summary = &extra[4];
+
+    std::thread::sleep(Duration::from_millis(2_500));
+
+    // If PostToolUse or Stop already cleared the marker, the command wasn't blocked.
+    if !marker.exists() {
+        return;
+    }
+
+    // If a transcript path was provided and Antigravity already advanced past PLANNER_RESPONSE
+    // into a RUNNING tool step, the command was auto-approved and is actively running.
+    if let Some(ref tp) = transcript
+        && tp.is_file()
+        && !last_transcript_step_is_planner_response(tp)
+    {
+        let _ = fs::remove_file(&marker);
+        return;
+    }
+
+    let opts = GlobalOpts {
+        dir: Some(cwd),
+        server: None,
+        project: None,
+        actor: None,
+        session: session_id,
+        as_human: false,
+        auto_join: false,
+    };
+    let Ok(resolved) = resolve_project(&opts) else {
+        return;
+    };
+    let Ok(Some((session_path, sess))) = find_agent_session(&resolved, &opts, None) else {
+        return;
+    };
+    // Re-check marker right before emitting to avoid races.
+    if !marker.exists() {
+        return;
+    }
+    mark_awaiting_approval(
+        &resolved,
+        &session_path,
+        &sess,
+        summary,
+        "antigravity_permission_prompt",
+    );
+}
+
 #[derive(Deserialize)]
 struct OverviewSummaryWire {
     #[allow(dead_code)]
@@ -193,14 +515,16 @@ struct OverviewSummaryWire {
 
 /// Run a hook invocation. Always returns silently (never exits non-zero) so hooks never
 /// disrupt an interactive agent session if the server is offline or the folder isn't tracked.
-pub fn run_hook(agent_raw: &str, event_raw: &str) {
+pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
     let Ok(agent) = HookAgent::from_str(agent_raw) else {
         return;
     };
     let Ok(event) = HookEvent::from_str(event_raw) else {
         return;
     };
-    if event != HookEvent::SessionStart {
+
+    if event == HookEvent::ApprovalWatchdog {
+        handle_approval_watchdog(extra);
         return;
     }
 
@@ -219,8 +543,55 @@ pub fn run_hook(agent_raw: &str, event_raw: &str) {
         actor: None,
         session: input.session_id.clone(),
         as_human: false,
-        auto_join: true,
+        auto_join: false,
     };
+
+    match event {
+        HookEvent::PermissionRequest => {
+            let Ok(resolved) = resolve_project(&opts) else {
+                return;
+            };
+            let Ok(Some((session_path, sess))) = find_agent_session(&resolved, &opts, None) else {
+                return;
+            };
+            let summary = extract_approval_summary(&input.raw_json);
+            mark_awaiting_approval(
+                &resolved,
+                &session_path,
+                &sess,
+                &summary,
+                &format!("{}_permission_request", agent.tool_slug()),
+            );
+            return;
+        }
+        HookEvent::PreToolUse => {
+            if agent == HookAgent::Antigravity {
+                handle_antigravity_pre_tool_use(&input, &opts);
+            }
+            return;
+        }
+        HookEvent::PostToolUse | HookEvent::Prompt | HookEvent::Stop => {
+            let Ok(resolved) = resolve_project(&opts) else {
+                return;
+            };
+            let Ok(Some((session_path, sess))) = find_agent_session(&resolved, &opts, None) else {
+                return;
+            };
+            let next_state = if event == HookEvent::Stop {
+                if agent == HookAgent::Codex {
+                    "pull_only"
+                } else {
+                    "listening"
+                }
+            } else {
+                "active"
+            };
+            clear_awaiting_if_needed(&resolved, &session_path, &sess, next_state);
+            return;
+        }
+        HookEvent::SessionStart => {}
+        HookEvent::ApprovalWatchdog => return,
+    }
 
     let debug = std::env::var("ESTADO_HOOK_DEBUG")
         .ok()
@@ -241,9 +612,7 @@ pub fn run_hook(agent_raw: &str, event_raw: &str) {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     // Opt-in by default: resume an already-joined conversation session, or auto-enroll
-    // ONLY when ESTADO_AUTO_JOIN=1 is explicitly set. That prevents ghost agents when
-    // opening an agent for a quick question, and lets users explicitly say
-    // "join estado project <slug> as <role>" from any folder.
+    // ONLY when ESTADO_AUTO_JOIN=1 is explicitly set.
     let session = match find_agent_session(&resolved, &opts, None) {
         Ok(Some((_, sess))) => sess,
         Ok(None) if auto_join_enabled => match enroll_agent_session(
@@ -381,6 +750,32 @@ mod tests {
         assert_eq!(
             agy["injectSteps"][0]["systemMessage"]["systemMessage"],
             "hello"
+        );
+    }
+
+    #[test]
+    fn extracts_concise_approval_summary_for_claude_codex_and_antigravity() {
+        let claude = json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "git push origin v2" }
+        });
+        assert_eq!(
+            extract_approval_summary(&claude),
+            "Approval needed (Bash): git push origin v2"
+        );
+
+        let agy = json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "cargo test --workspace",
+                    "toolSummary": "Run full workspace tests"
+                }
+            }
+        });
+        assert_eq!(
+            extract_approval_summary(&agy),
+            "Approval needed (run_command): Run full workspace tests"
         );
     }
 }

@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 const MATCHER: &str = "startup|resume|compact|clear";
 const ALLOW: &str = "Bash(estado:*)";
 const EXCLUDED: &str = "estado";
-const EVENTS: [(&str, &str, bool); 3] = [
+const EVENTS: [(&str, &str, bool); 5] = [
     ("SessionStart", "session-start", true),
     ("UserPromptSubmit", "prompt", false),
+    ("PermissionRequest", "permission-request", false),
+    ("PostToolUse", "post-tool-use", false),
     ("Stop", "stop", false),
 ];
 

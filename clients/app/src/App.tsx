@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
+import { buildAppRoute, parseAppRoute, type AppTabKey } from "./lib/router";
 import { BoardView } from "./components/BoardView";
 import { DeviceApproveView } from "./components/DeviceApproveView";
 import { InboxView } from "./components/InboxView";
@@ -56,7 +57,7 @@ import type {
   Task,
 } from "./types/estado";
 
-type TabKey = "inbox" | "overview" | "board" | "rooms" | "insights" | "settings";
+type TabKey = AppTabKey;
 
 const EMPTY_INBOX: CalmInboxResponse = {
   blocking: [],
@@ -106,9 +107,24 @@ export function App() {
   const [questions, setQuestions] = useState<Question[]>([]);
   const [agents, setAgents] = useState<AgentRosterEntry[]>([]);
 
-  const [activeTab, setActiveTab] = useState<TabKey>("board");
+  const initialRouteRef = useRef(
+    typeof window !== "undefined"
+      ? parseAppRoute(window.location.pathname)
+      : null,
+  );
+  const initialRouteConsumedRef = useRef(false);
+  const skipNextPushRef = useRef(false);
+
+  const [activeTab, setActiveTab] = useState<TabKey>(
+    initialRouteRef.current?.tab ?? "board",
+  );
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [focusThreadId, setFocusThreadId] = useState<string | null>(null);
+  const [focusRoomSlug, setFocusRoomSlug] = useState<string | null>(
+    initialRouteRef.current?.roomSlug ?? null,
+  );
+  const [focusThreadId, setFocusThreadId] = useState<string | null>(
+    initialRouteRef.current?.threadId ?? null,
+  );
 
   const [partyOpen, setPartyOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -239,14 +255,27 @@ export function App() {
     });
   }, [transport]);
 
-  // Track /device route changes on browser history navigation
+  // Track browser Back/Forward navigation (/device and /projects/:slug/:tab/...)
   useEffect(() => {
     const onPopState = () => {
-      setIsDeviceRoute(window.location.pathname === "/device");
+      const path = window.location.pathname;
+      setIsDeviceRoute(path === "/device");
+      const parsed = parseAppRoute(path);
+      if (!parsed) return;
+      skipNextPushRef.current = true;
+      const matched = projects.find(
+        (p) => p.slug === parsed.projectSlug || p.id === parsed.projectSlug,
+      );
+      if (matched) {
+        setActiveProjectId(matched.id);
+      }
+      setActiveTab(parsed.tab);
+      setFocusRoomSlug(parsed.roomSlug);
+      setFocusThreadId(parsed.threadId);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+  }, [projects]);
 
   // Initial auth probe & automatic /bootstrap#secret=<raw> fragment exchange
   const checkAuth = useCallback(
@@ -321,8 +350,18 @@ export function App() {
       try {
         const projList = await transport.listProjects();
         setProjects(projList);
+        let routeMatchedId: string | null = null;
+        if (!initialRouteConsumedRef.current && initialRouteRef.current) {
+          const wanted = initialRouteRef.current.projectSlug;
+          const found = projList.find((p) => p.slug === wanted || p.id === wanted);
+          if (found) {
+            routeMatchedId = found.id;
+            initialRouteConsumedRef.current = true;
+          }
+        }
         const targetId =
           projectIdOverride ??
+          routeMatchedId ??
           (activeProjectId && projList.some((p) => p.id === activeProjectId)
             ? activeProjectId
             : projList[0]?.id ?? null);
@@ -419,6 +458,33 @@ export function App() {
       null,
     [overview, projects, activeProjectId],
   );
+
+  // Sync browser URL (/projects/:slug/:tab[/rooms/:room/:thread]) with active view state
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!auth || isDeviceRoute || !activeProject) return;
+    if (window.location.pathname === "/bootstrap") return;
+
+    const nextPath = buildAppRoute({
+      projectSlug: activeProject.slug,
+      tab: activeTab,
+      roomSlug: activeTab === "rooms" ? focusRoomSlug : null,
+      threadId: activeTab === "rooms" ? focusThreadId : null,
+    });
+
+    if (skipNextPushRef.current) {
+      skipNextPushRef.current = false;
+      return;
+    }
+
+    if (window.location.pathname !== nextPath) {
+      if (window.location.pathname === "/" || window.location.pathname === "") {
+        window.history.replaceState(null, "", nextPath);
+      } else {
+        window.history.pushState(null, "", nextPath);
+      }
+    }
+  }, [auth, isDeviceRoute, activeProject, activeTab, focusRoomSlug, focusThreadId]);
 
   const [liveInboxTick, setLiveInboxTick] = useState(0);
 
@@ -609,6 +675,8 @@ export function App() {
   const selectProject = (projectId: string) => {
     setActiveProjectId(projectId);
     setSelectedTaskId(null);
+    setFocusRoomSlug(null);
+    setFocusThreadId(null);
     if (activeTab === "inbox" || activeTab === "settings") {
       setActiveTab("board");
     }
@@ -1243,11 +1311,16 @@ export function App() {
                 projectId={activeProjectId}
                 currentPrincipal={auth.principal}
                 agents={agents}
+                initialRoomSlug={focusRoomSlug}
                 initialThreadId={focusThreadId}
                 unreadByRoomId={unreadByRoomId}
                 unreadByThreadId={unreadByThreadId}
                 liveTick={liveInboxTick}
                 onMarkThreadRead={(tid) => void handleMarkThreadRead(tid)}
+                onLocationChange={(roomSlug, threadId) => {
+                  setFocusRoomSlug(roomSlug);
+                  setFocusThreadId(threadId);
+                }}
                 onRefreshProject={() => refreshWorkspace()}
               />
             )}
