@@ -13,7 +13,7 @@ import {
   UserMinus,
   X,
 } from "lucide-react";
-import { formatRelativeTime } from "../lib/workflow";
+import { formatRelativeTime, generateAgentSlug } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import type {
   AgentRoleProfile,
@@ -83,6 +83,7 @@ export function PartyDrawer({
   // Add BYOA Agent form state
   const [showAddForm, setShowAddForm] = useState(false);
   const [slug, setSlug] = useState("");
+  const [slugEdited, setSlugEdited] = useState(false);
   const [tool, setTool] = useState("agy");
   const [customTool, setCustomTool] = useState("");
   const [roleProfile, setRoleProfile] = useState<AgentRoleProfile>("worker");
@@ -90,6 +91,22 @@ export function PartyDrawer({
   const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>("push");
   const [maxConcurrent, setMaxConcurrent] = useState(1);
   const [joining, setJoining] = useState(false);
+
+  const existingHandles = agents.map((a) => a.handle);
+  const resolvedToolPrefix = (nextTool: string, nextCustom: string) =>
+    nextTool === "custom" ? nextCustom.trim() || "agent" : nextTool;
+
+  const openAddAgentForm = () => {
+    const nextTool = tool;
+    setSlug(
+      generateAgentSlug(
+        resolvedToolPrefix(nextTool, customTool),
+        existingHandles,
+      ),
+    );
+    setSlugEdited(false);
+    setShowAddForm(true);
+  };
 
   // One-time minted credential banner
   const [mintedCred, setMintedCred] = useState<{
@@ -134,6 +151,7 @@ export function PartyDrawer({
         token: res.token,
       });
       setSlug("");
+      setSlugEdited(false);
       setCustomTool("");
       setShowAddForm(false);
       await onRefresh();
@@ -231,7 +249,10 @@ export function PartyDrawer({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setShowAddForm((v) => !v)}
+            onClick={() => {
+              if (showAddForm) setShowAddForm(false);
+              else openAddAgentForm();
+            }}
             className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20"
           >
             <Plus className="h-3 w-3" />
@@ -362,26 +383,23 @@ export function PartyDrawer({
               </button>
             </div>
 
-            <div className="space-y-1">
-              <label className="text-[11px] text-zinc-400">
-                Agent Slug (scoped under your @handle/)
-              </label>
-              <input
-                type="text"
-                required
-                value={slug}
-                onChange={(e) => setSlug(e.target.value)}
-                placeholder="agy-owl, claude-fox, codex-bear"
-                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-              />
-            </div>
-
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
                 <label className="text-[11px] text-zinc-400">Tool</label>
                 <select
                   value={tool}
-                  onChange={(e) => setTool(e.target.value)}
+                  onChange={(e) => {
+                    const nextTool = e.target.value;
+                    setTool(nextTool);
+                    if (!slugEdited) {
+                      setSlug(
+                        generateAgentSlug(
+                          resolvedToolPrefix(nextTool, customTool),
+                          existingHandles,
+                        ),
+                      );
+                    }
+                  }}
                   className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
                 >
                   <option value="agy">agy</option>
@@ -416,12 +434,58 @@ export function PartyDrawer({
                 <input
                   type="text"
                   value={customTool}
-                  onChange={(e) => setCustomTool(e.target.value)}
+                  onChange={(e) => {
+                    const nextCustom = e.target.value;
+                    setCustomTool(nextCustom);
+                    if (!slugEdited) {
+                      setSlug(
+                        generateAgentSlug(
+                          resolvedToolPrefix("custom", nextCustom),
+                          existingHandles,
+                        ),
+                      );
+                    }
+                  }}
                   placeholder="e.g. aider, cursor-cli"
                   className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
                 />
               </div>
             )}
+
+            <div className="space-y-1">
+              <label className="text-[11px] text-zinc-400">
+                Agent Slug (auto-generated, editable)
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  required
+                  value={slug}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSlug(next);
+                    setSlugEdited(next.trim().length > 0);
+                  }}
+                  placeholder="agy-owl, claude-fox, codex-bear"
+                  className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  title="Generate another slug"
+                  onClick={() => {
+                    const next = generateAgentSlug(
+                      resolvedToolPrefix(tool, customTool),
+                      [...existingHandles, slug],
+                    );
+                    setSlug(next);
+                    setSlugEdited(false);
+                  }}
+                  className="rounded-md border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-100"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
 
             <div className="space-y-1">
               <label className="text-[11px] text-zinc-400">
@@ -510,7 +574,7 @@ export function PartyDrawer({
             {!showAddForm && (
               <button
                 type="button"
-                onClick={() => setShowAddForm(true)}
+                onClick={openAddAgentForm}
                 className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-emerald-400"
               >
                 <Plus className="h-3.5 w-3.5" />

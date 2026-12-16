@@ -375,3 +375,65 @@ export function buildMentionCandidates(
       c.detail.toLowerCase().includes(q),
   );
 }
+
+const AGENT_ANIMALS = [
+  "owl",
+  "fox",
+  "lynx",
+  "hawk",
+  "wolf",
+  "bear",
+  "crow",
+  "hare",
+  "puma",
+  "ibex",
+  "seal",
+  "wren",
+  "kite",
+  "mink",
+  "orca",
+  "stag",
+  "bison",
+  "otter",
+  "falcon",
+  "gecko",
+  "marten",
+  "badger",
+  "heron",
+  "swift",
+] as const;
+
+/**
+ * Generate a collision-free `<tool>-<animal>` BYOA agent slug (e.g. `claude-owl`).
+ * Avoids any slug already in `existingHandles` (checking both full handle and `<owner>/<slug>` suffix).
+ */
+export function generateAgentSlug(
+  tool: string,
+  existingHandles: ReadonlyArray<string> = [],
+): string {
+  const prefix =
+    tool
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "agent";
+
+  const taken = new Set<string>();
+  for (const h of existingHandles) {
+    const clean = h.trim().toLowerCase().replace(/^@/, "");
+    if (!clean) continue;
+    taken.add(clean);
+    const slash = clean.indexOf("/");
+    if (slash >= 0) taken.add(clean.slice(slash + 1));
+  }
+
+  const available = AGENT_ANIMALS.map((a) => `${prefix}-${a}`).filter(
+    (candidate) => !taken.has(candidate),
+  );
+  if (available.length > 0) {
+    return available[Math.floor(Math.random() * available.length)];
+  }
+  let n = 2;
+  while (taken.has(`${prefix}-${n}`)) n += 1;
+  return `${prefix}-${n}`;
+}

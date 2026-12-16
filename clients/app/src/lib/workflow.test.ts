@@ -6,6 +6,7 @@ import {
   computeWeightedRollup,
   effectiveTaskPct,
   formatDurationMs,
+  generateAgentSlug,
   sortInProgress,
 } from "./workflow.ts";
 import { normalizeInsightReports } from "../transport/types.ts";
@@ -253,6 +254,13 @@ describe("formatting & mention autocomplete helpers", () => {
     ]);
     assert.equal(cands.length, 1);
     assert.equal(cands[0].token, "@agy-owl");
+  });
+
+  it("generates collision-free <tool>-<animal> agent slugs", () => {
+    const slug = generateAgentSlug("claude", ["alice/claude-owl", "claude-fox"]);
+    assert.match(slug, /^claude-[a-z0-9-]+$/);
+    assert.notEqual(slug, "claude-owl");
+    assert.notEqual(slug, "claude-fox");
   });
 });
 
