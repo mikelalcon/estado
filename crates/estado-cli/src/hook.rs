@@ -120,11 +120,39 @@ fn is_subagent_payload(v: &Value, cwd: &Path) -> bool {
             .is_some_and(|s| !s.is_empty() && s != "0")
 }
 
+fn extract_cwd(v: &Value, fallback_cwd: &Path) -> PathBuf {
+    if let Some(s) = first_str(
+        v,
+        &[
+            "cwd",
+            "workspace",
+            "workingDirectory",
+            "workspacePath",
+            "workspace_path",
+            "workspaceRoot",
+            "workspace_root",
+        ],
+    ) {
+        return PathBuf::from(s);
+    }
+    for key in ["workspaceRoots", "workspace_roots", "workspaces"] {
+        if let Some(first) = v
+            .get(key)
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(first);
+        }
+    }
+    fallback_cwd.to_path_buf()
+}
+
 fn parse_input(raw: &str, fallback_cwd: &Path) -> HookInput {
     let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-    let cwd = first_str(&v, &["cwd", "workspace", "workingDirectory"])
-        .map(PathBuf::from)
-        .unwrap_or_else(|| fallback_cwd.to_path_buf());
+    let cwd = extract_cwd(&v, fallback_cwd);
     let is_subagent = is_subagent_payload(&v, &cwd);
     HookInput {
         session_id: first_str(
@@ -150,7 +178,7 @@ fn session_start_json(agent: HookAgent, context: &str) -> String {
             }
         }),
         HookAgent::Antigravity => json!({
-            "additionalContext": context,
+            "injectSteps": [{"systemMessage": {"systemMessage": context}}]
         }),
     };
     v.to_string()
@@ -194,31 +222,49 @@ pub fn run_hook(agent_raw: &str, event_raw: &str) {
         auto_join: true,
     };
 
-    let Ok(resolved) = resolve_project(&opts) else {
-        return;
+    let debug = std::env::var("ESTADO_HOOK_DEBUG")
+        .ok()
+        .is_some_and(|v| !v.is_empty() && v != "0");
+
+    let resolved = match resolve_project(&opts) {
+        Ok(r) => r,
+        Err(e) => {
+            if debug {
+                eprintln!("[estado hook] resolve_project failed: {}", e.message);
+            }
+            return;
+        }
     };
 
     // Reuse an existing session for this conversation or enroll a fresh est_a_ session.
     let session = match find_agent_session(&resolved, &opts, None) {
         Ok(Some((_, sess))) => sess,
-        Ok(None) => {
-            let Ok((_, sess, _)) = enroll_agent_session(
-                &resolved,
-                &opts,
-                EnrollParams {
-                    tool: Some(agent.tool_slug().to_string()),
-                    slug: None,
-                    role: "worker".to_string(),
-                    pool: "owner_pool".to_string(),
-                    delivery: Some(agent.delivery_mode().to_string()),
-                    max_concurrent: 1,
-                },
-            ) else {
+        Ok(None) => match enroll_agent_session(
+            &resolved,
+            &opts,
+            EnrollParams {
+                tool: Some(agent.tool_slug().to_string()),
+                slug: None,
+                role: "worker".to_string(),
+                pool: "owner_pool".to_string(),
+                delivery: Some(agent.delivery_mode().to_string()),
+                max_concurrent: 1,
+            },
+        ) {
+            Ok((_, sess, _)) => sess,
+            Err(e) => {
+                if debug {
+                    eprintln!("[estado hook] enroll_agent_session failed: {}", e.message);
+                }
                 return;
-            };
-            sess
+            }
+        },
+        Err(e) => {
+            if debug {
+                eprintln!("[estado hook] find_agent_session failed: {}", e.message);
+            }
+            return;
         }
-        Err(_) => return,
     };
 
     // Fetch lightweight task + question counts for the injected context.
@@ -324,6 +370,9 @@ mod tests {
 
         let agy: Value =
             serde_json::from_str(&session_start_json(HookAgent::Antigravity, "hello")).unwrap();
-        assert_eq!(agy["additionalContext"], "hello");
+        assert_eq!(
+            agy["injectSteps"][0]["systemMessage"]["systemMessage"],
+            "hello"
+        );
     }
 }
