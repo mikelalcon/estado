@@ -5,11 +5,13 @@ import {
   Copy,
   Crown,
   Gauge,
+  HelpCircle,
   KeyRound,
   Plus,
   Radio,
   RefreshCw,
   ShieldAlert,
+  Terminal,
   UserMinus,
   X,
 } from "lucide-react";
@@ -27,9 +29,197 @@ import type {
 interface PartyDrawerProps {
   transport: EstadoTransport;
   projectId: string;
+  projectName?: string;
+  projectRootPath?: string | null;
   agents: AgentRosterEntry[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
+}
+
+interface DeliveryOptionMeta {
+  value: DeliveryMode;
+  label: string;
+  recommended?: boolean;
+  hint: string;
+}
+
+const TOOL_DELIVERY_OPTIONS: Record<string, DeliveryOptionMeta[]> = {
+  agy: [
+    {
+      value: "push",
+      label: "push (Recommended)",
+      recommended: true,
+      hint: "Background SSE / wait listener wakes your Antigravity session automatically when tasks or replies arrive.",
+    },
+    {
+      value: "pull_only",
+      label: "pull_only",
+      hint: "Manual pull: agent only grabs the next task when you prompt it.",
+    },
+  ],
+  claude: [
+    {
+      value: "push",
+      label: "push (Recommended)",
+      recommended: true,
+      hint: "Native hooks & SSE stream wake Claude when tasks, @mentions, or Q# answers arrive.",
+    },
+    {
+      value: "cron",
+      label: "cron (/loop)",
+      hint: "Uses Claude's built-in /loop timer to check Estado periodically (0 tokens when idle).",
+    },
+    {
+      value: "runner",
+      label: "runner (claude -p)",
+      hint: "Headless `estado runner` spawns fresh `claude -p` sessions in isolated git worktrees.",
+    },
+    {
+      value: "pull_only",
+      label: "pull_only",
+      hint: "Manual pull: Claude checks Estado only when you tell it to.",
+    },
+  ],
+  codex: [
+    {
+      value: "runner",
+      label: "runner (Recommended)",
+      recommended: true,
+      hint: "Headless `estado runner` wakes `codex exec` / app-server in isolated worktrees (Codex TUI cannot wake while idle).",
+    },
+    {
+      value: "pull_only",
+      label: "pull_only (Interactive TUI)",
+      hint: "Use for an interactive Codex TUI session — cannot receive push events while idle, so it pulls tasks on demand.",
+    },
+    {
+      value: "cron",
+      label: "cron",
+      hint: "External timer checks Estado and kicks Codex only when eligible work exists.",
+    },
+  ],
+  custom: [
+    {
+      value: "push",
+      label: "push",
+      recommended: true,
+      hint: "Agent stays connected to SSE `/v1/events/stream` and wakes immediately on events.",
+    },
+    {
+      value: "runner",
+      label: "runner",
+      hint: "External runner spawns fresh headless agent runs when tasks are dispatched.",
+    },
+    {
+      value: "cron",
+      label: "cron",
+      hint: "Scheduled job polls Estado periodically and skips when idle.",
+    },
+    {
+      value: "pull_only",
+      label: "pull_only",
+      hint: "Agent pulls tasks manually via `POST /tasks/next` only when invoked.",
+    },
+  ],
+};
+
+function getDeliveryOptionsForTool(toolKey: string): DeliveryOptionMeta[] {
+  return TOOL_DELIVERY_OPTIONS[toolKey] ?? TOOL_DELIVERY_OPTIONS.custom;
+}
+
+function getRecommendedDeliveryForTool(toolKey: string): DeliveryMode {
+  const opts = getDeliveryOptionsForTool(toolKey);
+  return opts.find((o) => o.recommended)?.value ?? opts[0].value;
+}
+
+function buildConnectInstructions(params: {
+  serverUrl: string;
+  projectId: string;
+  projectName?: string;
+  projectRootPath?: string | null;
+  handle: string;
+  token: string;
+  tool: string;
+  deliveryMode: DeliveryMode;
+}) {
+  const {
+    serverUrl,
+    projectId,
+    projectName,
+    projectRootPath,
+    handle,
+    token,
+    tool,
+    deliveryMode,
+  } = params;
+  const envBlock = [
+    `export ESTADO_URL="${serverUrl}"`,
+    `export ESTADO_PROJECT="${projectId}"`,
+    `export ESTADO_TOKEN="${token}"`,
+  ].join("\n");
+
+  const presenceState =
+    deliveryMode === "pull_only" ? "pull_only" : "listening";
+
+  const heartbeatCmd = `curl -sS -X PUT "$ESTADO_URL/v1/projects/$ESTADO_PROJECT/agents/me/telemetry" \\
+  -H "Authorization: Bearer $ESTADO_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"presence_state":"${presenceState}","delivery_mode":"${deliveryMode}"}'`;
+
+  const toolStep =
+    tool === "codex" && deliveryMode === "runner"
+      ? "Run Codex headlessly via an Estado runner daemon (or paste the prompt below into a Codex session to pull its first task):"
+      : tool === "codex"
+        ? "Interactive Codex TUI cannot wake while idle. Open Codex in your repo with the env vars loaded and paste the prompt below to go online & pull a task:"
+        : tool === "claude" && deliveryMode === "cron"
+          ? "Start Claude Code in your repo with the env vars above, then paste the prompt below (and optionally pair with `/loop 5m` to poll automatically):"
+          : tool === "claude"
+            ? "Start Claude Code in your repo with the env vars above and paste the prompt below so it heartbeats online and pulls work:"
+            : "Open your Antigravity (agy) session in the repo and paste the prompt below so it registers online and starts working:";
+
+  const repoHint = projectRootPath ? ` (repo: ${projectRootPath})` : "";
+  const agentPrompt = [
+    `Connect to Estado v2 as @${handle} for project "${projectName || projectId}"${repoHint}.`,
+    `Server: ${serverUrl}`,
+    `Project ID: ${projectId}`,
+    `Token: ${token}`,
+    ``,
+    `1) Mark yourself online immediately with a telemetry heartbeat:`,
+    `   PUT ${serverUrl}/v1/projects/${projectId}/agents/me/telemetry`,
+    `   Header: Authorization: Bearer ${token}`,
+    `   Body: {"presence_state":"${presenceState}","delivery_mode":"${deliveryMode}"}`,
+    `2) Pull the next eligible task:`,
+    `   POST ${serverUrl}/v1/projects/${projectId}/tasks/next`,
+    `3) Check inbox / stream events at GET ${serverUrl}/v1/events/stream?project_id=${projectId} and send heartbeats every ~60s while active.`,
+  ].join("\n");
+
+  return { envBlock, heartbeatCmd, toolStep, agentPrompt };
+}
+
+function InfoTooltip({
+  label,
+  children,
+}: {
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <span className="group relative inline-flex items-center">
+      <button
+        type="button"
+        aria-label={label}
+        className="rounded p-0.5 text-zinc-500 transition hover:text-zinc-200 focus:text-zinc-200 focus:outline-none"
+      >
+        <HelpCircle className="h-3 w-3" />
+      </button>
+      <span
+        role="tooltip"
+        className="pointer-events-none invisible absolute left-0 top-full z-50 mt-1 w-64 rounded-lg border border-zinc-700 bg-zinc-950 p-2.5 text-[11px] font-normal normal-case leading-snug tracking-normal text-zinc-300 opacity-0 shadow-xl transition group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100"
+      >
+        {children}
+      </span>
+    </span>
+  );
 }
 
 const PRESENCE_META: Record<
@@ -72,6 +262,8 @@ function quotaBarColor(state: QuotaState, pct: number): string {
 export function PartyDrawer({
   transport,
   projectId,
+  projectName,
+  projectRootPath,
   agents,
   onClose,
   onRefresh,
@@ -79,6 +271,7 @@ export function PartyDrawer({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [patrolStatus, setPatrolStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [guideAgentId, setGuideAgentId] = useState<string | null>(null);
 
   // Add BYOA Agent form state
   const [showAddForm, setShowAddForm] = useState(false);
@@ -89,8 +282,12 @@ export function PartyDrawer({
   const [roleProfile, setRoleProfile] = useState<AgentRoleProfile>("worker");
   const [poolMode, setPoolMode] = useState<PoolMode>("owner_pool");
   const [deliveryMode, setDeliveryMode] = useState<DeliveryMode>("push");
+  const [deliveryEdited, setDeliveryEdited] = useState(false);
   const [maxConcurrent, setMaxConcurrent] = useState(1);
   const [joining, setJoining] = useState(false);
+
+  const serverOrigin =
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:7421";
 
   const existingHandles = agents.map((a) => a.handle);
   const resolvedToolPrefix = (nextTool: string, nextCustom: string) =>
@@ -105,6 +302,8 @@ export function PartyDrawer({
       ),
     );
     setSlugEdited(false);
+    setDeliveryMode(getRecommendedDeliveryForTool(nextTool));
+    setDeliveryEdited(false);
     setShowAddForm(true);
   };
 
@@ -112,12 +311,17 @@ export function PartyDrawer({
   const [mintedCred, setMintedCred] = useState<{
     handle: string;
     token: string;
+    tool: string;
+    deliveryMode: DeliveryMode;
   } | null>(null);
-  const [copiedField, setCopiedField] = useState<"token" | "export" | null>(
-    null,
-  );
+  const [copiedField, setCopiedField] = useState<
+    "token" | "export" | "prompt" | "heartbeat" | null
+  >(null);
 
-  const copyToClipboard = async (field: "token" | "export", value: string) => {
+  const copyToClipboard = async (
+    field: "token" | "export" | "prompt" | "heartbeat",
+    value: string,
+  ) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedField(field);
@@ -149,9 +353,12 @@ export function PartyDrawer({
       setMintedCred({
         handle: res.agent.handle,
         token: res.token,
+        tool: resolvedTool,
+        deliveryMode,
       });
       setSlug("");
       setSlugEdited(false);
+      setDeliveryEdited(false);
       setCustomTool("");
       setShowAddForm(false);
       await onRefresh();
@@ -293,76 +500,153 @@ export function PartyDrawer({
           </div>
         )}
 
-        {/* One-Time Agent Token Banner */}
-        {mintedCred && (
-          <div className="space-y-2 rounded-lg border border-emerald-500/40 bg-emerald-500/[0.07] p-3">
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-200">
-                <KeyRound className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                <span>
-                  Joined <span className="font-mono">@{mintedCred.handle}</span>
-                </span>
+        {/* One-Time Agent Token & Step-by-Step Connect Instructions */}
+        {mintedCred &&
+          (() => {
+            const guide = buildConnectInstructions({
+              serverUrl: serverOrigin,
+              projectId,
+              projectName,
+              projectRootPath,
+              handle: mintedCred.handle,
+              token: mintedCred.token,
+              tool: mintedCred.tool,
+              deliveryMode: mintedCred.deliveryMode,
+            });
+            return (
+              <div className="space-y-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/[0.07] p-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-200">
+                    <KeyRound className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    <span>
+                      Joined{" "}
+                      <span className="font-mono">@{mintedCred.handle}</span>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMintedCred(null)}
+                    className="rounded p-0.5 text-emerald-400/70 hover:text-emerald-200"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-emerald-300/90">
+                  One-time token (save now — won&apos;t be shown again):
+                </p>
+
+                {/* Step 1: Env vars */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    <span>1. Shell env vars</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyToClipboard("export", guide.envBlock)
+                      }
+                      className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200"
+                    >
+                      {copiedField === "export" ? (
+                        <>
+                          <Check className="h-2.5 w-2.5" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-2.5 w-2.5" />
+                          Copy env
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-[10px] text-emerald-300">
+                    {guide.envBlock}
+                  </pre>
+                </div>
+
+                {/* Step 2: Tell the agent to come online */}
+                <div className="space-y-1">
+                  <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    2. Bring @{mintedCred.handle} online ({mintedCred.tool} ·{" "}
+                    {mintedCred.deliveryMode})
+                  </div>
+                  <p className="text-[11px] leading-snug text-zinc-300">
+                    {guide.toolStep}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyToClipboard("prompt", guide.agentPrompt)
+                      }
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-medium text-zinc-950 hover:bg-emerald-400"
+                    >
+                      {copiedField === "prompt" ? (
+                        <>
+                          <Check className="h-3 w-3" />
+                          Copied Agent Prompt
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          Copy Agent Prompt
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyToClipboard("token", mintedCred.token)
+                      }
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                    >
+                      {copiedField === "token" ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-400" />
+                          Token
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          Token
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick verify online heartbeat */}
+                <details className="rounded border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5">
+                  <summary className="cursor-pointer text-[10px] font-medium text-zinc-400 hover:text-zinc-200">
+                    Test online dot via curl (optional)
+                  </summary>
+                  <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap break-all font-mono text-[10px] text-zinc-300">
+                    {guide.heartbeatCmd}
+                  </pre>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyToClipboard("heartbeat", guide.heartbeatCmd)
+                    }
+                    className="mt-1.5 inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] text-zinc-300 hover:text-zinc-100"
+                  >
+                    {copiedField === "heartbeat" ? (
+                      <>
+                        <Check className="h-2.5 w-2.5 text-emerald-400" />
+                        Copied curl
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-2.5 w-2.5" />
+                        Copy curl
+                      </>
+                    )}
+                  </button>
+                </details>
               </div>
-              <button
-                type="button"
-                onClick={() => setMintedCred(null)}
-                className="rounded p-0.5 text-emerald-400/70 hover:text-emerald-200"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <p className="text-[11px] text-emerald-300/90">
-              One-time agent token — copy now, it won&apos;t be shown again:
-            </p>
-            <div className="break-all rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-[11px] text-emerald-300">
-              {mintedCred.token}
-            </div>
-            <div className="break-all rounded border border-zinc-800/80 bg-zinc-950/80 px-2 py-1.5 font-mono text-[10px] text-zinc-300">
-              export ESTADO_TOKEN={mintedCred.token}
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void copyToClipboard("token", mintedCred.token)}
-                className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1.5 text-[11px] font-medium text-zinc-950 hover:bg-emerald-400"
-              >
-                {copiedField === "token" ? (
-                  <>
-                    <Check className="h-3 w-3" />
-                    Copied Token
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    Copy Token
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void copyToClipboard(
-                    "export",
-                    `export ESTADO_TOKEN=${mintedCred.token}`,
-                  )
-                }
-                className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800"
-              >
-                {copiedField === "export" ? (
-                  <>
-                    <Check className="h-3 w-3 text-emerald-400" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3 w-3" />
-                    Copy export
-                  </>
-                )}
-              </button>
-            </div>
-          </div>
-        )}
+            );
+          })()}
 
         {/* Inline + Add Agent Form */}
         {showAddForm && (
@@ -398,6 +682,14 @@ export function PartyDrawer({
                           existingHandles,
                         ),
                       );
+                    }
+                    const nextOpts = getDeliveryOptionsForTool(nextTool);
+                    const supported = nextOpts.some(
+                      (o) => o.value === deliveryMode,
+                    );
+                    if (!deliveryEdited || !supported) {
+                      setDeliveryMode(getRecommendedDeliveryForTool(nextTool));
+                      setDeliveryEdited(false);
                     }
                   }}
                   className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
@@ -488,60 +780,114 @@ export function PartyDrawer({
             </div>
 
             <div className="space-y-1">
-              <label className="text-[11px] text-zinc-400">
-                Pool Consent Mode
-              </label>
+              <div className="flex items-center gap-1">
+                <label className="text-[11px] text-zinc-400">
+                  Pool Consent Mode
+                </label>
+                <InfoTooltip label="How Pool Consent Mode works">
+                  <div className="space-y-1.5">
+                    <div>
+                      <span className="font-semibold text-zinc-100">
+                        Owner Pool (default):
+                      </span>{" "}
+                      Only pulls tasks assigned to you/this agent, or unassigned
+                      tasks you created. Never spends your quota on teammates.
+                    </div>
+                    <div>
+                      <span className="font-semibold text-zinc-100">
+                        Shared Pool:
+                      </span>{" "}
+                      Opts this agent&apos;s quota into helping teammates with
+                      any unassigned project task.
+                    </div>
+                    <div>
+                      <span className="font-semibold text-zinc-100">
+                        Manual:
+                      </span>{" "}
+                      Never auto-dispatched — only runs tasks explicitly
+                      assigned to it.
+                    </div>
+                  </div>
+                </InfoTooltip>
+              </div>
               <select
                 value={poolMode}
                 onChange={(e) => setPoolMode(e.target.value as PoolMode)}
                 className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
               >
                 <option value="owner_pool">
-                  owner_pool — Auto-pull your assigned &amp; pool tasks (default)
+                  Owner Pool — Your tasks &amp; unassigned tasks you created (default)
                 </option>
                 <option value="manual">
-                  manual — Only work on tasks explicitly assigned to it
+                  Manual — Only tasks explicitly assigned to this agent
                 </option>
                 <option value="shared_pool">
-                  shared_pool — Eligible for any shared team task
+                  Shared Pool — Help with any unassigned team task
                 </option>
               </select>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <div className="space-y-1">
-                <label className="text-[11px] text-zinc-400">
-                  Delivery Mode
-                </label>
-                <select
-                  value={deliveryMode}
-                  onChange={(e) =>
-                    setDeliveryMode(e.target.value as DeliveryMode)
-                  }
-                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
-                >
-                  <option value="push">push</option>
-                  <option value="cron">cron</option>
-                  <option value="runner">runner</option>
-                  <option value="pull_only">pull_only</option>
-                </select>
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-zinc-400">
-                  Max Concurrent
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={16}
-                  value={maxConcurrent}
-                  onChange={(e) =>
-                    setMaxConcurrent(Math.max(1, Number(e.target.value) || 1))
-                  }
-                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
-                />
-              </div>
-            </div>
+            {(() => {
+              const deliveryOptions = getDeliveryOptionsForTool(tool);
+              const activeDeliveryMeta =
+                deliveryOptions.find((o) => o.value === deliveryMode) ??
+                deliveryOptions[0];
+              return (
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-zinc-400">
+                        Delivery Mode
+                      </label>
+                      <select
+                        value={deliveryMode}
+                        onChange={(e) => {
+                          setDeliveryMode(e.target.value as DeliveryMode);
+                          setDeliveryEdited(true);
+                        }}
+                        className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                      >
+                        {deliveryOptions.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1">
+                        <label className="text-[11px] text-zinc-400">
+                          Max Concurrent
+                        </label>
+                        <InfoTooltip label="How Max Concurrent Tasks works">
+                          Max active task leases this agent can hold at the same
+                          time. Keep at <span className="font-mono text-zinc-100">1</span> for
+                          interactive sessions; raise to{" "}
+                          <span className="font-mono text-zinc-100">2–3</span> only
+                          for runners or agents that spawn parallel subagents in
+                          separate worktrees.
+                        </InfoTooltip>
+                      </div>
+                      <input
+                        type="number"
+                        min={1}
+                        max={16}
+                        value={maxConcurrent}
+                        onChange={(e) =>
+                          setMaxConcurrent(
+                            Math.max(1, Number(e.target.value) || 1),
+                          )
+                        }
+                        className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[10px] leading-snug text-zinc-500">
+                    {activeDeliveryMeta.hint}
+                  </p>
+                </div>
+              );
+            })()}
 
             <div className="flex justify-end gap-2 pt-1">
               <button
@@ -697,8 +1043,13 @@ export function PartyDrawer({
                 {/* Interactive Pool Consent Selector & Coordinator Handoff */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] uppercase tracking-wider text-zinc-500">
+                    <span className="inline-flex items-center gap-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
                       Pool
+                      <InfoTooltip label="Pool Consent Mode details">
+                        <span className="font-semibold text-zinc-100">owner_pool</span>: your tasks only ·{" "}
+                        <span className="font-semibold text-zinc-100">shared_pool</span>: team unassigned tasks ·{" "}
+                        <span className="font-semibold text-zinc-100">manual</span>: explicit assignment only.
+                      </InfoTooltip>
                     </span>
                     <select
                       disabled={busy}
@@ -715,6 +1066,21 @@ export function PartyDrawer({
                   </div>
 
                   <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGuideAgentId((curr) =>
+                          curr === agent.principal_id
+                            ? null
+                            : agent.principal_id,
+                        )
+                      }
+                      title="Show connection instructions for this agent"
+                      className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200"
+                    >
+                      <Terminal className="h-3 w-3" />
+                      Connect
+                    </button>
                     {!agent.is_coordinator &&
                       agent.role_profile !== "analyst" && (
                         <button
@@ -739,6 +1105,47 @@ export function PartyDrawer({
                     </button>
                   </div>
                 </div>
+
+                {guideAgentId === agent.principal_id &&
+                  (() => {
+                    const g = buildConnectInstructions({
+                      serverUrl: serverOrigin,
+                      projectId,
+                      projectName,
+                      projectRootPath,
+                      handle: agent.handle,
+                      token: "<YOUR_ESTADO_TOKEN>",
+                      tool: agent.tool || "custom",
+                      deliveryMode: delivery,
+                    });
+                    return (
+                      <div className="space-y-1.5 rounded-md border border-zinc-800 bg-zinc-950/90 p-2.5 text-[11px]">
+                        <p className="text-zinc-400">{g.toolStep}</p>
+                        <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1.5 font-mono text-[10px] text-zinc-300">
+                          {g.agentPrompt}
+                        </pre>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void copyToClipboard("prompt", g.agentPrompt)
+                          }
+                          className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] text-zinc-200 hover:bg-zinc-800"
+                        >
+                          {copiedField === "prompt" ? (
+                            <>
+                              <Check className="h-2.5 w-2.5 text-emerald-400" />
+                              Copied prompt
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-2.5 w-2.5" />
+                              Copy connect prompt
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })()}
               </div>
             );
           })

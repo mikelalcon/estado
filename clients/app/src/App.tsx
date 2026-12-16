@@ -1109,6 +1109,8 @@ export function App() {
             <PartyDrawer
               transport={transport}
               projectId={activeProjectId}
+              projectName={activeProject?.name}
+              projectRootPath={activeProject?.root_path ?? null}
               agents={agents}
               onClose={() => setPartyOpen(false)}
               onRefresh={() => refreshWorkspace()}
