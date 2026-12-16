@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  Camera,
   Check,
   ChevronDown,
   Layers,
@@ -31,6 +32,27 @@ export function ServerSwitcher({
   const [nickname, setNickname] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [qrScanAvailable, setQrScanAvailable] = useState(false);
+  const [scanningQr, setScanningQr] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    if (transport.capabilities.multiServer && transport.canScanQr) {
+      transport
+        .canScanQr()
+        .then((ok) => {
+          if (alive) setQrScanAvailable(ok);
+        })
+        .catch(() => {
+          if (alive) setQrScanAvailable(false);
+        });
+    } else {
+      setQrScanAvailable(false);
+    }
+    return () => {
+      alive = false;
+    };
+  }, [transport]);
 
   if (!transport.capabilities.multiServer || !transport.listServers) {
     return null;
@@ -46,17 +68,27 @@ export function ServerSwitcher({
     onServerChanged();
   };
 
-  const handlePair = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!transport.pairRemoteServer) return;
+  const completePair = async (
+    rawCode: string,
+    opts?: { baseUrl?: string; name?: string },
+  ) => {
     setBusy(true);
     setError(null);
     try {
-      await transport.pairRemoteServer({
-        baseUrl,
-        code: pairInput,
-        name: nickname || undefined,
-      });
+      if (transport.exchangePairingCode) {
+        await transport.exchangePairingCode(rawCode, {
+          baseUrl: opts?.baseUrl,
+          name: opts?.name,
+        });
+      } else if (transport.pairRemoteServer) {
+        await transport.pairRemoteServer({
+          baseUrl: opts?.baseUrl ?? "",
+          code: rawCode,
+          name: opts?.name,
+        });
+      } else {
+        return;
+      }
       setPairModal(false);
       setPairInput("");
       setBaseUrl("");
@@ -66,6 +98,30 @@ export function ServerSwitcher({
       setError(err instanceof Error ? err.message : "Pairing failed");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handlePair = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await completePair(pairInput, {
+      baseUrl,
+      name: nickname || undefined,
+    });
+  };
+
+  const handleScanQr = async () => {
+    if (!transport.scanQrCode || busy || scanningQr) return;
+    setScanningQr(true);
+    setError(null);
+    try {
+      const scanned = await transport.scanQrCode();
+      if (!scanned) return;
+      setPairInput(scanned);
+      await completePair(scanned, { name: nickname || undefined });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "QR scan failed");
+    } finally {
+      setScanningQr(false);
     }
   };
 
@@ -188,6 +244,28 @@ export function ServerSwitcher({
                 {error}
               </div>
             )}
+            {qrScanAvailable && (
+              <div className="mb-3 space-y-2.5">
+                <button
+                  type="button"
+                  disabled={busy || scanningQr}
+                  onClick={() => void handleScanQr()}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-3 py-2.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  <Camera className="h-4 w-4" />
+                  {scanningQr
+                    ? "Opening camera..."
+                    : busy
+                      ? "Pairing..."
+                      : "Scan QR Code"}
+                </button>
+                <div className="flex items-center gap-2 text-[10px] uppercase tracking-wider text-zinc-500">
+                  <span className="h-px flex-1 bg-zinc-800" />
+                  <span>or paste link</span>
+                  <span className="h-px flex-1 bg-zinc-800" />
+                </div>
+              </div>
+            )}
             <form onSubmit={handlePair} className="space-y-3">
               <div className="space-y-1">
                 <label className="text-[11px] text-zinc-400">
@@ -198,7 +276,7 @@ export function ServerSwitcher({
                   required
                   value={pairInput}
                   onChange={(e) => setPairInput(e.target.value)}
-                  placeholder="https://host/pair?code=..."
+                  placeholder="estado://pair?... or https://host/pair?code=..."
                   className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
                 />
               </div>

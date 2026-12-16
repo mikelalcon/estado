@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   ArrowRight,
+  Camera,
   Fingerprint,
   Github,
   KeyRound,
@@ -63,8 +64,31 @@ export function AuthScreen({
 
   // Mobile QR pair state
   const [pairUrlOrCode, setPairUrlOrCode] = useState("");
-  const [serverBaseUrl, setServerBaseUrl] = useState("http://127.0.0.1:8787");
+  const [serverBaseUrl, setServerBaseUrl] = useState("");
   const [serverName, setServerName] = useState("");
+  const [qrScanAvailable, setQrScanAvailable] = useState(false);
+  const [scanningQr, setScanningQr] = useState(false);
+
+  const isMobile = transport.capabilities.multiServer;
+
+  useEffect(() => {
+    let alive = true;
+    if (isMobile && transport.canScanQr) {
+      transport
+        .canScanQr()
+        .then((ok) => {
+          if (alive) setQrScanAvailable(ok);
+        })
+        .catch(() => {
+          if (alive) setQrScanAvailable(false);
+        });
+    } else {
+      setQrScanAvailable(false);
+    }
+    return () => {
+      alive = false;
+    };
+  }, [isMobile, transport]);
 
   useEffect(() => {
     let alive = true;
@@ -154,28 +178,65 @@ export function AuthScreen({
     }
   };
 
-  const handleMobilePair = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!transport.pairRemoteServer) return;
+  const completePairingExchange = async (
+    rawInput: string,
+    opts?: { baseUrl?: string; name?: string },
+  ) => {
     setBusy(true);
     setError(null);
     try {
-      await transport.pairRemoteServer({
-        baseUrl: serverBaseUrl,
-        code: pairUrlOrCode,
-        name: serverName || undefined,
-      });
+      if (transport.exchangePairingCode) {
+        await transport.exchangePairingCode(rawInput, {
+          baseUrl: opts?.baseUrl,
+          name: opts?.name,
+        });
+      } else if (transport.pairRemoteServer) {
+        await transport.pairRemoteServer({
+          baseUrl: opts?.baseUrl ?? "",
+          code: rawInput,
+          name: opts?.name,
+        });
+      } else {
+        return;
+      }
       const me = await transport.getAuthMe();
       if (!me) throw new Error("Paired server did not return principal profile");
       onAuthenticated(me);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "QR pairing exchange failed");
+      setError(
+        err instanceof Error ? err.message : "QR pairing exchange failed",
+      );
     } finally {
       setBusy(false);
     }
   };
 
-  const isMobile = transport.capabilities.multiServer;
+  const handleMobilePair = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await completePairingExchange(pairUrlOrCode, {
+      baseUrl: serverBaseUrl,
+      name: serverName || undefined,
+    });
+  };
+
+  const handleScanQr = async () => {
+    if (!transport.scanQrCode || busy || scanningQr) return;
+    setScanningQr(true);
+    setError(null);
+    try {
+      const scanned = await transport.scanQrCode();
+      if (!scanned) return;
+      setPairUrlOrCode(scanned);
+      await completePairingExchange(scanned, {
+        name: serverName || undefined,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "QR scan failed");
+    } finally {
+      setScanningQr(false);
+    }
+  };
+
   const oauthRedirectTo =
     typeof window !== "undefined" && window.location.pathname === "/device"
       ? `${window.location.pathname}${window.location.search}`
@@ -213,6 +274,30 @@ export function AuthScreen({
                 <QrCode className="h-4 w-4 text-emerald-400" />
                 Pair an Estado Server (5-min single-use code)
               </div>
+
+              {qrScanAvailable && (
+                <>
+                  <button
+                    type="button"
+                    disabled={busy || scanningQr}
+                    onClick={() => void handleScanQr()}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-3.5 py-2.5 text-xs font-semibold text-zinc-950 shadow-md shadow-emerald-500/15 transition hover:bg-emerald-400 disabled:opacity-50"
+                  >
+                    <Camera className="h-4 w-4" />
+                    {scanningQr
+                      ? "Opening camera..."
+                      : busy
+                        ? "Connecting..."
+                        : "Scan QR Code"}
+                  </button>
+                  <div className="flex items-center gap-2 text-[10px] uppercase tracking-wider text-zinc-500">
+                    <span className="h-px flex-1 bg-zinc-800" />
+                    <span>or paste pairing link</span>
+                    <span className="h-px flex-1 bg-zinc-800" />
+                  </div>
+                </>
+              )}
+
               <div className="space-y-1">
                 <label className="text-[11px] text-zinc-400">
                   QR Pair URL or 5-min Code
@@ -222,7 +307,7 @@ export function AuthScreen({
                   required
                   value={pairUrlOrCode}
                   onChange={(e) => setPairUrlOrCode(e.target.value)}
-                  placeholder="https://server.local/pair?code=... or CODE"
+                  placeholder="estado://pair?... or https://server/pair?code=..."
                   className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
                 />
               </div>

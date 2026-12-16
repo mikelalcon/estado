@@ -169,29 +169,8 @@ fn mint_human_credential(
 }
 
 fn render_qr_svg(payload: &str) -> ApiResult<String> {
-    let code = qrcode::QrCode::new(payload.as_bytes())
-        .map_err(|e| ApiError::Internal(format!("QR code generation failed: {e}")))?;
-    let width = code.width();
-    let colors = code.to_colors();
-    let quiet = 2usize;
-    let total = width + quiet * 2;
-    let mut svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/>"##
-    );
-    for y in 0..width {
-        for x in 0..width {
-            if colors[y * width + x] == qrcode::Color::Dark {
-                let rx = x + quiet;
-                let ry = y + quiet;
-                let _ = write!(
-                    &mut svg,
-                    r##"<rect x="{rx}" y="{ry}" width="1" height="1" fill="#000000"/>"##
-                );
-            }
-        }
-    }
-    svg.push_str("</svg>");
-    Ok(svg)
+    crate::creds::qr_svg(payload)
+        .map_err(|e| ApiError::Internal(format!("QR code generation failed: {e}")))
 }
 
 fn url_encode(input: &str) -> String {
@@ -410,13 +389,8 @@ async fn local_bootstrap(
     State(state): State<AppState>,
     body: Option<Json<LocalBootstrapReq>>,
 ) -> ApiResult<impl IntoResponse> {
-    if state.config.mode != ServerMode::LocalSolo {
-        return Err(ApiError::Forbidden(
-            "local-bootstrap is only permitted in local_solo mode".into(),
-        ));
-    }
-
-    // Permanently disable local bootstrap once initial setup has created any human principal.
+    // Permanently disable first-boot bootstrap once initial setup has created any human principal
+    // (applies to both `local_solo` and `team` modes).
     let existing_humans = state
         .blocking(|store| count_human_principals(store.as_ref()))
         .await?;
@@ -463,10 +437,24 @@ async fn local_bootstrap(
         .display_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| capitalize_handle(&handle));
+    let (cred_kind, cred_ttl, cookie_max_age, default_cred_name) = match state.config.mode {
+        ServerMode::LocalSolo => (
+            CredentialKind::LocalAuto,
+            USER_DEVICE_TTL,
+            USER_DEVICE_IDLE_SECS,
+            "local-solo",
+        ),
+        ServerMode::Team => (
+            CredentialKind::WebSession,
+            WEB_SESSION_TTL,
+            WEB_SESSION_IDLE_SECS,
+            "team-admin-bootstrap",
+        ),
+    };
     let cred_name = req
         .device_name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "local-solo".into());
+        .unwrap_or_else(|| default_cred_name.into());
 
     let (principal, server_role, credential, raw_token) = state
         .blocking(move |store| {
@@ -501,21 +489,17 @@ async fn local_bootstrap(
             let (credential, raw_token) = mint_human_credential(
                 store.as_ref(),
                 &principal.id,
-                CredentialKind::LocalAuto,
+                cred_kind,
                 cred_name,
                 default_human_scopes(),
-                USER_DEVICE_TTL,
+                cred_ttl,
                 now_ms,
             )?;
             Ok((principal, server_role, credential, raw_token))
         })
         .await?;
 
-    let headers = session_cookie_headers(
-        &raw_token,
-        USER_DEVICE_IDLE_SECS,
-        state.config.secure_cookies,
-    );
+    let headers = session_cookie_headers(&raw_token, cookie_max_age, state.config.secure_cookies);
     Ok((
         StatusCode::OK,
         headers,
@@ -541,9 +525,13 @@ struct CreatePairReq {
 #[derive(Serialize)]
 struct CreatePairResponse {
     code: String,
+    pair_code: String,
     pair_url: String,
     qr_svg: String,
     expires_at_ms: i64,
+    lan_tls_enabled: bool,
+    public_https_enabled: bool,
+    pairing_hint: Option<String>,
 }
 
 async fn create_pairing_code(
@@ -558,11 +546,26 @@ async fn create_pairing_code(
     let now_ms = clock::now_ms();
     let expires_at_ms = now_ms.saturating_add(PAIRING_TTL_MS);
 
-    let pair_url = format!(
-        "{}/pair?code={}",
-        state.config.public_base_url.trim_end_matches('/'),
-        url_encode(&code)
-    );
+    let lan_tls_enabled = state.config.lan_tls_setup.is_some();
+    let public_https_enabled =
+        state.config.public_base_url.starts_with("https://") && !lan_tls_enabled;
+    let pair_url = if let Some(ref setup) = state.config.lan_tls_setup {
+        setup.pair_url_with_code(&code)
+    } else {
+        format!(
+            "{}/pair?code={}",
+            state.config.public_base_url.trim_end_matches('/'),
+            url_encode(&code)
+        )
+    };
+    let pairing_hint = if lan_tls_enabled || public_https_enabled {
+        None
+    } else {
+        Some(
+            "Server is listening on localhost only. Restart with `estado serve --lan` (for Wi-Fi) or `--public-url https://...` (for cloud/exe.dev) so your phone can reach it."
+                .to_string(),
+        )
+    };
     let qr_svg = render_qr_svg(&pair_url)?;
 
     state
@@ -582,10 +585,14 @@ async fn create_pairing_code(
     Ok((
         StatusCode::CREATED,
         Json(CreatePairResponse {
+            pair_code: code.clone(),
             code,
             pair_url,
             qr_svg,
             expires_at_ms,
+            lan_tls_enabled,
+            public_https_enabled,
+            pairing_hint,
         }),
     ))
 }

@@ -134,6 +134,12 @@ export interface EstadoTransport {
   getAggregatedInbox?(): Promise<CalmInboxResponse>;
   discoverLanServer?(fingerprint: string): Promise<DiscoveredLanServer | null>;
   setTrayBadge?(count: number): Promise<void>;
+  canScanQr?(): Promise<boolean>;
+  scanQrCode?(): Promise<string | null>;
+  exchangePairingCode?(
+    scannedOrCode: string,
+    opts?: { baseUrl?: string; name?: string; deviceName?: string },
+  ): Promise<ServerProfile>;
 
   // Auth & Onboarding
   getAuthProviders(): Promise<AuthProvidersResponse>;

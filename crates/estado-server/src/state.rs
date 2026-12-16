@@ -43,6 +43,7 @@ pub struct ServerConfig {
     pub patrol_sweep_secs: u64,
     pub web_dist_dir: Option<std::path::PathBuf>,
     pub disable_web: bool,
+    pub lan_tls_setup: Option<crate::tls_serve::LanTlsSetup>,
 }
 
 impl Default for ServerConfig {
@@ -65,6 +66,7 @@ impl Default for ServerConfig {
             patrol_sweep_secs: 30,
             web_dist_dir: None,
             disable_web: false,
+            lan_tls_setup: None,
         }
     }
 }

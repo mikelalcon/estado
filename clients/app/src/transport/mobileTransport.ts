@@ -147,6 +147,49 @@ function getTauriEventListen(): TauriGlobalEventLike["listen"] | null {
     : null;
 }
 
+/**
+ * Check if native camera QR scanning is available in the current runtime (Android Tauri shell).
+ */
+export async function canScanQr(): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    const res = await invoke<boolean | { available?: boolean }>("v2_can_scan_qr");
+    if (typeof res === "boolean") return res;
+    if (res && typeof res === "object") return Boolean(res.available);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Launch the native camera QR scanner and return the scanned string (or `null` if cancelled/unavailable).
+ */
+export async function scanQrCode(): Promise<string | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const res = await invoke<
+      string | { content?: string; raw?: string; payload?: string } | null
+    >("v2_scan_qr");
+    if (!res) return null;
+    if (typeof res === "string") {
+      const trimmed = res.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    if (typeof res === "object") {
+      const val = res.content ?? res.raw ?? res.payload;
+      if (typeof val === "string" && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export class MobileTransport implements EstadoTransport {
   readonly capabilities: ClientCapabilities = {
     multiServer: true,
@@ -320,6 +363,26 @@ export class MobileTransport implements EstadoTransport {
     } catch {
       // Ignore on platforms without a system tray (e.g. Android/iOS)
     }
+  }
+
+  canScanQr(): Promise<boolean> {
+    return canScanQr();
+  }
+
+  scanQrCode(): Promise<string | null> {
+    return scanQrCode();
+  }
+
+  exchangePairingCode(
+    scannedOrCode: string,
+    opts?: { baseUrl?: string; name?: string; deviceName?: string },
+  ): Promise<ServerProfile> {
+    return this.pairRemoteServer({
+      baseUrl: opts?.baseUrl ?? "",
+      code: scannedOrCode,
+      name: opts?.name,
+      deviceName: opts?.deviceName,
+    });
   }
 
   private async invokePinnedRequest(params: {

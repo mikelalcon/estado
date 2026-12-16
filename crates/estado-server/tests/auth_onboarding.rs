@@ -1458,3 +1458,267 @@ async fn passkey_register_ed25519_login_sign_count_replay_and_delete() {
     .await;
     assert_eq!(list_after.as_array().unwrap().len(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// 7. Team Mode First-Boot Admin Bootstrap & Post-Setup Lockout (#125)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn team_mode_first_boot_admin_bootstrap_and_post_setup_lockout() {
+    let (_dir, store) = open_temp_storage();
+    let cfg = ServerConfig {
+        mode: ServerMode::Team,
+        public_base_url: "https://estado.exe.xyz".into(),
+        allowed_origins: vec!["https://estado.exe.xyz".into()],
+        webauthn_rp_id: "estado.exe.xyz".into(),
+        webauthn_rp_origin: "https://estado.exe.xyz".into(),
+        secure_cookies: true,
+        ..ServerConfig::default()
+    };
+    let state = AppState::new(store, cfg);
+    let app = build_router(state.clone());
+
+    // 1. Without a staged secret, Team bootstrap is rejected (403).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/auth/local-bootstrap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "handle": "admin" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Stage a valid single-use bootstrap secret when existing_humans == 0 -> succeeds!
+    let secret = "team-first-boot-secret-99";
+    {
+        let mut guard = state.bootstrap_secret.lock().unwrap();
+        *guard = Some((hash_token(secret), clock::now_ms() + 60_000));
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/auth/local-bootstrap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "secret": secret, "handle": "mikel" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookie_hdr = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("estado_session=est_u_"))
+        .expect("should set Secure HttpOnly session cookie");
+    assert!(cookie_hdr.contains("HttpOnly") && cookie_hdr.contains("Secure"));
+    let body = read_json(resp).await;
+    assert_eq!(body["principal"]["handle"], "mikel");
+    assert_eq!(body["server_role"], "admin");
+    assert_eq!(body["credential"]["kind"], "web_session");
+    let tok = body["token"].as_str().unwrap().to_string();
+    assert!(tok.starts_with("est_u_"));
+
+    // 3. The bootstrapped Team Admin token works on /v1/auth/me (not rejected as local_auto).
+    let me = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    let me_body = read_json(me).await;
+    assert_eq!(me_body["principal"]["handle"], "mikel");
+    assert_eq!(me_body["server_role"], "admin");
+
+    // 4. Once 1 human exists, even staging a fresh secret MUST reject with 403!
+    {
+        let mut guard = state.bootstrap_secret.lock().unwrap();
+        *guard = Some((hash_token("second-team-secret"), clock::now_ms() + 60_000));
+    }
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/auth/local-bootstrap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "secret": "second-team-secret", "handle": "intruder" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Unified 1-Scan Pair Payload & Inline SVG QR (#126)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pair_endpoint_supports_lan_tls_public_https_and_localhost_hint() {
+    let fp = "ab".repeat(32);
+
+    // Case 1: LAN TLS configured -> estado://pair?addr=...&fp=...&code=...&name=...
+    {
+        let (_dir, store) = open_temp_storage();
+        let lan_setup = estado_server::tls_serve::LanTlsSetup {
+            bind_addr: "0.0.0.0:7422".parse().unwrap(),
+            fingerprint: fp.clone(),
+            urls: vec![
+                "https://127.0.0.1:7422".into(),
+                "https://192.168.1.42:7422".into(),
+                "https://100.64.0.9:7422".into(),
+            ],
+            pair_url: estado_server::tls_serve::build_pair_url(
+                &["192.168.1.42:7422".into(), "100.64.0.9:7422".into()],
+                &fp,
+                Some("studio-mac"),
+            ),
+            qr_ascii: String::new(),
+        };
+        let cfg = ServerConfig {
+            public_base_url: "http://127.0.0.1:7421".into(),
+            lan_tls_setup: Some(lan_setup),
+            ..ServerConfig::default()
+        };
+        let state = AppState::new(store, cfg);
+        let app = build_router(state.clone());
+        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/auth/pair")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "device_name": "Pixel 9" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let pair = read_json(resp).await;
+        let code = pair["code"].as_str().unwrap();
+        assert_eq!(pair["pair_code"].as_str().unwrap(), code);
+        assert_eq!(pair["lan_tls_enabled"], true);
+        assert_eq!(pair["public_https_enabled"], false);
+        assert!(pair["pairing_hint"].is_null());
+
+        let pair_url = pair["pair_url"].as_str().unwrap();
+        assert!(pair_url.starts_with("estado://pair?"), "got {pair_url}");
+        assert!(pair_url.contains("addr=192.168.1.42:7422"), "got {pair_url}");
+        assert!(pair_url.contains("addr=100.64.0.9:7422"), "got {pair_url}");
+        assert!(!pair_url.contains("127.0.0.1"), "loopback should be omitted when LAN addr exists: {pair_url}");
+        assert!(pair_url.contains(&format!("fp={fp}")), "got {pair_url}");
+        assert!(pair_url.contains(&format!("code={code}")), "got {pair_url}");
+        assert!(pair_url.contains("name=studio-mac"), "got {pair_url}");
+
+        let (parsed_url, parsed_fp, parsed_name) =
+            estado_client::v2::parse_pair_login_url(pair_url)
+                .unwrap()
+                .expect("should parse as estado://pair URI");
+        assert_eq!(parsed_url, "https://192.168.1.42:7422");
+        assert_eq!(parsed_fp, fp);
+        assert_eq!(parsed_name.as_deref(), Some("studio-mac"));
+
+        let qr_svg = pair["qr_svg"].as_str().unwrap();
+        assert!(qr_svg.starts_with("<svg ") && qr_svg.ends_with("</svg>"));
+    }
+
+    // Case 2: Public HTTPS (--public-url https://estado.exe.xyz) without LAN TLS
+    {
+        let (_dir, store) = open_temp_storage();
+        let cfg = ServerConfig {
+            public_base_url: "https://estado.exe.xyz".into(),
+            secure_cookies: true,
+            lan_tls_setup: None,
+            ..ServerConfig::default()
+        };
+        let state = AppState::new(store, cfg);
+        let app = build_router(state.clone());
+        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/auth/pair")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let pair = read_json(resp).await;
+        let code = pair["pair_code"].as_str().unwrap();
+        assert_eq!(pair["code"].as_str().unwrap(), code);
+        assert_eq!(
+            pair["pair_url"].as_str().unwrap(),
+            format!("https://estado.exe.xyz/pair?code={code}")
+        );
+        assert_eq!(pair["lan_tls_enabled"], false);
+        assert_eq!(pair["public_https_enabled"], true);
+        assert!(pair["pairing_hint"].is_null());
+        let qr_svg = pair["qr_svg"].as_str().unwrap();
+        assert!(qr_svg.starts_with("<svg ") && qr_svg.ends_with("</svg>"));
+    }
+
+    // Case 3: Localhost HTTP only -> pairing_hint instructs user to use --lan or --public-url
+    {
+        let (_dir, store) = open_temp_storage();
+        let cfg = ServerConfig {
+            public_base_url: "http://127.0.0.1:7421".into(),
+            lan_tls_setup: None,
+            ..ServerConfig::default()
+        };
+        let state = AppState::new(store, cfg);
+        let app = build_router(state.clone());
+        let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/auth/pair")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let pair = read_json(resp).await;
+        let code = pair["pair_code"].as_str().unwrap();
+        assert_eq!(
+            pair["pair_url"].as_str().unwrap(),
+            format!("http://127.0.0.1:7421/pair?code={code}")
+        );
+        assert_eq!(pair["lan_tls_enabled"], false);
+        assert_eq!(pair["public_https_enabled"], false);
+        let hint = pair["pairing_hint"]
+            .as_str()
+            .expect("localhost-only server should include pairing_hint");
+        assert!(hint.contains("--lan") && hint.contains("--public-url"), "{hint}");
+    }
+}

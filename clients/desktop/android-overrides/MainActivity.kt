@@ -9,8 +9,10 @@ import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.app.ActivityCompat
@@ -46,6 +48,36 @@ class MainActivity : TauriActivity() {
     }
 
     requestLocalNetworkPermissionIfNeeded()
+
+    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        if (isBarcodeScannerActive()) {
+          cancelActiveBarcodeScan()
+          return
+        }
+        isEnabled = false
+        onBackPressedDispatcher.onBackPressed()
+        isEnabled = true
+      }
+    })
+  }
+
+  private fun isBarcodeScannerActive(): Boolean {
+    val parent = voiceWebView?.parent as? ViewGroup ?: return false
+    for (i in 0 until parent.childCount) {
+      if (parent.getChildAt(i).javaClass.name == "androidx.camera.view.PreviewView") {
+        return true
+      }
+    }
+    return false
+  }
+
+  private fun cancelActiveBarcodeScan() {
+    val js =
+      "window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke('plugin:barcode-scanner|cancel').catch(function(){});"
+    voiceWebView?.post {
+      voiceWebView?.evaluateJavascript(js, null)
+    }
   }
 
   private fun requestLocalNetworkPermissionIfNeeded() {

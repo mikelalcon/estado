@@ -122,8 +122,11 @@ export interface AuthProvidersResponse {
 export interface CreatePairResponse {
   code: string;
   pair_url: string;
-  qr_svg: string;
+  qr_svg?: string;
   expires_at_ms: number;
+  lan_tls_enabled?: boolean;
+  public_https_enabled?: boolean;
+  pairing_hint?: string | null;
 }
 
 export interface ExchangePairResponse {

@@ -1,4 +1,6 @@
 use estado_client::v2::{DEFAULT_SSE_READ_TIMEOUT, SseItem, V2Client, V2ClientError};
+#[cfg(any(mobile, test))]
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -6,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(mobile)]
+use tauri_plugin_barcode_scanner as _;
 
 /// Poll interval used on SSE sockets so `v2_unsubscribe_sse` stops background threads promptly.
 const SSE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -35,6 +39,73 @@ struct V2SsePayload {
 pub struct VoiceCapabilities {
     pub android_recognizer: bool,
     pub macos_dictation: bool,
+}
+
+#[cfg(mobile)]
+struct BarcodeScannerHandle(tauri::plugin::PluginHandle<tauri::Wry>);
+
+#[cfg(mobile)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QrScanRequest {
+    windowed: bool,
+    formats: Vec<&'static str>,
+    camera_direction: &'static str,
+}
+
+#[cfg(any(mobile, test))]
+#[derive(Debug, Deserialize)]
+struct CameraPermissionResponse {
+    #[serde(default)]
+    camera: Option<String>,
+}
+
+#[cfg(any(mobile, test))]
+#[derive(Debug, Deserialize)]
+struct QrScanResponse {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[cfg(any(mobile, test))]
+fn is_camera_permission_granted(resp: &CameraPermissionResponse) -> bool {
+    resp.camera
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("granted"))
+}
+
+#[cfg(any(mobile, test))]
+fn is_qr_scan_cancelled(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    lower == "cancelled"
+        || lower == "canceled"
+        || lower.contains("user cancelled")
+        || lower.contains("user canceled")
+        || lower.contains("scan cancelled")
+        || lower.contains("scan canceled")
+}
+
+#[cfg(any(mobile, test))]
+fn extract_qr_content(resp: QrScanResponse) -> Option<String> {
+    resp.content.filter(|s| !s.trim().is_empty())
+}
+
+#[cfg(mobile)]
+fn init_barcode_scanner_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    #[cfg(target_os = "ios")]
+    tauri::ios_plugin_binding!(init_plugin_barcode_scanner);
+
+    tauri::plugin::Builder::new("barcode-scanner")
+        .setup(|app, api| {
+            #[cfg(target_os = "android")]
+            let handle =
+                api.register_android_plugin("app.tauri.barcodescanner", "BarcodeScannerPlugin")?;
+            #[cfg(target_os = "ios")]
+            let handle = api.register_ios_plugin(init_plugin_barcode_scanner)?;
+            app.manage(BarcodeScannerHandle(handle));
+            Ok(())
+        })
+        .build()
 }
 
 struct SseHandle {
@@ -556,6 +627,83 @@ fn v2_notify(app: AppHandle, title: String, body: String) -> Result<(), String> 
         .map_err(|e| format!("failed to send notification: {e}"))
 }
 
+#[tauri::command]
+fn v2_can_scan_qr() -> bool {
+    cfg!(mobile)
+}
+
+#[tauri::command]
+async fn v2_scan_qr(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(mobile)]
+    {
+        let scanner = app
+            .try_state::<BarcodeScannerHandle>()
+            .ok_or_else(|| "QR barcode scanner plugin is not initialized".to_string())?
+            .0
+            .clone();
+
+        let checked: CameraPermissionResponse = scanner
+            .run_mobile_plugin_async("checkPermissions", json!({}))
+            .await
+            .map_err(|e| format!("failed to check camera permission: {e}"))?;
+
+        if !is_camera_permission_granted(&checked) {
+            let requested: CameraPermissionResponse = scanner
+                .run_mobile_plugin_async("requestPermissions", json!({}))
+                .await
+                .map_err(|e| format!("failed to request camera permission: {e}"))?;
+
+            if !is_camera_permission_granted(&requested) {
+                return Err(
+                    "Camera permission denied. Enable camera access for Estado in device settings to scan QR codes."
+                        .into(),
+                );
+            }
+        }
+
+        let req = QrScanRequest {
+            windowed: false,
+            formats: vec!["QR_CODE"],
+            camera_direction: "back",
+        };
+
+        match scanner
+            .run_mobile_plugin_async::<QrScanResponse>("scan", req)
+            .await
+        {
+            Ok(resp) => Ok(extract_qr_content(resp)),
+            Err(tauri::plugin::mobile::PluginInvokeError::InvokeRejected(err)) => {
+                let detail = err.to_string();
+                if err
+                    .message
+                    .as_deref()
+                    .is_some_and(is_qr_scan_cancelled)
+                    || is_qr_scan_cancelled(&detail)
+                {
+                    Ok(None)
+                } else if detail.trim().is_empty() {
+                    Err("QR scan failed".into())
+                } else {
+                    Err(format!("QR scan failed: {detail}"))
+                }
+            }
+            Err(err) => {
+                let detail = err.to_string();
+                if is_qr_scan_cancelled(&detail) {
+                    Ok(None)
+                } else {
+                    Err(format!("QR scan failed: {detail}"))
+                }
+            }
+        }
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = app;
+        Err("QR camera scanning is only supported on mobile devices".into())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native Platform Helpers
 // ---------------------------------------------------------------------------
@@ -601,7 +749,7 @@ pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
 
     #[cfg(mobile)]
-    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    let builder = builder.plugin(init_barcode_scanner_plugin());
 
     let builder = builder.setup(|app| {
         let app_state: SharedState = Arc::new(AppState::new());
@@ -627,6 +775,8 @@ pub fn run() {
             v2_discover_lan,
             set_tray_badge,
             v2_notify,
+            v2_can_scan_qr,
+            v2_scan_qr,
             is_mobile,
             voice_capabilities,
             start_native_dictation,
@@ -782,5 +932,47 @@ mod tests {
             normalize_request_body(Some(json!({ "direct": true }))),
             Some(json!({ "direct": true }))
         );
+    }
+
+    #[test]
+    fn qr_scanner_helpers_handle_permissions_payloads_and_cancellation() {
+        assert_eq!(v2_can_scan_qr(), cfg!(mobile));
+
+        assert!(is_camera_permission_granted(&CameraPermissionResponse {
+            camera: Some("granted".into()),
+        }));
+        assert!(is_camera_permission_granted(&CameraPermissionResponse {
+            camera: Some("GRANTED".into()),
+        }));
+        assert!(!is_camera_permission_granted(&CameraPermissionResponse {
+            camera: Some("denied".into()),
+        }));
+        assert!(!is_camera_permission_granted(&CameraPermissionResponse {
+            camera: Some("prompt".into()),
+        }));
+        assert!(!is_camera_permission_granted(&CameraPermissionResponse {
+            camera: None,
+        }));
+
+        assert!(is_qr_scan_cancelled("cancelled"));
+        assert!(is_qr_scan_cancelled("Cancelled"));
+        assert!(is_qr_scan_cancelled("canceled"));
+        assert!(is_qr_scan_cancelled("User cancelled scan"));
+        assert!(!is_qr_scan_cancelled("No camera available"));
+        assert!(!is_qr_scan_cancelled("Camera permission denied"));
+
+        assert_eq!(
+            extract_qr_content(QrScanResponse {
+                content: Some("estado://pair?u=https://10.0.0.1:4123".into()),
+            }),
+            Some("estado://pair?u=https://10.0.0.1:4123".into())
+        );
+        assert_eq!(
+            extract_qr_content(QrScanResponse {
+                content: Some("   ".into()),
+            }),
+            None
+        );
+        assert_eq!(extract_qr_content(QrScanResponse { content: None }), None);
     }
 }

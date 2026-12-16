@@ -448,9 +448,16 @@ enum Cmd {
     },
     /// Run the Estado v2 HTTP/HTTPS + SSE + Web PWA server (the ONLY command that opens SQLite).
     Serve {
-        /// Address to bind (`127.0.0.1:7421` by default, or `0.0.0.0:7421` with `--lan`/`--qr`).
+        /// Primary HTTP bind address (`127.0.0.1:7421` by default), or HTTPS bind address when
+        /// `--tls` is used without `--lan`.
         #[arg(long)]
         bind: Option<String>,
+        /// LAN pinned-TLS HTTPS bind address when `--lan` is set (default `0.0.0.0:7422`).
+        #[arg(long)]
+        tls_bind: Option<String>,
+        /// External public base URL (e.g. `https://estado.exe.xyz` behind an HTTPS reverse proxy).
+        #[arg(long)]
+        public_url: Option<String>,
         #[arg(long)]
         db: Option<PathBuf>,
         /// Override embedded Web UI assets with a local directory (for frontend dev).
@@ -461,18 +468,18 @@ enum Cmd {
         no_web: bool,
         #[arg(long, default_value = "local_solo")]
         mode: String,
-        /// Serve over HTTPS with a persisted self-signed certificate and SHA-256 fingerprint.
+        /// Serve single-listener HTTPS on `--bind` with a persisted self-signed certificate.
         #[arg(long)]
         tls: bool,
-        /// Expose on the LAN (`0.0.0.0:7421`), enable `--tls`, advertise mDNS (`_estado._tcp.local.`),
-        /// and print LAN/Tailscale URLs plus an `estado://pair` URL.
+        /// Run dual-listener LAN mode: keep local HTTP on `--bind` (`127.0.0.1:7421`) while
+        /// serving pinned-TLS HTTPS + mDNS (`_estado._tcp.local.`) on `--tls-bind` (`0.0.0.0:7422`).
         #[arg(long)]
         lan: bool,
-        /// Print an ASCII QR pairing code for mobile/desktop pairing (implies `--tls` and `--lan`
-        /// when `--bind` is not explicitly specified).
+        /// Print a terminal ASCII server-identity QR code (enables dual-listener `--lan` when
+        /// `--tls` is not set).
         #[arg(long)]
         qr: bool,
-        /// Optional server display name included in the `estado://pair` URL.
+        /// Optional server display name included in `estado://pair` URLs.
         #[arg(long)]
         server_name: Option<String>,
     },
@@ -2650,6 +2657,8 @@ fn run(cli: Cli) -> CliResult<()> {
 
         Cmd::Serve {
             bind,
+            tls_bind,
+            public_url,
             db,
             web_dir,
             no_web,
@@ -2659,16 +2668,29 @@ fn run(cli: Cli) -> CliResult<()> {
             qr,
             server_name,
         } => {
-            let explicit_bind = bind.is_some();
-            let enable_lan = lan || (qr && !explicit_bind);
-            let use_tls = tls || lan || qr;
-            let bind = bind.unwrap_or_else(|| {
-                if enable_lan {
-                    "0.0.0.0:7421".to_string()
-                } else {
-                    "127.0.0.1:7421".to_string()
+            let normalized_public_url = match public_url {
+                Some(raw) => {
+                    let trimmed = raw.trim().trim_end_matches('/').to_string();
+                    let (parsed, _) = estado_client::v2::parse_server_url(&trimmed, None, true)
+                        .map_err(|e| CliError::msg(format!("invalid --public-url '{raw}': {e}")))?;
+                    Some((trimmed, parsed))
                 }
-            });
+                None => None,
+            };
+            let public_url_is_https = normalized_public_url
+                .as_ref()
+                .is_some_and(|(u, _)| u.starts_with("https://"));
+            let webauthn_rp_id = normalized_public_url
+                .as_ref()
+                .map(|(_, p)| p.host.as_str())
+                .filter(|h| !h.is_empty() && h.parse::<std::net::IpAddr>().is_err())
+                .unwrap_or("localhost")
+                .to_string();
+
+            let dual_lan = lan || tls_bind.is_some() || (qr && !tls);
+            let single_tls = !dual_lan && tls;
+            let bind = bind.unwrap_or_else(|| "127.0.0.1:7421".to_string());
+            let tls_bind = tls_bind.unwrap_or_else(|| "0.0.0.0:7422".to_string());
 
             let db_path = central_serve_db_path(db)?;
             let data_dir = db_path
@@ -2700,13 +2722,23 @@ fn run(cli: Cli) -> CliResult<()> {
 
             let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::msg(e.to_string()))?;
             let result: CliResult<()> = rt.block_on(async move {
-                if use_tls {
-                    let bind_addr: std::net::SocketAddr = bind.parse().map_err(|e| {
-                        CliError::msg(format!("invalid --bind socket address '{bind}': {e}"))
+                if dual_lan {
+                    let http_listener = tokio::net::TcpListener::bind(&bind)
+                        .await
+                        .map_err(|e| CliError::msg(format!("bind {bind}: {e}")))?;
+                    let http_addr = http_listener
+                        .local_addr()
+                        .map_err(|e| CliError::msg(format!("local_addr {bind}: {e}")))?;
+                    let http_url = format!("http://{http_addr}");
+
+                    let tls_bind_addr: std::net::SocketAddr = tls_bind.parse().map_err(|e| {
+                        CliError::msg(format!(
+                            "invalid --tls-bind socket address '{tls_bind}': {e}"
+                        ))
                     })?;
                     let mut tls_opts =
-                        estado_server::tls_serve::TlsServeOptions::new(bind_addr, data_dir)
-                            .with_mdns(enable_lan);
+                        estado_server::tls_serve::TlsServeOptions::new(tls_bind_addr, data_dir)
+                            .with_mdns(!tls_bind_addr.ip().is_loopback());
                     if let Some(ref name) = server_name {
                         tls_opts = tls_opts.with_server_name(name.clone());
                     }
@@ -2714,53 +2746,170 @@ fn run(cli: Cli) -> CliResult<()> {
                         .await
                         .map_err(|e| CliError::msg(e.to_string()))?;
                     let setup = prepared.setup().clone();
-                    let primary_url = setup
+
+                    let public_base_url = normalized_public_url
+                        .as_ref()
+                        .map(|(u, _)| u.clone())
+                        .unwrap_or_else(|| http_url.clone());
+
+                    let mut allowed_origins = Vec::new();
+                    push_unique_origin(&mut allowed_origins, public_base_url.clone());
+                    push_unique_origin(&mut allowed_origins, http_url.clone());
+                    let http_port = http_addr.port();
+                    for candidate in [
+                        format!("http://127.0.0.1:{http_port}"),
+                        format!("http://localhost:{http_port}"),
+                        format!("https://127.0.0.1:{http_port}"),
+                        format!("https://localhost:{http_port}"),
+                    ] {
+                        push_unique_origin(&mut allowed_origins, candidate);
+                    }
+                    for u in &setup.urls {
+                        push_unique_origin(&mut allowed_origins, u.clone());
+                    }
+                    let tls_port = setup.bind_addr.port();
+                    for candidate in [
+                        format!("https://127.0.0.1:{tls_port}"),
+                        format!("https://localhost:{tls_port}"),
+                    ] {
+                        push_unique_origin(&mut allowed_origins, candidate);
+                    }
+
+                    let cfg = estado_server::ServerConfig {
+                        mode: server_mode,
+                        public_base_url: public_base_url.clone(),
+                        allowed_origins,
+                        webauthn_rp_id,
+                        webauthn_rp_origin: public_base_url.clone(),
+                        secure_cookies: public_url_is_https,
+                        web_dist_dir: web_dir,
+                        disable_web: no_web,
+                        lan_tls_setup: Some(setup.clone()),
+                        ..estado_server::ServerConfig::default()
+                    };
+                    let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
+                    let bootstrap_url =
+                        stage_first_boot_admin_secret(&state, existing_humans, &public_base_url);
+
+                    let workers =
+                        estado_server::patrol_worker::spawn_background_workers(state.clone());
+                    let revocations = std::sync::Arc::clone(&state.revocations);
+                    let app = estado_server::build_router(state);
+
+                    let primary_lan_url = setup
                         .urls
-                        .first()
+                        .iter()
+                        .find(|u| {
+                            let host = u
+                                .strip_prefix("https://")
+                                .and_then(|rest| rest.rsplit_once(':').map(|(h, _)| h))
+                                .unwrap_or("");
+                            !estado_client::v2::is_loopback_host(host)
+                        })
                         .cloned()
+                        .or_else(|| setup.urls.first().cloned())
+                        .unwrap_or_else(|| format!("https://{}", setup.bind_addr));
+                    let mdns_label = if !setup.bind_addr.ip().is_loopback() {
+                        ", mDNS: _estado._tcp.local."
+                    } else {
+                        ""
+                    };
+
+                    println!(
+                        "Estado server running (DB: {}, Web UI: {web_status})",
+                        db_path.display()
+                    );
+                    println!("  Local Web UI & CLI: {http_url}");
+                    println!(
+                        "  LAN HTTPS (for Android/remote): {primary_lan_url} (TLS SHA-256: {}{mdns_label})",
+                        setup.fingerprint
+                    );
+                    for u in &setup.urls {
+                        if u != &primary_lan_url {
+                            println!("  Additional HTTPS URL: {u}");
+                        }
+                    }
+                    if let Some((ref pub_url, _)) = normalized_public_url {
+                        println!("  Public URL: {pub_url}");
+                    }
+                    println!(
+                        "  Android pairing: open Web UI -> Pair Mobile Device for a 1-scan QR code."
+                    );
+                    if qr {
+                        println!(
+                            "  Server identity / address QR (no 5-min pairing code; use Web UI -> Pair Mobile Device for 1-scan Android pairing):"
+                        );
+                        println!("  Server identity URL: {}", setup.pair_url);
+                        println!("\n{}\n", setup.qr_ascii);
+                    }
+                    if let Some(url) = bootstrap_url {
+                        println!("First-time Admin setup URL (5m single-use): {url}");
+                    }
+
+                    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                    tokio::spawn(async move {
+                        wait_for_shutdown_signal().await;
+                        let closed = revocations.shutdown_all();
+                        workers.abort();
+                        eprintln!(
+                            "Shutting down Estado v2 server (closed {closed} live SSE stream(s))..."
+                        );
+                        let _ = shutdown_tx.send(true);
+                    });
+
+                    estado_server::tls_serve::serve_dual(http_listener, prepared, app, shutdown_rx)
+                        .await
+                        .map_err(|e| CliError::msg(e.to_string()))
+                } else if single_tls {
+                    let bind_addr: std::net::SocketAddr = bind.parse().map_err(|e| {
+                        CliError::msg(format!("invalid --bind socket address '{bind}': {e}"))
+                    })?;
+                    let enable_mdns = !bind_addr.ip().is_loopback();
+                    let mut tls_opts =
+                        estado_server::tls_serve::TlsServeOptions::new(bind_addr, data_dir)
+                            .with_mdns(enable_mdns);
+                    if let Some(ref name) = server_name {
+                        tls_opts = tls_opts.with_server_name(name.clone());
+                    }
+                    let prepared = estado_server::tls_serve::PreparedTlsServer::bind(tls_opts)
+                        .await
+                        .map_err(|e| CliError::msg(e.to_string()))?;
+                    let setup = prepared.setup().clone();
+                    let primary_url = normalized_public_url
+                        .as_ref()
+                        .map(|(u, _)| u.clone())
+                        .or_else(|| setup.urls.first().cloned())
                         .unwrap_or_else(|| format!("https://{}", setup.bind_addr));
                     let port = setup.bind_addr.port();
-                    let mut allowed_origins = setup.urls.clone();
+                    let mut allowed_origins = Vec::new();
+                    push_unique_origin(&mut allowed_origins, primary_url.clone());
+                    for u in &setup.urls {
+                        push_unique_origin(&mut allowed_origins, u.clone());
+                    }
                     for candidate in [
                         format!("https://127.0.0.1:{port}"),
                         format!("https://localhost:{port}"),
                         format!("http://127.0.0.1:{port}"),
                         format!("http://localhost:{port}"),
                     ] {
-                        if !allowed_origins.contains(&candidate) {
-                            allowed_origins.push(candidate);
-                        }
+                        push_unique_origin(&mut allowed_origins, candidate);
                     }
 
                     let cfg = estado_server::ServerConfig {
                         mode: server_mode,
                         public_base_url: primary_url.clone(),
                         allowed_origins,
+                        webauthn_rp_id,
                         webauthn_rp_origin: primary_url.clone(),
                         secure_cookies: true,
                         web_dist_dir: web_dir,
                         disable_web: no_web,
+                        lan_tls_setup: Some(setup.clone()),
                         ..estado_server::ServerConfig::default()
                     };
                     let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
-
-                    let bootstrap_url = if existing_humans == 0
-                        && server_mode == estado_server::ServerMode::LocalSolo
-                    {
-                        let (raw_secret, secret_hash) =
-                            estado_server::tokens::mint_opaque_secret(32);
-                        let expires_at_ms = clock::now_ms().saturating_add(5 * 60 * 1000);
-                        {
-                            let mut guard = state
-                                .bootstrap_secret
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            *guard = Some((secret_hash, expires_at_ms));
-                        }
-                        Some(format!("{primary_url}/bootstrap#secret={raw_secret}"))
-                    } else {
-                        None
-                    };
+                    let bootstrap_url =
+                        stage_first_boot_admin_secret(&state, existing_humans, &primary_url);
 
                     let workers =
                         estado_server::patrol_worker::spawn_background_workers(state.clone());
@@ -2776,15 +2925,15 @@ fn run(cli: Cli) -> CliResult<()> {
                         println!("  URL: {u}");
                     }
                     println!("  TLS SHA-256: {}", setup.fingerprint);
-                    println!("  Pair URL: {}", setup.pair_url);
-                    if enable_lan && !setup.bind_addr.ip().is_loopback() {
+                    println!("  Server identity URL: {}", setup.pair_url);
+                    if enable_mdns {
                         println!("  mDNS: advertising _estado._tcp.local.");
                     }
                     if qr {
                         println!("\n{}\n", setup.qr_ascii);
                     }
                     if let Some(url) = bootstrap_url {
-                        println!("First-time setup URL (5m single-use): {url}");
+                        println!("First-time Admin setup URL (5m single-use): {url}");
                     }
 
                     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -2803,58 +2952,61 @@ fn run(cli: Cli) -> CliResult<()> {
                         .await
                         .map_err(|e| CliError::msg(e.to_string()))
                 } else {
-                    let public_base_url = format!("http://{bind}");
-                    let mut allowed_origins = vec![public_base_url.clone()];
-                    if let Some(port) = bind.rsplit_once(':').map(|(_, p)| p) {
-                        allowed_origins.push(format!("http://127.0.0.1:{port}"));
-                        allowed_origins.push(format!("http://localhost:{port}"));
-                        allowed_origins.push(format!("https://127.0.0.1:{port}"));
-                        allowed_origins.push(format!("https://localhost:{port}"));
+                    let listener = tokio::net::TcpListener::bind(&bind)
+                        .await
+                        .map_err(|e| CliError::msg(format!("bind {bind}: {e}")))?;
+                    let local_addr = listener
+                        .local_addr()
+                        .map_err(|e| CliError::msg(format!("local_addr {bind}: {e}")))?;
+                    let local_http_url = format!("http://{local_addr}");
+                    let public_base_url = normalized_public_url
+                        .as_ref()
+                        .map(|(u, _)| u.clone())
+                        .unwrap_or_else(|| local_http_url.clone());
+
+                    let mut allowed_origins = Vec::new();
+                    push_unique_origin(&mut allowed_origins, public_base_url.clone());
+                    push_unique_origin(&mut allowed_origins, local_http_url.clone());
+                    let port = local_addr.port();
+                    for candidate in [
+                        format!("http://127.0.0.1:{port}"),
+                        format!("http://localhost:{port}"),
+                        format!("https://127.0.0.1:{port}"),
+                        format!("https://localhost:{port}"),
+                    ] {
+                        push_unique_origin(&mut allowed_origins, candidate);
                     }
+
                     let cfg = estado_server::ServerConfig {
                         mode: server_mode,
                         public_base_url: public_base_url.clone(),
                         allowed_origins,
-                        webauthn_rp_origin: public_base_url,
+                        webauthn_rp_id,
+                        webauthn_rp_origin: public_base_url.clone(),
+                        secure_cookies: public_url_is_https,
                         web_dist_dir: web_dir,
                         disable_web: no_web,
+                        lan_tls_setup: None,
                         ..estado_server::ServerConfig::default()
                     };
                     let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
-
-                    // Hardened first-time setup: stage a 5-min single-use bootstrap secret ONLY when
-                    // no human principals exist yet; once any human exists, `bootstrap_secret` stays None.
-                    let bootstrap_url = if existing_humans == 0
-                        && server_mode == estado_server::ServerMode::LocalSolo
-                    {
-                        let (raw_secret, secret_hash) =
-                            estado_server::tokens::mint_opaque_secret(32);
-                        let expires_at_ms = clock::now_ms().saturating_add(5 * 60 * 1000);
-                        {
-                            let mut guard = state
-                                .bootstrap_secret
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            *guard = Some((secret_hash, expires_at_ms));
-                        }
-                        Some(format!("http://{bind}/bootstrap#secret={raw_secret}"))
-                    } else {
-                        None
-                    };
+                    let bootstrap_url =
+                        stage_first_boot_admin_secret(&state, existing_humans, &public_base_url);
 
                     let workers =
                         estado_server::patrol_worker::spawn_background_workers(state.clone());
                     let revocations = std::sync::Arc::clone(&state.revocations);
                     let app = estado_server::build_router(state);
-                    let listener = tokio::net::TcpListener::bind(&bind)
-                        .await
-                        .map_err(|e| CliError::msg(format!("bind {bind}: {e}")))?;
+
                     println!(
-                        "Estado server listening on http://{bind} (DB: {}, Web UI: {web_status})",
+                        "Estado server listening on {local_http_url} (DB: {}, Web UI: {web_status})",
                         db_path.display()
                     );
+                    if let Some((ref pub_url, _)) = normalized_public_url {
+                        println!("  Public URL: {pub_url}");
+                    }
                     if let Some(url) = bootstrap_url {
-                        println!("First-time setup URL (5m single-use): {url}");
+                        println!("First-time Admin setup URL (5m single-use): {url}");
                     }
 
                     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -2904,6 +3056,37 @@ fn run(cli: Cli) -> CliResult<()> {
             tui::run_tui(resolved, auth, refresh_secs, all)
         }
     }
+}
+
+fn push_unique_origin(origins: &mut Vec<String>, candidate: String) {
+    if !candidate.is_empty() && !origins.contains(&candidate) {
+        origins.push(candidate);
+    }
+}
+
+/// Hardened first-time setup: stage a 5-min single-use bootstrap secret ONLY when
+/// no human principals exist yet (works in both `local_solo` and `team` modes).
+fn stage_first_boot_admin_secret(
+    state: &estado_server::AppState,
+    existing_humans: usize,
+    public_base_url: &str,
+) -> Option<String> {
+    if existing_humans > 0 {
+        return None;
+    }
+    let (raw_secret, secret_hash) = estado_server::tokens::mint_opaque_secret(32);
+    let expires_at_ms = clock::now_ms().saturating_add(5 * 60 * 1000);
+    {
+        let mut guard = state
+            .bootstrap_secret
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some((secret_hash, expires_at_ms));
+    }
+    Some(format!(
+        "{}/bootstrap#secret={raw_secret}",
+        public_base_url.trim_end_matches('/')
+    ))
 }
 
 async fn wait_for_shutdown_signal() {
@@ -3050,5 +3233,47 @@ mod cli_tests {
     #[test]
     fn clap_definition_has_no_flag_collisions() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn serve_flags_parse_dual_lan_and_public_url() {
+        let cli = Cli::try_parse_from([
+            "estado",
+            "serve",
+            "--lan",
+            "--bind",
+            "127.0.0.1:7421",
+            "--tls-bind",
+            "0.0.0.0:7422",
+            "--public-url",
+            "https://estado.exe.xyz/",
+            "--mode",
+            "team",
+            "--server-name",
+            "studio-mac",
+        ])
+        .expect("serve flags should parse cleanly");
+
+        match cli.cmd {
+            Cmd::Serve {
+                bind,
+                tls_bind,
+                public_url,
+                mode,
+                lan,
+                tls,
+                server_name,
+                ..
+            } => {
+                assert_eq!(bind.as_deref(), Some("127.0.0.1:7421"));
+                assert_eq!(tls_bind.as_deref(), Some("0.0.0.0:7422"));
+                assert_eq!(public_url.as_deref(), Some("https://estado.exe.xyz/"));
+                assert_eq!(mode, "team");
+                assert!(lan);
+                assert!(!tls);
+                assert_eq!(server_name.as_deref(), Some("studio-mac"));
+            }
+            _ => panic!("expected Cmd::Serve"),
+        }
     }
 }

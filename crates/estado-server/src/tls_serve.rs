@@ -61,6 +61,58 @@ pub struct LanTlsSetup {
     pub qr_ascii: String,
 }
 
+impl LanTlsSetup {
+    /// Build a unified 1-scan pairing URI
+    /// (`estado://pair?addr=...&fp=<fingerprint>&code=<code>[&name=...]`)
+    /// preferring non-loopback LAN/Tailscale URLs when present, or falling back to loopback
+    /// URLs / `bind_addr` when bound to loopback only.
+    pub fn pair_url_with_code(&self, code: &str) -> String {
+        let mut non_loopback = Vec::new();
+        let mut loopback = Vec::new();
+        for raw in &self.urls {
+            let trimmed = raw
+                .trim()
+                .strip_prefix("https://")
+                .or_else(|| raw.trim().strip_prefix("http://"))
+                .unwrap_or(raw.trim())
+                .trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let host = if let Some(rest) = trimmed.strip_prefix('[') {
+                rest.split_once(']').map(|(h, _)| h).unwrap_or(trimmed)
+            } else if let Some((h, _)) = trimmed.rsplit_once(':') {
+                h
+            } else {
+                trimmed
+            };
+            let entry = trimmed.to_string();
+            if estado_client::v2::is_loopback_host(host) {
+                if !loopback.contains(&entry) {
+                    loopback.push(entry);
+                }
+            } else if !non_loopback.contains(&entry) {
+                non_loopback.push(entry);
+            }
+        }
+
+        let addrs = if !non_loopback.is_empty() {
+            non_loopback
+        } else if !loopback.is_empty() {
+            loopback
+        } else {
+            vec![self.bind_addr.to_string()]
+        };
+
+        let server_name = estado_client::v2::parse_pair_login_url(&self.pair_url)
+            .ok()
+            .flatten()
+            .and_then(|(_, _, name)| name);
+
+        build_pair_url_with_code(&addrs, &self.fingerprint, code, server_name.as_deref())
+    }
+}
+
 /// Configuration for preparing and running an HTTPS/TLS (+ optional mDNS) server.
 #[derive(Clone, Debug)]
 pub struct TlsServeOptions {
@@ -269,6 +321,43 @@ pub async fn serve_https(
     }
     prepared.serve(router, shutdown_rx).await?;
     Ok(setup)
+}
+
+/// Serve `router` concurrently on a primary plaintext HTTP listener (typically `127.0.0.1:7421`)
+/// and a secondary pinned-TLS HTTPS + mDNS LAN listener (typically `0.0.0.0:7422`), sharing the
+/// exact same `AppState`, `Router`, and graceful `shutdown_rx`.
+pub async fn serve_dual(
+    http_listener: TcpListener,
+    tls_server: PreparedTlsServer,
+    router: Router,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), TlsServeError> {
+    let drain_timeout = tls_server.drain_timeout;
+    let http_router = router.clone();
+    let mut http_shutdown = shutdown_rx.clone();
+    let mut http_drain_shutdown = shutdown_rx.clone();
+
+    let http_fut = async move {
+        let mut serve_fut = std::pin::pin!(async {
+            axum::serve(http_listener, http_router)
+                .with_graceful_shutdown(async move {
+                    wait_shutdown(&mut http_shutdown).await;
+                })
+                .await
+        });
+
+        tokio::select! {
+            res = &mut serve_fut => res.map_err(|e| TlsServeError::Io(format!("http serve: {e}"))),
+            _ = async {
+                wait_shutdown(&mut http_drain_shutdown).await;
+                tokio::time::sleep(drain_timeout).await;
+            } => Ok(()),
+        }
+    };
+
+    let tls_fut = tls_server.serve(router, shutdown_rx);
+    tokio::try_join!(http_fut, tls_fut)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -573,6 +662,31 @@ pub fn build_pair_url(addrs: &[String], fingerprint: &str, name: Option<&str>) -
     }
     out.push_str("fp=");
     out.push_str(&fingerprint.to_ascii_lowercase());
+    if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
+        out.push_str("&name=");
+        out.push_str(&pct_encode(n));
+    }
+    out
+}
+
+/// Build a 1-scan `estado://pair?addr=...&fp=...&code=...[&name=...]` URI compatible with both
+/// `estado_client::v2::parse_pair_login_url` and the mobile/web `parsePairInput` parser.
+pub fn build_pair_url_with_code(
+    addrs: &[String],
+    fingerprint: &str,
+    code: &str,
+    name: Option<&str>,
+) -> String {
+    let mut out = String::from("estado://pair?");
+    for addr in addrs {
+        out.push_str("addr=");
+        out.push_str(&pct_encode(addr));
+        out.push('&');
+    }
+    out.push_str("fp=");
+    out.push_str(&fingerprint.to_ascii_lowercase());
+    out.push_str("&code=");
+    out.push_str(&pct_encode(code));
     if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
         out.push_str("&name=");
         out.push_str(&pct_encode(n));
