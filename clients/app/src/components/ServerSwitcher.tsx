@@ -10,6 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
 import type { EstadoTransport, ServerProfile } from "../transport/types";
 
 interface ServerSwitcherProps {
@@ -34,6 +35,9 @@ export function ServerSwitcher({
   const [error, setError] = useState<string | null>(null);
   const [qrScanAvailable, setQrScanAvailable] = useState(false);
   const [scanningQr, setScanningQr] = useState(false);
+
+  useBackHandler(open, () => setOpen(false));
+  useBackHandler(pairModal, () => setPairModal(false));
 
   useEffect(() => {
     let alive = true;

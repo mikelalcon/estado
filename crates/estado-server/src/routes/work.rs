@@ -499,7 +499,28 @@ async fn update_project(
     let actor = auth.actor_context();
     let proj = state
         .blocking(move |store| {
-            auth.authorize(store.as_ref(), Some(&pid), Action::ManageProjectMembers)?;
+            let UpdateProjectPatch {
+                ref name,
+                ref description,
+                ref git_remote,
+                ref code_mode,
+                ref patrol_interval_secs,
+                ref inbound_trust_policy,
+                ref max_gate_retries,
+            } = req.patch;
+            let description_only = description.is_some()
+                && name.is_none()
+                && git_remote.is_none()
+                && code_mode.is_none()
+                && patrol_interval_secs.is_none()
+                && inbound_trust_policy.is_none()
+                && max_gate_retries.is_none();
+            let required_action = if description_only {
+                Action::WriteWorkItems
+            } else {
+                Action::ManageProjectMembers
+            };
+            auth.authorize(store.as_ref(), Some(&pid), required_action)?;
             Ok(store.update_project(&actor, &pid, req.patch, req.expected_version)?)
         })
         .await?;

@@ -24,6 +24,7 @@ import org.json.JSONObject
 class MainActivity : TauriActivity() {
   private var voiceWebView: WebView? = null
   private var multicastLock: WifiManager.MulticastLock? = null
+  private var backPressedCallback: OnBackPressedCallback? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(
@@ -48,35 +49,86 @@ class MainActivity : TauriActivity() {
     }
 
     requestLocalNetworkPermissionIfNeeded()
+    registerBackPressedCallback()
+  }
 
-    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+  private fun registerBackPressedCallback() {
+    backPressedCallback?.remove()
+    val callback = object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
         if (isBarcodeScannerActive()) {
           cancelActiveBarcodeScan()
           return
         }
-        isEnabled = false
-        onBackPressedDispatcher.onBackPressed()
-        isEnabled = true
+        val webView = resolveWebView()
+        if (webView == null) {
+          performDefaultBack(this)
+          return
+        }
+        webView.evaluateJavascript(
+          "(function(){try{return !!(window.__estadoHandleBack && window.__estadoHandleBack());}catch(e){return false;}})()"
+        ) { result ->
+          if (result?.trim() == "true" || isFinishing || isDestroyed) {
+            return@evaluateJavascript
+          }
+          performDefaultBack(this)
+        }
       }
-    })
+    }
+    backPressedCallback = callback
+    onBackPressedDispatcher.addCallback(this, callback)
+  }
+
+  private fun performDefaultBack(callback: OnBackPressedCallback) {
+    if (!moveTaskToBack(true)) {
+      callback.isEnabled = false
+      onBackPressedDispatcher.onBackPressed()
+      callback.isEnabled = true
+    }
+  }
+
+  private fun resolveWebView(): WebView? {
+    val cached = voiceWebView
+    if (cached != null && cached.isAttachedToWindow) {
+      return cached
+    }
+    return findWebView(window?.decorView) ?: cached
+  }
+
+  private fun findWebView(view: View?): WebView? {
+    if (view is WebView) return view
+    if (view is ViewGroup) {
+      for (i in 0 until view.childCount) {
+        val found = findWebView(view.getChildAt(i))
+        if (found != null) return found
+      }
+    }
+    return null
   }
 
   private fun isBarcodeScannerActive(): Boolean {
-    val parent = voiceWebView?.parent as? ViewGroup ?: return false
-    for (i in 0 until parent.childCount) {
-      if (parent.getChildAt(i).javaClass.name == "androidx.camera.view.PreviewView") {
-        return true
+    return hasVisibleViewOfClass(window?.decorView, "androidx.camera.view.PreviewView")
+  }
+
+  private fun hasVisibleViewOfClass(view: View?, className: String): Boolean {
+    if (view == null || view.visibility != View.VISIBLE) return false
+    if (view.javaClass.name == className) return true
+    if (view is ViewGroup) {
+      for (i in 0 until view.childCount) {
+        if (hasVisibleViewOfClass(view.getChildAt(i), className)) {
+          return true
+        }
       }
     }
     return false
   }
 
   private fun cancelActiveBarcodeScan() {
+    val webView = resolveWebView() ?: return
     val js =
       "window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke('plugin:barcode-scanner|cancel').catch(function(){});"
-    voiceWebView?.post {
-      voiceWebView?.evaluateJavascript(js, null)
+    webView.post {
+      webView.evaluateJavascript(js, null)
     }
   }
 
@@ -115,6 +167,7 @@ class MainActivity : TauriActivity() {
     super.onWebViewCreate(webView)
     voiceWebView = webView
     webView.addJavascriptInterface(VoiceBridge(), "__estadoVoice")
+    registerBackPressedCallback()
   }
 
   private fun dispatchVoiceResult(text: String?, error: String?) {

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowUpRight,
   Bell,
   BellOff,
@@ -14,6 +15,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
 import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
   buildMentionCandidates,
@@ -89,6 +91,13 @@ export function RoomsView({
   const [promoteMsgId, setPromoteMsgId] = useState<string | null>(null);
   const [promoteKind, setPromoteKind] = useState<EntityKind>("task");
   const [promoteTitle, setPromoteTitle] = useState("");
+  const [mobileShowThread, setMobileShowThread] = useState<boolean>(
+    Boolean(initialThreadId),
+  );
+
+  useBackHandler(mobileShowThread, () => setMobileShowThread(false));
+  useBackHandler(showNewRoom, () => setShowNewRoom(false));
+  useBackHandler(promoteMsgId !== null, () => setPromoteMsgId(null));
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -170,6 +179,7 @@ export function RoomsView({
   useEffect(() => {
     if (initialThreadId) {
       setSelectedThreadId(initialThreadId);
+      setMobileShowThread(true);
     }
   }, [initialThreadId]);
 
@@ -367,6 +377,7 @@ export function RoomsView({
       setNewThreadTitle("");
       await loadThreads(selectedRoomId);
       setSelectedThreadId(created.id);
+      setMobileShowThread(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create thread");
     } finally {
@@ -417,8 +428,12 @@ export function RoomsView({
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
-      {/* Left Rail: Rooms & Threads */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950/80">
+      {/* Left Rail: Rooms & Threads (full-width on mobile when list is shown) */}
+      <aside
+        className={`${
+          mobileShowThread ? "hidden md:flex" : "flex w-full md:w-64"
+        } shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950/80`}
+      >
         {/* Rooms List */}
         <div className="border-b border-zinc-800/80 p-3">
           <div className="mb-2 flex items-center justify-between">
@@ -556,7 +571,10 @@ export function RoomsView({
               >
                 <button
                   type="button"
-                  onClick={() => setSelectedThreadId(th.id)}
+                  onClick={() => {
+                    setSelectedThreadId(th.id);
+                    setMobileShowThread(true);
+                  }}
                   className="min-w-0 flex-1 text-left"
                 >
                   <div className="flex items-center justify-between gap-1.5 text-xs font-medium">
@@ -593,8 +611,12 @@ export function RoomsView({
         </div>
       </aside>
 
-      {/* Main Thread Pane */}
-      <div className="flex min-w-0 flex-1 flex-col bg-zinc-950">
+      {/* Main Thread Pane (full-width on mobile when a thread is opened) */}
+      <div
+        className={`${
+          mobileShowThread ? "flex" : "hidden md:flex"
+        } min-w-0 flex-1 flex-col bg-zinc-950`}
+      >
         {error && (
           <div className="mx-4 mt-3 flex shrink-0 items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
             <span className="flex items-center gap-2">
@@ -615,9 +637,19 @@ export function RoomsView({
             {/* Thread Header + Subscribed-Agent Transparency Strip */}
             <div className="border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2.5">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="truncate text-xs font-semibold text-zinc-100">
-                  {activeThread.title}
-                </h2>
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMobileShowThread(false)}
+                    aria-label="Back to rooms and threads"
+                    className="inline-flex min-h-[38px] min-w-[38px] shrink-0 items-center justify-center rounded-md border border-zinc-800 bg-zinc-900 text-zinc-300 md:hidden"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                  </button>
+                  <h2 className="truncate text-xs font-semibold text-zinc-100">
+                    {activeThread.title}
+                  </h2>
+                </div>
                 <button
                   type="button"
                   onClick={() => void handleToggleMySub()}

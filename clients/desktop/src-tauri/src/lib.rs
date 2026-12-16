@@ -616,15 +616,55 @@ fn set_tray_badge(app: AppHandle, count: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_notification_permission(
+    check: impl FnOnce() -> Result<tauri_plugin_notification::PermissionState, String>,
+    request: impl FnOnce() -> Result<tauri_plugin_notification::PermissionState, String>,
+) -> Result<bool, String> {
+    use tauri_plugin_notification::PermissionState;
+
+    match check()? {
+        PermissionState::Granted => Ok(true),
+        PermissionState::Prompt | PermissionState::PromptWithRationale => {
+            Ok(request()? == PermissionState::Granted)
+        }
+        PermissionState::Denied => Ok(false),
+    }
+}
+
 #[tauri::command]
-fn v2_notify(app: AppHandle, title: String, body: String) -> Result<(), String> {
-    use tauri_plugin_notification::NotificationExt;
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .map_err(|e| format!("failed to send notification: {e}"))
+async fn v2_notify(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    blocking(move || {
+        use tauri_plugin_notification::NotificationExt;
+
+        let notification = app.notification();
+        let granted = ensure_notification_permission(
+            || {
+                notification
+                    .permission_state()
+                    .map_err(|e| format!("failed to check notification permission: {e}"))
+            },
+            || {
+                notification
+                    .request_permission()
+                    .map_err(|e| format!("failed to request notification permission: {e}"))
+            },
+        )?;
+
+        if !granted {
+            return Err(
+                "Notification permission denied. Enable notifications for Estado in device settings."
+                    .into(),
+            );
+        }
+
+        notification
+            .builder()
+            .title(&title)
+            .body(&body)
+            .show()
+            .map_err(|e| format!("failed to send notification: {e}"))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -974,5 +1014,81 @@ mod tests {
             None
         );
         assert_eq!(extract_qr_content(QrScanResponse { content: None }), None);
+    }
+
+    #[test]
+    fn notification_permission_requests_only_when_promptable() {
+        use std::cell::Cell;
+        use tauri_plugin_notification::PermissionState;
+
+        // Already granted: should succeed without prompting.
+        let requested = Cell::new(false);
+        assert_eq!(
+            ensure_notification_permission(
+                || Ok(PermissionState::Granted),
+                || {
+                    requested.set(true);
+                    Ok(PermissionState::Granted)
+                }
+            ),
+            Ok(true)
+        );
+        assert!(!requested.get());
+
+        // Prompt -> user allows.
+        let requested = Cell::new(false);
+        assert_eq!(
+            ensure_notification_permission(
+                || Ok(PermissionState::Prompt),
+                || {
+                    requested.set(true);
+                    Ok(PermissionState::Granted)
+                }
+            ),
+            Ok(true)
+        );
+        assert!(requested.get());
+
+        // PromptWithRationale -> user denies.
+        let requested = Cell::new(false);
+        assert_eq!(
+            ensure_notification_permission(
+                || Ok(PermissionState::PromptWithRationale),
+                || {
+                    requested.set(true);
+                    Ok(PermissionState::Denied)
+                }
+            ),
+            Ok(false)
+        );
+        assert!(requested.get());
+
+        // Already denied: should not re-prompt.
+        let requested = Cell::new(false);
+        assert_eq!(
+            ensure_notification_permission(
+                || Ok(PermissionState::Denied),
+                || {
+                    requested.set(true);
+                    Ok(PermissionState::Granted)
+                }
+            ),
+            Ok(false)
+        );
+        assert!(!requested.get());
+
+        // Check error propagates without requesting.
+        let requested = Cell::new(false);
+        assert_eq!(
+            ensure_notification_permission(
+                || Err("check boom".into()),
+                || {
+                    requested.set(true);
+                    Ok(PermissionState::Granted)
+                }
+            ),
+            Err("check boom".into())
+        );
+        assert!(!requested.get());
     }
 }

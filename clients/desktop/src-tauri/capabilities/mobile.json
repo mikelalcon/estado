@@ -1,10 +1,11 @@
 {
   "$schema": "../gen/schemas/mobile-schema.json",
   "identifier": "mobile",
-  "description": "Mobile capabilities for estado (camera QR pairing)",
+  "description": "Mobile capabilities for estado (camera QR pairing and notifications)",
   "platforms": ["android", "iOS"],
   "windows": ["main"],
   "permissions": [
-    "barcode-scanner:default"
+    "barcode-scanner:default",
+    "notification:default"
   ]
 }

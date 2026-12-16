@@ -15,6 +15,7 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
 import { formatDurationMs } from "../lib/workflow";
 import { ApiHttpError, type EstadoTransport } from "../transport/types";
 import type {
@@ -161,6 +162,13 @@ export function OverviewView({
   const [epOutcome, setEpOutcome] = useState("");
   const [epMilestoneId, setEpMilestoneId] = useState("");
   const [epPriority, setEpPriority] = useState(2);
+
+  const hasOpenEpicChat = Object.values(openEpicChatIds).some(Boolean);
+  useBackHandler(hasOpenEpicChat, () => setOpenEpicChatIds({}));
+  useBackHandler(showNewMilestone, () => setShowNewMilestone(false));
+  useBackHandler(showNewEpic, () => setShowNewEpic(false));
+  useBackHandler(Boolean(closingGuard), () => setClosingGuard(null));
+  useBackHandler(Boolean(epicAction), () => setEpicAction(null));
 
   const slugify = (val: string) =>
     val

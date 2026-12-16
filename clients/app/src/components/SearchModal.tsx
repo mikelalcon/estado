@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Search, X } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
 import type { EstadoTransport } from "../transport/types";
 import type { SearchHit } from "../types/estado";
 
@@ -20,6 +21,7 @@ export function SearchModal({
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  useBackHandler(true, onClose);
 
   useEffect(() => {
     inputRef.current?.focus();

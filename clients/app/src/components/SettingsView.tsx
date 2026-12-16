@@ -55,6 +55,7 @@ import {
   toggleSpecialist,
   toggleTestIntegrityGuard,
 } from "../lib/harnessBuilder";
+import { useBackHandler } from "../lib/backStack";
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import type {
@@ -216,6 +217,10 @@ export function SettingsView({
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleteConfirmSlug, setDeleteConfirmSlug] = useState("");
   const [deleteBusy, setDeleteBusy] = useState(false);
+
+  useBackHandler(deleteDialogOpen, () => {
+    if (!deleteBusy) setDeleteDialogOpen(false);
+  });
 
   // Harness state
   const [presets, setPresets] = useState<HarnessPresetInfo[]>([]);

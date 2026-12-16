@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
 import type { EstadoTransport } from "../transport/types";
 import type { CreatePairResponse } from "../types/estado";
 
@@ -23,6 +24,8 @@ export function PairDeviceModal({ transport, onClose }: PairDeviceModalProps) {
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [remainingSecs, setRemainingSecs] = useState(300);
+
+  useBackHandler(true, onClose);
 
   const generate = async () => {
     setLoading(true);

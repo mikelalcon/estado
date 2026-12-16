@@ -144,6 +144,8 @@ enum Cmd {
         #[arg(long)]
         import_v1: bool,
     },
+    /// Update the project's short description (shown in overview and project switcher).
+    About { description: String },
     /// Show project status, Milestones/Epics rollups, empirical ETA, Critical Path & tasks.
     Status {
         #[arg(long)]
@@ -986,6 +988,42 @@ fn run(cli: Cli) -> CliResult<()> {
                 None => cwd_or_dir(None)?,
             };
             attach_or_init_http(&opts, target, name, code_mode, trust, import_v1, None)
+        }
+
+        Cmd::About { description } => {
+            let trimmed = description.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(CliError::msg("description cannot be empty"));
+            }
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "update project description")?;
+            let current_val = api_request(
+                &resolved,
+                "GET",
+                &format!("/v1/projects/{}", resolved.project_id),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            )?;
+            let current: Project =
+                serde_json::from_value(current_val).map_err(|e| CliError::msg(e.to_string()))?;
+            let updated_val = api_request(
+                &resolved,
+                "PATCH",
+                &format!("/v1/projects/{}", resolved.project_id),
+                &auth.token,
+                Some(&json!({
+                    "description": trimmed,
+                    "expected_version": current.version,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let updated: Project =
+                serde_json::from_value(updated_val).map_err(|e| CliError::msg(e.to_string()))?;
+            println!("ABOUT {}: {}", updated.slug, updated.description);
+            Ok(())
         }
 
         Cmd::Status { json: json_out } => {

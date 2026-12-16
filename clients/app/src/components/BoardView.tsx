@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
 import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
   bucketTasks,
@@ -178,10 +179,6 @@ export function BoardView({
         setLayout((prev) => (prev === "list" ? "columns" : "list"));
         return;
       }
-      if (e.key === "Escape" && selectedTaskId) {
-        onSelectTask(null);
-        return;
-      }
       if (e.key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
         if (flatVisibleIds.length === 0) return;
@@ -248,6 +245,7 @@ export function BoardView({
     () => tasks.find((t) => t.id === selectedTaskId) ?? null,
     [tasks, selectedTaskId],
   );
+  useBackHandler(Boolean(activeDetailTask), () => onSelectTask(null));
   const activeDetailSubtasks = useMemo(
     () =>
       activeDetailTask

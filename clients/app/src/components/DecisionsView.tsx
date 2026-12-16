@@ -10,6 +10,7 @@ import {
   Scale,
   X,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import type {
@@ -93,6 +94,10 @@ export function DecisionsView({
     null,
   );
   const [saving, setSaving] = useState(false);
+
+  useBackHandler(showCreateModal, () => {
+    if (!saving) setShowCreateModal(false);
+  });
 
   const loadDecisions = useCallback(
     async (silent = false) => {

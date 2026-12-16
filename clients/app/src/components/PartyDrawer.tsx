@@ -15,6 +15,7 @@ import {
   UserMinus,
   X,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
 import { formatRelativeTime, generateAgentSlug } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import type {
@@ -299,6 +300,7 @@ export function PartyDrawer({
 
   // Add BYOA Agent form state
   const [showAddForm, setShowAddForm] = useState(false);
+  useBackHandler(showAddForm, () => setShowAddForm(false));
   const [slug, setSlug] = useState("");
   const [slugEdited, setSlugEdited] = useState(false);
   const [tool, setTool] = useState("agy");

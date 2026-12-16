@@ -875,6 +875,41 @@ fn v1_parity_cli_verbs_work_end_to_end_over_http() {
     assert_eq!(q1["current_pick_sure"], 90);
     assert_eq!(q1["state"], "retired");
     assert_eq!(q1["retire_reason"], "config format locked elsewhere");
+
+    // `about` updates the project description end-to-end over HTTP (using expected_version).
+    // Empty/whitespace-only descriptions are rejected before making network calls.
+    let run_admin = |args: &[&str]| {
+        let mut c = estado_cmd(repo.path(), empty_home.path());
+        c.env("ESTADO_AGENT_TOKEN", &srv.admin_token)
+            .env("ESTADO_URL", &srv.base_url)
+            .env("ESTADO_PROJECT", &project_id)
+            .args(args);
+        c
+    };
+    run_admin(&["about", "   "])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("description cannot be empty"));
+    run_admin(&["about", "  Collaborative project state testbed  "])
+        .assert()
+        .success()
+        .stdout("ABOUT parity-verbs: Collaborative project state testbed\n");
+    run_admin(&["about", "Updated v2 project description"])
+        .assert()
+        .success()
+        .stdout("ABOUT parity-verbs: Updated v2 project description\n");
+
+    let (_, proj_val) = srv
+        .client()
+        .request_json(
+            "GET",
+            &format!("/v1/projects/{project_id}"),
+            Some(&agent_token),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(proj_val["description"], "Updated v2 project description");
 }
 
 fn walk_json_files(root: &Path) -> Vec<std::path::PathBuf> {

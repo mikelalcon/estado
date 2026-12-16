@@ -39,6 +39,8 @@ Use literal arguments only (no `$(...)`, pipes, redirects, or `&&`) so commands 
 
 ```
 estado status                                              overview, rollups, ETA, critical path, tasks
+estado about "<desc>"                                      update the project's short description (shown in overview & switcher)
+estado tui [--all] [--refresh-secs N]                      launch interactive read-only terminal TUI viewer (HTTP/SSE)
 estado next                                                atomically claim highest-priority eligible task (prints Context Capsule)
 estado add "<title>" [--epic E#] [--milestone MS#] [--priority P0..P3] [--body "<ctx>"]  add a planned/DEFINED task
 estado add <parent> "<title>" [--priority P0..P3] [--body "<ctx>"]  add a subtask under an existing task

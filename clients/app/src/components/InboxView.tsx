@@ -17,6 +17,11 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backStack";
+import {
+  isBrowserNotificationPromptable,
+  requestBrowserNotificationPermission,
+} from "../lib/notify";
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import { EntityChatPanel } from "./EntityChatPanel";
@@ -92,6 +97,11 @@ export function InboxView({
   const [qPickText, setQPickText] = useState("");
   const [qPickSure, setQPickSure] = useState(75);
   const [asking, setAsking] = useState(false);
+  const [canPromptNotif, setCanPromptNotif] = useState(() =>
+    isBrowserNotificationPromptable(),
+  );
+
+  useBackHandler(showAskForm, () => setShowAskForm(false));
 
   const handleAskQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -705,6 +715,19 @@ export function InboxView({
           <span className="rounded-md border border-zinc-800/80 bg-zinc-950 px-2 py-0.5 text-zinc-500">
             {inbox.background.length} background
           </span>
+          {canPromptNotif && (
+            <button
+              type="button"
+              onClick={async () => {
+                await requestBrowserNotificationPermission();
+                setCanPromptNotif(isBrowserNotificationPromptable());
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+            >
+              <Bell className="h-3.5 w-3.5 text-amber-400" />
+              Enable Alerts
+            </button>
+          )}
           {projectId && (
             <button
               type="button"

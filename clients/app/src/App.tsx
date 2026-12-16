@@ -33,6 +33,11 @@ import {
   X,
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
+import { handleAppBack, useBackHandler } from "./lib/backStack";
+import {
+  markInboxHydrated,
+  notifyBlockingItem,
+} from "./lib/notify";
 import { buildAppRoute, parseAppRoute, type AppTabKey } from "./lib/router";
 import { BoardView } from "./components/BoardView";
 import { DecisionsView } from "./components/DecisionsView";
@@ -42,8 +47,8 @@ import { InsightsView } from "./components/InsightsView";
 import { OverviewView } from "./components/OverviewView";
 import { PairDeviceModal } from "./components/PairDeviceModal";
 import { PartyDrawer } from "./components/PartyDrawer";
+import { QuickJumpModal } from "./components/QuickJumpModal";
 import { RoomsView } from "./components/RoomsView";
-import { SearchModal } from "./components/SearchModal";
 import { ServerSwitcher } from "./components/ServerSwitcher";
 import { SettingsView } from "./components/SettingsView";
 import { TimelineView } from "./components/TimelineView";
@@ -390,7 +395,9 @@ export function App() {
           setOverview(null);
           setQuestions([]);
           setAgents([]);
-          setInbox(await inboxPromise);
+          const inbOnly = await inboxPromise;
+          setInbox(inbOnly);
+          markInboxHydrated(inbOnly.blocking.map((b) => b.id));
           return;
         }
 
@@ -402,6 +409,7 @@ export function App() {
         ]);
         setOverview(ov);
         setInbox(inb);
+        markInboxHydrated(inb.blocking.map((b) => b.id));
         setQuestions(qs);
         setAgents(ags);
       } catch {
@@ -424,7 +432,13 @@ export function App() {
       if (ev.type === "revoked") {
         setAuth(null);
         setAuthError("Your session was revoked. Please sign in again.");
-      } else if (ev.type === "inbox_item" || ev.type === "inbox_cleared") {
+      } else if (ev.type === "inbox_item") {
+        if (ev.item) {
+          notifyBlockingItem(ev.item);
+        }
+        setLiveInboxTick((t) => t + 1);
+        void refreshWorkspace();
+      } else if (ev.type === "inbox_cleared") {
         setLiveInboxTick((t) => t + 1);
         void refreshWorkspace();
       }
@@ -452,9 +466,24 @@ export function App() {
     }
   }, [inbox.counts.blocking, transport]);
 
-  // Global `/` shortcut to open search modal from any view
+  // Global Cmd+K / Ctrl+K, `/` quick-jump, and Escape LIFO back-stack
+  useBackHandler(mobileProjectSheetOpen, () => setMobileProjectSheetOpen(false));
+  useBackHandler(partyOpen, () => setPartyOpen(false));
+  useBackHandler(newProjectOpen, () => setNewProjectOpen(false));
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === "Escape") {
+        if (handleAppBack()) {
+          e.preventDefault();
+        }
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const inInput =
         target &&
@@ -462,14 +491,14 @@ export function App() {
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
-      if (!inInput && e.key === "/" && activeProjectId) {
+      if (!inInput && e.key === "/") {
         e.preventDefault();
         setSearchOpen(true);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeProjectId]);
+  }, []);
 
   // Strictly hide Insights tab whenever insights_count === 0 (78.8)
   const insightsCount = overview?.insights_count ?? 0;
@@ -984,17 +1013,15 @@ export function App() {
                 <span className="truncate text-[10px] font-medium uppercase tracking-wider text-zinc-500">
                   {activeProject ? activeProject.name : "Views"}
                 </span>
-                {activeProjectId && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchOpen(true)}
-                    title="Search project (/)"
-                    className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900/60 px-1.5 py-0.2 text-[10px] text-zinc-500 transition hover:border-zinc-700 hover:text-zinc-200"
-                  >
-                    <Search className="h-2.5 w-2.5" />
-                    <span className="font-mono">/</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setSearchOpen(true)}
+                  title="Quick Jump (Cmd+K / Ctrl+K)"
+                  className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900/60 px-1.5 py-0.2 text-[10px] text-zinc-500 transition hover:border-zinc-700 hover:text-zinc-200"
+                >
+                  <Search className="h-2.5 w-2.5" />
+                  <span className="font-mono">⌘K</span>
+                </button>
               </div>
             )}
             {navItems.map((item) => {
@@ -1965,11 +1992,16 @@ export function App() {
         />
       )}
 
-      {searchOpen && activeProjectId && (
-        <SearchModal
+      {searchOpen && (
+        <QuickJumpModal
           transport={transport}
-          projectId={activeProjectId}
+          projects={projects}
+          activeProjectId={activeProjectId}
+          activeTab={activeTab}
+          insightsCount={insightsCount}
           onClose={() => setSearchOpen(false)}
+          onSelectProject={(pid) => selectProject(pid)}
+          onSelectTab={(tab) => setActiveTab(tab)}
           onSelectHit={handleSelectSearchHit}
         />
       )}
