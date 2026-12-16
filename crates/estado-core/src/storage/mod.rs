@@ -593,6 +593,18 @@ pub trait CollabStore: Send + Sync {
 
     fn create_room(&self, actor: &ActorContext, input: CreateRoomInput) -> StorageResult<Room>;
     fn list_rooms(&self, project_id: &ProjectId) -> StorageResult<Vec<Room>>;
+    fn archive_room(
+        &self,
+        actor: &ActorContext,
+        project_id: &ProjectId,
+        room_id: &RoomId,
+    ) -> StorageResult<()>;
+    fn delete_thread(
+        &self,
+        actor: &ActorContext,
+        project_id: &ProjectId,
+        thread_id: &ThreadId,
+    ) -> StorageResult<()>;
     fn ensure_entity_thread(
         &self,
         actor: &ActorContext,

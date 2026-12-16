@@ -1404,6 +1404,16 @@ export class DemoTransport implements EstadoTransport {
     return room;
   }
 
+  async archiveRoom(_projectId: string, roomId: string): Promise<void> {
+    this.state.rooms = this.state.rooms.filter((r) => r.id !== roomId);
+    this.state.threads = this.state.threads.filter((t) => t.room_id !== roomId);
+  }
+
+  async deleteThread(_projectId: string, threadId: string): Promise<void> {
+    this.state.threads = this.state.threads.filter((t) => t.id !== threadId);
+    delete this.state.messages[threadId];
+  }
+
   async listThreads(_projectId: string, roomId?: string): Promise<Thread[]> {
     return this.state.threads.filter((t) => !roomId || t.room_id === roomId);
   }

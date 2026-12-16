@@ -9,7 +9,7 @@ use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use estado_core::clock;
 use estado_core::domain::{
@@ -46,6 +46,10 @@ pub fn router() -> Router<AppState> {
             post(create_room).get(list_rooms),
         )
         .route(
+            "/v1/projects/{project_id}/rooms/{room_id}",
+            delete(archive_room),
+        )
+        .route(
             "/v1/projects/{project_id}/rooms/{room_id}/threads",
             post(create_room_thread),
         )
@@ -54,6 +58,10 @@ pub fn router() -> Router<AppState> {
             post(ensure_entity_thread),
         )
         .route("/v1/projects/{project_id}/threads", get(list_threads))
+        .route(
+            "/v1/projects/{project_id}/threads/{thread_id}",
+            delete(delete_thread),
+        )
         .route(
             "/v1/projects/{project_id}/threads/{thread_id}/messages",
             get(list_messages).post(post_message),
@@ -163,6 +171,42 @@ async fn list_rooms(
         })
         .await?;
     Ok(Json(rooms))
+}
+
+async fn archive_room(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, room_id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let pid = ProjectId(project_id);
+    let rid = RoomId(room_id);
+    let actor = auth.actor_context();
+    state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            store.archive_room(&actor, &pid, &rid)?;
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_thread(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, thread_id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let pid = ProjectId(project_id);
+    let tid = ThreadId(thread_id);
+    let actor = auth.actor_context();
+    state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            store.delete_thread(&actor, &pid, &tid)?;
+            Ok(())
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

@@ -759,6 +759,20 @@ export class WebTransport implements EstadoTransport {
     );
   }
 
+  async archiveRoom(projectId: string, roomId: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `/v1/projects/${encodeURIComponent(projectId)}/rooms/${encodeURIComponent(roomId)}`,
+    );
+  }
+
+  async deleteThread(projectId: string, threadId: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}`,
+    );
+  }
+
   listThreads(projectId: string, roomId?: string): Promise<Thread[]> {
     const qs = roomId ? `?room_id=${encodeURIComponent(roomId)}` : "";
     return this.request(

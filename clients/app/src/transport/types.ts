@@ -293,12 +293,14 @@ export interface EstadoTransport {
       coordinator_watch?: boolean;
     },
   ): Promise<Room>;
+  archiveRoom(projectId: string, roomId: string): Promise<void>;
   listThreads(projectId: string, roomId?: string): Promise<Thread[]>;
   createRoomThread(
     projectId: string,
     roomId: string,
     title: string,
   ): Promise<Thread>;
+  deleteThread(projectId: string, threadId: string): Promise<void>;
   ensureEntityThread(
     projectId: string,
     entityKind: EntityKind,

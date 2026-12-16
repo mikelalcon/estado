@@ -10,6 +10,7 @@ import {
   Plus,
   Send,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -27,6 +28,85 @@ import type {
   Thread,
   ThreadSubscription,
 } from "../types/estado";
+
+interface ChatColorTheme {
+  card: string;
+  handle: string;
+  body: string;
+  chip: string;
+}
+
+const SELF_CHAT_THEME: ChatColorTheme = {
+  card: "border-sky-500/35 border-l-2 border-l-sky-400 bg-sky-950/30 hover:border-sky-400/50",
+  handle: "text-sky-300",
+  body: "text-sky-100",
+  chip: "border-sky-500/35 bg-sky-500/10 text-sky-300",
+};
+
+const PEER_CHAT_THEMES: ChatColorTheme[] = [
+  {
+    card: "border-emerald-500/30 border-l-2 border-l-emerald-400 bg-emerald-950/25 hover:border-emerald-400/45",
+    handle: "text-emerald-300",
+    body: "text-emerald-100/95",
+    chip: "border-emerald-500/35 bg-emerald-500/10 text-emerald-300",
+  },
+  {
+    card: "border-violet-500/30 border-l-2 border-l-violet-400 bg-violet-950/25 hover:border-violet-400/45",
+    handle: "text-violet-300",
+    body: "text-violet-100/95",
+    chip: "border-violet-500/35 bg-violet-500/10 text-violet-300",
+  },
+  {
+    card: "border-amber-500/30 border-l-2 border-l-amber-400 bg-amber-950/25 hover:border-amber-400/45",
+    handle: "text-amber-300",
+    body: "text-amber-100/95",
+    chip: "border-amber-500/35 bg-amber-500/10 text-amber-300",
+  },
+  {
+    card: "border-rose-500/30 border-l-2 border-l-rose-400 bg-rose-950/25 hover:border-rose-400/45",
+    handle: "text-rose-300",
+    body: "text-rose-100/95",
+    chip: "border-rose-500/35 bg-rose-500/10 text-rose-300",
+  },
+  {
+    card: "border-cyan-500/30 border-l-2 border-l-cyan-400 bg-cyan-950/25 hover:border-cyan-400/45",
+    handle: "text-cyan-300",
+    body: "text-cyan-100/95",
+    chip: "border-cyan-500/35 bg-cyan-500/10 text-cyan-300",
+  },
+  {
+    card: "border-fuchsia-500/30 border-l-2 border-l-fuchsia-400 bg-fuchsia-950/25 hover:border-fuchsia-400/45",
+    handle: "text-fuchsia-300",
+    body: "text-fuchsia-100/95",
+    chip: "border-fuchsia-500/35 bg-fuchsia-500/10 text-fuchsia-300",
+  },
+  {
+    card: "border-lime-500/30 border-l-2 border-l-lime-400 bg-lime-950/25 hover:border-lime-400/45",
+    handle: "text-lime-300",
+    body: "text-lime-100/95",
+    chip: "border-lime-500/35 bg-lime-500/10 text-lime-300",
+  },
+];
+
+const SYSTEM_CHAT_THEME: ChatColorTheme = {
+  card: "border-zinc-800/70 bg-zinc-900/30 hover:border-zinc-700/80",
+  handle: "text-zinc-400",
+  body: "text-zinc-300",
+  chip: "border-zinc-700 bg-zinc-900 text-zinc-400",
+};
+
+function participantTheme(
+  principalId: string | null,
+  selfId: string,
+): ChatColorTheme {
+  if (!principalId) return SYSTEM_CHAT_THEME;
+  if (principalId === selfId) return SELF_CHAT_THEME;
+  let hash = 0;
+  for (let i = 0; i < principalId.length; i += 1) {
+    hash = (hash * 31 + principalId.charCodeAt(i)) >>> 0;
+  }
+  return PEER_CHAT_THEMES[hash % PEER_CHAT_THEMES.length];
+}
 
 interface RoomsViewProps {
   transport: EstadoTransport;
@@ -148,6 +228,10 @@ export function RoomsView({
     }
   }, [initialThreadId]);
 
+  const activeThreadUnread = selectedThreadId
+    ? (unreadByThreadId[selectedThreadId] ?? 0)
+    : 0;
+
   useEffect(() => {
     if (!selectedThreadId) {
       setMessages([]);
@@ -155,10 +239,14 @@ export function RoomsView({
       return;
     }
     void loadThreadDetails(selectedThreadId);
-    if ((unreadByThreadId[selectedThreadId] ?? 0) > 0) {
+  }, [projectId, selectedThreadId, transport, liveTick]);
+
+  // Clear unread count immediately whenever the active thread has unread items (including live SSE arrivals)
+  useEffect(() => {
+    if (selectedThreadId && activeThreadUnread > 0) {
       onMarkThreadRead?.(selectedThreadId);
     }
-  }, [projectId, selectedThreadId, transport, liveTick]);
+  }, [selectedThreadId, activeThreadUnread, onMarkThreadRead]);
 
   // Also refresh thread list live when new room messages arrive over SSE
   useEffect(() => {
@@ -166,6 +254,38 @@ export function RoomsView({
       void loadThreads(selectedRoomId);
     }
   }, [liveTick]);
+
+  const handleArchiveRoom = async (room: Room) => {
+    if (room.slug === "general") return;
+    if (!window.confirm(`Archive room #${room.name}?`)) return;
+    setError(null);
+    try {
+      await transport.archiveRoom(projectId, room.id);
+      if (selectedRoomId === room.id) {
+        setSelectedRoomId(null);
+        setSelectedThreadId(null);
+      }
+      await loadRooms();
+      await onRefreshProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to archive room");
+    }
+  };
+
+  const handleDeleteThread = async (th: Thread) => {
+    if (!window.confirm(`Delete thread "${th.title}" and its messages?`)) return;
+    setError(null);
+    try {
+      await transport.deleteThread(projectId, th.id);
+      if (selectedThreadId === th.id) {
+        setSelectedThreadId(null);
+      }
+      await loadThreads(selectedRoomId);
+      await onRefreshProject();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to delete thread");
+    }
+  };
 
   // Auto-scroll to latest message
   useEffect(() => {
@@ -380,20 +500,22 @@ export function RoomsView({
 
           <div className="space-y-0.5">
             {rooms.map((room) => (
-              <button
+              <div
                 key={room.id}
-                type="button"
-                onClick={() => setSelectedRoomId(room.id)}
-                className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition ${
+                className={`group flex w-full items-center justify-between gap-1 rounded-md px-2 py-1.5 text-left text-xs transition ${
                   selectedRoomId === room.id
                     ? "bg-zinc-900 font-medium text-zinc-100"
                     : "text-zinc-400 hover:bg-zinc-900/50 hover:text-zinc-200"
                 }`}
               >
-                <span className="flex min-w-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedRoomId(room.id)}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                >
                   <Hash className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                   <span className="truncate">{room.name}</span>
-                </span>
+                </button>
                 <span className="flex shrink-0 items-center gap-1">
                   {(unreadByRoomId[room.id] ?? 0) > 0 && (
                     <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] font-medium text-amber-300 tabular-nums">
@@ -409,8 +531,21 @@ export function RoomsView({
                       watch
                     </span>
                   )}
+                  {room.slug !== "general" && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleArchiveRoom(room);
+                      }}
+                      title={`Archive #${room.name}`}
+                      className="rounded p-0.5 text-zinc-500 opacity-0 transition hover:bg-rose-500/15 hover:text-rose-300 group-hover:opacity-100"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
                 </span>
-              </button>
+              </div>
             ))}
           </div>
         </div>
@@ -441,33 +576,48 @@ export function RoomsView({
           )}
           <div className="flex-1 space-y-1 overflow-y-auto">
             {threads.map((th) => (
-              <button
+              <div
                 key={th.id}
-                type="button"
-                onClick={() => setSelectedThreadId(th.id)}
-                className={`w-full rounded-md px-2 py-1.5 text-left transition ${
+                className={`group flex w-full items-start justify-between gap-1 rounded-md px-2 py-1.5 transition ${
                   selectedThreadId === th.id
                     ? "bg-zinc-900 text-zinc-100"
                     : "text-zinc-400 hover:bg-zinc-900/40 hover:text-zinc-200"
                 }`}
               >
-                <div className="flex items-center justify-between gap-1.5 text-xs font-medium">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <MessageSquare className="h-3 w-3 shrink-0 text-zinc-500" />
-                    <span className="truncate">{th.title}</span>
-                  </span>
-                  {(unreadByThreadId[th.id] ?? 0) > 0 && (
-                    <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] text-amber-300 tabular-nums">
-                      {unreadByThreadId[th.id]}
+                <button
+                  type="button"
+                  onClick={() => setSelectedThreadId(th.id)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="flex items-center justify-between gap-1.5 text-xs font-medium">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <MessageSquare className="h-3 w-3 shrink-0 text-zinc-500" />
+                      <span className="truncate">{th.title}</span>
                     </span>
-                  )}
-                </div>
-                <div className="mt-0.5 pl-4 text-[10px] text-zinc-500">
-                  {th.last_message_at_ms
-                    ? formatRelativeTime(th.last_message_at_ms)
-                    : "New thread"}
-                </div>
-              </button>
+                    {(unreadByThreadId[th.id] ?? 0) > 0 && (
+                      <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] text-amber-300 tabular-nums">
+                        {unreadByThreadId[th.id]}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 pl-4 text-[10px] text-zinc-500">
+                    {th.last_message_at_ms
+                      ? formatRelativeTime(th.last_message_at_ms)
+                      : "New thread"}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDeleteThread(th);
+                  }}
+                  title={`Delete thread "${th.title}"`}
+                  className="mt-0.5 shrink-0 rounded p-0.5 text-zinc-500 opacity-0 transition hover:bg-rose-500/15 hover:text-rose-300 group-hover:opacity-100"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
             ))}
           </div>
         </div>
@@ -521,14 +671,20 @@ export function RoomsView({
               <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-md border border-zinc-800/80 bg-zinc-900/50 px-2.5 py-1.5 text-[11px]">
                 <span className="text-zinc-400">Listening in this thread:</span>
                 {subscribedAgents.length > 0 ? (
-                  subscribedAgents.map((a) => (
-                    <span
-                      key={a.principal_id}
-                      className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.2 font-mono text-[10px] text-emerald-300"
-                    >
-                      @{a.handle}
-                    </span>
-                  ))
+                  subscribedAgents.map((a) => {
+                    const chipTheme = participantTheme(
+                      a.principal_id,
+                      currentPrincipal.id,
+                    );
+                    return (
+                      <span
+                        key={a.principal_id}
+                        className={`rounded border px-1.5 py-0.2 font-mono text-[10px] ${chipTheme.chip}`}
+                      >
+                        @{a.handle}
+                      </span>
+                    );
+                  })
                 ) : (
                   <span className="font-mono text-[10px] text-zinc-500">
                     no agents
@@ -554,17 +710,29 @@ export function RoomsView({
                   (msg.author_principal_id &&
                     principalLabelById.get(msg.author_principal_id)) ||
                   "system";
+                const isSelf = msg.author_principal_id === currentPrincipal.id;
+                const theme = participantTheme(
+                  msg.author_principal_id,
+                  currentPrincipal.id,
+                );
 
                 return (
                   <div
                     key={msg.id}
-                    className="group rounded-lg border border-zinc-800/70 bg-zinc-900/30 px-3.5 py-2.5 transition hover:border-zinc-700/80"
+                    className={`group rounded-lg border px-3.5 py-2.5 transition ${theme.card}`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-medium text-zinc-200">
+                        <span
+                          className={`font-mono text-xs font-semibold ${theme.handle}`}
+                        >
                           {author}
                         </span>
+                        {isSelf && (
+                          <span className="rounded bg-sky-500/15 px-1 py-0.2 text-[9px] font-medium uppercase tracking-wider text-sky-300">
+                            you
+                          </span>
+                        )}
                         <span className="text-[10px] text-zinc-500 tabular-nums">
                           {formatRelativeTime(msg.created_at_ms)}
                         </span>
@@ -593,7 +761,9 @@ export function RoomsView({
                       )}
                     </div>
 
-                    <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-zinc-200">
+                    <p
+                      className={`mt-1 whitespace-pre-wrap text-xs leading-relaxed ${theme.body}`}
+                    >
                       {msg.body}
                     </p>
 

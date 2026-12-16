@@ -841,6 +841,97 @@ impl CollabStore for SqliteStorage {
         })
     }
 
+    fn archive_room(
+        &self,
+        actor: &ActorContext,
+        project_id: &ProjectId,
+        room_id: &RoomId,
+    ) -> StorageResult<()> {
+        let now_ms = clock::now_ms();
+        let seq = self.inner.pool.write_tx(|tx| {
+            let room = tx
+                .query_row(
+                    "SELECT * FROM rooms WHERE id = ?1 AND project_id = ?2 AND archived = 0",
+                    params![room_id.0, project_id.0],
+                    row_to_room,
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .ok_or_else(|| StorageError::NotFound(format!("room {}", room_id.0)))?;
+            if room.slug == "general" {
+                return Err(StorageError::Validation(
+                    "cannot archive the default #general room".into(),
+                ));
+            }
+            tx.execute(
+                "UPDATE rooms SET archived = 1, updated_at_ms = ?2 WHERE id = ?1",
+                params![room_id.0, now_ms],
+            )
+            .map_err(map_sql_err)?;
+            // Ack unread inbox items for threads in this room so no ghost badges remain.
+            tx.execute(
+                "UPDATE inbox_items
+                 SET read_at_ms = COALESCE(read_at_ms, ?2),
+                     acked_at_ms = COALESCE(acked_at_ms, ?2)
+                 WHERE project_id = ?1
+                   AND thread_id IN (SELECT id FROM threads WHERE room_id = ?3)",
+                params![project_id.0, now_ms, room_id.0],
+            )
+            .map_err(map_sql_err)?;
+            append_event(
+                tx,
+                project_id,
+                actor,
+                "room.archived",
+                Some("room"),
+                Some(&room_id.0),
+                &json!({ "slug": room.slug, "name": room.name }),
+                now_ms,
+            )
+        })?;
+        self.inner.hub.notify(project_id, seq);
+        Ok(())
+    }
+
+    fn delete_thread(
+        &self,
+        actor: &ActorContext,
+        project_id: &ProjectId,
+        thread_id: &ThreadId,
+    ) -> StorageResult<()> {
+        let now_ms = clock::now_ms();
+        let seq = self.inner.pool.write_tx(|tx| {
+            let thread = tx
+                .query_row(
+                    "SELECT * FROM threads WHERE id = ?1 AND project_id = ?2",
+                    params![thread_id.0, project_id.0],
+                    row_to_thread,
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .ok_or_else(|| StorageError::NotFound(format!("thread {}", thread_id.0)))?;
+            tx.execute(
+                "DELETE FROM inbox_items WHERE project_id = ?1 AND thread_id = ?2",
+                params![project_id.0, thread_id.0],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute("DELETE FROM threads WHERE id = ?1", [&thread_id.0])
+                .map_err(map_sql_err)?;
+            append_event(
+                tx,
+                project_id,
+                actor,
+                "thread.deleted",
+                Some("thread"),
+                Some(&thread_id.0),
+                &json!({ "title": thread.title, "room_id": thread.room_id.map(|r| r.0) }),
+                now_ms,
+            )
+        })?;
+        self.inner.hub.notify(project_id, seq);
+        Ok(())
+    }
+
     fn ensure_entity_thread(
         &self,
         actor: &ActorContext,

@@ -468,6 +468,24 @@ export function App() {
     async (threadId: string) => {
       const matching = unreadRoomItems.filter((i) => i.thread_id === threadId);
       if (matching.length === 0) return;
+      const ids = new Set(matching.map((i) => i.id));
+      // Optimistically clear from local inbox state so the sidebar/room/thread badges disappear in 0ms
+      setInbox((prev) => {
+        const blocking = prev.blocking.filter((i) => !ids.has(i.id));
+        const ready_fyi = prev.ready_fyi.filter((i) => !ids.has(i.id));
+        const background = prev.background.filter((i) => !ids.has(i.id));
+        return {
+          blocking,
+          ready_fyi,
+          background,
+          counts: {
+            blocking: blocking.length,
+            ready_fyi: ready_fyi.length,
+            background: background.length,
+            total: blocking.length + ready_fyi.length + background.length,
+          },
+        };
+      });
       try {
         await Promise.all(matching.map((i) => transport.ackInboxItem(i.id)));
         await refreshWorkspace();
