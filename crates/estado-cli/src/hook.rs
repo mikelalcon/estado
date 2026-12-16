@@ -546,10 +546,18 @@ fn handle_antigravity_pre_tool_use(
         return;
     }
 
-    // For `run_command` with `BypassSandbox: true`, spawn a tiny detached 2.5s watchdog.
-    // If PostToolUse clears the marker first, OR if the transcript already moved past
-    // PLANNER_RESPONSE into a RUNNING GENERIC step (meaning it was auto-approved), exit
-    // silently with zero false positives.
+    // For `run_command` with `BypassSandbox: true`, Antigravity only keeps `PreToolUse ->
+    // PostToolUse` open longer than `WaitMsBeforeAsync` when it is genuinely blocked waiting for
+    // human permission approval (an auto-approved command either finishes or backgrounds into an
+    // async task at `WaitMsBeforeAsync`, firing `PostToolUse` immediately). Waiting
+    // `WaitMsBeforeAsync + 2.5s` guarantees zero false positives on auto-approved commands.
+    let wait_ms = input
+        .raw_json
+        .pointer("/toolCall/args/WaitMsBeforeAsync")
+        .and_then(Value::as_u64)
+        .unwrap_or(10_000)
+        .clamp(500, 15_000);
+    let watchdog_delay_ms = wait_ms.saturating_add(2_500);
     let tool_id = input
         .raw_json
         .pointer("/toolCall/id")
@@ -563,6 +571,7 @@ fn handle_antigravity_pre_tool_use(
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    let delay_arg = watchdog_delay_ms.to_string();
     let mut cmd = Command::new(exe);
     cmd.args([
         "hook",
@@ -577,6 +586,7 @@ fn handle_antigravity_pre_tool_use(
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
         &summary,
+        &delay_arg,
     ]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -593,8 +603,13 @@ fn handle_approval_watchdog(extra: &[String]) {
     let marker = PathBuf::from(&extra[2]);
     let transcript = (!extra[3].is_empty()).then(|| PathBuf::from(&extra[3]));
     let summary = &extra[4];
+    let delay_ms = extra
+        .get(5)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(12_500)
+        .clamp(2_500, 20_000);
 
-    std::thread::sleep(Duration::from_millis(2_500));
+    std::thread::sleep(Duration::from_millis(delay_ms));
 
     // If PostToolUse or Stop already cleared the marker, the command wasn't blocked.
     if !marker.exists() {
