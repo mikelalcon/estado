@@ -86,6 +86,17 @@ export interface ServerProfile {
   token: string;
   principalHandle: string;
   lastConnectedMs: number;
+  /** Pinned self-signed TLS cert SHA-256 fingerprint (64 hex chars) for LAN servers. */
+  tlsSha256?: string;
+  /** Ordered candidate server base URLs (e.g. LAN IP + Tailscale IP) for failover. */
+  addrs?: string[];
+}
+
+export interface DiscoveredLanServer {
+  addr: string;
+  baseUrl: string;
+  addrs?: string[];
+  name?: string;
 }
 
 export type ConnectionState = "connected" | "reconnecting" | "offline" | "demo";
@@ -116,9 +127,13 @@ export interface EstadoTransport {
     code: string;
     name?: string;
     deviceName?: string;
+    tlsSha256?: string;
+    addrs?: string[];
   }): Promise<ServerProfile>;
   removeServer?(serverId: string): void;
   getAggregatedInbox?(): Promise<CalmInboxResponse>;
+  discoverLanServer?(fingerprint: string): Promise<DiscoveredLanServer | null>;
+  setTrayBadge?(count: number): Promise<void>;
 
   // Auth & Onboarding
   getAuthProviders(): Promise<AuthProvidersResponse>;

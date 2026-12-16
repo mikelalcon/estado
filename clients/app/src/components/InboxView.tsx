@@ -21,6 +21,7 @@ import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import { EntityChatPanel } from "./EntityChatPanel";
 import { MarkdownText } from "./MarkdownText";
+import { VoiceMicButton } from "./VoiceMicButton";
 import type {
   AgentRosterEntry,
   ApprovalVerdict,
@@ -426,6 +427,20 @@ export function InboxView({
               }
               placeholder={`Reply to ${code} with your decision...`}
               className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+            />
+            <VoiceMicButton
+              compact
+              disabled={busy}
+              title={`Dictate answer for ${code}`}
+              onTranscript={(text) =>
+                setReplyDrafts((prev) => {
+                  const cur = prev[qId] ?? "";
+                  return {
+                    ...prev,
+                    [qId]: cur.trim().length > 0 ? `${cur.trimEnd()} ${text}` : text,
+                  };
+                })
+              }
             />
             <button
               type="submit"
@@ -961,6 +976,23 @@ export function InboxView({
                       }
                       placeholder={`Answer Q${q.num}...`}
                       className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                    />
+                    <VoiceMicButton
+                      compact
+                      disabled={busy}
+                      title={`Dictate answer for Q${q.num}`}
+                      onTranscript={(text) =>
+                        setReplyDrafts((prev) => {
+                          const cur = prev[q.id] ?? "";
+                          return {
+                            ...prev,
+                            [q.id]:
+                              cur.trim().length > 0
+                                ? `${cur.trimEnd()} ${text}`
+                                : text,
+                          };
+                        })
+                      }
                     />
                     <button
                       type="submit"

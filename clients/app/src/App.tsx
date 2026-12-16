@@ -428,6 +428,27 @@ export function App() {
     });
   }, [auth, isDeviceRoute, activeProjectId, transport, refreshWorkspace]);
 
+  // Keep native desktop tray badge in sync with blocking "Needs You" count
+  useEffect(() => {
+    const count = Math.max(0, inbox.counts.blocking);
+    if (transport.setTrayBadge) {
+      void transport.setTrayBadge(count);
+      return;
+    }
+    if (typeof window !== "undefined") {
+      const internals = (
+        window as unknown as {
+          __TAURI_INTERNALS__?: {
+            invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+          };
+        }
+      ).__TAURI_INTERNALS__;
+      if (typeof internals?.invoke === "function") {
+        void internals.invoke("set_tray_badge", { count }).catch(() => {});
+      }
+    }
+  }, [inbox.counts.blocking, transport]);
+
   // Global `/` shortcut to open search modal from any view
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

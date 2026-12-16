@@ -7,6 +7,11 @@
 
 import { normalizeHarnessPresets } from "../lib/harnessBuilder";
 import {
+  normalizeServerAddr,
+  parsePairInput,
+  type ParsedPairInput,
+} from "../lib/pairUri";
+import {
   createBrowserStorage,
   OfflineOutbox,
   SnapshotCache,
@@ -79,6 +84,7 @@ import {
   normalizeInsightReports,
   type ClientCapabilities,
   type ConnectionState,
+  type DiscoveredLanServer,
   type EstadoTransport,
   type ServerProfile,
   type StreamEvent,
@@ -87,23 +93,58 @@ import {
 const SERVERS_STORAGE_KEY = "estado:v2:mobile_servers";
 const ACTIVE_SERVER_KEY = "estado:v2:mobile_active_server";
 
-export function parsePairInput(
-  rawUrlOrCode: string,
-  fallbackBaseUrl?: string,
-): { baseUrl: string; code: string } {
-  const trimmed = rawUrlOrCode.trim();
-  try {
-    const parsed = new URL(trimmed);
-    const code = parsed.searchParams.get("code")?.trim() ?? "";
-    const baseUrl = `${parsed.protocol}//${parsed.host}`;
-    if (code) {
-      return { baseUrl, code };
-    }
-  } catch {
-    // Not a full URL; treat as raw pairing code with explicit baseUrl
-  }
-  const cleanBase = (fallbackBaseUrl || "").trim().replace(/\/+$/, "");
-  return { baseUrl: cleanBase, code: trimmed };
+export { parsePairInput, type ParsedPairInput };
+
+interface TauriInternalsLike {
+  invoke: <T = unknown>(
+    cmd: string,
+    args?: Record<string, unknown>,
+  ) => Promise<T>;
+}
+
+interface TauriGlobalEventLike {
+  listen?: <T = unknown>(
+    event: string,
+    handler: (ev: { payload: T }) => void,
+  ) => Promise<() => void>;
+}
+
+interface V2BridgeResponse {
+  status: number;
+  body?: string | null;
+  data?: unknown;
+}
+
+interface V2SseEventPayload {
+  streamId?: string;
+  stream_id?: string;
+  event?: string;
+  type?: string;
+  data?: unknown;
+}
+
+/**
+ * Safely detect the native Tauri v2 runtime via `window.__TAURI_INTERNALS__`
+ * without any static native-bridge package imports so Web PWA bundles stay pure.
+ */
+export function getTauriInvoke(): TauriInternalsLike["invoke"] | null {
+  if (typeof window === "undefined") return null;
+  const internals = (
+    window as unknown as { __TAURI_INTERNALS__?: TauriInternalsLike }
+  ).__TAURI_INTERNALS__;
+  return typeof internals?.invoke === "function"
+    ? internals.invoke.bind(internals)
+    : null;
+}
+
+function getTauriEventListen(): TauriGlobalEventLike["listen"] | null {
+  if (typeof window === "undefined") return null;
+  const globalTauri = (
+    window as unknown as { __TAURI__?: { event?: TauriGlobalEventLike } }
+  ).__TAURI__;
+  return typeof globalTauri?.event?.listen === "function"
+    ? globalTauri.event.listen.bind(globalTauri.event)
+    : null;
 }
 
 export class MobileTransport implements EstadoTransport {
@@ -225,63 +266,264 @@ export class MobileTransport implements EstadoTransport {
     return found;
   }
 
+  async discoverLanServer(
+    fingerprint: string,
+  ): Promise<DiscoveredLanServer | null> {
+    const invoke = getTauriInvoke();
+    const fp = fingerprint.trim().toLowerCase();
+    if (!invoke || !fp) return null;
+    try {
+      const res = await invoke<
+        | string
+        | {
+            addr?: string;
+            addrs?: string[];
+            url?: string;
+            baseUrl?: string;
+            name?: string;
+          }
+        | null
+      >("v2_discover_lan", { fingerprint: fp });
+      if (!res) return null;
+      if (typeof res === "string") {
+        const baseUrl = normalizeServerAddr(res, true);
+        return baseUrl ? { addr: res, baseUrl, addrs: [baseUrl] } : null;
+      }
+      const rawList = [
+        ...(Array.isArray(res.addrs) ? res.addrs : []),
+        ...(res.addr ? [res.addr] : []),
+        ...(res.baseUrl ? [res.baseUrl] : []),
+        ...(res.url ? [res.url] : []),
+      ]
+        .map((a) => normalizeServerAddr(a, true))
+        .filter(Boolean);
+      const uniqueAddrs = Array.from(new Set(rawList));
+      const baseUrl = uniqueAddrs[0];
+      if (!baseUrl) return null;
+      return {
+        addr: res.addr ?? baseUrl,
+        baseUrl,
+        addrs: uniqueAddrs,
+        name: res.name,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async setTrayBadge(count: number): Promise<void> {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    const safeCount = Math.max(0, Math.floor(count));
+    try {
+      await invoke("set_tray_badge", { count: safeCount });
+    } catch {
+      // Ignore on platforms without a system tray (e.g. Android/iOS)
+    }
+  }
+
+  private async invokePinnedRequest(params: {
+    url: string;
+    tlsSha256: string;
+    method: string;
+    path: string;
+    token?: string | null;
+    body?: unknown;
+  }): Promise<{ status: number; ok: boolean; text: string; json: unknown }> {
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      throw new Error("Native TLS bridge is not available in this runtime.");
+    }
+    const raw = await invoke<V2BridgeResponse | string>("v2_request", {
+      url: params.url,
+      tlsSha256: params.tlsSha256,
+      method: params.method,
+      path: params.path,
+      token: params.token ?? null,
+      body:
+        params.body !== undefined
+          ? typeof params.body === "string"
+            ? params.body
+            : JSON.stringify(params.body)
+          : null,
+    });
+    if (typeof raw === "string") {
+      let parsed: unknown = undefined;
+      try {
+        parsed = raw ? JSON.parse(raw) : undefined;
+      } catch {
+        parsed = raw;
+      }
+      return { status: 200, ok: true, text: raw, json: parsed };
+    }
+    const status = typeof raw?.status === "number" ? raw.status : 200;
+    const ok = status >= 200 && status < 300;
+    const text =
+      typeof raw?.body === "string"
+        ? raw.body
+        : raw?.data !== undefined
+          ? JSON.stringify(raw.data)
+          : "";
+    let json: unknown = raw?.data;
+    if (json === undefined && text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = undefined;
+      }
+    }
+    return { status, ok, text, json };
+  }
+
+  private extractBridgeError(
+    status: number,
+    json: unknown,
+    fallback: string,
+  ): ApiHttpError {
+    let msg = fallback;
+    let code: string | undefined;
+    if (json && typeof json === "object") {
+      const errJson = json as {
+        error?: string | { code?: string; message?: string };
+        message?: string;
+        code?: string;
+      };
+      if (typeof errJson.error === "string") {
+        msg = errJson.error;
+      } else if (errJson.error && typeof errJson.error === "object") {
+        msg = errJson.error.message || msg;
+        code = errJson.error.code || code;
+      } else if (errJson.message) {
+        msg = errJson.message;
+      }
+      code = code || errJson.code;
+    }
+    return new ApiHttpError(status, msg, code);
+  }
+
   async pairRemoteServer(input: {
     baseUrl: string;
     code: string;
     name?: string;
     deviceName?: string;
+    tlsSha256?: string;
+    addrs?: string[];
   }): Promise<ServerProfile> {
-    const { baseUrl, code } = parsePairInput(input.code, input.baseUrl);
-    if (!baseUrl) {
+    const parsed = parsePairInput(input.code, input.baseUrl);
+    const tlsSha256 = input.tlsSha256?.trim().toLowerCase() || parsed.tlsSha256;
+    const candidateAddrs = Array.from(
+      new Set(
+        [
+          ...(input.addrs ?? []),
+          ...(parsed.addrs ?? []),
+          parsed.baseUrl,
+        ]
+          .map((a) => normalizeServerAddr(a, Boolean(tlsSha256)))
+          .filter(Boolean),
+      ),
+    );
+    const primaryBaseUrl = candidateAddrs[0] ?? parsed.baseUrl;
+    const code = parsed.code;
+    if (!primaryBaseUrl) {
       throw new Error("Server URL is required to pair.");
     }
     if (!code) {
       throw new Error("5-minute pairing code is required.");
     }
 
-    const res = await fetch(`${baseUrl}/v1/auth/pair/exchange`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        code,
-        device_name: input.deviceName || "Estado Mobile",
-      }),
-    });
+    const exchangePayload = {
+      code,
+      device_name: input.deviceName || "Estado Mobile",
+    };
+    const tauriInvoke = getTauriInvoke();
+    let exchanged: ExchangePairResponse | null = null;
+    let connectedBaseUrl = primaryBaseUrl;
+    let lastErr: unknown = null;
 
-    if (!res.ok) {
-      let msg = `Pairing failed (${res.status})`;
+    for (const candidateUrl of candidateAddrs.length > 0
+      ? candidateAddrs
+      : [primaryBaseUrl]) {
       try {
-        const j = (await res.json()) as { error?: string; message?: string };
-        msg = j.error || j.message || msg;
-      } catch {
-        // ignore
+        if (tauriInvoke && tlsSha256) {
+          const bridgeRes = await this.invokePinnedRequest({
+            url: candidateUrl,
+            tlsSha256,
+            method: "POST",
+            path: "/v1/auth/pair/exchange",
+            token: null,
+            body: exchangePayload,
+          });
+          if (!bridgeRes.ok) {
+            throw this.extractBridgeError(
+              bridgeRes.status,
+              bridgeRes.json,
+              `Pairing failed (${bridgeRes.status})`,
+            );
+          }
+          exchanged = bridgeRes.json as ExchangePairResponse;
+        } else {
+          const res = await fetch(`${candidateUrl}/v1/auth/pair/exchange`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(exchangePayload),
+          });
+          if (!res.ok) {
+            let errJson: unknown = null;
+            try {
+              errJson = await res.json();
+            } catch {
+              // ignore
+            }
+            throw this.extractBridgeError(
+              res.status,
+              errJson,
+              `Pairing failed (${res.status})`,
+            );
+          }
+          exchanged = (await res.json()) as ExchangePairResponse;
+        }
+        connectedBaseUrl = candidateUrl;
+        break;
+      } catch (err) {
+        if (err instanceof ApiHttpError) throw err;
+        lastErr = err;
       }
-      throw new ApiHttpError(res.status, msg);
     }
 
-    const exchanged = (await res.json()) as ExchangePairResponse;
+    if (!exchanged) {
+      throw lastErr instanceof Error
+        ? lastErr
+        : new Error("Could not reach Estado server to complete pairing.");
+    }
+
     const hostLabel = (() => {
       try {
-        return new URL(baseUrl).host;
+        return new URL(connectedBaseUrl).host;
       } catch {
-        return baseUrl;
+        return connectedBaseUrl;
       }
     })();
 
+    const orderedAddrs = Array.from(
+      new Set([connectedBaseUrl, ...candidateAddrs]),
+    );
     const profile: ServerProfile = {
       id: `srv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      name: input.name?.trim() || hostLabel,
-      baseUrl,
+      name: input.name?.trim() || parsed.name || hostLabel,
+      baseUrl: connectedBaseUrl,
       token: exchanged.token,
       principalHandle: exchanged.principal.handle,
       lastConnectedMs: Date.now(),
+      ...(tlsSha256 ? { tlsSha256 } : {}),
+      ...(orderedAddrs.length > 0 ? { addrs: orderedAddrs } : {}),
     };
 
-    // Replace existing profile for same baseUrl + handle if re-pairing
+    // Replace existing profile for same baseUrl/fingerprint + handle if re-pairing
     this.servers = this.servers.filter(
       (s) =>
         !(
-          s.baseUrl === profile.baseUrl &&
+          (s.baseUrl === profile.baseUrl ||
+            (Boolean(profile.tlsSha256) && s.tlsSha256 === profile.tlsSha256)) &&
           s.principalHandle === profile.principalHandle
         ),
     );
@@ -301,9 +543,27 @@ export class MobileTransport implements EstadoTransport {
 
   async flushOutbox(): Promise<number> {
     let total = 0;
+    const tauriInvoke = getTauriInvoke();
     for (const srv of this.servers) {
       const report = await this.outbox.flush(async (mut: OutboxMutation) => {
         try {
+          if (tauriInvoke && srv.tlsSha256) {
+            const bridgeRes = await this.invokePinnedRequest({
+              url: srv.baseUrl,
+              tlsSha256: srv.tlsSha256,
+              method: mut.method,
+              path: mut.path,
+              token: srv.token,
+              body: mut.body,
+            });
+            if (bridgeRes.ok) return { ok: true };
+            return {
+              ok: false,
+              retryable: bridgeRes.status >= 500 || bridgeRes.status === 429,
+              status: bridgeRes.status,
+              error: `HTTP ${bridgeRes.status}`,
+            };
+          }
           const res = await fetch(`${srv.baseUrl}${mut.path}`, {
             method: mut.method,
             headers: {
@@ -340,6 +600,8 @@ export class MobileTransport implements EstadoTransport {
     body?: unknown,
     opts?: { cacheKey?: string; idempotencyKey?: string; queueOffline?: boolean },
   ): Promise<T> {
+    const tauriInvoke = getTauriInvoke();
+    const usePinnedBridge = Boolean(tauriInvoke && server.tlsSha256);
     const headers: Record<string, string> = {
       Authorization: `Bearer ${server.token}`,
     };
@@ -350,8 +612,34 @@ export class MobileTransport implements EstadoTransport {
       headers["X-Idempotency-Key"] = opts.idempotencyKey;
     }
 
-    try {
-      const res = await fetch(`${server.baseUrl}${path}`, {
+    const executeAgainst = async (targetBaseUrl: string): Promise<T> => {
+      if (usePinnedBridge && server.tlsSha256) {
+        const bridgeRes = await this.invokePinnedRequest({
+          url: targetBaseUrl,
+          tlsSha256: server.tlsSha256,
+          method,
+          path,
+          token: server.token,
+          body,
+        });
+        this.setConnectionState("connected");
+        server.lastConnectedMs = Date.now();
+        if (!bridgeRes.ok) {
+          throw this.extractBridgeError(
+            bridgeRes.status,
+            bridgeRes.json,
+            `Request failed (${bridgeRes.status})`,
+          );
+        }
+        if (bridgeRes.status === 204) return undefined as T;
+        const data = bridgeRes.json as T;
+        if (method === "GET" && opts?.cacheKey) {
+          this.cache.set(server.id, opts.cacheKey, data);
+        }
+        return data;
+      }
+
+      const res = await fetch(`${targetBaseUrl}${path}`, {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -361,27 +649,17 @@ export class MobileTransport implements EstadoTransport {
       server.lastConnectedMs = Date.now();
 
       if (!res.ok) {
-        let msg = `Request failed (${res.status})`;
-        let code: string | undefined;
+        let errJson: unknown = null;
         try {
-          const errJson = (await res.json()) as {
-            error?: string | { code?: string; message?: string };
-            message?: string;
-            code?: string;
-          };
-          if (typeof errJson.error === "string") {
-            msg = errJson.error;
-          } else if (errJson.error && typeof errJson.error === "object") {
-            msg = errJson.error.message || msg;
-            code = errJson.error.code || code;
-          } else if (errJson.message) {
-            msg = errJson.message;
-          }
-          code = code || errJson.code;
+          errJson = await res.json();
         } catch {
           // ignore
         }
-        throw new ApiHttpError(res.status, msg, code);
+        throw this.extractBridgeError(
+          res.status,
+          errJson,
+          `Request failed (${res.status})`,
+        );
       }
 
       if (res.status === 204) return undefined as T;
@@ -390,6 +668,42 @@ export class MobileTransport implements EstadoTransport {
         this.cache.set(server.id, opts.cacheKey, data);
       }
       return data;
+    };
+
+    try {
+      const candidates = Array.from(
+        new Set([server.baseUrl, ...(server.addrs ?? [])].filter(Boolean)),
+      );
+      let lastErr: unknown = null;
+      for (const candidateUrl of candidates) {
+        try {
+          const out = await executeAgainst(candidateUrl);
+          if (candidateUrl !== server.baseUrl) {
+            server.baseUrl = candidateUrl;
+            this.saveServers();
+          }
+          return out;
+        } catch (err) {
+          if (err instanceof ApiHttpError) throw err;
+          lastErr = err;
+        }
+      }
+
+      // If all saved addresses failed and we have a TLS fingerprint in Tauri, try LAN mDNS rediscovery once
+      if (usePinnedBridge && server.tlsSha256) {
+        const discovered = await this.discoverLanServer(server.tlsSha256);
+        if (discovered && discovered.baseUrl && !candidates.includes(discovered.baseUrl)) {
+          const out = await executeAgainst(discovered.baseUrl);
+          server.baseUrl = discovered.baseUrl;
+          server.addrs = Array.from(
+            new Set([discovered.baseUrl, ...(discovered.addrs ?? []), ...(server.addrs ?? [])]),
+          );
+          this.saveServers();
+          return out;
+        }
+      }
+
+      throw lastErr instanceof Error ? lastErr : new Error("Network request failed");
     } catch (err) {
       if (err instanceof ApiHttpError) throw err;
       this.setConnectionState("offline");
@@ -1475,7 +1789,7 @@ export class MobileTransport implements EstadoTransport {
     );
   }
 
-  // --- Bearer-authenticated fetch SSE reader with backoff reconnect ---
+  // --- Bearer-authenticated SSE reader (native TLS bridge in Tauri or fetch fallback) ---
 
   subscribeEvents(
     projectId: string | undefined,
@@ -1483,6 +1797,114 @@ export class MobileTransport implements EstadoTransport {
   ): () => void {
     const active = this.servers.find((s) => s.id === this.activeServerId);
     if (!active) return () => {};
+
+    const tauriInvoke = getTauriInvoke();
+    if (tauriInvoke && active.tlsSha256) {
+      const streamId = `sse_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let closed = false;
+      let tauriUnlisten: (() => void) | null = null;
+
+      const handleBridgePayload = (raw: V2SseEventPayload | null | undefined) => {
+        if (closed || !raw) return;
+        const incomingId = raw.streamId ?? raw.stream_id;
+        if (incomingId && incomingId !== streamId) return;
+        const evName = raw.event ?? raw.type ?? "";
+        const parsedData =
+          typeof raw.data === "string"
+            ? (() => {
+                try {
+                  return JSON.parse(raw.data) as unknown;
+                } catch {
+                  return raw.data;
+                }
+              })()
+            : raw.data;
+
+        if (evName === "connected") {
+          this.setConnectionState("connected");
+          onEvent({ type: "connected", serverId: active.id });
+          void this.flushOutbox();
+        } else if (evName === "reconnecting") {
+          this.setConnectionState("reconnecting");
+          onEvent({ type: "reconnecting", serverId: active.id });
+        } else if (evName === "inbox_item" && parsedData && typeof parsedData === "object") {
+          const item = parsedData as InboxItem;
+          onEvent({
+            type: "inbox_item",
+            item: {
+              ...item,
+              server_id: active.id,
+              server_name: active.name,
+            },
+            serverId: active.id,
+          });
+        } else if (evName === "inbox_cleared") {
+          const ids =
+            parsedData &&
+            typeof parsedData === "object" &&
+            Array.isArray((parsedData as { ids?: unknown }).ids)
+              ? ((parsedData as { ids: string[] }).ids)
+              : [];
+          onEvent({
+            type: "inbox_cleared",
+            clearedIds: ids,
+            serverId: active.id,
+          });
+        } else if (evName === "revoked") {
+          closed = true;
+          onEvent({ type: "revoked", serverId: active.id });
+        }
+      };
+
+      const onWindowEvent = (ev: Event) => {
+        const detail = (ev as CustomEvent<V2SseEventPayload>).detail;
+        handleBridgePayload(detail);
+      };
+
+      if (typeof window !== "undefined") {
+        window.addEventListener("estado:v2_sse", onWindowEvent);
+      }
+
+      const listen = getTauriEventListen();
+      if (listen) {
+        void listen<V2SseEventPayload>("estado:v2_sse", (ev) => {
+          handleBridgePayload(ev.payload);
+        })
+          .then((unlisten) => {
+            if (closed) {
+              unlisten();
+            } else {
+              tauriUnlisten = unlisten;
+            }
+          })
+          .catch(() => {});
+      }
+
+      void tauriInvoke("v2_subscribe_sse", {
+        streamId,
+        url: active.baseUrl,
+        tlsSha256: active.tlsSha256,
+        token: active.token,
+        projectId: projectId ?? null,
+      }).catch(() => {
+        if (!closed) {
+          this.setConnectionState("reconnecting");
+          onEvent({ type: "reconnecting", serverId: active.id });
+        }
+      });
+
+      return () => {
+        closed = true;
+        if (typeof window !== "undefined") {
+          window.removeEventListener("estado:v2_sse", onWindowEvent);
+        }
+        if (tauriUnlisten) {
+          tauriUnlisten();
+          tauriUnlisten = null;
+        }
+        void tauriInvoke("v2_unsubscribe_sse", { streamId }).catch(() => {});
+      };
+    }
 
     let cancelled = false;
     let controller = new AbortController();

@@ -9,6 +9,7 @@ mod assets;
 mod hook;
 mod install;
 mod session;
+mod tui;
 
 use clap::{Parser, Subcommand};
 use estado_client::v2::{ServerConfigStore, V2ClientError};
@@ -474,6 +475,15 @@ enum Cmd {
         /// Optional server display name included in the `estado://pair` URL.
         #[arg(long)]
         server_name: Option<String>,
+    },
+    /// Launch interactive read-only Terminal TUI viewer (HTTP/SSE).
+    Tui {
+        /// Background refresh interval in seconds.
+        #[arg(long, default_value_t = 5)]
+        refresh_secs: u64,
+        /// Show done and cancelled tasks initially (toggleable with `a`).
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -2886,6 +2896,12 @@ fn run(cli: Cli) -> CliResult<()> {
             });
             rt.shutdown_timeout(std::time::Duration::from_secs(1));
             result
+        }
+
+        Cmd::Tui { refresh_secs, all } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_read_auth(&resolved, &opts)?;
+            tui::run_tui(resolved, auth, refresh_secs, all)
         }
     }
 }

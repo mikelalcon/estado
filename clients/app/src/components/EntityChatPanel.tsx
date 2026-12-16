@@ -8,6 +8,7 @@ import {
 } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import { MarkdownText } from "./MarkdownText";
+import { VoiceMicButton } from "./VoiceMicButton";
 import type {
   AgentRosterEntry,
   EntityKind,
@@ -288,6 +289,15 @@ export function EntityChatPanel({
             }}
             placeholder={`Message ${entityLabel}... (Enter to send, @ to mention)`}
             className="min-h-[42px] max-h-28 flex-1 resize-y rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+          />
+          <VoiceMicButton
+            disabled={sending || !thread}
+            className="h-[42px]"
+            onTranscript={(text) =>
+              setDraft((prev) =>
+                prev.trim().length > 0 ? `${prev.trimEnd()} ${text}` : text,
+              )
+            }
           />
           <button
             type="submit"

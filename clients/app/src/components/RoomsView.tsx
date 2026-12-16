@@ -22,6 +22,7 @@ import {
 } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import { MarkdownText } from "./MarkdownText";
+import { VoiceMicButton } from "./VoiceMicButton";
 import type {
   AgentRosterEntry,
   EntityKind,
@@ -822,13 +823,21 @@ export function RoomsView({
                 </div>
               )}
 
-              <form onSubmit={handleSend} className="flex gap-2">
+              <form onSubmit={handleSend} className="flex items-center gap-2">
                 <input
                   type="text"
                   value={draft}
                   onChange={(e) => handleDraftChange(e.target.value)}
                   placeholder="Write a message... Type @ for shorthand mentions (@agy-owl, @coordinator, @all)"
                   className="w-full rounded-lg border border-zinc-800 bg-zinc-900/70 px-3 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:border-zinc-600 focus:outline-none"
+                />
+                <VoiceMicButton
+                  disabled={sending}
+                  onTranscript={(text) =>
+                    setDraft((prev) =>
+                      prev.trim().length > 0 ? `${prev.trimEnd()} ${text}` : text,
+                    )
+                  }
                 />
                 <button
                   type="submit"
