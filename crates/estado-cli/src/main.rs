@@ -360,7 +360,7 @@ enum Cmd {
         antigravity: bool,
         /// Install `estado serve` as a user service (launchd on macOS, systemd on Linux).
         #[arg(long)]
-        server: bool,
+        service: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -373,7 +373,7 @@ enum Cmd {
         #[arg(long)]
         antigravity: bool,
         #[arg(long)]
-        server: bool,
+        service: bool,
         #[arg(long)]
         dry_run: bool,
     },
@@ -2118,17 +2118,17 @@ fn run(cli: Cli) -> CliResult<()> {
             claude,
             codex,
             antigravity,
-            server,
+            service,
             dry_run,
-        } => install::run_install(true, claude, codex, antigravity, server, dry_run),
+        } => install::run_install(true, claude, codex, antigravity, service, dry_run),
 
         Cmd::Uninstall {
             claude,
             codex,
             antigravity,
-            server,
+            service,
             dry_run,
-        } => install::run_install(false, claude, codex, antigravity, server, dry_run),
+        } => install::run_install(false, claude, codex, antigravity, service, dry_run),
 
         Cmd::Hook { agent, event } => {
             hook::run_hook(&agent, &event);
@@ -2382,3 +2382,14 @@ fn main() -> ExitCode {
 
 #[allow(dead_code)]
 fn _status_ref(_: TaskStatus) {}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn clap_definition_has_no_flag_collisions() {
+        Cli::command().debug_assert();
+    }
+}

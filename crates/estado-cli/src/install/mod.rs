@@ -482,7 +482,7 @@ pub fn run_install(
         targets = detect(&home);
         if targets.is_empty() {
             return Err(CliError::msg(
-                "no supported AI tool folders (~/.claude, ~/.codex, ~/.gemini) detected; pass --claude, --codex, --antigravity, or --server explicitly",
+                "no supported AI tool folders (~/.claude, ~/.codex, ~/.gemini) detected; pass --claude, --codex, --antigravity, or --service explicitly",
             ));
         }
     }
