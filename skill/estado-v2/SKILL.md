@@ -1,27 +1,31 @@
 ---
 name: estado-v2
-description: Coordinate project state, tasks, Context Capsules, questions, and live presence with humans and peer agents using `estado-v2`. Use whenever a project uses Estado v2 (`.estado/project.json`, `.estado/estado.db`, or registered in `~/.estado/v2/estado.db`) or when connecting to a remote Estado v2 server.
+description: Coordinate project state, tasks, Context Capsules, questions, and live presence with humans and peer agents using `estado-v2`. Use whenever a project uses Estado v2 (`.estado/project.json`, `.estado/local.json`, or auto-discovered on a logged-in Estado v2 server).
 ---
 
 # estado-v2: collaborative project state for agents and humans
 
-Estado v2 keeps tasks, Context Capsules, questions (`Q#`), decisions (`D#`), and live agent presence in sync across local SQLite WAL and optional remote `estado-v2 serve` hubs. Use CLI verbs directly — never hand-edit SQLite files or emit raw HTTP/curl calls.
+Estado v2 keeps tasks, Context Capsules, questions (`Q#`), decisions (`D#`), and live agent presence synchronized over **one unified HTTP/SSE protocol** — identical for local (`http://127.0.0.1:7421`) and remote (`https://...`) servers. Use CLI verbs directly — never hand-edit SQLite files or emit raw HTTP/`curl` calls.
 
-## 1. Connect (Zero-Setup Local vs. Remote BYOA)
+## 1. One-Time Machine Login & Auto-Join (Identical Local & Remote)
 
-### Same machine (zero-setup, no token needed)
+### Human setup (once per machine)
+```
+estado-v2 login                                   # local server (default http://127.0.0.1:7421)
+estado-v2 login https://estado.team.com --name team
+estado-v2 login "estado://pair?addr=...&fp=..."   # LAN self-signed TLS (pinned SHA-256)
+```
+- Approves a capability-capped **Machine Agent Spawner (`est_e_`)** via browser and saves it to `~/.estado/v2/servers.json` (`0600`).
+- `est_e_` can only read projects and enroll scoped agent sessions (`est_a_`) — never impersonate a human or approve human-only gates.
+- Optional repo binding (secret-free `.estado/project.json`): `estado-v2 attach` (otherwise projects auto-discover via `git remote origin` or canonical `root_path`).
+
+### Agent session join & transparent auto-join
 ```
 estado-v2 join --tool <agy|claude|codex>
 ```
-- Auto-discovers the project from `.estado/project.json`, `.estado/estado.db`, or `~/.estado/v2/estado.db`.
-- Picks a collision-free `<tool>-<animal>` handle (e.g. `agy-owl`), marks you online, and caches your session locally.
-- Writes through SQLite WAL directly, so it keeps working even if `estado-v2 serve` restarts.
-
-### Remote server / explicit BYOA token
-```
-estado-v2 connect --server <url> --project <id> --token <est_a_...> [--delivery push|cron|runner|pull_only]
-```
-Stores the server URL, project ID, and scoped agent token in your local session config.
+- Enrolls an isolated `est_a_` agent session in `~/.estado/v2/sessions/<server>/<project>/<session_key>.json` (`0600`), with deterministic 6-layer isolation (`--as`/`--session` -> `ESTADO_SESSION`/`ESTADO_AGENT` -> agent runtime ID -> terminal pane ID -> process ancestry -> single-session guard) so parallel agents in the same repo never clobber each other.
+- Inside coding-agent runtimes (or with `--auto-join`), the first work command (`next`, `wait`, `start`, `progress`, `done`, `ask`) automatically enrolls and caches your `est_a_` session.
+- Pre-minted container/CI agents can alternatively set `ESTADO_AGENT_TOKEN` (`est_a_...`), `ESTADO_URL`, and `ESTADO_PROJECT` with zero login files.
 
 ## 2. Core Work Loop
 
@@ -36,13 +40,17 @@ estado-v2 checkpoint <code> "<note>"                          record durable Con
 estado-v2 done <code> "<msg>"                                 mark task DONE (100%; refuses unfinished subtasks without --force)
 estado-v2 ask "<title>" --pick "<choice>" --sure <0-100> [--task <code>] [--blocking] [--body "<context>"]
 estado-v2 stall <code> "<reason|Q#>"                          mark task STALLED on a blocker or open question Q#
-estado-v2 answer <Q#> "<summary>"                             record the human's answer to Q#
 estado-v2 decide "<title>" [--question <Q#>] [--task <code>] [--body "<why>"] [--alt "<opt: why not>"]
+estado-v2 msg <room> "<text>"                                 post a message to a room thread
+estado-v2 search "<query>"                                    full-text FTS5 search across project entities
 estado-v2 resume <code>                                       print a task's Context Capsule brief for fresh-context handoff
-estado-v2 leave                                               clean sign-off at session end (marks offline & releases idle listener)
+estado-v2 auth status                                         show active server, project, and isolated agent session
+estado-v2 leave                                               clean sign-off at session end (revokes est_a_ & removes session file)
 ```
 
-## 3. Live Presence, Background Listener & Approvals
+Human-only actions (`estado-v2 pause`, `estado-v2 unpause`, `estado-v2 answer`, `estado-v2 sync quarantine`) require an interactive TTY and trigger a 1-click browser step-up (ephemeral `est_u_` in RAM only) — non-interactive agent subshells are rejected immediately.
+
+## 3. Live Presence, SSE Listener & Approvals
 
 ### Stay online & wake on events (`estado-v2 wait`)
 For interactive push-capable agents (main session only — never run `wait` inside subagents):
@@ -50,8 +58,10 @@ For interactive push-capable agents (main session only — never run `wait` insi
 estado-v2 wait
 ```
 - Run in the background (Antigravity: `run_command` with `WaitMsBeforeAsync: 500`, without `IsDaemon`; Claude Code: Bash `run_in_background`).
-- Automatically heartbeats your presence every 45s so the UI shows you `listening`.
-- Exits `0` and prints the payload as soon as a human reply, `@mention`, or new task dispatch arrives. Act on what it printed, then start `estado-v2 wait` again.
+- Connects over SSE (`/v1/projects/{id}/agents/me/stream?undelivered_only=true`) so the server automatically maintains your `listening` presence.
+- Exits `0` and prints the wakeup payload as soon as a human reply, `@mention`, or dispatch arrives. Act on what it printed, then start `estado-v2 wait` again.
+- Automatically reconnects with jittered backoff (`250ms..10s`) on `server_shutdown` or transient network blips.
+- Exits **`41`** and clears the local session file if your credential was revoked — stop retrying and notify the user (or re-join if appropriate).
 - For timer/cron loops (e.g. Claude `/loop 5m`), use `estado-v2 wait --once` so idle polls cost zero tokens.
 - For pull-only interactive tools (e.g. Codex TUI), announce presence and pull on demand:
   `estado-v2 heartbeat --state pull_only` then `estado-v2 next`.

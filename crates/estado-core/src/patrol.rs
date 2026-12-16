@@ -382,6 +382,7 @@ mod tests {
             name: "Demo".into(),
             description: String::new(),
             root_path: None,
+            git_remote: None,
             code_mode: CodeMode::LocalGit,
             paused,
             paused_reason: None,

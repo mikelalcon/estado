@@ -21,7 +21,6 @@ use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use estado_core::clock;
-use estado_core::domain::PrincipalKind;
 use estado_core::identity::{CredentialKind, CredentialRecord, ProjectRole, ServerRole};
 use estado_core::ids::{PrincipalId, ProjectId};
 use estado_core::rbac::{Action, sanitize_agent_scopes};
@@ -94,13 +93,17 @@ async fn auth_logout(
     let cid = auth.credential.id.clone();
     let pid = auth.principal.id.clone();
     let now_ms = clock::now_ms();
-    state
+    let revoked_children = state
         .blocking(move |store| {
             store.revoke_credential(&cid, &pid, now_ms)?;
-            Ok(())
+            let children = store.revoke_child_credentials(&cid, &pid, now_ms)?;
+            Ok(children)
         })
         .await?;
     state.revocations.revoke_credential(&auth.credential.id);
+    for child_id in &revoked_children {
+        state.revocations.revoke_credential(child_id);
+    }
 
     let mut headers = HeaderMap::new();
     let clear = build_clear_session_cookie(state.config.secure_cookies);
@@ -116,7 +119,10 @@ async fn list_credentials(
 ) -> ApiResult<Json<Vec<CredentialRecord>>> {
     let pid = auth.principal.id.clone();
     let creds = state
-        .blocking(move |store| Ok(store.list_credentials(&pid)?))
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), None, Action::ManageOwnCredentials)?;
+            Ok(store.list_credentials(&pid)?)
+        })
         .await?;
     Ok(Json(creds))
 }
@@ -143,7 +149,7 @@ async fn mint_agent_pat(
     auth: AuthContext,
     Json(req): Json<MintAgentTokenReq>,
 ) -> ApiResult<(StatusCode, Json<MintAgentTokenResp>)> {
-    if auth.principal.kind != PrincipalKind::Human {
+    if !auth.is_human() {
         return Err(ApiError::Forbidden(
             "only human principals may mint agent tokens".into(),
         ));
@@ -195,6 +201,8 @@ async fn mint_agent_pat(
                 project_id,
                 session_id: None,
                 parent_session_id: None,
+                parent_credential_id: None,
+                policy_json: None,
                 sliding_ttl_secs: ttl_secs,
                 idle_expires_at_ms: now_ms + ttl_secs * 1000,
                 absolute_expires_at_ms: now_ms + ttl_secs * 1000,
@@ -219,11 +227,11 @@ async fn revoke_credential(
     let now_ms = clock::now_ms();
     let cid = cred_id.clone();
     let actor_pid = auth.principal.id.clone();
-    let is_admin =
-        auth.principal.kind == PrincipalKind::Human && auth.server_role == ServerRole::Admin;
+    let is_admin = auth.is_human() && auth.server_role == ServerRole::Admin;
 
-    let revoked = state
+    let (revoked, revoked_children) = state
         .blocking(move |store| {
+            auth.authorize(store.as_ref(), None, Action::ManageOwnCredentials)?;
             let Some(existing) = store.get_credential(&cid)? else {
                 return Err(ApiError::NotFound(format!("credential {cid}")));
             };
@@ -235,14 +243,19 @@ async fn revoke_credential(
                 ));
             }
             let r = store.revoke_credential(&cid, &actor_pid, now_ms)?;
-            Ok(r)
+            let children = store.revoke_child_credentials(&cid, &actor_pid, now_ms)?;
+            Ok((r, children))
         })
         .await?;
 
-    let closed_streams = state.revocations.revoke_credential(&cred_id);
+    let mut closed_streams = state.revocations.revoke_credential(&cred_id);
+    for child_id in &revoked_children {
+        closed_streams += state.revocations.revoke_credential(child_id);
+    }
     Ok(Json(json!({
         "revoked": revoked.is_some(),
         "closed_streams": closed_streams,
+        "revoked_children": revoked_children.len(),
     })))
 }
 

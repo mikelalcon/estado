@@ -59,6 +59,11 @@ pub fn head_short(dir: &Path) -> Option<String> {
     run(dir, &["rev-parse", "--short", "HEAD"]).filter(|s| !s.is_empty())
 }
 
+/// Configured URL for the `origin` git remote, if any.
+pub fn origin_url(dir: &Path) -> Option<String> {
+    run(dir, &["remote", "get-url", "origin"]).filter(|s| !s.is_empty())
+}
+
 /// `REMOTE/BRANCH` the current branch tracks.
 pub fn upstream(dir: &Path) -> Option<String> {
     run(

@@ -70,7 +70,16 @@ fn extract_query_param(url: &str, key: &str) -> Option<String> {
     None
 }
 
-async fn bootstrap_solo_admin(app: &axum::Router, handle: &str) -> (String, String) {
+async fn bootstrap_solo_admin(
+    state: &AppState,
+    app: &axum::Router,
+    handle: &str,
+) -> (String, String) {
+    let secret = format!("test-bootstrap-secret-{handle}");
+    {
+        let mut guard = state.bootstrap_secret.lock().unwrap();
+        *guard = Some((hash_token(&secret), clock::now_ms() + 60_000));
+    }
     let resp = app
         .clone()
         .oneshot(
@@ -78,7 +87,9 @@ async fn bootstrap_solo_admin(app: &axum::Router, handle: &str) -> (String, Stri
                 .method(Method::POST)
                 .uri("/v1/auth/local-bootstrap")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "handle": handle }).to_string()))
+                .body(Body::from(
+                    json!({ "secret": secret, "handle": handle }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -129,7 +140,7 @@ async fn local_solo_bootstrap_secret_and_team_mode_rejection() {
     assert_eq!(providers["providers"]["github"], false);
     assert_eq!(providers["providers"]["google"], false);
 
-    // Wrong secret -> 401
+    // Wrong secret -> 403
     let resp = app
         .clone()
         .oneshot(
@@ -142,7 +153,7 @@ async fn local_solo_bootstrap_secret_and_team_mode_rejection() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // Valid secret -> 200 + HttpOnly cookie + Admin role + LocalAuto token
     let resp = app
@@ -181,10 +192,10 @@ async fn local_solo_bootstrap_secret_and_team_mode_rejection() {
         .unwrap();
     assert_eq!(me.status(), StatusCode::OK);
 
-    // Expired secret -> 401
+    // Subsequent bootstrap after initial setup (even with a newly staged secret) -> 403
     {
         let mut guard = state.bootstrap_secret.lock().unwrap();
-        *guard = Some((hash_token("expired-sec"), clock::now_ms() - 1000));
+        *guard = Some((hash_token("post-setup-sec"), clock::now_ms() + 60_000));
     }
     let resp = app
         .clone()
@@ -193,12 +204,14 @@ async fn local_solo_bootstrap_secret_and_team_mode_rejection() {
                 .method(Method::POST)
                 .uri("/v1/auth/local-bootstrap")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "secret": "expired-sec" }).to_string()))
+                .body(Body::from(
+                    json!({ "secret": "post-setup-sec" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     // Providers after bootstrap -> bootstrap_required == false
     let resp = app
@@ -254,8 +267,9 @@ async fn local_solo_bootstrap_secret_and_team_mode_rejection() {
 #[tokio::test]
 async fn qr_pairing_single_use_exchange_and_replay_rejection() {
     let (_dir, store) = open_temp_storage();
-    let app = build_router(AppState::new(store, ServerConfig::default()));
-    let (admin_tok, _) = bootstrap_solo_admin(&app, "mikel").await;
+    let state = AppState::new(store, ServerConfig::default());
+    let app = build_router(state.clone());
+    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
 
     // Mint an agent PAT and ensure agent cannot create pairing codes (403)
     let resp = app
@@ -368,8 +382,9 @@ async fn qr_pairing_single_use_exchange_and_replay_rejection() {
 #[tokio::test]
 async fn admin_invite_create_preview_accept_and_membership_grant() {
     let (_dir, store) = open_temp_storage();
-    let app = build_router(AppState::new(Arc::clone(&store), ServerConfig::default()));
-    let (admin_tok, admin_pid) = bootstrap_solo_admin(&app, "mikel").await;
+    let state = AppState::new(Arc::clone(&store), ServerConfig::default());
+    let app = build_router(state.clone());
+    let (admin_tok, admin_pid) = bootstrap_solo_admin(&state, &app, "mikel").await;
 
     let proj = store
         .create_project(
@@ -379,6 +394,7 @@ async fn admin_invite_create_preview_accept_and_membership_grant() {
                 name: "Alpha".into(),
                 description: "test project".into(),
                 root_path: None,
+                git_remote: None,
                 code_mode: CodeMode::LocalGit,
                 inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
             },
@@ -526,8 +542,9 @@ async fn admin_invite_create_preview_accept_and_membership_grant() {
 #[tokio::test]
 async fn rfc8628_device_code_approval_consumption_and_denial() {
     let (_dir, store) = open_temp_storage();
-    let app = build_router(AppState::new(store, ServerConfig::default()));
-    let (admin_tok, _) = bootstrap_solo_admin(&app, "mikel").await;
+    let state = AppState::new(store, ServerConfig::default());
+    let app = build_router(state.clone());
+    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
 
     // 1. Start device flow
     let resp = app
@@ -970,6 +987,7 @@ async fn oauth_github_pkce_and_google_oidc_full_lifecycle() {
                 name: "Team Project".into(),
                 description: String::new(),
                 root_path: None,
+                git_remote: None,
                 code_mode: CodeMode::LocalGit,
                 inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
             },
@@ -1129,8 +1147,9 @@ async fn passkey_register_ed25519_login_sign_count_replay_and_delete() {
     let cfg = ServerConfig::default();
     let origin = cfg.webauthn_rp_origin.clone();
     let rp_id = cfg.webauthn_rp_id.clone();
-    let app = build_router(AppState::new(store, cfg));
-    let (admin_tok, _) = bootstrap_solo_admin(&app, "mikel").await;
+    let state = AppState::new(store, cfg);
+    let app = build_router(state.clone());
+    let (admin_tok, _) = bootstrap_solo_admin(&state, &app, "mikel").await;
 
     // Also create a second user to verify cross-user passkey deletion is rejected (403)
     let inv = read_json(

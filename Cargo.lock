@@ -396,8 +396,10 @@ name = "estado-cli"
 version = "2.0.0-alpha.1"
 dependencies = [
  "assert_cmd",
+ "aws-lc-rs",
  "axum",
  "clap",
+ "estado-client",
  "estado-core",
  "estado-runner",
  "estado-server",
@@ -408,6 +410,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "ulid",
 ]
 
 [[package]]

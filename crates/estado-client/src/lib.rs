@@ -3,6 +3,7 @@
 
 pub mod discover;
 pub mod servers;
+pub mod v2;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -49,9 +50,9 @@ const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 /// Accepts the server's certificate only if its fingerprint is the pinned one; names and
 /// dates are not checked (the certificate is self-signed and pinned).
 #[derive(Debug)]
-struct Pinned {
-    fingerprint: String,
-    provider: Arc<CryptoProvider>,
+pub(crate) struct Pinned {
+    pub(crate) fingerprint: String,
+    pub(crate) provider: Arc<CryptoProvider>,
 }
 
 impl ServerCertVerifier for Pinned {

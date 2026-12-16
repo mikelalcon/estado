@@ -26,6 +26,7 @@ import type {
   CreatePairResponse,
   CredentialRecord,
   DeliveryMode,
+  DeviceCodeInfo,
   EntityKind,
   Epic,
   ExchangePairResponse,
@@ -61,6 +62,7 @@ import type {
   RunAnalystResponse,
   SearchHit,
   ServerRole,
+  SpawnerPolicy,
   SyncProvider,
   Task,
   TaskSize,
@@ -571,6 +573,21 @@ export class MobileTransport implements EstadoTransport {
     return Promise.reject(
       new Error("Use QR pairing code on mobile to link your Estado server."),
     );
+  }
+
+  getDeviceCodeInfo(userCode: string): Promise<DeviceCodeInfo> {
+    return this.request(
+      "GET",
+      `/v1/auth/device/info?user_code=${encodeURIComponent(userCode)}`,
+    );
+  }
+
+  approveDeviceCode(input: {
+    user_code: string;
+    approve: boolean;
+    policy?: SpawnerPolicy;
+  }): Promise<{ status: string; user_code: string }> {
+    return this.request("POST", "/v1/auth/device/approve", input);
   }
 
   // --- Projects, Overview & Work ---
@@ -1427,15 +1444,25 @@ export class MobileTransport implements EstadoTransport {
                   } catch {
                     // ignore
                   }
+                } else if (eventType === "server_shutdown") {
+                  void reader.cancel().catch(() => {});
+                  throw new Error("Server restarting");
                 } else if (eventType === "revoked") {
                   cancelled = true;
                   onEvent({ type: "revoked", serverId: active.id });
                   return;
                 }
               } else if (line === "") {
+                if (eventType === "server_shutdown") {
+                  void reader.cancel().catch(() => {});
+                  throw new Error("Server restarting");
+                }
                 eventType = "message";
               }
             }
+          }
+          if (!cancelled) {
+            throw new Error("SSE stream ended");
           }
         } catch {
           if (cancelled) return;

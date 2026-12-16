@@ -8,7 +8,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, header};
 use estado_core::clock;
 use estado_core::domain::{ActorContext, Principal, PrincipalKind};
-use estado_core::identity::{CredentialKind, CredentialRecord, ServerRole};
+use estado_core::identity::{AgentRoleProfile, CredentialKind, CredentialRecord, ServerRole};
 use estado_core::ids::ProjectId;
 use estado_core::rbac::{Action, RbacSubject, is_allowed};
 use estado_core::storage::Storage;
@@ -43,8 +43,14 @@ impl AuthContext {
         }
     }
 
+    /// True iff authenticated as a Human principal holding a human credential (`est_u_` / cookie).
+    /// Explicitly returns `false` for `AgentSpawner` (`est_e_`) and all agent credentials (`est_a_`).
+    pub fn is_human(&self) -> bool {
+        self.principal.kind == PrincipalKind::Human && self.credential.kind.is_human_token()
+    }
+
     pub fn require_server_admin(&self) -> ApiResult<()> {
-        if self.principal.kind != PrincipalKind::Human || self.server_role != ServerRole::Admin {
+        if !self.is_human() || self.server_role != ServerRole::Admin {
             return Err(ApiError::Forbidden("server admin role required".into()));
         }
         Ok(())
@@ -72,7 +78,11 @@ impl AuthContext {
             match self.principal.kind {
                 PrincipalKind::Human => {
                     let pr = storage.get_membership(pid, &self.principal.id)?.map(|m| m.role);
-                    (pr, pr, None)
+                    if self.credential.kind == CredentialKind::AgentPat {
+                        (None, pr, Some(AgentRoleProfile::Worker))
+                    } else {
+                        (pr, pr, None)
+                    }
                 }
                 PrincipalKind::Agent => {
                     let owner_id = self

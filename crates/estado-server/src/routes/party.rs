@@ -17,7 +17,7 @@ use estado_core::dispatch::{
 use estado_core::domain::{PrincipalKind, Task, TaskLease, TaskStatus};
 use estado_core::identity::{
     AgentRoleProfile, AgentTelemetry, CredentialKind, DeliveryMode, InboxTier, PoolMode,
-    PresenceState, ProjectAgent, QuotaState, format_byoa_handle,
+    PresenceState, ProjectAgent, QuotaState, SpawnerPolicy, format_byoa_handle,
 };
 use estado_core::ids::{EpicId, PrincipalId, ProjectId, TaskId};
 use estado_core::patrol::{PatrolDigest, PatrolThresholds};
@@ -84,9 +84,72 @@ where
 // 1. BYOA Agent Join & Roster (76.5)
 // ---------------------------------------------------------------------------
 
+const AUTO_AGENT_ANIMALS: &[&str] = &[
+    "owl", "fox", "hare", "newt", "lynx", "wolf", "hawk", "bear", "deer", "crow", "wren", "seal",
+    "otter", "badger", "falcon", "marten", "osprey", "ferret", "heron", "finch",
+];
+
+fn sanitize_tool_prefix(raw: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(t) = raw {
+        for ch in t.trim().chars() {
+            let c = ch.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                out.push(c);
+            } else if (c == '-' || c == '_') && !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_lowercase() {
+        "agent".to_string()
+    } else {
+        let max_len = trimmed.len().min(16);
+        trimmed[..max_len].trim_end_matches('-').to_string()
+    }
+}
+
+fn pick_auto_agent_slug(
+    store: &dyn estado_core::storage::Storage,
+    project_id: &ProjectId,
+    owner_handle: &str,
+    tool: Option<&str>,
+) -> ApiResult<String> {
+    let prefix = sanitize_tool_prefix(tool);
+    let active_handles: HashSet<String> = store
+        .list_project_agents(project_id, true)?
+        .into_iter()
+        .map(|a| a.handle.to_ascii_lowercase())
+        .collect();
+
+    for animal in AUTO_AGENT_ANIMALS {
+        let slug = format!("{prefix}-{animal}");
+        if let Ok(canonical) = format_byoa_handle(owner_handle, &slug)
+            && !active_handles.contains(&canonical)
+        {
+            return Ok(slug);
+        }
+    }
+    for n in 2..=999 {
+        for animal in AUTO_AGENT_ANIMALS {
+            let slug = format!("{prefix}-{animal}-{n}");
+            if let Ok(canonical) = format_byoa_handle(owner_handle, &slug)
+                && !active_handles.contains(&canonical)
+            {
+                return Ok(slug);
+            }
+        }
+    }
+    Err(ApiError::Conflict(
+        "unable to allocate a unique agent slug".into(),
+    ))
+}
+
 #[derive(Deserialize)]
 struct JoinAgentReq {
-    slug: String,
+    #[serde(default)]
+    slug: Option<String>,
     display_name: Option<String>,
     tool: Option<String>,
     role_profile: Option<AgentRoleProfile>,
@@ -112,9 +175,10 @@ async fn join_agent(
     Path(project_id): Path<String>,
     Json(req): Json<JoinAgentReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    if auth.principal.kind != PrincipalKind::Human || auth.credential.kind.is_agent_token() {
+    let is_spawner = auth.credential.kind.is_spawner_token();
+    if !auth.is_human() && !(auth.principal.kind == PrincipalKind::Human && is_spawner) {
         return Err(ApiError::Forbidden(
-            "only human principals may join BYOA agents".into(),
+            "only human principals or machine enrollment tokens may join BYOA agents".into(),
         ));
     }
     let pid = ProjectId(project_id);
@@ -125,9 +189,73 @@ async fn join_agent(
 
     let body = state
         .blocking(move |store| {
-            auth.authorize(store.as_ref(), Some(&pid), Action::JoinOwnByoaAgent)?;
+            let required_action = if is_spawner {
+                Action::EnrollAgent
+            } else {
+                Action::JoinOwnByoaAgent
+            };
+            auth.authorize(store.as_ref(), Some(&pid), required_action)?;
+            // Ensure the target project exists.
+            let _ = store.get_project(&pid)?;
+
+            let role_profile = req.role_profile.unwrap_or(AgentRoleProfile::Worker);
+            // Q56 locked default: OwnerPool.
+            let pool_mode = req.pool_mode.unwrap_or(PoolMode::OwnerPool);
+
+            let (parent_credential_id, spawner_max_ttl) = if is_spawner {
+                let policy: SpawnerPolicy = auth
+                    .credential
+                    .policy_json
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                if !req.subagent_ro {
+                    if !policy.allowed_roles.contains(&role_profile) {
+                        return Err(ApiError::Forbidden(format!(
+                            "spawner policy does not allow role {}",
+                            role_profile.as_str()
+                        )));
+                    }
+                    if !policy.allowed_pools.contains(&pool_mode) {
+                        return Err(ApiError::Forbidden(format!(
+                            "spawner policy does not allow pool_mode {}",
+                            pool_mode.as_str()
+                        )));
+                    }
+                }
+                let active_children =
+                    store.count_active_child_credentials(&auth.credential.id, now_ms)?;
+                if active_children >= policy.max_active_sessions {
+                    return Err(ApiError::Forbidden(format!(
+                        "spawner max_active_sessions limit reached ({}/{})",
+                        active_children, policy.max_active_sessions
+                    )));
+                }
+                (
+                    Some(auth.credential.id.clone()),
+                    Some(policy.max_session_ttl_secs.clamp(60, 180 * 86_400)),
+                )
+            } else {
+                (None, None)
+            };
+
+            let slug = match req
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => s.to_string(),
+                None => pick_auto_agent_slug(
+                    store.as_ref(),
+                    &pid,
+                    &auth.principal.handle,
+                    req.tool.as_deref(),
+                )?,
+            };
+
             // Strictly enforce `@<owner_handle>/<slug>` namespace (rejects '/' or invalid slugs).
-            let canonical_handle = format_byoa_handle(&auth.principal.handle, &req.slug)?;
+            let canonical_handle = format_byoa_handle(&auth.principal.handle, &slug)?;
             let display_name = req
                 .display_name
                 .as_deref()
@@ -135,8 +263,6 @@ async fn join_agent(
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| canonical_handle.clone());
-            // Ensure the target project exists.
-            let _ = store.get_project(&pid)?;
 
             let principal = store.ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Agent,
@@ -147,7 +273,8 @@ async fn join_agent(
             })?;
 
             if req.subagent_ro {
-                let ttl_secs = req.ttl_secs.unwrap_or(3_600).clamp(60, 86_400);
+                let max_ttl = spawner_max_ttl.unwrap_or(86_400).min(86_400);
+                let ttl_secs = req.ttl_secs.unwrap_or(3_600.min(max_ttl)).clamp(60, max_ttl);
                 let cred = store.create_credential(CreateCredentialInput {
                     principal_id: principal.id.clone(),
                     owner_principal_id: Some(owner_id),
@@ -159,6 +286,8 @@ async fn join_agent(
                     project_id: Some(pid),
                     session_id: req.session_id,
                     parent_session_id: req.parent_session_id,
+                    parent_credential_id,
+                    policy_json: None,
                     sliding_ttl_secs: ttl_secs,
                     idle_expires_at_ms: now_ms + ttl_secs * 1_000,
                     absolute_expires_at_ms: now_ms + ttl_secs * 1_000,
@@ -172,9 +301,6 @@ async fn join_agent(
                 }));
             }
 
-            let role_profile = req.role_profile.unwrap_or(AgentRoleProfile::Worker);
-            // Q56 locked default: OwnerPool.
-            let pool_mode = req.pool_mode.unwrap_or(PoolMode::OwnerPool);
             let max_concurrent_tasks = req.max_concurrent_tasks.unwrap_or(1);
             let delivery_mode = req.delivery_mode.unwrap_or(DeliveryMode::Push);
 
@@ -209,7 +335,11 @@ async fn join_agent(
                 req.scopes
             };
             let scopes = sanitize_agent_scopes(&raw_scopes);
-            let ttl_secs = req.ttl_secs.unwrap_or(14 * 86_400).clamp(60, 180 * 86_400);
+            let ttl_secs = if let Some(max_ttl) = spawner_max_ttl {
+                req.ttl_secs.unwrap_or(max_ttl).clamp(60, max_ttl)
+            } else {
+                req.ttl_secs.unwrap_or(14 * 86_400).clamp(60, 180 * 86_400)
+            };
 
             let cred = store.create_credential(CreateCredentialInput {
                 principal_id: principal.id.clone(),
@@ -219,12 +349,36 @@ async fn join_agent(
                 token_hash: minted.hash,
                 name: format!("agent_session:{canonical_handle}"),
                 scopes,
-                project_id: Some(pid),
+                project_id: Some(pid.clone()),
                 session_id: req.session_id,
                 parent_session_id: req.parent_session_id,
+                parent_credential_id,
+                policy_json: None,
                 sliding_ttl_secs: ttl_secs,
                 idle_expires_at_ms: now_ms + ttl_secs * 1_000,
                 absolute_expires_at_ms: now_ms + ttl_secs * 1_000,
+            })?;
+
+            // Immediately record initial online telemetry so newly joined agents appear online.
+            let initial_presence = if delivery_mode == DeliveryMode::PullOnly {
+                PresenceState::PullOnly
+            } else {
+                PresenceState::Listening
+            };
+            let _ = store.upsert_telemetry(UpsertTelemetryInput {
+                principal_id: principal.id.clone(),
+                project_id: pid,
+                presence_state: initial_presence,
+                delivery_mode,
+                short_term_pct: None,
+                short_term_resets_at_ms: None,
+                long_term_pct: None,
+                long_term_resets_at_ms: None,
+                quota_state: QuotaState::Unknown,
+                current_task_id: None,
+                approval_summary: None,
+                approval_since_ms: None,
+                approval_source: None,
             })?;
 
             Ok(json!({
@@ -356,8 +510,9 @@ async fn leave_agent(
     let actor = auth.actor_context();
     let pid_c = pid.clone();
     let target_c = target.clone();
+    let now_ms = clock::now_ms();
 
-    state
+    let revoked_cred_ids = state
         .blocking(move |store| {
             let Some(existing) = store.get_project_agent(&pid_c, &target_c)? else {
                 return Err(ApiError::NotFound(format!(
@@ -386,14 +541,25 @@ async fn leave_agent(
             }
 
             store.leave_project_agent(&actor, &pid_c, &target_c)?;
-            Ok(())
+            let revoked = store.revoke_project_agent_credentials(
+                &pid_c,
+                &target_c,
+                &actor.actor_principal_id,
+                now_ms,
+            )?;
+            Ok(revoked)
         })
         .await?;
 
-    let closed_streams = state.revocations.revoke_project_principal(&pid, &target);
+    let mut closed_streams = 0usize;
+    for cid in &revoked_cred_ids {
+        closed_streams += state.revocations.revoke_credential(cid);
+    }
+    closed_streams += state.revocations.revoke_project_principal(&pid, &target);
     Ok(Json(json!({
         "left": true,
         "closed_streams": closed_streams,
+        "revoked_credentials": revoked_cred_ids.len(),
     })))
 }
 

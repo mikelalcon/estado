@@ -73,6 +73,7 @@ fn setup_env() -> (
                 name: "Sync Demo".into(),
                 description: "Integration test project".into(),
                 root_path: None,
+                git_remote: None,
                 code_mode: CodeMode::LocalGit,
                 inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
             },

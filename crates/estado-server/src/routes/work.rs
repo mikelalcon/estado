@@ -166,8 +166,7 @@ async fn list_projects(
     let projects = state
         .blocking(move |store| {
             let all = store.list_projects()?;
-            let visible: Vec<Project> = if auth.principal.kind == PrincipalKind::Human
-                && auth.server_role == ServerRole::Admin
+            let visible: Vec<Project> = if auth.is_human() && auth.server_role == ServerRole::Admin
             {
                 all
             } else {
@@ -218,6 +217,8 @@ struct CreateProjectReq {
     #[serde(default)]
     description: String,
     root_path: Option<String>,
+    #[serde(default)]
+    git_remote: Option<String>,
     #[serde(default = "default_code_mode")]
     code_mode: CodeMode,
     #[serde(default = "default_trust_policy")]
@@ -264,7 +265,7 @@ async fn inspect_folder(
     auth: AuthContext,
     Json(req): Json<InspectFolderReq>,
 ) -> ApiResult<Json<FolderInspectResponse>> {
-    if auth.principal.kind != PrincipalKind::Human {
+    if !auth.is_human() {
         return Err(ApiError::Forbidden(
             "only human principals may inspect local folders".into(),
         ));
@@ -331,7 +332,7 @@ async fn create_project(
     auth: AuthContext,
     Json(req): Json<CreateProjectReq>,
 ) -> ApiResult<(StatusCode, Json<Project>)> {
-    if auth.principal.kind != PrincipalKind::Human {
+    if !auth.is_human() {
         return Err(ApiError::Forbidden(
             "only human principals may create projects".into(),
         ));
@@ -370,6 +371,17 @@ async fn create_project(
     } else {
         estado_core::project::slugify(&name)
     };
+    let git_remote = req
+        .git_remote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            resolved_root
+                .as_deref()
+                .and_then(estado_core::git::origin_url)
+        });
     let root_path_for_import = resolved_root.clone();
     let root_path_str = resolved_root.map(|p| p.display().to_string());
     let should_import_v1 = req.import_v1_log;
@@ -385,6 +397,7 @@ async fn create_project(
                     name,
                     description: req.description,
                     root_path: root_path_str,
+                    git_remote,
                     code_mode: req.code_mode,
                     inbound_trust_policy: req.inbound_trust_policy,
                 },

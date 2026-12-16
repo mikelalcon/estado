@@ -12,6 +12,7 @@ import type {
   CreatePairResponse,
   CredentialRecord,
   DeliveryMode,
+  DeviceCodeInfo,
   EntityKind,
   Epic,
   ExternalIdentitiesResponse,
@@ -46,6 +47,7 @@ import type {
   RunAnalystResponse,
   SearchHit,
   ServerRole,
+  SpawnerPolicy,
   SyncProvider,
   Task,
   TaskSize,
@@ -132,6 +134,12 @@ export interface EstadoTransport {
   }): Promise<AuthMeResponse>;
   getOAuthStartUrl(provider: "github" | "google", redirectTo?: string): string;
   loginWithPasskey(handle?: string): Promise<AuthMeResponse>;
+  getDeviceCodeInfo?(userCode: string): Promise<DeviceCodeInfo>;
+  approveDeviceCode?(input: {
+    user_code: string;
+    approve: boolean;
+    policy?: SpawnerPolicy;
+  }): Promise<{ status: string; user_code: string }>;
 
   // Projects & Overview
   listProjects(): Promise<Project[]>;

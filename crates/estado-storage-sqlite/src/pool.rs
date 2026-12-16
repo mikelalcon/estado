@@ -10,6 +10,7 @@ use std::sync::{Condvar, Mutex};
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase2_identity_party.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_awaiting_approval.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_agent_spawner_git_remote.sql");
 
 pub fn map_sql_err(e: rusqlite::Error) -> StorageError {
     match e {
@@ -62,6 +63,7 @@ fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
         (1, "0001_init", MIGRATION_0001),
         (2, "0002_phase2_identity_party", MIGRATION_0002),
         (3, "0003_awaiting_approval", MIGRATION_0003),
+        (4, "0004_agent_spawner_git_remote", MIGRATION_0004),
     ];
 
     for &(version, name, sql) in migrations {
@@ -73,16 +75,24 @@ fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
             )
             .map_err(map_sql_err)?;
         if !applied {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            // SQLite table-rebuild migrations require foreign_keys OFF outside the transaction.
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")
                 .map_err(map_sql_err)?;
-            tx.execute_batch(sql).map_err(map_sql_err)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
-                rusqlite::params![version, name, clock::now_ms()],
-            )
-            .map_err(map_sql_err)?;
-            tx.commit().map_err(map_sql_err)?;
+            let res = (|| -> StorageResult<()> {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(map_sql_err)?;
+                tx.execute_batch(sql).map_err(map_sql_err)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![version, name, clock::now_ms()],
+                )
+                .map_err(map_sql_err)?;
+                tx.commit().map_err(map_sql_err)?;
+                Ok(())
+            })();
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+            res?;
         }
     }
     Ok(())

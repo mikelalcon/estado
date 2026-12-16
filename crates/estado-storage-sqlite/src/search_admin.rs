@@ -379,19 +379,20 @@ impl AdminStore for SqliteStorage {
 
             tx.execute(
                 "INSERT INTO projects (
-                    id, slug, name, description, root_path, code_mode,
+                    id, slug, name, description, root_path, git_remote, code_mode,
                     paused, paused_reason, paused_at_ms, patrol_interval_secs,
                     inbound_trust_policy, max_gate_retries,
                     next_milestone_num, next_epic_num, next_task_num,
                     next_question_num, next_decision_num, next_seq,
                     version, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
                 params![
                     pid.0,
                     snapshot.project.slug,
                     snapshot.project.name,
                     snapshot.project.description,
                     snapshot.project.root_path.as_deref(),
+                    snapshot.project.git_remote.as_deref(),
                     snapshot.project.code_mode.as_str(),
                     if snapshot.project.paused { 1i64 } else { 0i64 },
                     snapshot.project.paused_reason.as_deref(),

@@ -10,8 +10,8 @@ use crate::auth::{AuthContext, OptionalAuth, build_session_cookie};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, OAuthProviderConfig, PasskeyChallenge, ServerMode};
 use crate::tokens::{
-    constant_time_eq, hash_token, mint_opaque_secret, mint_user_code, mint_user_token,
-    pkce_s256_challenge,
+    constant_time_eq, hash_token, mint_opaque_secret, mint_spawner_token, mint_user_code,
+    mint_user_token, pkce_s256_challenge,
 };
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use axum::extract::{Path, Query, State};
@@ -25,10 +25,10 @@ use estado_core::clock;
 use estado_core::domain::{ActorContext, Principal, PrincipalKind};
 use estado_core::identity::{
     CredentialKind, CredentialRecord, DeviceCodeStatus, InviteRecord, OAuthStateRecord,
-    PasskeyCredential, ProjectRole, ServerRole, validate_human_handle,
+    PasskeyCredential, ProjectRole, ServerRole, SpawnerPolicy, validate_human_handle,
 };
 use estado_core::ids::{PrincipalId, ProjectId};
-use estado_core::rbac::Action;
+use estado_core::rbac::{Action, sanitize_spawner_scopes};
 use estado_core::storage::{
     CreateCredentialInput, CreateDeviceCodeInput, CreateInviteInput, EnsurePrincipalInput,
     LinkExternalIdentityInput, Storage,
@@ -46,6 +46,8 @@ const WEB_SESSION_IDLE_SECS: i64 = 7 * 86_400;
 const WEB_SESSION_ABS_SECS: i64 = 30 * 86_400;
 const USER_DEVICE_IDLE_SECS: i64 = 30 * 86_400;
 const USER_DEVICE_ABS_SECS: i64 = 90 * 86_400;
+const AGENT_SPAWNER_TTL_SECS: i64 = 90 * 86_400;
+const HUMAN_STEP_UP_TTL_SECS: i64 = 300;
 const DEFAULT_INVITE_TTL_SECS: i64 = 7 * 86_400;
 
 pub fn router() -> Router<AppState> {
@@ -58,6 +60,7 @@ pub fn router() -> Router<AppState> {
         .route("/v1/auth/invites/preview", get(preview_invite))
         .route("/v1/auth/invites/accept", post(accept_invite))
         .route("/v1/auth/device/start", post(device_start))
+        .route("/v1/auth/device/info", get(device_info))
         .route("/v1/auth/device/approve", post(device_approve))
         .route("/v1/auth/device/poll", post(device_poll))
         .route("/v1/auth/oauth/{provider}/start", get(oauth_start))
@@ -130,6 +133,11 @@ const USER_DEVICE_TTL: CredentialTtl = CredentialTtl {
     abs_secs: USER_DEVICE_ABS_SECS,
 };
 
+const HUMAN_STEP_UP_TTL: CredentialTtl = CredentialTtl {
+    idle_secs: HUMAN_STEP_UP_TTL_SECS,
+    abs_secs: HUMAN_STEP_UP_TTL_SECS,
+};
+
 fn mint_human_credential(
     store: &dyn Storage,
     principal_id: &PrincipalId,
@@ -151,6 +159,8 @@ fn mint_human_credential(
         project_id: None,
         session_id: None,
         parent_session_id: None,
+        parent_credential_id: None,
+        policy_json: None,
         sliding_ttl_secs: ttl.idle_secs,
         idle_expires_at_ms: now_ms.saturating_add(ttl.idle_secs.saturating_mul(1000)),
         absolute_expires_at_ms: now_ms.saturating_add(ttl.abs_secs.saturating_mul(1000)),
@@ -406,32 +416,45 @@ async fn local_bootstrap(
         ));
     }
 
+    // Permanently disable local bootstrap once initial setup has created any human principal.
+    let existing_humans = state
+        .blocking(|store| count_human_principals(store.as_ref()))
+        .await?;
+    if existing_humans > 0 {
+        return Err(ApiError::Forbidden(
+            "local bootstrap is disabled after initial setup".into(),
+        ));
+    }
+
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let now_ms = clock::now_ms();
 
-    // Verify one-time bootstrap secret if one has been staged in AppState.
+    // Always require a valid, unexpired, single-use staged bootstrap secret.
     {
         let mut guard = state
             .bootstrap_secret
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((expected, expires_at_ms)) = guard.as_ref() {
-            if now_ms > *expires_at_ms {
-                *guard = None;
-                return Err(ApiError::Unauthorized("bootstrap secret expired".into()));
-            }
-            let Some(provided) = req.secret.as_deref() else {
-                return Err(ApiError::Unauthorized("bootstrap secret required".into()));
-            };
-            let hashed = hash_token(provided);
-            let matches_raw = constant_time_eq(provided.as_bytes(), expected);
-            let matches_hash = constant_time_eq(&hashed, expected);
-            if !matches_raw && !matches_hash {
-                return Err(ApiError::Unauthorized("invalid bootstrap secret".into()));
-            }
-            // Single-use: consume on valid match.
+        let Some((expected, expires_at_ms)) = guard.as_ref() else {
+            return Err(ApiError::Forbidden(
+                "local bootstrap requires a staged bootstrap secret".into(),
+            ));
+        };
+        if now_ms > *expires_at_ms {
             *guard = None;
+            return Err(ApiError::Forbidden("bootstrap secret expired".into()));
         }
+        let Some(provided) = req.secret.as_deref() else {
+            return Err(ApiError::Forbidden("bootstrap secret required".into()));
+        };
+        let hashed = hash_token(provided);
+        let matches_raw = constant_time_eq(provided.as_bytes(), expected);
+        let matches_hash = constant_time_eq(&hashed, expected);
+        if !matches_raw && !matches_hash {
+            return Err(ApiError::Forbidden("invalid bootstrap secret".into()));
+        }
+        // Single-use: consume on valid match.
+        *guard = None;
     }
 
     let raw_handle = req.handle.unwrap_or_else(|| "mikel".into());
@@ -448,6 +471,11 @@ async fn local_bootstrap(
     let (principal, server_role, credential, raw_token) = state
         .blocking(move |store| {
             let existing_humans = count_human_principals(store.as_ref())?;
+            if existing_humans > 0 {
+                return Err(ApiError::Forbidden(
+                    "local bootstrap is disabled after initial setup".into(),
+                ));
+            }
             let principal = store.ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Human,
                 handle,
@@ -455,12 +483,7 @@ async fn local_bootstrap(
                 owner_principal_id: None,
                 color: None,
             })?;
-            // In local_solo mode, promote the sole local human (whether brand-new
-            // or pre-created by `estado init`) to Admin and ensure ProjectAdmin
-            // membership on existing local projects so UI writes work out of the box.
-            if existing_humans <= 1 {
-                store.set_principal_server_role(&principal.id, ServerRole::Admin)?;
-            }
+            store.set_principal_server_role(&principal.id, ServerRole::Admin)?;
             let server_role = store.get_principal_server_role(&principal.id)?;
             if server_role == ServerRole::Admin {
                 let actor = ActorContext::human(principal.id.clone());
@@ -849,6 +872,12 @@ struct DeviceStartReq {
     client_name: Option<String>,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default)]
+    grant_kind: Option<String>,
+    #[serde(default)]
+    policy: Option<SpawnerPolicy>,
+    #[serde(default)]
+    action_hint: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -857,7 +886,10 @@ struct DeviceStartResponse {
     user_code: String,
     verification_uri: String,
     expires_in: i64,
+    expires_at_ms: i64,
     interval: i64,
+    interval_secs: i64,
+    grant_kind: String,
 }
 
 async fn device_start(
@@ -869,17 +901,46 @@ async fn device_start(
         .client_name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "estado-cli".into());
-    let scopes = if req.scopes.is_empty() {
-        default_human_scopes()
-    } else {
-        req.scopes
+
+    let grant_kind = match req
+        .grant_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("user_device") => "user_device".to_string(),
+        Some("agent_spawner") => "agent_spawner".to_string(),
+        Some("human_step_up") => "human_step_up".to_string(),
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid grant_kind {other:?}; expected agent_spawner, human_step_up, or user_device"
+            )));
+        }
     };
+
+    let (scopes, policy_json) = if grant_kind == "agent_spawner" {
+        let scopes = sanitize_spawner_scopes(&req.scopes);
+        let policy = req.policy.unwrap_or_default();
+        let val = serde_json::to_value(&policy)
+            .map_err(|e| ApiError::Internal(format!("serialize spawner policy: {e}")))?;
+        (scopes, Some(val))
+    } else {
+        let scopes = if req.scopes.is_empty() {
+            default_human_scopes()
+        } else {
+            req.scopes
+        };
+        (scopes, None)
+    };
+
+    let action_hint = req.action_hint.filter(|s| !s.trim().is_empty());
 
     let (device_code, device_code_hash) = mint_opaque_secret(24);
     let user_code = mint_user_code();
     let now_ms = clock::now_ms();
     let expires_at_ms = now_ms.saturating_add(DEVICE_CODE_TTL_SECS * 1000);
     let user_code_c = user_code.clone();
+    let grant_kind_c = grant_kind.clone();
 
     state
         .blocking(move |store| {
@@ -888,6 +949,9 @@ async fn device_start(
                 user_code: user_code_c,
                 client_name,
                 scopes,
+                grant_kind: grant_kind_c,
+                action_hint,
+                policy_json,
                 interval_secs: DEVICE_CODE_INTERVAL_SECS,
                 expires_at_ms,
             })?;
@@ -904,7 +968,68 @@ async fn device_start(
         user_code,
         verification_uri,
         expires_in: DEVICE_CODE_TTL_SECS,
+        expires_at_ms,
         interval: DEVICE_CODE_INTERVAL_SECS,
+        interval_secs: DEVICE_CODE_INTERVAL_SECS,
+        grant_kind,
+    }))
+}
+
+#[derive(Deserialize)]
+struct DeviceInfoQuery {
+    user_code: String,
+}
+
+#[derive(Serialize)]
+struct DeviceInfoResponse {
+    user_code: String,
+    client_name: String,
+    grant_kind: String,
+    action_hint: Option<String>,
+    policy: Option<serde_json::Value>,
+    status: DeviceCodeStatus,
+    expires_at_ms: i64,
+}
+
+async fn device_info(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Query(query): Query<DeviceInfoQuery>,
+) -> ApiResult<Json<DeviceInfoResponse>> {
+    if !auth.is_human() {
+        return Err(ApiError::Forbidden(
+            "only human principals may inspect device authorization requests".into(),
+        ));
+    }
+    let user_code = query.user_code.trim().to_ascii_uppercase();
+    if user_code.is_empty() {
+        return Err(ApiError::BadRequest("user_code is required".into()));
+    }
+    let now_ms = clock::now_ms();
+
+    let rec = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), None, Action::PairOwnDevice)?;
+            store
+                .get_device_code_by_user_code(&user_code)?
+                .ok_or_else(|| ApiError::NotFound("device code not found".into()))
+        })
+        .await?;
+
+    let status = if rec.status == DeviceCodeStatus::Pending && rec.expires_at_ms <= now_ms {
+        DeviceCodeStatus::Expired
+    } else {
+        rec.status
+    };
+
+    Ok(Json(DeviceInfoResponse {
+        user_code: rec.user_code,
+        client_name: rec.client_name,
+        grant_kind: rec.grant_kind,
+        action_hint: rec.action_hint,
+        policy: rec.policy_json,
+        status,
+        expires_at_ms: rec.expires_at_ms,
     }))
 }
 
@@ -912,6 +1037,8 @@ async fn device_start(
 struct DeviceApproveReq {
     user_code: String,
     approve: bool,
+    #[serde(default)]
+    policy: Option<SpawnerPolicy>,
 }
 
 #[derive(Serialize)]
@@ -925,16 +1052,31 @@ async fn device_approve(
     auth: AuthContext,
     Json(req): Json<DeviceApproveReq>,
 ) -> ApiResult<Json<DeviceApproveResponse>> {
+    if !auth.is_human() {
+        return Err(ApiError::Forbidden(
+            "only human principals may approve device authorization requests".into(),
+        ));
+    }
     let user_code = req.user_code.trim().to_ascii_uppercase();
     if user_code.is_empty() {
         return Err(ApiError::BadRequest("user_code is required".into()));
     }
     let approve = req.approve;
+    let updated_policy = req
+        .policy
+        .map(|p| {
+            serde_json::to_value(&p)
+                .map_err(|e| ApiError::Internal(format!("serialize spawner policy: {e}")))
+        })
+        .transpose()?;
     let now_ms = clock::now_ms();
 
     let rec = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), None, Action::PairOwnDevice)?;
+            if approve && let Some(policy_val) = updated_policy {
+                store.update_device_code_policy(&user_code, Some(policy_val))?;
+            }
             store
                 .decide_device_code(&user_code, &auth.principal.id, approve, now_ms)?
                 .ok_or_else(|| {
@@ -1014,24 +1156,72 @@ async fn device_poll(
                     if !principal.active {
                         return Err(ApiError::Forbidden("principal is inactive".into()));
                     }
-                    let scopes = if consumed.scopes.is_empty() {
-                        default_human_scopes()
-                    } else {
-                        consumed.scopes
+                    let grant_kind = consumed.grant_kind.clone();
+                    let (credential, token) = match grant_kind.as_str() {
+                        "agent_spawner" => {
+                            let minted = mint_spawner_token();
+                            let scopes = sanitize_spawner_scopes(&consumed.scopes);
+                            let policy_json = consumed.policy_json.or_else(|| {
+                                serde_json::to_value(SpawnerPolicy::default()).ok()
+                            });
+                            let ttl_ms = AGENT_SPAWNER_TTL_SECS.saturating_mul(1000);
+                            let cred = store.create_credential(CreateCredentialInput {
+                                principal_id: principal.id.clone(),
+                                owner_principal_id: None,
+                                kind: CredentialKind::AgentSpawner,
+                                token_prefix: minted.prefix,
+                                token_hash: minted.hash,
+                                name: consumed.client_name,
+                                scopes,
+                                project_id: None,
+                                session_id: None,
+                                parent_session_id: None,
+                                parent_credential_id: None,
+                                policy_json,
+                                sliding_ttl_secs: AGENT_SPAWNER_TTL_SECS,
+                                idle_expires_at_ms: now_ms.saturating_add(ttl_ms),
+                                absolute_expires_at_ms: now_ms.saturating_add(ttl_ms),
+                            })?;
+                            (cred, minted.raw)
+                        }
+                        "human_step_up" => {
+                            let scopes = if consumed.scopes.is_empty() {
+                                default_human_scopes()
+                            } else {
+                                consumed.scopes
+                            };
+                            mint_human_credential(
+                                store.as_ref(),
+                                &principal.id,
+                                CredentialKind::UserDevice,
+                                consumed.client_name,
+                                scopes,
+                                HUMAN_STEP_UP_TTL,
+                                now_ms,
+                            )?
+                        }
+                        _ => {
+                            let scopes = if consumed.scopes.is_empty() {
+                                default_human_scopes()
+                            } else {
+                                consumed.scopes
+                            };
+                            mint_human_credential(
+                                store.as_ref(),
+                                &principal.id,
+                                CredentialKind::UserDevice,
+                                consumed.client_name,
+                                scopes,
+                                USER_DEVICE_TTL,
+                                now_ms,
+                            )?
+                        }
                     };
-                    let (credential, token) = mint_human_credential(
-                        store.as_ref(),
-                        &principal.id,
-                        CredentialKind::UserDevice,
-                        consumed.client_name,
-                        scopes,
-                        USER_DEVICE_TTL,
-                        now_ms,
-                    )?;
                     Ok((
                         StatusCode::OK,
                         json!({
                             "status": "approved",
+                            "grant_kind": grant_kind,
                             "principal": principal,
                             "credential": credential,
                             "token": token,
@@ -1073,7 +1263,7 @@ async fn oauth_start(
     let cfg = oauth_provider_config(&state, &provider)?.clone();
 
     if let Some(ref auth) = opt_auth
-        && (auth.principal.kind != PrincipalKind::Human || auth.credential.kind.is_agent_token())
+        && !auth.is_human()
     {
         return Err(ApiError::Forbidden(
             "only human principals may link OAuth identities".into(),
@@ -1442,7 +1632,7 @@ async fn passkey_register_start(
     let (challenge_b64, _) = mint_opaque_secret(32);
 
     let (user_info, exclude_credentials, challenge_entry) = if let Some(auth) = opt_auth {
-        if auth.principal.kind != PrincipalKind::Human || auth.credential.kind.is_agent_token() {
+        if !auth.is_human() {
             return Err(ApiError::Forbidden(
                 "only human principals may register passkeys".into(),
             ));

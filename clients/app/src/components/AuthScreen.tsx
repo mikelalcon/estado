@@ -19,6 +19,7 @@ import type {
 interface AuthScreenProps {
   transport: EstadoTransport;
   connectionError?: string | null;
+  initialBootstrapSecret?: string | null;
   onAuthenticated: (me: AuthMeResponse) => void;
   onEnterDemo: () => void;
 }
@@ -26,6 +27,7 @@ interface AuthScreenProps {
 export function AuthScreen({
   transport,
   connectionError,
+  initialBootstrapSecret,
   onAuthenticated,
   onEnterDemo,
 }: AuthScreenProps) {
@@ -36,7 +38,21 @@ export function AuthScreen({
 
   // Local Solo bootstrap state
   const [handle, setHandle] = useState("");
-  const [bootstrapSecret, setBootstrapSecret] = useState("");
+  const [bootstrapSecret, setBootstrapSecret] = useState(
+    initialBootstrapSecret ?? "",
+  );
+
+  useEffect(() => {
+    if (connectionError !== undefined) {
+      setError(connectionError);
+    }
+  }, [connectionError]);
+
+  useEffect(() => {
+    if (initialBootstrapSecret) {
+      setBootstrapSecret(initialBootstrapSecret);
+    }
+  }, [initialBootstrapSecret]);
 
   // Invite token state
   const [showInvite, setShowInvite] = useState(false);
@@ -160,6 +176,10 @@ export function AuthScreen({
   };
 
   const isMobile = transport.capabilities.multiServer;
+  const oauthRedirectTo =
+    typeof window !== "undefined" && window.location.pathname === "/device"
+      ? `${window.location.pathname}${window.location.search}`
+      : "/";
 
   return (
     <div className="flex h-full w-full items-center justify-center overflow-y-auto bg-zinc-950 px-4 py-10">
@@ -278,7 +298,8 @@ export function AuthScreen({
                           {busy ? "..." : "Continue"}
                         </button>
                       </div>
-                      {providers?.bootstrap_required && (
+                      {(providers?.bootstrap_required ||
+                        Boolean(initialBootstrapSecret)) && (
                         <input
                           type="password"
                           value={bootstrapSecret}
@@ -294,7 +315,7 @@ export function AuthScreen({
                   <div className="space-y-2 border-t border-zinc-800/80 pt-3.5">
                     {providers?.providers.github && (
                       <a
-                        href={transport.getOAuthStartUrl("github")}
+                        href={transport.getOAuthStartUrl("github", oauthRedirectTo)}
                         className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900"
                       >
                         <Github className="h-3.5 w-3.5" />
@@ -303,7 +324,7 @@ export function AuthScreen({
                     )}
                     {providers?.providers.google && (
                       <a
-                        href={transport.getOAuthStartUrl("google")}
+                        href={transport.getOAuthStartUrl("google", oauthRedirectTo)}
                         className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900"
                       >
                         Continue with Google

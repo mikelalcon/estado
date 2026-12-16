@@ -24,6 +24,7 @@ import type {
   CreatePairResponse,
   CredentialRecord,
   DeliveryMode,
+  DeviceCodeInfo,
   EntityKind,
   Epic,
   ExternalIdentitiesResponse,
@@ -58,6 +59,7 @@ import type {
   RunAnalystResponse,
   SearchHit,
   ServerRole,
+  SpawnerPolicy,
   SyncProvider,
   Task,
   TaskSize,
@@ -378,6 +380,21 @@ export class WebTransport implements EstadoTransport {
     const me = await this.getAuthMe();
     if (!me) throw new ApiHttpError(401, "Passkey verified but session unavailable");
     return me;
+  }
+
+  getDeviceCodeInfo(userCode: string): Promise<DeviceCodeInfo> {
+    return this.request(
+      "GET",
+      `/v1/auth/device/info?user_code=${encodeURIComponent(userCode)}`,
+    );
+  }
+
+  approveDeviceCode(input: {
+    user_code: string;
+    approve: boolean;
+    policy?: SpawnerPolicy;
+  }): Promise<{ status: string; user_code: string }> {
+    return this.request("POST", "/v1/auth/device/approve", input);
   }
 
   // --- Projects & Overview ---
@@ -1179,6 +1196,25 @@ export class WebTransport implements EstadoTransport {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let backoffMs = 1_000;
 
+    const scheduleReconnect = (offlineAware: boolean) => {
+      source?.close();
+      source = null;
+      if (closed) return;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      this.setConnectionState(
+        offlineAware && typeof navigator !== "undefined" && !navigator.onLine
+          ? "offline"
+          : "reconnecting",
+      );
+      onEvent({ type: "reconnecting", serverId: SERVER_ID });
+      const wait = backoffMs;
+      backoffMs = Math.min(30_000, backoffMs * 2);
+      retryTimer = setTimeout(connect, wait);
+    };
+
     const connect = () => {
       if (closed) return;
       const url = projectId
@@ -1203,25 +1239,22 @@ export class WebTransport implements EstadoTransport {
         }
       });
 
+      source.addEventListener("server_shutdown", () => {
+        scheduleReconnect(false);
+      });
+
       source.addEventListener("revoked", () => {
         closed = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
         source?.close();
         onEvent({ type: "revoked", serverId: SERVER_ID });
       });
 
       source.onerror = () => {
-        source?.close();
-        source = null;
-        if (closed) return;
-        this.setConnectionState(
-          typeof navigator !== "undefined" && !navigator.onLine
-            ? "offline"
-            : "reconnecting",
-        );
-        onEvent({ type: "reconnecting", serverId: SERVER_ID });
-        const wait = backoffMs;
-        backoffMs = Math.min(30_000, backoffMs * 2);
-        retryTimer = setTimeout(connect, wait);
+        scheduleReconnect(true);
       };
     };
 

@@ -8,6 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 pub const USER_TOKEN_PREFIX: &str = "est_u_";
 pub const AGENT_TOKEN_PREFIX: &str = "est_a_";
+pub const SPAWNER_TOKEN_PREFIX: &str = "est_e_";
 
 #[derive(Clone, Debug)]
 pub struct MintedToken {
@@ -59,6 +60,10 @@ pub fn mint_agent_token() -> MintedToken {
     mint_token(AGENT_TOKEN_PREFIX)
 }
 
+pub fn mint_spawner_token() -> MintedToken {
+    mint_token(SPAWNER_TOKEN_PREFIX)
+}
+
 /// Mint an unprefixed opaque URL-safe secret and its SHA-256 hash (pairing, invite, device code, state).
 pub fn mint_opaque_secret(byte_len: usize) -> (String, Vec<u8>) {
     let raw = URL_SAFE_NO_PAD.encode(random_bytes(byte_len));
@@ -87,7 +92,9 @@ pub fn pkce_s256_challenge(verifier: &str) -> String {
 
 /// Check whether a raw token has a recognized Estado v2 prefix.
 pub fn has_valid_token_prefix(raw: &str) -> bool {
-    raw.starts_with(USER_TOKEN_PREFIX) || raw.starts_with(AGENT_TOKEN_PREFIX)
+    raw.starts_with(USER_TOKEN_PREFIX)
+        || raw.starts_with(AGENT_TOKEN_PREFIX)
+        || raw.starts_with(SPAWNER_TOKEN_PREFIX)
 }
 
 #[cfg(test)]
@@ -98,9 +105,13 @@ mod tests {
     fn mint_token_generates_unique_256bit_tokens_and_stable_hashes() {
         let t1 = mint_user_token();
         let t2 = mint_agent_token();
+        let t3 = mint_spawner_token();
         assert!(t1.raw.starts_with(USER_TOKEN_PREFIX));
         assert!(t2.raw.starts_with(AGENT_TOKEN_PREFIX));
+        assert!(t3.raw.starts_with(SPAWNER_TOKEN_PREFIX));
+        assert!(has_valid_token_prefix(&t3.raw));
         assert_ne!(t1.raw, t2.raw);
+        assert_ne!(t1.raw, t3.raw);
         assert_eq!(t1.hash, hash_token(&t1.raw));
         assert!(constant_time_eq(&t1.hash, &hash_token(&t1.raw)));
         assert!(!constant_time_eq(&t1.hash, &t2.hash));

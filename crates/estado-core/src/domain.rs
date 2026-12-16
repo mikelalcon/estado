@@ -130,6 +130,8 @@ pub struct Project {
     pub name: String,
     pub description: String,
     pub root_path: Option<String>,
+    #[serde(default)]
+    pub git_remote: Option<String>,
     pub code_mode: CodeMode,
     pub paused: bool,
     pub paused_reason: Option<String>,

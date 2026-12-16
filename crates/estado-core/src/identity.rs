@@ -401,6 +401,7 @@ pub enum CredentialKind {
     LocalAuto,
     WebSession,
     UserDevice,
+    AgentSpawner,
     AgentSession,
     AgentPat,
     SubagentRo,
@@ -412,10 +413,19 @@ impl CredentialKind {
             Self::LocalAuto => "local_auto",
             Self::WebSession => "web_session",
             Self::UserDevice => "user_device",
+            Self::AgentSpawner => "agent_spawner",
             Self::AgentSession => "agent_session",
             Self::AgentPat => "agent_pat",
             Self::SubagentRo => "subagent_ro",
         }
+    }
+
+    pub fn is_spawner_token(self) -> bool {
+        matches!(self, Self::AgentSpawner)
+    }
+
+    pub fn is_human_token(self) -> bool {
+        matches!(self, Self::LocalAuto | Self::WebSession | Self::UserDevice)
     }
 
     pub fn is_agent_token(self) -> bool {
@@ -430,10 +440,55 @@ impl FromStr for CredentialKind {
             "local_auto" => Ok(Self::LocalAuto),
             "web_session" => Ok(Self::WebSession),
             "user_device" => Ok(Self::UserDevice),
+            "agent_spawner" => Ok(Self::AgentSpawner),
             "agent_session" => Ok(Self::AgentSession),
             "agent_pat" => Ok(Self::AgentPat),
             "subagent_ro" => Ok(Self::SubagentRo),
             _ => Err(format!("invalid credential kind: {s:?}")),
+        }
+    }
+}
+
+fn default_spawner_allowed_roles() -> Vec<AgentRoleProfile> {
+    vec![
+        AgentRoleProfile::Worker,
+        AgentRoleProfile::Reviewer,
+        AgentRoleProfile::Coordinator,
+        AgentRoleProfile::Generalist,
+    ]
+}
+
+fn default_spawner_allowed_pools() -> Vec<PoolMode> {
+    vec![PoolMode::OwnerPool, PoolMode::Manual]
+}
+
+fn default_spawner_max_ttl() -> i64 {
+    43_200
+}
+
+fn default_spawner_max_active() -> u32 {
+    10
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnerPolicy {
+    #[serde(default = "default_spawner_allowed_roles")]
+    pub allowed_roles: Vec<AgentRoleProfile>,
+    #[serde(default = "default_spawner_allowed_pools")]
+    pub allowed_pools: Vec<PoolMode>,
+    #[serde(default = "default_spawner_max_ttl")]
+    pub max_session_ttl_secs: i64,
+    #[serde(default = "default_spawner_max_active")]
+    pub max_active_sessions: u32,
+}
+
+impl Default for SpawnerPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_roles: default_spawner_allowed_roles(),
+            allowed_pools: default_spawner_allowed_pools(),
+            max_session_ttl_secs: default_spawner_max_ttl(),
+            max_active_sessions: default_spawner_max_active(),
         }
     }
 }
@@ -607,6 +662,10 @@ pub struct CredentialRecord {
     pub project_id: Option<ProjectId>,
     pub session_id: Option<String>,
     pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub parent_credential_id: Option<String>,
+    #[serde(default)]
+    pub policy_json: Option<serde_json::Value>,
     pub sliding_ttl_secs: i64,
     pub idle_expires_at_ms: i64,
     pub absolute_expires_at_ms: i64,
@@ -631,11 +690,21 @@ pub struct InviteRecord {
     pub created_at_ms: i64,
 }
 
+pub fn default_device_grant_kind() -> String {
+    "user_device".to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCodeRecord {
     pub user_code: String,
     pub client_name: String,
     pub scopes: Vec<String>,
+    #[serde(default = "default_device_grant_kind")]
+    pub grant_kind: String,
+    #[serde(default)]
+    pub action_hint: Option<String>,
+    #[serde(default)]
+    pub policy_json: Option<serde_json::Value>,
     pub status: DeviceCodeStatus,
     pub principal_id: Option<PrincipalId>,
     pub interval_secs: i64,

@@ -1,17 +1,25 @@
 //! Instant SSE revocation bus: closes active streams in milliseconds upon credential
-//! revocation, logout, principal deactivation, or project role demotion/removal.
+//! revocation, logout, principal deactivation, project role demotion/removal, or server shutdown.
 
 use estado_core::ids::{PrincipalId, ProjectId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
+/// Reason an active live SSE stream is closing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamCloseReason {
+    Open,
+    Revoked,
+    ServerShutdown,
+}
+
 struct StreamEntry {
     id: u64,
     credential_id: String,
     principal_id: PrincipalId,
     project_id: Option<ProjectId>,
-    cancel_tx: watch::Sender<bool>,
+    cancel_tx: watch::Sender<StreamCloseReason>,
 }
 
 /// Registry of active live streams (SSE / long-poll) wired to credential & role revocation.
@@ -43,7 +51,7 @@ impl RevocationRegistry {
         project_id: Option<ProjectId>,
     ) -> StreamGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(StreamCloseReason::Open);
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(StreamEntry {
             id,
@@ -65,7 +73,7 @@ impl RevocationRegistry {
         let mut count = 0;
         for entry in guard.iter() {
             if entry.credential_id == credential_id {
-                let _ = entry.cancel_tx.send(true);
+                let _ = entry.cancel_tx.send(StreamCloseReason::Revoked);
                 count += 1;
             }
         }
@@ -79,7 +87,7 @@ impl RevocationRegistry {
         let mut count = 0;
         for entry in guard.iter() {
             if &entry.principal_id == principal_id {
-                let _ = entry.cancel_tx.send(true);
+                let _ = entry.cancel_tx.send(StreamCloseReason::Revoked);
                 count += 1;
             }
         }
@@ -99,7 +107,7 @@ impl RevocationRegistry {
             if &entry.principal_id == principal_id
                 && (entry.project_id.as_ref() == Some(project_id) || entry.project_id.is_none())
             {
-                let _ = entry.cancel_tx.send(true);
+                let _ = entry.cancel_tx.send(StreamCloseReason::Revoked);
                 count += 1;
             }
         }
@@ -115,7 +123,7 @@ impl RevocationRegistry {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let count = guard.len();
         for entry in guard.iter() {
-            let _ = entry.cancel_tx.send(true);
+            let _ = entry.cancel_tx.send(StreamCloseReason::ServerShutdown);
         }
         guard.clear();
         count
@@ -135,24 +143,42 @@ impl RevocationRegistry {
 pub struct StreamGuard {
     id: u64,
     registry: Arc<RevocationRegistry>,
-    cancel_rx: watch::Receiver<bool>,
+    cancel_rx: watch::Receiver<StreamCloseReason>,
 }
 
 impl StreamGuard {
-    pub fn is_revoked(&self) -> bool {
+    pub fn close_reason(&self) -> StreamCloseReason {
         *self.cancel_rx.borrow()
     }
 
-    /// Resolves as soon as this stream's credential or principal is revoked.
-    pub async fn revoked(&mut self) {
-        if *self.cancel_rx.borrow() {
-            return;
+    pub fn is_revoked(&self) -> bool {
+        *self.cancel_rx.borrow() == StreamCloseReason::Revoked
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.cancel_rx.borrow() != StreamCloseReason::Open
+    }
+
+    /// Resolves as soon as this stream is closed (revoked or server shutdown), returning why.
+    pub async fn wait_closed(&mut self) -> StreamCloseReason {
+        let current = *self.cancel_rx.borrow();
+        if current != StreamCloseReason::Open {
+            return current;
         }
-        let _ = self.cancel_rx.changed().await;
+        if self.cancel_rx.changed().await.is_ok() {
+            *self.cancel_rx.borrow()
+        } else {
+            StreamCloseReason::ServerShutdown
+        }
+    }
+
+    /// Resolves as soon as this stream's credential/principal is revoked or server shuts down.
+    pub async fn revoked(&mut self) {
+        let _ = self.wait_closed().await;
     }
 
     /// Clone a cancellation receiver for moving into an async stream while keeping the guard alive.
-    pub fn receiver(&self) -> watch::Receiver<bool> {
+    pub fn receiver(&self) -> watch::Receiver<StreamCloseReason> {
         self.cancel_rx.clone()
     }
 }
@@ -174,6 +200,7 @@ mod tests {
         let p = PrincipalId::new();
         let mut guard = reg.register("crd_1".into(), p.clone(), None);
         assert_eq!(reg.active_stream_count(), 1);
+        assert_eq!(guard.close_reason(), StreamCloseReason::Open);
 
         let reg2 = Arc::clone(&reg);
         let t0 = Instant::now();
@@ -182,17 +209,19 @@ mod tests {
             reg2.revoke_credential("crd_1");
         });
 
-        tokio::time::timeout(Duration::from_millis(200), guard.revoked())
+        let reason = tokio::time::timeout(Duration::from_millis(200), guard.wait_closed())
             .await
             .expect("revocation must fire quickly");
         assert!(t0.elapsed() < Duration::from_millis(100));
+        assert_eq!(reason, StreamCloseReason::Revoked);
         assert!(guard.is_revoked());
+        assert!(guard.is_closed());
         drop(guard);
         assert_eq!(reg.active_stream_count(), 0);
     }
 
     #[tokio::test]
-    async fn shutdown_all_terminates_every_active_stream_immediately() {
+    async fn shutdown_all_terminates_every_active_stream_with_server_shutdown_reason() {
         let reg = Arc::new(RevocationRegistry::new());
         let mut g1 = reg.register("crd_1".into(), PrincipalId::new(), None);
         let mut g2 = reg.register("crd_2".into(), PrincipalId::new(), None);
@@ -202,11 +231,15 @@ mod tests {
         assert_eq!(closed, 2);
         assert_eq!(reg.active_stream_count(), 0);
 
-        tokio::time::timeout(Duration::from_millis(100), g1.revoked())
+        let r1 = tokio::time::timeout(Duration::from_millis(100), g1.wait_closed())
             .await
             .expect("stream 1 must terminate on shutdown_all");
-        tokio::time::timeout(Duration::from_millis(100), g2.revoked())
+        let r2 = tokio::time::timeout(Duration::from_millis(100), g2.wait_closed())
             .await
             .expect("stream 2 must terminate on shutdown_all");
+        assert_eq!(r1, StreamCloseReason::ServerShutdown);
+        assert_eq!(r2, StreamCloseReason::ServerShutdown);
+        assert!(!g1.is_revoked());
+        assert!(g1.is_closed());
     }
 }

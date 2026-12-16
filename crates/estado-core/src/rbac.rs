@@ -7,6 +7,7 @@ use crate::identity::{AgentRoleProfile, CredentialKind, ProjectRole, ServerRole}
 /// even when owned by a server `admin`.
 pub const AGENT_FORBIDDEN_SCOPES: &[&str] = &[
     "auth:mint",
+    "agent:enroll",
     "credential:manage",
     "membership:write",
     "connector:secret",
@@ -16,6 +17,9 @@ pub const AGENT_FORBIDDEN_SCOPES: &[&str] = &[
     "project:delete",
     "server:admin",
 ];
+
+/// Allowed scopes for an `est_e_` machine agent-spawner credential.
+pub const SPAWNER_ALLOWED_SCOPES: &[&str] = &["agent:enroll", "project:read"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -31,6 +35,7 @@ pub enum Action {
     ReassignCoordinator,
     HumanApprovalSignOff,
     JoinOwnByoaAgent,
+    EnrollAgent,
     // Project-level work & collab
     WriteWorkItems,
     ClaimCodingTask,
@@ -57,6 +62,26 @@ pub struct RbacSubject {
 /// `min(owner's current project_role, agent role_profile ceiling)` and never bypass
 /// human-only gates.
 pub fn is_allowed(subj: &RbacSubject, action: Action) -> bool {
+    let is_spawner = subj.credential_kind.is_spawner_token();
+    if is_spawner {
+        // AgentSpawner (`est_e_`) tokens hold a hard RBAC ceiling: they can ONLY
+        // enroll agents (`Action::EnrollAgent`) or read project state (`Action::ReadProject`),
+        // strictly requiring project membership and the corresponding scope.
+        // ALL human-only gates and work-item mutations are strictly denied.
+        return match action {
+            Action::EnrollAgent => {
+                matches!(
+                    subj.project_role,
+                    Some(ProjectRole::ProjectAdmin | ProjectRole::Member)
+                ) && has_scope(subj, "agent:enroll")
+            }
+            Action::ReadProject => {
+                subj.project_role.is_some() && has_scope(subj, "project:read")
+            }
+            _ => false,
+        };
+    }
+
     let is_agent =
         subj.principal_kind == PrincipalKind::Agent || subj.credential_kind.is_agent_token();
     let is_subagent_ro = subj.credential_kind == CredentialKind::SubagentRo;
@@ -80,7 +105,8 @@ pub fn is_allowed(subj: &RbacSubject, action: Action) -> bool {
         Action::EmergencyPause
         | Action::ReassignCoordinator
         | Action::HumanApprovalSignOff
-        | Action::JoinOwnByoaAgent => {
+        | Action::JoinOwnByoaAgent
+        | Action::EnrollAgent => {
             !is_agent
                 && matches!(
                     subj.project_role,
@@ -214,6 +240,23 @@ pub fn sanitize_agent_scopes(requested: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Filter scopes for an `est_e_` machine spawner token down to the allowlist.
+pub fn sanitize_spawner_scopes(requested: &[String]) -> Vec<String> {
+    let filtered: Vec<String> = requested
+        .iter()
+        .filter(|s| SPAWNER_ALLOWED_SCOPES.contains(&s.as_str()))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        SPAWNER_ALLOWED_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        filtered
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +328,53 @@ mod tests {
         assert!(is_allowed(&sub_ro, Action::ReadProject));
         assert!(!is_allowed(&sub_ro, Action::WriteWorkItems));
         assert!(!is_allowed(&sub_ro, Action::ClaimCodingTask));
+    }
+
+    #[test]
+    fn agent_spawner_token_is_strictly_capped_to_enroll_and_read() {
+        let spawner = RbacSubject {
+            principal_kind: PrincipalKind::Human,
+            server_role: ServerRole::Admin,
+            credential_kind: CredentialKind::AgentSpawner,
+            scopes: vec!["agent:enroll".into(), "project:read".into()],
+            project_role: Some(ProjectRole::ProjectAdmin),
+            owner_project_role: Some(ProjectRole::ProjectAdmin),
+            agent_role: None,
+        };
+        assert!(is_allowed(&spawner, Action::EnrollAgent));
+        assert!(is_allowed(&spawner, Action::ReadProject));
+
+        // Strictly denied: all human-only and work-mutation actions
+        assert!(!is_allowed(&spawner, Action::ServerAdmin));
+        assert!(!is_allowed(&spawner, Action::PairOwnDevice));
+        assert!(!is_allowed(&spawner, Action::ManageOwnCredentials));
+        assert!(!is_allowed(&spawner, Action::ManageProjectMembers));
+        assert!(!is_allowed(&spawner, Action::ManageConnectorSecrets));
+        assert!(!is_allowed(&spawner, Action::WaiveHarnessGate));
+        assert!(!is_allowed(&spawner, Action::EmergencyPause));
+        assert!(!is_allowed(&spawner, Action::ReassignCoordinator));
+        assert!(!is_allowed(&spawner, Action::HumanApprovalSignOff));
+        assert!(!is_allowed(&spawner, Action::JoinOwnByoaAgent));
+        assert!(!is_allowed(&spawner, Action::WriteWorkItems));
+        assert!(!is_allowed(&spawner, Action::ClaimCodingTask));
+        assert!(!is_allowed(&spawner, Action::DispatchTasks));
+        assert!(!is_allowed(&spawner, Action::SubmitReviewVerdict));
+        assert!(!is_allowed(&spawner, Action::PublishInsights));
+
+        // Viewer membership cannot enroll agents even with agent:enroll scope
+        let viewer_spawner = RbacSubject {
+            project_role: Some(ProjectRole::Viewer),
+            ..spawner.clone()
+        };
+        assert!(is_allowed(&viewer_spawner, Action::ReadProject));
+        assert!(!is_allowed(&viewer_spawner, Action::EnrollAgent));
+
+        // Non-member spawner cannot read or enroll even if owner is server Admin
+        let non_member_spawner = RbacSubject {
+            project_role: None,
+            ..spawner
+        };
+        assert!(!is_allowed(&non_member_spawner, Action::ReadProject));
+        assert!(!is_allowed(&non_member_spawner, Action::EnrollAgent));
     }
 }

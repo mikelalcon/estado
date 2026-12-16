@@ -550,7 +550,7 @@ fn resolve_caller_identity(
         .clone()
         .or_else(|| auth.principal.owner_principal_id.clone());
 
-    let project_role = if auth.principal.kind == PrincipalKind::Human {
+    let project_role = if auth.is_human() {
         storage
             .get_membership(project_id, &auth.principal.id)?
             .map(|m| m.role)

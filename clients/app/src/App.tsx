@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { AuthScreen } from "./components/AuthScreen";
 import { BoardView } from "./components/BoardView";
+import { DeviceApproveView } from "./components/DeviceApproveView";
 import { InboxView } from "./components/InboxView";
 import { InsightsView } from "./components/InsightsView";
 import { OverviewView } from "./components/OverviewView";
@@ -64,13 +65,39 @@ const EMPTY_INBOX: CalmInboxResponse = {
   counts: { blocking: 0, ready_fyi: 0, background: 0, total: 0 },
 };
 
+function consumeBootstrapFragment(): string | null {
+  if (typeof window === "undefined") return null;
+  const rawHash = window.location.hash.startsWith("#")
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hashParams = new URLSearchParams(rawHash);
+  const secret = hashParams.get("secret")?.trim() || null;
+  if (secret || window.location.pathname === "/bootstrap") {
+    window.history.replaceState(null, "", "/");
+  }
+  return secret;
+}
+
+let pendingBootstrapSecret: string | null = consumeBootstrapFragment();
+let activeBootstrapPromise: Promise<AuthMeResponse> | null = null;
+
 export function App() {
   const [liveTransport] = useState<EstadoTransport>(() => createTransport());
   const [transport, setTransport] = useState<EstadoTransport>(liveTransport);
 
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const [booting, setBooting] = useState(true);
+  const [bootstrapping, setBootstrapping] = useState(
+    Boolean(pendingBootstrapSecret),
+  );
+  const [bootstrapSecretFallback, setBootstrapSecretFallback] = useState<
+    string | null
+  >(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [isDeviceRoute, setIsDeviceRoute] = useState<boolean>(
+    () =>
+      typeof window !== "undefined" && window.location.pathname === "/device",
+  );
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -212,11 +239,60 @@ export function App() {
     });
   }, [transport]);
 
-  // Initial auth probe
+  // Track /device route changes on browser history navigation
+  useEffect(() => {
+    const onPopState = () => {
+      setIsDeviceRoute(window.location.pathname === "/device");
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  // Initial auth probe & automatic /bootstrap#secret=<raw> fragment exchange
   const checkAuth = useCallback(
     async (activeTransport: EstadoTransport) => {
       setBooting(true);
       setAuthError(null);
+      const fragmentSecret = pendingBootstrapSecret;
+      if (fragmentSecret && !activeTransport.isDemo) {
+        setBootstrapping(true);
+        try {
+          activeBootstrapPromise ??= activeTransport.localBootstrap({
+            secret: fragmentSecret,
+          });
+          const me = await activeBootstrapPromise;
+          pendingBootstrapSecret = null;
+          activeBootstrapPromise = null;
+          setBootstrapSecretFallback(null);
+          setAuth(me);
+          return;
+        } catch (err) {
+          pendingBootstrapSecret = null;
+          activeBootstrapPromise = null;
+          // If already authenticated, proceed cleanly; otherwise fall back to AuthScreen
+          try {
+            const existing = await activeTransport.getAuthMe();
+            if (existing) {
+              setAuth(existing);
+              return;
+            }
+          } catch {
+            // Fall through to show bootstrap error
+          }
+          setAuth(null);
+          setBootstrapSecretFallback(fragmentSecret);
+          setAuthError(
+            err instanceof Error
+              ? err.message
+              : "First-time server bootstrap failed.",
+          );
+          return;
+        } finally {
+          setBootstrapping(false);
+          setBooting(false);
+        }
+      }
+
       try {
         const me = await activeTransport.getAuthMe();
         setAuth(me);
@@ -290,14 +366,14 @@ export function App() {
   );
 
   useEffect(() => {
-    if (auth) {
+    if (auth && !isDeviceRoute) {
       void refreshWorkspace();
     }
-  }, [auth, activeProjectId, transport, refreshWorkspace]);
+  }, [auth, isDeviceRoute, activeProjectId, transport, refreshWorkspace]);
 
   // Real-time SSE stream subscription
   useEffect(() => {
-    if (!auth) return;
+    if (!auth || isDeviceRoute) return;
     return transport.subscribeEvents(activeProjectId ?? undefined, (ev) => {
       if (ev.type === "revoked") {
         setAuth(null);
@@ -306,7 +382,7 @@ export function App() {
         void refreshWorkspace();
       }
     });
-  }, [auth, activeProjectId, transport, refreshWorkspace]);
+  }, [auth, isDeviceRoute, activeProjectId, transport, refreshWorkspace]);
 
   // Global `/` shortcut to open search modal from any view
   useEffect(() => {
@@ -411,10 +487,15 @@ export function App() {
     setAuth(null);
   };
 
-  if (booting) {
+  if (booting || bootstrapping) {
     return (
-      <div className="flex h-full w-full items-center justify-center bg-zinc-950 text-xs text-zinc-500">
-        Connecting to Estado...
+      <div className="flex h-full min-h-screen w-full flex-col items-center justify-center gap-2.5 bg-zinc-950 text-xs text-zinc-400">
+        <Loader2 className="h-5 w-5 animate-spin text-emerald-400" />
+        <span>
+          {bootstrapping
+            ? "Completing first-time server setup..."
+            : "Connecting to Estado..."}
+        </span>
       </div>
     );
   }
@@ -424,8 +505,25 @@ export function App() {
       <AuthScreen
         transport={transport}
         connectionError={authError}
-        onAuthenticated={(me) => setAuth(me)}
+        initialBootstrapSecret={bootstrapSecretFallback}
+        onAuthenticated={(me) => {
+          setBootstrapSecretFallback(null);
+          setAuth(me);
+        }}
         onEnterDemo={handleEnterDemo}
+      />
+    );
+  }
+
+  if (isDeviceRoute) {
+    return (
+      <DeviceApproveView
+        transport={transport}
+        currentPrincipal={auth.principal}
+        onGoToWorkspace={() => {
+          window.history.pushState(null, "", "/");
+          setIsDeviceRoute(false);
+        }}
       />
     );
   }

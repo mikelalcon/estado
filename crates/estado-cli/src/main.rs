@@ -1,49 +1,120 @@
-//! Estado v2 CLI (local SQLite WAL + FTS5 + zero-friction local & remote BYOA agent verbs).
+//! Estado v2 CLI — unified HTTP/SSE client for local & remote servers.
+//!
+//! Only `estado serve` opens SQLite directly. All operational commands speak HTTP/1.1 + SSE
+//! through `estado-client::v2::V2Client`, enforcing capability-separated 2-tier auth
+//! (`est_e_` machine spawner + scoped `est_a_` agent sessions + ephemeral TTY `est_u_` step-up).
 
 mod agent_cmd;
+mod session;
 
 use clap::{Parser, Subcommand};
+use estado_client::v2::{ServerConfigStore, V2ClientError};
 use estado_core::clock;
 use estado_core::domain::{
-    ActorContext, CapsuleEntityKind, CodeMode, DecisionStatus, InboundTrustPolicy, PrincipalKind,
-    QuestionState, SearchEntityKind, TaskSize, TaskStatus, TestStatus,
+    CodeMode, ContextCapsule, Decision, DecisionStatus, Epic, InboundTrustPolicy, Milestone,
+    PrincipalKind, Project, Question, QuestionState, Room, SearchEntityKind, SearchHit, Task,
+    TaskSize, TaskStatus, TestStatus,
 };
 use estado_core::ids::{EpicCode, MilestoneCode, QuestionCode, TaskCode};
 use estado_core::metrics::{
-    EtaBand, compute_burnup, compute_critical_path, compute_epic_rollup, compute_eta,
-    compute_milestone_rollup, compute_task_rollup, pick_next_deliverable,
+    BurnupSeries, CriticalPath, EpicRollup, EtaBand, MilestoneRollup, NextDeliverable, TaskRollup,
+    compute_task_rollup,
 };
 use estado_core::project;
-use estado_core::registry;
-use estado_core::storage::{
-    AdminStore, AskQuestionInput, CapsuleStore, CheckpointInput, CollabStore, CreateDecisionInput,
-    CreateEpicInput, CreateMilestoneInput, CreateProjectInput, CreateRoomInput, CreateSubtaskInput,
-    CreateTaskInput, EnsurePrincipalInput, PostMessageInput, ProjectStore, SearchStore, TaskFilter,
-    TaskTransition, WorkStore,
-};
+use estado_core::storage::{IdentityStore, TaskTransition};
 use estado_storage_sqlite::SqliteStorage;
-use estado_storage_sqlite::search_admin::{snapshot_to_jsonl, snapshot_to_markdown};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use session::{
+    CliError, CliResult, GlobalOpts, ResolvedProject, acquire_read_auth, acquire_work_auth,
+    cwd_or_dir, new_idempotency_key, normalize_git_remote, remove_session_file, resolve_project,
+    resolve_server, run_human_step_up, url_encode_query, write_project_binding,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "estado", version, about = "Estado v2 — collaborative project state for humans and AI agents")]
+#[command(
+    name = "estado",
+    version,
+    about = "Estado v2 — collaborative project state for humans and AI agents"
+)]
 struct Cli {
     /// Project folder (any directory inside the project or linked worktree).
     #[arg(short = 'C', long, global = true)]
     dir: Option<PathBuf>,
 
-    /// Acting principal handle (defaults to OS username in solo local mode).
+    /// Agent handle/slug or explicit session selector.
     #[arg(long = "as", global = true)]
     actor: Option<String>,
+
+    /// Explicit session isolation key (overrides runtime/pane detection).
+    #[arg(long, global = true)]
+    session: Option<String>,
+
+    /// Target server alias or URL (from ~/.estado/v2/servers.json).
+    #[arg(long, global = true)]
+    server: Option<String>,
+
+    /// Target project ID or slug (skips directory lookup).
+    #[arg(long, global = true)]
+    project: Option<String>,
+
+    /// Auto-join as an agent via `est_e_` when no active session exists.
+    #[arg(long, global = true)]
+    auto_join: bool,
+
+    /// Execute with interactive TTY human step-up (`est_u_` in RAM only).
+    #[arg(long, global = true)]
+    as_human: bool,
 
     #[command(subcommand)]
     cmd: Cmd,
 }
 
+impl Cli {
+    fn global_opts(&self) -> GlobalOpts {
+        GlobalOpts {
+            dir: self.dir.clone(),
+            actor: self.actor.clone(),
+            session: self.session.clone(),
+            server: self.server.clone(),
+            project: self.project.clone(),
+            auto_join: self.auto_join,
+            as_human: self.as_human,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Initialize a clean Estado v2 SQLite database in `.estado/estado.db`.
+    /// Authenticate this machine with an Estado v2 server (stores `est_e_` in ~/.estado/v2/servers.json).
+    Login {
+        /// Server URL or `estado://pair?...` URL (defaults to http://127.0.0.1:7421).
+        server_url: Option<String>,
+        /// Alias for this server (defaults to `local` for loopback, or hostname slug).
+        #[arg(long)]
+        name: Option<String>,
+        /// Explicitly allow plaintext `http://` to a non-loopback host (unsafe on untrusted networks).
+        #[arg(long)]
+        allow_insecure_http: bool,
+        /// Do not attempt to open the browser automatically.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Revoke machine enrollment (`est_e_`) and remove a server from ~/.estado/v2/servers.json.
+    Logout {
+        /// Server alias or URL (defaults to the default server).
+        alias: Option<String>,
+    },
+    /// List configured Estado v2 servers in ~/.estado/v2/servers.json (never prints tokens).
+    Servers,
+    /// Inspect authentication & active agent session status.
+    Auth {
+        #[command(subcommand)]
+        sub: AuthCmd,
+    },
+    /// Initialize/bind a folder to an Estado v2 project via HTTP (writes secret-free `.estado/project.json`).
     Init {
         #[arg(long)]
         name: Option<String>,
@@ -51,24 +122,21 @@ enum Cmd {
         code_mode: String,
         #[arg(long, default_value = "project_members_only")]
         trust: String,
-        /// Allow initializing `.estado/estado.db` alongside a legacy v1 `.estado/log`.
+        /// Allow initializing `.estado/project.json` alongside a legacy v1 `.estado/log`.
         #[arg(long)]
         fresh: bool,
     },
-    /// Attach an existing local folder/git repo to the central Estado v2 DB (`~/.estado/v2/estado.db`)
-    /// without touching any v1 `.estado/log`.
+    /// Attach a local folder/git repo to an Estado v2 server project and write `.estado/project.json`.
     Attach {
         /// Folder path to attach (defaults to current directory or `-C`).
         path: Option<PathBuf>,
         #[arg(long)]
         name: Option<String>,
-        #[arg(long)]
-        db: Option<PathBuf>,
         #[arg(long, default_value = "local_git")]
         code_mode: String,
         #[arg(long, default_value = "project_members_only")]
         trust: String,
-        /// Import tasks, subtasks, questions & decisions from an existing v1 `.estado/log` (read-only & idempotent).
+        /// Import tasks, subtasks, questions & decisions from an existing v1 `.estado/log`.
         #[arg(long)]
         import_v1: bool,
     },
@@ -122,10 +190,7 @@ enum Cmd {
         force: bool,
     },
     /// Add a DAG dependency (`<TASK>` depends on `<DEPENDS_ON>`).
-    Dep {
-        task: String,
-        depends_on: String,
-    },
+    Dep { task: String, depends_on: String },
     /// Record a durable Context Capsule checkpoint (branch/SHA/tests/remaining/pitfalls).
     Checkpoint {
         code: String,
@@ -163,7 +228,7 @@ enum Cmd {
         #[arg(long)]
         blocking: bool,
     },
-    /// Answer an open Question (`Q#`).
+    /// Answer an open Question (`Q#`) (requires TTY human step-up).
     Answer { code: String, summary: String },
     /// Record a Decision (`D#`).
     Decide {
@@ -197,18 +262,16 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Create a WAL-safe online SQLite backup (`VACUUM INTO` + `PRAGMA quick_check`).
-    Backup { dest: PathBuf },
-    /// Export project snapshot as `jsonl` or `markdown`.
+    /// Export project overview snapshot as `jsonl` or `markdown` over HTTP.
     Export {
         #[arg(long, default_value = "jsonl")]
         format: String,
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Emergency Brake: pause project dispatches/patrols/runners.
+    /// Emergency Brake: pause project dispatches/patrols/runners (requires TTY human step-up).
     Pause { reason: Option<String> },
-    /// Release the Emergency Brake and resume project execution.
+    /// Release the Emergency Brake and resume project execution (requires TTY human step-up).
     Unpause,
     /// Manage external tracker sync connectors, quarantine triage & secret redaction checks.
     Sync {
@@ -235,7 +298,7 @@ enum Cmd {
         #[command(subcommand)]
         sub: InsightsCmd,
     },
-    /// Zero-setup local agent join: auto-picks a `<tool>-<animal>` handle and marks online in SQLite WAL.
+    /// Enroll an agent session via `est_e_` and cache its scoped `est_a_` token in an isolated session file.
     Join {
         #[arg(long)]
         tool: Option<String>,
@@ -252,23 +315,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Sign off an active local agent and mark it offline.
+    /// Sign off an active agent session, revoke its `est_a_` server-side, and remove its session file.
     Leave {
-        /// Optional agent handle or slug (defaults to active local session).
+        /// Optional agent handle or slug (defaults to active session).
         handle: Option<String>,
     },
-    /// One-line remote BYOA agent connect (saves `~/.estado/v2/remote.json` and verifies online heartbeat).
-    Connect {
-        #[arg(long)]
-        server: String,
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        token: String,
-        #[arg(long, default_value = "push")]
-        delivery: String,
-    },
-    /// Send an ephemeral online/quota/awaiting-approval telemetry heartbeat (local WAL or remote HTTP).
+    /// Send an ephemeral online/quota/awaiting-approval telemetry heartbeat over HTTP.
     Heartbeat {
         #[arg(long, default_value = "listening")]
         state: String,
@@ -278,34 +330,26 @@ enum Cmd {
         long_quota: Option<u8>,
         #[arg(long)]
         approval: Option<String>,
-        #[arg(long)]
-        remote: bool,
     },
-    /// Atomically claim the next highest-priority eligible task (respecting pool consent & soft area-collision penalty).
+    /// Atomically claim the next highest-priority eligible task over HTTP.
     Next {
         #[arg(long, default_value_t = 180)]
         ttl: i64,
         #[arg(long)]
         json: bool,
-        #[arg(long)]
-        remote: bool,
     },
-    /// Reactive listener: auto-heartbeats every 45s and exits when an inbox wakeup arrives.
+    /// SSE reactive listener: stays connected to `/agents/me/stream`, exits `0` on wakeup, `41` on revocation.
     Wait {
         #[arg(long)]
         timeout: Option<u64>,
-        #[arg(long, default_value_t = 500)]
-        poll_ms: u64,
         #[arg(long)]
         once: bool,
         #[arg(long)]
         json: bool,
-        #[arg(long)]
-        remote: bool,
     },
-    /// Run the Estado v2 HTTP/SSE + Web PWA server (defaults to central `~/.estado/v2/estado.db`).
+    /// Run the Estado v2 HTTP/SSE + Web PWA server (the ONLY command that opens SQLite).
     Serve {
-        #[arg(long, default_value = "127.0.0.1:7420")]
+        #[arg(long, default_value = "127.0.0.1:7421")]
         bind: String,
         #[arg(long)]
         db: Option<PathBuf>,
@@ -317,12 +361,18 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum AuthCmd {
+    /// Show active server, owner handle, and active agent session (never prints tokens).
+    Status,
+}
+
+#[derive(Subcommand)]
 enum SyncCmd {
     /// Show configured sync connectors for this project.
     Status,
-    /// List quarantined untrusted inbound items (human-only air-gap).
+    /// List quarantined untrusted inbound items (human-only air-gap; requires TTY step-up).
     Quarantine,
-    /// Dismiss a quarantined inbound item by ID.
+    /// Dismiss a quarantined inbound item by ID (human-only; requires TTY step-up).
     Dismiss { id: String },
     /// Test the mandatory outbound secret redactor against a sample string.
     RedactCheck { text: String },
@@ -403,109 +453,49 @@ enum RoomCmd {
     List,
 }
 
-fn parse_priority(s: &str) -> Result<u8, String> {
+// ---------------------------------------------------------------------------
+// Wire Response Types & HTTP Lookup Helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct OverviewMetricsWire {
+    milestone_rollups: Vec<MilestoneRollup>,
+    epic_rollups: Vec<EpicRollup>,
+    #[allow(dead_code)]
+    task_rollups: Vec<TaskRollup>,
+    eta_summary: EtaBand,
+    burnup: BurnupSeries,
+    critical_path: CriticalPath,
+    next_deliverable: Option<NextDeliverable>,
+}
+
+#[derive(Deserialize)]
+struct ProjectOverviewWire {
+    project: Project,
+    milestones: Vec<Milestone>,
+    epics: Vec<Epic>,
+    tasks: Vec<Task>,
+    metrics: OverviewMetricsWire,
+}
+
+#[derive(Deserialize)]
+struct ProjectListItemWire {
+    #[serde(flatten)]
+    project: Project,
+}
+
+fn parse_priority(s: &str) -> CliResult<u8> {
     let norm = s.trim().to_ascii_uppercase();
     let num = norm.strip_prefix('P').unwrap_or(&norm);
     let p: u8 = num
         .parse()
-        .map_err(|_| format!("invalid priority {s:?} (expected P0..P3)"))?;
+        .map_err(|_| CliError::msg(format!("invalid priority {s:?} (expected P0..P3)")))?;
     if p > 3 {
-        return Err(format!("invalid priority {s:?} (expected P0..P3)"));
+        return Err(CliError::msg(format!(
+            "invalid priority {s:?} (expected P0..P3)"
+        )));
     }
     Ok(p)
-}
-
-fn default_handle() -> String {
-    let raw = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "owner".into());
-    project::slugify(&raw)
-}
-
-fn central_v2_db_path() -> Result<PathBuf, String> {
-    if let Ok(override_path) = std::env::var("ESTADO_V2_DB")
-        && !override_path.trim().is_empty()
-    {
-        return Ok(PathBuf::from(override_path));
-    }
-    let home = registry::home()
-        .ok_or_else(|| "could not determine HOME directory for ~/.estado/v2/estado.db".to_string())?;
-    Ok(home.join(".estado").join("v2").join("estado.db"))
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ProjectPointer {
-    project_id: String,
-    slug: String,
-    name: String,
-    db_path: String,
-    root_path: String,
-}
-
-fn find_project_pointer(start: &Path) -> Option<ProjectPointer> {
-    let mut cur = Some(start);
-    while let Some(dir) = cur {
-        let candidate = dir.join(".estado").join("project.json");
-        if candidate.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&candidate)
-            && let Ok(ptr) = serde_json::from_str::<ProjectPointer>(&raw)
-        {
-            return Some(ptr);
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-fn open_project(
-    dir: Option<&Path>,
-    actor_override: Option<&str>,
-) -> Result<(SqliteStorage, estado_core::domain::Project, ActorContext), String> {
-    let cwd = match dir {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_dir().map_err(|e| e.to_string())?,
-    };
-    let (store, proj) = if let Some(ptr) = find_project_pointer(&cwd) {
-        let store = SqliteStorage::open(Path::new(&ptr.db_path)).map_err(|e| e.to_string())?;
-        let proj = store
-            .get_project(&estado_core::ids::ProjectId(ptr.project_id))
-            .map_err(|e| e.to_string())?;
-        (store, proj)
-    } else if let Some(root) = {
-        let home = registry::home();
-        project::find_root(&cwd, home.as_deref())
-    } {
-        let store = SqliteStorage::open(&project::db_path(&root)).map_err(|e| e.to_string())?;
-        let projects = store.list_projects().map_err(|e| e.to_string())?;
-        let proj = projects
-            .into_iter()
-            .next()
-            .ok_or_else(|| "database contains no projects".to_string())?;
-        (store, proj)
-    } else if let Ok(central_db) = central_v2_db_path()
-        && let Some(found) = agent_cmd::find_project_in_central_db(&cwd, &central_db)?
-    {
-        found
-    } else {
-        return Err(
-            "no Estado v2 project found for this folder; run `estado-v2 attach` or create it in the web UI"
-                .to_string(),
-        );
-    };
-
-    let handle = actor_override
-        .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
-        .unwrap_or_else(default_handle);
-    let principal = store
-        .ensure_principal(EnsurePrincipalInput {
-            kind: PrincipalKind::Human,
-            handle: handle.clone(),
-            display_name: handle,
-            owner_principal_id: None,
-            color: Some("emerald".into()),
-        })
-        .map_err(|e| e.to_string())?;
-    Ok((store, proj, ActorContext::human(principal.id)))
 }
 
 fn format_duration_ms(ms: i64) -> String {
@@ -525,260 +515,363 @@ fn format_duration_ms(ms: i64) -> String {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+fn handle_auth_err(
+    err: V2ClientError,
+    session_path: Option<&Path>,
+) -> CliError {
+    if let V2ClientError::AuthRejected { status: 401, .. } = err
+        && let Some(sp) = session_path
+    {
+        remove_session_file(sp);
+    }
+    err.into()
+}
+
+fn api_request(
+    resolved: &ResolvedProject,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+    idem: Option<&str>,
+    session_path: Option<&Path>,
+) -> CliResult<Value> {
+    match resolved
+        .server
+        .client
+        .request_json(method, path, Some(token), body, idem)
+    {
+        Ok((_, val)) => Ok(val),
+        Err(err) => Err(handle_auth_err(err, session_path)),
+    }
+}
+
+fn fetch_tasks(
+    resolved: &ResolvedProject,
+    token: &str,
+    session_path: Option<&Path>,
+) -> CliResult<Vec<Task>> {
+    let val = api_request(
+        resolved,
+        "GET",
+        &format!("/v1/projects/{}/tasks", resolved.project_id),
+        token,
+        None,
+        None,
+        session_path,
+    )?;
+    serde_json::from_value(val).map_err(|e| CliError::msg(format!("parse tasks: {e}")))
+}
+
+fn find_task_by_code(
+    resolved: &ResolvedProject,
+    token: &str,
+    session_path: Option<&Path>,
+    code: &str,
+) -> CliResult<Task> {
+    let trimmed = code.trim();
+    let tasks = fetch_tasks(resolved, token, session_path)?;
+    tasks
+        .into_iter()
+        .find(|t| t.code.eq_ignore_ascii_case(trimmed))
+        .ok_or_else(|| CliError::msg(format!("task {code} not found")))
+}
+
+fn fetch_milestones(
+    resolved: &ResolvedProject,
+    token: &str,
+    session_path: Option<&Path>,
+) -> CliResult<Vec<Milestone>> {
+    let val = api_request(
+        resolved,
+        "GET",
+        &format!("/v1/projects/{}/milestones", resolved.project_id),
+        token,
+        None,
+        None,
+        session_path,
+    )?;
+    serde_json::from_value(val).map_err(|e| CliError::msg(format!("parse milestones: {e}")))
+}
+
+fn fetch_epics(
+    resolved: &ResolvedProject,
+    token: &str,
+    session_path: Option<&Path>,
+) -> CliResult<Vec<Epic>> {
+    let val = api_request(
+        resolved,
+        "GET",
+        &format!("/v1/projects/{}/epics", resolved.project_id),
+        token,
+        None,
+        None,
+        session_path,
+    )?;
+    serde_json::from_value(val).map_err(|e| CliError::msg(format!("parse epics: {e}")))
+}
+
+fn fetch_questions(
+    resolved: &ResolvedProject,
+    token: &str,
+    state_filter: Option<&str>,
+    session_path: Option<&Path>,
+) -> CliResult<Vec<Question>> {
+    let path = match state_filter {
+        Some(s) => format!(
+            "/v1/projects/{}/questions?state={}",
+            resolved.project_id,
+            url_encode_query(s)
+        ),
+        None => format!("/v1/projects/{}/questions", resolved.project_id),
+    };
+    let val = api_request(resolved, "GET", &path, token, None, None, session_path)?;
+    serde_json::from_value(val).map_err(|e| CliError::msg(format!("parse questions: {e}")))
+}
+
+fn attach_or_init_http(
+    opts: &GlobalOpts,
+    target_dir: PathBuf,
+    name: Option<String>,
+    code_mode: String,
+    trust: String,
+    import_v1: bool,
+    check_v1_fresh: Option<bool>,
+) -> CliResult<()> {
+    if !target_dir.exists() {
+        std::fs::create_dir_all(&target_dir).map_err(|e| CliError::msg(e.to_string()))?;
+    }
+    if !target_dir.is_dir() {
+        return Err(CliError::msg(format!(
+            "folder does not exist or is not a directory: {}",
+            target_dir.display()
+        )));
+    }
+    let canon = std::fs::canonicalize(&target_dir).unwrap_or(target_dir);
+    let root = project::main_worktree_path(&canon);
+    let v1_log = root.join(".estado").join("log");
+    let has_v1 = v1_log.is_file();
+
+    if let Some(fresh) = check_v1_fresh
+        && has_v1
+        && !fresh
+    {
+        return Err(CliError::msg(
+            "found legacy v1 `.estado/log`; pass `--fresh` to bind v2 alongside it (v1 log will not be modified) or use `estado attach --import-v1`",
+        ));
+    }
+
+    let cm: CodeMode = code_mode.parse().map_err(CliError::msg)?;
+    let tp: InboundTrustPolicy = trust.parse().map_err(CliError::msg)?;
+    let server = resolve_server(opts, None)?;
+    let proj_name = name.unwrap_or_else(|| project::name(&root));
+    let slug = project::slugify(&proj_name);
+    let root_str = root.display().to_string();
+    let git_remote = estado_core::git::origin_url(&root);
+    let norm_remote = git_remote.as_deref().map(normalize_git_remote);
+
+    let read_token = server
+        .enroll_token
+        .as_deref()
+        .or(server.container_agent_token.as_deref())
+        .ok_or_else(|| CliError::msg("not logged in — run `estado login` first"))?;
+
+    let (_, val) = server
+        .client
+        .request_json("GET", "/v1/projects", Some(read_token), None, None)?;
+    let existing_list: Vec<ProjectListItemWire> =
+        serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
+
+    let matched = existing_list.into_iter().map(|w| w.project).find(|p| {
+        if let Some(ref nr) = norm_remote
+            && p.git_remote
+                .as_deref()
+                .is_some_and(|r| normalize_git_remote(r) == *nr)
+        {
+            return true;
+        }
+        if let Some(ref rp) = p.root_path {
+            let rp_canon = std::fs::canonicalize(rp).unwrap_or_else(|_| PathBuf::from(rp));
+            if rp_canon == root {
+                return true;
+            }
+        }
+        p.slug.eq_ignore_ascii_case(&slug)
+    });
+
+    let (proj, created_now) = match matched {
+        Some(p) => (p, false),
+        None => {
+            let human_token = run_human_step_up(
+                &server.client,
+                &format!("create project '{proj_name}'"),
+                false,
+            )?;
+            let (_, created_val) = server.client.request_json(
+                "POST",
+                "/v1/projects",
+                Some(&human_token),
+                Some(&json!({
+                    "slug": slug,
+                    "name": proj_name,
+                    "description": "",
+                    "root_path": root_str,
+                    "git_remote": git_remote,
+                    "code_mode": cm,
+                    "inbound_trust_policy": tp,
+                    "import_v1_log": import_v1,
+                })),
+                Some(&new_idempotency_key()),
+            )?;
+            let proj: Project =
+                serde_json::from_value(created_val).map_err(|e| CliError::msg(e.to_string()))?;
+            (proj, true)
+        }
+    };
+
+    let binding_path = write_project_binding(&root, &server.server_url, &proj.id.0, &proj.slug)?;
+    println!(
+        "{} '{}' ({}) -> {} ({}){}",
+        if created_now { "Created & attached" } else { "Attached" },
+        proj.name,
+        proj.slug,
+        server.server_url,
+        binding_path.display(),
+        if has_v1 {
+            " [v1 .estado/log untouched]"
+        } else {
+            ""
+        }
+    );
+
+    if import_v1 && !created_now {
+        if has_v1 {
+            let resolved = ResolvedProject {
+                server,
+                project_id: proj.id.0.clone(),
+                slug: proj.slug.clone(),
+                name: proj.name.clone(),
+            };
+            let auth = acquire_work_auth(&resolved, opts, "import-v1")?;
+            let val = api_request(
+                &resolved,
+                "POST",
+                &format!("/v1/projects/{}/import-v1", proj.id.0),
+                &auth.token,
+                Some(&json!({})),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!(
+                "Imported v1 log: {} tasks, {} subtasks, {} questions, {} decisions ({} skipped)",
+                val["tasks_imported"].as_u64().unwrap_or(0),
+                val["subtasks_imported"].as_u64().unwrap_or(0),
+                val["questions_imported"].as_u64().unwrap_or(0),
+                val["decisions_imported"].as_u64().unwrap_or(0),
+                val["skipped_existing"].as_u64().unwrap_or(0),
+            );
+        } else {
+            println!("No v1 .estado/log found at {}; skipped import.", v1_log.display());
+        }
+    }
+    Ok(())
+}
+
+fn central_serve_db_path(explicit: Option<PathBuf>) -> CliResult<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    if let Ok(override_path) = std::env::var("ESTADO_V2_DB")
+        && !override_path.trim().is_empty()
+    {
+        return Ok(PathBuf::from(override_path.trim()));
+    }
+    Ok(ServerConfigStore::default_v2_home()
+        .map_err(CliError::msg)?
+        .join("estado.db"))
+}
+
+// ---------------------------------------------------------------------------
+// Main Command Dispatcher
+// ---------------------------------------------------------------------------
+
+fn run(cli: Cli) -> CliResult<()> {
+    let opts = cli.global_opts();
+
     match cli.cmd {
+        Cmd::Login {
+            server_url,
+            name,
+            allow_insecure_http,
+            no_browser,
+        } => agent_cmd::cmd_login(server_url, name, allow_insecure_http, no_browser),
+
+        Cmd::Logout { alias } => agent_cmd::cmd_logout(alias),
+
+        Cmd::Servers => agent_cmd::cmd_servers(),
+
+        Cmd::Auth { sub } => match sub {
+            AuthCmd::Status => agent_cmd::cmd_auth_status(&opts),
+        },
+
         Cmd::Init {
             name,
             code_mode,
             trust,
             fresh,
         } => {
-            let cwd = match cli.dir {
-                Some(p) => {
-                    if !p.exists() {
-                        std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
-                    }
-                    p
-                }
-                None => std::env::current_dir().map_err(|e| e.to_string())?,
-            };
-            let cm: CodeMode = code_mode.parse()?;
-            let tp: InboundTrustPolicy = trust.parse()?;
-            let root = project::prepare_dir(&cwd, fresh).map_err(|e| e.to_string())?;
-            let db = project::db_path(&root);
-            let store = SqliteStorage::open(&db).map_err(|e| e.to_string())?;
-
-            let handle = cli
-                .actor
-                .as_deref()
-                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
-                .unwrap_or_else(default_handle);
-            let owner = store
-                .ensure_principal(EnsurePrincipalInput {
-                    kind: PrincipalKind::Human,
-                    handle: handle.clone(),
-                    display_name: handle,
-                    owner_principal_id: None,
-                    color: Some("emerald".into()),
-                })
-                .map_err(|e| e.to_string())?;
-            use estado_core::identity::{ProjectRole, ServerRole};
-            use estado_core::storage::IdentityStore;
-            let _ = store.set_principal_server_role(&owner.id, ServerRole::Admin);
-            let actor = ActorContext::human(owner.id.clone());
-
-            let proj_name = name.unwrap_or_else(|| project::name(&root));
-            let slug = project::slugify(&proj_name);
-            let proj = if let Some(existing) =
-                store.get_project_by_slug(&slug).map_err(|e| e.to_string())?
-            {
-                existing
-            } else {
-                store
-                    .create_project(
-                        &actor,
-                        CreateProjectInput {
-                            slug,
-                            name: proj_name,
-                            description: String::new(),
-                            root_path: Some(root.display().to_string()),
-                            code_mode: cm,
-                            inbound_trust_policy: tp,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?
-            };
-            store
-                .upsert_membership(&actor, &proj.id, &owner.id, ProjectRole::ProjectAdmin)
-                .map_err(|e| e.to_string())?;
-
-            if let Some(home) = registry::home() {
-                let _ = registry::add(&home, &root);
-            }
-            println!(
-                "Initialized Estado v2 project '{}' ({}) at {}",
-                proj.name,
-                proj.slug,
-                db.display()
-            );
-            Ok(())
+            let target = cwd_or_dir(opts.dir.as_deref())?;
+            attach_or_init_http(&opts, target, name, code_mode, trust, false, Some(fresh))
         }
+
         Cmd::Attach {
             path,
             name,
-            db,
             code_mode,
             trust,
             import_v1,
         } => {
-            let target = match path.or(cli.dir) {
+            let target = match path.or_else(|| opts.dir.clone()) {
                 Some(p) => p,
-                None => std::env::current_dir().map_err(|e| e.to_string())?,
+                None => cwd_or_dir(None)?,
             };
-            if !target.is_dir() {
-                return Err(format!(
-                    "folder does not exist or is not a directory: {}",
-                    target.display()
-                ));
-            }
-            let canon = std::fs::canonicalize(&target).unwrap_or(target);
-            let root = project::main_worktree_path(&canon);
-            let db_path = match db {
-                Some(p) => p,
-                None => central_v2_db_path()?,
-            };
-            let store = SqliteStorage::open(&db_path).map_err(|e| e.to_string())?;
-            let cm: CodeMode = code_mode.parse()?;
-            let tp: InboundTrustPolicy = trust.parse()?;
-
-            let handle = cli
-                .actor
-                .as_deref()
-                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
-                .unwrap_or_else(default_handle);
-            let owner = store
-                .ensure_principal(EnsurePrincipalInput {
-                    kind: PrincipalKind::Human,
-                    handle: handle.clone(),
-                    display_name: handle,
-                    owner_principal_id: None,
-                    color: Some("emerald".into()),
-                })
-                .map_err(|e| e.to_string())?;
-            use estado_core::identity::{ProjectRole, ServerRole};
-            use estado_core::storage::IdentityStore;
-            let _ = store.set_principal_server_role(&owner.id, ServerRole::Admin);
-            let actor = ActorContext::human(owner.id.clone());
-
-            let proj_name = name.unwrap_or_else(|| project::name(&root));
-            let root_str = root.display().to_string();
-            let slug = project::slugify(&proj_name);
-            let existing = store
-                .list_projects()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .find(|p| p.root_path.as_deref() == Some(root_str.as_str()) || p.slug == slug);
-            let proj = match existing {
-                Some(p) => p,
-                None => store
-                    .create_project(
-                        &actor,
-                        CreateProjectInput {
-                            slug,
-                            name: proj_name,
-                            description: String::new(),
-                            root_path: Some(root_str.clone()),
-                            code_mode: cm,
-                            inbound_trust_policy: tp,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?,
-            };
-            store
-                .upsert_membership(&actor, &proj.id, &owner.id, ProjectRole::ProjectAdmin)
-                .map_err(|e| e.to_string())?;
-
-            // Write lightweight `.estado/project.json` pointer without touching any v1 `.estado/log`.
-            let estado_dir = root.join(".estado");
-            std::fs::create_dir_all(&estado_dir).map_err(|e| e.to_string())?;
-            let pointer = ProjectPointer {
-                project_id: proj.id.0.clone(),
-                slug: proj.slug.clone(),
-                name: proj.name.clone(),
-                db_path: db_path.display().to_string(),
-                root_path: root_str.clone(),
-            };
-            let ptr_json = serde_json::to_string_pretty(&pointer).map_err(|e| e.to_string())?;
-            std::fs::write(estado_dir.join("project.json"), ptr_json)
-                .map_err(|e| e.to_string())?;
-
-            let v1_log = estado_dir.join("log");
-            let has_v1 = v1_log.is_file();
-            println!(
-                "Attached '{}' ({}) -> {} (DB: {}){}",
-                proj.name,
-                proj.slug,
-                root_str,
-                db_path.display(),
-                if has_v1 {
-                    " [v1 .estado/log untouched]"
-                } else {
-                    ""
-                }
-            );
-            if import_v1 {
-                if has_v1 {
-                    let summary = estado_core::v1_import::import_v1_log_into_project(
-                        &store,
-                        &actor,
-                        &proj.id,
-                        &v1_log,
-                        &estado_core::v1_import::V1ImportOptions::default(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    println!(
-                        "Imported v1 log: {} tasks, {} subtasks, {} questions, {} decisions ({} skipped)",
-                        summary.tasks_imported,
-                        summary.subtasks_imported,
-                        summary.questions_imported,
-                        summary.decisions_imported,
-                        summary.skipped_existing
-                    );
-                } else {
-                    println!("No v1 .estado/log found at {}; skipped import.", v1_log.display());
-                }
-            }
-            Ok(())
+            attach_or_init_http(&opts, target, name, code_mode, trust, import_v1, None)
         }
-        Cmd::Status { json } => {
-            let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let milestones = store.list_milestones(&proj.id).map_err(|e| e.to_string())?;
-            let epics = store.list_epics(&proj.id).map_err(|e| e.to_string())?;
-            let tasks = store
-                .list_tasks(&proj.id, &TaskFilter::default())
-                .map_err(|e| e.to_string())?;
-            let deps = store.list_dependencies(&proj.id).map_err(|e| e.to_string())?;
-            let questions = store.list_questions(&proj.id, None).map_err(|e| e.to_string())?;
-            let samples = store
-                .list_completed_samples(&proj.id, 50)
-                .map_err(|e| e.to_string())?;
-            let leases = store
-                .list_active_leases(&proj.id, clock::now_ms())
-                .map_err(|e| e.to_string())?;
-            let ledger = store
-                .list_scope_ledger(&proj.id, None)
-                .map_err(|e| e.to_string())?;
 
-            let ms_rollups: Vec<_> = milestones
-                .iter()
-                .map(|m| compute_milestone_rollup(m, &epics, &tasks))
-                .collect();
-            let epic_rollups: Vec<_> = epics
-                .iter()
-                .map(|e| compute_epic_rollup(e, &tasks, &questions))
-                .collect();
-            let top_refs: Vec<_> = tasks.iter().filter(|t| t.parent_task_id.is_none()).collect();
-            let eta = compute_eta(&top_refs, &deps, &questions, leases.len(), &samples);
-            let cp = compute_critical_path(&top_refs, &deps);
-            let next_deliv = pick_next_deliverable(&epics, &tasks, &questions);
-            let burnup = compute_burnup(&ledger, proj.created_at_ms + 3_600_000);
+        Cmd::Status { json: json_out } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_read_auth(&resolved, &opts)?;
+            let overview_val = api_request(
+                &resolved,
+                "GET",
+                &format!("/v1/projects/{}/overview", resolved.project_id),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            )?;
+            let open_questions = fetch_questions(
+                &resolved,
+                &auth.token,
+                Some("open"),
+                auth.session_path.as_deref(),
+            )?;
+            let ov: ProjectOverviewWire = serde_json::from_value(overview_val.clone())
+                .map_err(|e| CliError::msg(format!("parse overview: {e}")))?;
 
-            if json {
-                let out = serde_json::json!({
-                    "project": proj,
-                    "milestones": ms_rollups,
-                    "epics": epic_rollups,
-                    "eta": eta,
-                    "critical_path": cp,
-                    "next_deliverable": next_deliv,
-                    "burnup": burnup,
-                    "tasks": tasks,
-                    "open_questions": questions.iter().filter(|q| q.state == QuestionState::Open).collect::<Vec<_>>(),
-                });
-                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            if json_out {
+                let mut out = overview_val;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("open_questions".into(), json!(open_questions));
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| CliError::msg(e.to_string()))?
+                );
                 return Ok(());
             }
 
+            let proj = &ov.project;
             let paused_tag = if proj.paused { " [PAUSED]" } else { "" };
             println!(
                 "{} ({}) · code={} · trust={}{paused_tag}",
@@ -793,7 +886,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("  PAUSED: {r}");
             }
 
-            let eta_str = match &eta {
+            let eta_str = match &ov.metrics.eta_summary {
                 EtaBand::Complete => "Complete".to_string(),
                 EtaBand::Calibrating {
                     samples,
@@ -814,29 +907,35 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             println!(
                 "PACE  {eta_str} · scope {}/{} pts (+{} added)",
-                burnup.done_weight, burnup.total_weight, burnup.scope_added_weight
+                ov.metrics.burnup.done_weight,
+                ov.metrics.burnup.total_weight,
+                ov.metrics.burnup.scope_added_weight
             );
 
-            if let Some(d) = &next_deliv {
+            if let Some(d) = &ov.metrics.next_deliverable {
                 println!(
                     "NEXT  {} {} — {} ({} task(s) left, {}%)",
                     d.code, d.title, d.outcome, d.remaining_tasks, d.pct
                 );
             }
-            if let Some(head) = &cp.bottleneck_head
-                && let Some(t) = tasks.iter().find(|t| &t.id == head)
+            if let Some(head) = &ov.metrics.critical_path.bottleneck_head
+                && let Some(t) = ov.tasks.iter().find(|t| &t.id == head)
             {
                 println!("CRIT  {} ({} · {}%)", t.code, t.title, t.effective_pct());
             }
 
-            for m in &ms_rollups {
+            for m in &ov.metrics.milestone_rollups {
                 println!(
                     "MS    {} {} — {}% ({}/{} tasks)",
                     m.code, m.title, m.pct, m.done_tasks, m.total_tasks
                 );
             }
-            for e in &epic_rollups {
-                let ready = if e.ready_to_close { " [ready to close]" } else { "" };
+            for e in &ov.metrics.epic_rollups {
+                let ready = if e.ready_to_close {
+                    " [ready to close]"
+                } else {
+                    ""
+                };
                 println!(
                     "EPIC  {} {} — {}% ({}/{} tasks){ready}",
                     e.code, e.title, e.pct, e.done_tasks, e.total_tasks
@@ -846,8 +945,8 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut in_prog = Vec::new();
             let mut pending = Vec::new();
             let mut done = Vec::new();
-            for t in tasks.iter().filter(|t| t.parent_task_id.is_none()) {
-                let r = compute_task_rollup(t, &tasks);
+            for t in ov.tasks.iter().filter(|t| t.parent_task_id.is_none()) {
+                let r = compute_task_rollup(t, &ov.tasks);
                 match r.bucket {
                     estado_core::domain::WorkflowBucket::InProgress => in_prog.push((t, r)),
                     estado_core::domain::WorkflowBucket::Pending => pending.push((t, r)),
@@ -888,7 +987,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
-            for q in questions.iter().filter(|q| q.state == QuestionState::Open) {
+            for q in open_questions.iter().filter(|q| q.state == QuestionState::Open) {
                 let pick = match (&q.current_pick, q.current_pick_sure) {
                     (Some(p), Some(s)) => format!(" · PICK {p:?} ({s}%)"),
                     _ => String::new(),
@@ -897,45 +996,63 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+
         Cmd::Milestone { sub } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "milestone")?;
             match sub {
                 MilestoneCmd::Add {
                     slug,
                     title,
                     target,
                 } => {
-                    let m = store
-                        .create_milestone(
-                            &actor,
-                            CreateMilestoneInput {
-                                project_id: proj.id,
-                                slug,
-                                title,
-                                description: String::new(),
-                                target_date: target,
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
+                    let val = api_request(
+                        &resolved,
+                        "POST",
+                        &format!("/v1/projects/{}/milestones", resolved.project_id),
+                        &auth.token,
+                        Some(&json!({
+                            "slug": slug,
+                            "title": title,
+                            "description": "",
+                            "target_date": target,
+                        })),
+                        Some(&new_idempotency_key()),
+                        auth.session_path.as_deref(),
+                    )?;
+                    let m: Milestone =
+                        serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
                     println!("{}", m.code());
                 }
                 MilestoneCmd::Done { code, force } => {
-                    let parsed: MilestoneCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
-                    let all = store.list_milestones(&proj.id).map_err(|e| e.to_string())?;
-                    let ms = all
+                    let parsed: MilestoneCode = code
+                        .parse()
+                        .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
+                    let ms = fetch_milestones(&resolved, &auth.token, auth.session_path.as_deref())?
                         .into_iter()
                         .find(|m| m.num == parsed.0)
-                        .ok_or_else(|| format!("milestone {code} not found"))?;
-                    store
-                        .complete_milestone(&actor, &ms.id, force)
-                        .map_err(|e| e.to_string())?;
+                        .ok_or_else(|| CliError::msg(format!("milestone {code} not found")))?;
+                    let _ = api_request(
+                        &resolved,
+                        "POST",
+                        &format!(
+                            "/v1/projects/{}/milestones/{}/complete",
+                            resolved.project_id, ms.id.0
+                        ),
+                        &auth.token,
+                        Some(&json!({ "force": force })),
+                        Some(&new_idempotency_key()),
+                        auth.session_path.as_deref(),
+                    )?;
                     println!("{} DONE", ms.code());
                 }
             }
             Ok(())
         }
+
         Cmd::Epic { sub } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "epic")?;
             match sub {
                 EpicCmd::Add {
                     title,
@@ -946,48 +1063,66 @@ fn run(cli: Cli) -> Result<(), String> {
                     let p = parse_priority(&priority)?;
                     let ms_id = match milestone {
                         Some(code) => {
-                            let parsed: MilestoneCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
-                            let ms = store
-                                .list_milestones(&proj.id)
-                                .map_err(|e| e.to_string())?
-                                .into_iter()
-                                .find(|m| m.num == parsed.0)
-                                .ok_or_else(|| format!("milestone {code} not found"))?;
-                            Some(ms.id)
+                            let parsed: MilestoneCode = code.parse().map_err(
+                                |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
+                            )?;
+                            let ms = fetch_milestones(
+                                &resolved,
+                                &auth.token,
+                                auth.session_path.as_deref(),
+                            )?
+                            .into_iter()
+                            .find(|m| m.num == parsed.0)
+                            .ok_or_else(|| CliError::msg(format!("milestone {code} not found")))?;
+                            Some(ms.id.0)
                         }
                         None => None,
                     };
-                    let e = store
-                        .create_epic(
-                            &actor,
-                            CreateEpicInput {
-                                project_id: proj.id,
-                                milestone_id: ms_id,
-                                title,
-                                outcome,
-                                description: String::new(),
-                                priority: p,
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
+                    let val = api_request(
+                        &resolved,
+                        "POST",
+                        &format!("/v1/projects/{}/epics", resolved.project_id),
+                        &auth.token,
+                        Some(&json!({
+                            "milestone_id": ms_id,
+                            "title": title,
+                            "outcome": outcome,
+                            "description": "",
+                            "priority": p,
+                        })),
+                        Some(&new_idempotency_key()),
+                        auth.session_path.as_deref(),
+                    )?;
+                    let e: Epic =
+                        serde_json::from_value(val).map_err(|err| CliError::msg(err.to_string()))?;
                     println!("{}", e.code());
                 }
                 EpicCmd::Done { code, force } => {
-                    let parsed: EpicCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
-                    let epic = store
-                        .list_epics(&proj.id)
-                        .map_err(|e| e.to_string())?
+                    let parsed: EpicCode = code
+                        .parse()
+                        .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
+                    let ep = fetch_epics(&resolved, &auth.token, auth.session_path.as_deref())?
                         .into_iter()
                         .find(|e| e.num == parsed.0)
-                        .ok_or_else(|| format!("epic {code} not found"))?;
-                    store
-                        .complete_epic(&actor, &epic.id, force)
-                        .map_err(|e| e.to_string())?;
-                    println!("{} DONE", epic.code());
+                        .ok_or_else(|| CliError::msg(format!("epic {code} not found")))?;
+                    let _ = api_request(
+                        &resolved,
+                        "POST",
+                        &format!(
+                            "/v1/projects/{}/epics/{}/complete",
+                            resolved.project_id, ep.id.0
+                        ),
+                        &auth.token,
+                        Some(&json!({ "force": force })),
+                        Some(&new_idempotency_key()),
+                        auth.session_path.as_deref(),
+                    )?;
+                    println!("{} DONE", ep.code());
                 }
             }
             Ok(())
         }
+
         Cmd::Add {
             first,
             second,
@@ -997,162 +1132,217 @@ fn run(cli: Cli) -> Result<(), String> {
             size,
             body,
         } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "add task")?;
             let p = parse_priority(&priority)?;
-            let sz: TaskSize = size.parse()?;
+            let sz: TaskSize = size.parse().map_err(CliError::msg)?;
 
             if let Some(title) = second {
-                let _: TaskCode = first.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
-                let parent = store
-                    .get_task_by_code(&proj.id, &first)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("parent task {first} not found"))?;
-                let sub = store
-                    .create_subtask(
-                        &actor,
-                        CreateSubtaskInput {
-                            project_id: proj.id,
-                            parent_task_id: parent.id,
-                            title,
-                            description: body,
-                            priority: p,
-                            size: sz,
-                            area_tags: vec![],
-                            assignee_principal_id: None,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
+                let _: TaskCode = first
+                    .parse()
+                    .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
+                let parent =
+                    find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &first)?;
+                let val = api_request(
+                    &resolved,
+                    "POST",
+                    &format!(
+                        "/v1/projects/{}/tasks/{}/subtasks",
+                        resolved.project_id, parent.id.0
+                    ),
+                    &auth.token,
+                    Some(&json!({
+                        "title": title,
+                        "description": body,
+                        "priority": p,
+                        "size": sz,
+                    })),
+                    Some(&new_idempotency_key()),
+                    auth.session_path.as_deref(),
+                )?;
+                let sub: Task =
+                    serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
                 println!("{}", sub.code);
             } else {
                 let epic_id = match epic {
                     Some(code) => {
-                        let parsed: EpicCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
-                        let ep = store
-                            .list_epics(&proj.id)
-                            .map_err(|e| e.to_string())?
+                        let parsed: EpicCode = code.parse().map_err(
+                            |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
+                        )?;
+                        let ep = fetch_epics(&resolved, &auth.token, auth.session_path.as_deref())?
                             .into_iter()
                             .find(|e| e.num == parsed.0)
-                            .ok_or_else(|| format!("epic {code} not found"))?;
-                        Some(ep.id)
+                            .ok_or_else(|| CliError::msg(format!("epic {code} not found")))?;
+                        Some(ep.id.0)
                     }
                     None => None,
                 };
                 let ms_id = match milestone {
                     Some(code) => {
-                        let parsed: MilestoneCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
-                        let ms = store
-                            .list_milestones(&proj.id)
-                            .map_err(|e| e.to_string())?
-                            .into_iter()
-                            .find(|m| m.num == parsed.0)
-                            .ok_or_else(|| format!("milestone {code} not found"))?;
-                        Some(ms.id)
+                        let parsed: MilestoneCode = code.parse().map_err(
+                            |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
+                        )?;
+                        let ms = fetch_milestones(
+                            &resolved,
+                            &auth.token,
+                            auth.session_path.as_deref(),
+                        )?
+                        .into_iter()
+                        .find(|m| m.num == parsed.0)
+                        .ok_or_else(|| CliError::msg(format!("milestone {code} not found")))?;
+                        Some(ms.id.0)
                     }
                     None => None,
                 };
-                let t = store
-                    .create_task(
-                        &actor,
-                        CreateTaskInput {
-                            project_id: proj.id,
-                            epic_id,
-                            milestone_id: ms_id,
-                            title: first,
-                            description: body,
-                            priority: p,
-                            size: sz,
-                            area_tags: vec![],
-                            assignee_principal_id: None,
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
+                let val = api_request(
+                    &resolved,
+                    "POST",
+                    &format!("/v1/projects/{}/tasks", resolved.project_id),
+                    &auth.token,
+                    Some(&json!({
+                        "epic_id": epic_id,
+                        "milestone_id": ms_id,
+                        "title": first,
+                        "description": body,
+                        "priority": p,
+                        "size": sz,
+                    })),
+                    Some(&new_idempotency_key()),
+                    auth.session_path.as_deref(),
+                )?;
+                let t: Task =
+                    serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
                 println!("{}", t.code);
             }
             Ok(())
         }
+
         Cmd::Start { code } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let t = store
-                .get_task_by_code(&proj.id, &code)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("task {code} not found"))?;
-            store
-                .transition_task(&actor, &t.id, TaskTransition::Start, None)
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "start task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/tasks/{}/transition",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                Some(&json!({ "transition": TaskTransition::Start })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
             println!("{} IN_PROGRESS", t.code);
             Ok(())
         }
+
         Cmd::Progress { code, pct, msg } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let t = store
-                .get_task_by_code(&proj.id, &code)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("task {code} not found"))?;
-            let updated = store
-                .transition_task(&actor, &t.id, TaskTransition::Progress { pct, msg }, None)
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "progress task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let val = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/tasks/{}/transition",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                Some(&json!({
+                    "transition": TaskTransition::Progress { pct, msg },
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let updated: Task =
+                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
             println!("{} {}%", updated.code, updated.pct);
             Ok(())
         }
+
         Cmd::Stall { code, reason } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let t = store
-                .get_task_by_code(&proj.id, &code)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("task {code} not found"))?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "stall task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
             let q_id = if let Ok(qc) = reason.parse::<QuestionCode>() {
-                store
-                    .list_questions(&proj.id, None)
-                    .map_err(|e| e.to_string())?
+                fetch_questions(&resolved, &auth.token, None, auth.session_path.as_deref())?
                     .into_iter()
                     .find(|q| q.num == qc.0)
                     .map(|q| q.id)
             } else {
                 None
             };
-            store
-                .transition_task(
-                    &actor,
-                    &t.id,
-                    TaskTransition::Stall {
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/tasks/{}/transition",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                Some(&json!({
+                    "transition": TaskTransition::Stall {
                         reason,
                         question_id: q_id,
                         stall_kind: None,
                     },
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
             println!("{} STALLED", t.code);
             Ok(())
         }
+
         Cmd::Done { code, msg, force } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let t = store
-                .get_task_by_code(&proj.id, &code)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("task {code} not found"))?;
-            store
-                .complete_task(&actor, &t.id, msg, force)
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "complete task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/tasks/{}/complete",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                Some(&json!({ "msg": msg, "force": force })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
             println!("{} DONE 100%", t.code);
             Ok(())
         }
+
         Cmd::Dep { task, depends_on } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let t1 = store
-                .get_task_by_code(&proj.id, &task)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("task {task} not found"))?;
-            let t2 = store
-                .get_task_by_code(&proj.id, &depends_on)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("task {depends_on} not found"))?;
-            store
-                .add_dependency(&actor, &t1.id, &t2.id)
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "add dependency")?;
+            let tasks = fetch_tasks(&resolved, &auth.token, auth.session_path.as_deref())?;
+            let t1 = tasks
+                .iter()
+                .find(|t| t.code.eq_ignore_ascii_case(task.trim()))
+                .ok_or_else(|| CliError::msg(format!("task {task} not found")))?;
+            let t2 = tasks
+                .iter()
+                .find(|t| t.code.eq_ignore_ascii_case(depends_on.trim()))
+                .ok_or_else(|| CliError::msg(format!("task {depends_on} not found")))?;
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!("/v1/projects/{}/dependencies", resolved.project_id),
+                &auth.token,
+                Some(&json!({
+                    "task_id": t1.id.0,
+                    "depends_on_task_id": t2.id.0,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
             println!("{} DEPENDS_ON {}", t1.code, t2.code);
             Ok(())
         }
+
         Cmd::Checkpoint {
             code,
             note,
@@ -1164,31 +1354,34 @@ fn run(cli: Cli) -> Result<(), String> {
             remaining,
             pitfall,
         } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let t = store
-                .get_task_by_code(&proj.id, &code)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("task {code} not found"))?;
-            let ts: TestStatus = tests.parse()?;
-            let cap = store
-                .record_checkpoint(
-                    &actor,
-                    CheckpointInput {
-                        project_id: proj.id,
-                        entity_kind: CapsuleEntityKind::Task,
-                        entity_id: t.id.0,
-                        branch,
-                        commit_sha: sha,
-                        pr_url: pr,
-                        files_touched: vec![],
-                        test_status: ts,
-                        test_summary,
-                        remaining_steps: remaining,
-                        pitfalls: pitfall,
-                        note,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "checkpoint")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let ts: TestStatus = tests.parse().map_err(CliError::msg)?;
+            let val = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/capsules/task/{}/checkpoint",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                Some(&json!({
+                    "branch": branch,
+                    "commit_sha": sha,
+                    "pr_url": pr,
+                    "files_touched": [],
+                    "test_status": ts,
+                    "test_summary": test_summary,
+                    "remaining_steps": remaining,
+                    "pitfalls": pitfall,
+                    "note": note,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let cap: ContextCapsule =
+                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
             println!(
                 "{} CHECKPOINTED (v{}, tests={})",
                 t.code,
@@ -1197,15 +1390,26 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+
         Cmd::Resume { code } => {
-            let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let t = store
-                .get_task_by_code(&proj.id, &code)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("task {code} not found"))?;
-            let cap = store
-                .get_capsule(CapsuleEntityKind::Task, &t.id.0)
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_read_auth(&resolved, &opts)?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let cap_val = api_request(
+                &resolved,
+                "GET",
+                &format!(
+                    "/v1/projects/{}/capsules/task/{}",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            )?;
+            let cap: Option<ContextCapsule> =
+                serde_json::from_value(cap_val).map_err(|e| CliError::msg(e.to_string()))?;
+
             println!(
                 "TASK {} [P{} · {} · {} {}%]: {}",
                 t.code,
@@ -1250,6 +1454,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+
         Cmd::Ask {
             title,
             task,
@@ -1259,53 +1464,70 @@ fn run(cli: Cli) -> Result<(), String> {
             sure,
             blocking,
         } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "ask question")?;
             let task_id = match task {
                 Some(c) => Some(
-                    store
-                        .get_task_by_code(&proj.id, &c)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("task {c} not found"))?
-                        .id,
+                    find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &c)?
+                        .id
+                        .0,
                 ),
                 None => None,
             };
-            let pick_pair = pick.map(|p| (p, sure.unwrap_or(75)));
-            let q = store
-                .ask_question(
-                    &actor,
-                    AskQuestionInput {
-                        project_id: proj.id,
-                        task_id,
-                        epic_id: None,
-                        title,
-                        why,
-                        body,
-                        options: vec![],
-                        priority: if blocking { 1 } else { 2 },
-                        blocking,
-                        pick: pick_pair,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+            let pick_json = pick.map(|p| json!([p, sure.unwrap_or(75)]));
+            let val = api_request(
+                &resolved,
+                "POST",
+                &format!("/v1/projects/{}/questions", resolved.project_id),
+                &auth.token,
+                Some(&json!({
+                    "task_id": task_id,
+                    "title": title,
+                    "why": why,
+                    "body": body,
+                    "priority": if blocking { 1 } else { 2 },
+                    "blocking": blocking,
+                    "pick": pick_json,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let q: Question =
+                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
             println!("{}", q.code());
             Ok(())
         }
+
         Cmd::Answer { code, summary } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let parsed: QuestionCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
-            let q = store
-                .list_questions(&proj.id, None)
-                .map_err(|e| e.to_string())?
+            let resolved = resolve_project(&opts)?;
+            let human_token = run_human_step_up(
+                &resolved.server.client,
+                &format!("answer question {code}"),
+                false,
+            )?;
+            let parsed: QuestionCode = code
+                .parse()
+                .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
+            let q = fetch_questions(&resolved, &human_token, None, None)?
                 .into_iter()
                 .find(|q| q.num == parsed.0)
-                .ok_or_else(|| format!("question {code} not found"))?;
-            store
-                .answer_question(&actor, &q.id, summary)
-                .map_err(|e| e.to_string())?;
+                .ok_or_else(|| CliError::msg(format!("question {code} not found")))?;
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/questions/{}/answer",
+                    resolved.project_id, q.id.0
+                ),
+                &human_token,
+                Some(&json!({ "summary": summary })),
+                Some(&new_idempotency_key()),
+                None,
+            )?;
             println!("{} ANSWERED", q.code());
             Ok(())
         }
+
         Cmd::Decide {
             title,
             body,
@@ -1313,70 +1535,91 @@ fn run(cli: Cli) -> Result<(), String> {
             task,
             alt,
         } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "decide")?;
             let q_id = match question {
                 Some(code) => {
-                    let parsed: QuestionCode = code.parse().map_err(|e: estado_core::ids::ParseIdError| e.to_string())?;
+                    let parsed: QuestionCode = code.parse().map_err(
+                        |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
+                    )?;
                     Some(
-                        store
-                            .list_questions(&proj.id, None)
-                            .map_err(|e| e.to_string())?
+                        fetch_questions(&resolved, &auth.token, None, auth.session_path.as_deref())?
                             .into_iter()
                             .find(|q| q.num == parsed.0)
-                            .ok_or_else(|| format!("question {code} not found"))?
-                            .id,
+                            .ok_or_else(|| CliError::msg(format!("question {code} not found")))?
+                            .id
+                            .0,
                     )
                 }
                 None => None,
             };
             let t_id = match task {
                 Some(c) => Some(
-                    store
-                        .get_task_by_code(&proj.id, &c)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("task {c} not found"))?
-                        .id,
+                    find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &c)?
+                        .id
+                        .0,
                 ),
                 None => None,
             };
-            let d = store
-                .create_decision(
-                    &actor,
-                    CreateDecisionInput {
-                        project_id: proj.id,
-                        question_id: q_id,
-                        task_id: t_id,
-                        epic_id: None,
-                        title,
-                        body,
-                        alternatives: alt,
-                        status: DecisionStatus::Accepted,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+            let val = api_request(
+                &resolved,
+                "POST",
+                &format!("/v1/projects/{}/decisions", resolved.project_id),
+                &auth.token,
+                Some(&json!({
+                    "question_id": q_id,
+                    "task_id": t_id,
+                    "title": title,
+                    "body": body,
+                    "alternatives": alt,
+                    "status": DecisionStatus::Accepted,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let d: Decision =
+                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
             println!("{}", d.code());
             Ok(())
         }
+
         Cmd::Room { sub } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let resolved = resolve_project(&opts)?;
             match sub {
                 RoomCmd::Add { slug, name, watch } => {
-                    let r = store
-                        .create_room(
-                            &actor,
-                            CreateRoomInput {
-                                project_id: proj.id,
-                                slug,
-                                name,
-                                description: String::new(),
-                                coordinator_watch: watch,
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
+                    let auth = acquire_work_auth(&resolved, &opts, "create room")?;
+                    let val = api_request(
+                        &resolved,
+                        "POST",
+                        &format!("/v1/projects/{}/rooms", resolved.project_id),
+                        &auth.token,
+                        Some(&json!({
+                            "slug": slug,
+                            "name": name,
+                            "description": "",
+                            "coordinator_watch": watch,
+                        })),
+                        Some(&new_idempotency_key()),
+                        auth.session_path.as_deref(),
+                    )?;
+                    let r: Room =
+                        serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
                     println!("#{}", r.slug);
                 }
                 RoomCmd::List => {
-                    for r in store.list_rooms(&proj.id).map_err(|e| e.to_string())? {
+                    let auth = acquire_read_auth(&resolved, &opts)?;
+                    let val = api_request(
+                        &resolved,
+                        "GET",
+                        &format!("/v1/projects/{}/rooms", resolved.project_id),
+                        &auth.token,
+                        None,
+                        None,
+                        auth.session_path.as_deref(),
+                    )?;
+                    let rooms: Vec<Room> =
+                        serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
+                    for r in rooms {
                         let w = if r.coordinator_watch { " [watch]" } else { "" };
                         println!("#{} ({}){w}", r.slug, r.name);
                     }
@@ -1384,47 +1627,88 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+
         Cmd::Msg {
             room,
             text,
             thread_title,
         } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "post message")?;
             let slug = room.trim().trim_start_matches('#');
-            let rm = store
-                .list_rooms(&proj.id)
-                .map_err(|e| e.to_string())?
+            let rooms_val = api_request(
+                &resolved,
+                "GET",
+                &format!("/v1/projects/{}/rooms", resolved.project_id),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            )?;
+            let rooms: Vec<Room> =
+                serde_json::from_value(rooms_val).map_err(|e| CliError::msg(e.to_string()))?;
+            let rm = rooms
                 .into_iter()
                 .find(|r| r.slug == slug)
-                .ok_or_else(|| format!("room #{slug} not found"))?;
-            let thread = store
-                .create_room_thread(&actor, &proj.id, &rm.id, thread_title)
-                .map_err(|e| e.to_string())?;
-            let m = store
-                .post_message(
-                    &actor,
-                    PostMessageInput {
-                        project_id: proj.id,
-                        thread_id: thread.id,
-                        body: text,
-                        mentions: vec![],
-                        reply_to_message_id: None,
-                        on_behalf_of_principal_id: None,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            println!("{} posted in #{}", m.id, rm.slug);
+                .ok_or_else(|| CliError::msg(format!("room #{slug} not found")))?;
+
+            let thread_val = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/rooms/{}/threads",
+                    resolved.project_id, rm.id.0
+                ),
+                &auth.token,
+                Some(&json!({ "title": thread_title })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let thread_id = thread_val["id"]
+                .as_str()
+                .ok_or_else(|| CliError::msg("server /threads response missing id"))?;
+
+            let msg_val = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/threads/{thread_id}/messages",
+                    resolved.project_id
+                ),
+                &auth.token,
+                Some(&json!({ "body": text })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let msg_id = msg_val["id"].as_str().unwrap_or("msg");
+            println!("{msg_id} posted in #{}", rm.slug);
             Ok(())
         }
+
         Cmd::Search { query, kind, limit } => {
-            let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let k: Option<SearchEntityKind> = match kind {
-                Some(s) => Some(s.parse()?),
-                None => None,
-            };
-            let hits = store
-                .search(&proj.id, &query, k, limit, 0)
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_read_auth(&resolved, &opts)?;
+            let mut path = format!(
+                "/v1/projects/{}/search?q={}&limit={limit}",
+                resolved.project_id,
+                url_encode_query(&query)
+            );
+            if let Some(k_str) = kind {
+                let k: SearchEntityKind = k_str.parse().map_err(CliError::msg)?;
+                path.push_str("&kind=");
+                path.push_str(k.as_str());
+            }
+            let val = api_request(
+                &resolved,
+                "GET",
+                &path,
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            )?;
+            let hits: Vec<SearchHit> =
+                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
             if hits.is_empty() {
                 println!("No matches for {query:?}");
             } else {
@@ -1440,106 +1724,178 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::Backup { dest } => {
-            let (store, _, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let report = store.backup_to(&dest).map_err(|e| e.to_string())?;
-            println!(
-                "Backup written to {} ({} bytes, quick_check={})",
-                report.dest_path, report.size_bytes, report.quick_check_ok
-            );
-            Ok(())
-        }
+
         Cmd::Export { format, out } => {
-            let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let snap = store.export_snapshot(&proj.id).map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_read_auth(&resolved, &opts)?;
+            let overview_val = api_request(
+                &resolved,
+                "GET",
+                &format!("/v1/projects/{}/overview", resolved.project_id),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            )?;
+            let questions =
+                fetch_questions(&resolved, &auth.token, None, auth.session_path.as_deref())?;
+            let dec_val = api_request(
+                &resolved,
+                "GET",
+                &format!("/v1/projects/{}/decisions", resolved.project_id),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            )?;
+            let decisions: Vec<Decision> =
+                serde_json::from_value(dec_val).map_err(|e| CliError::msg(e.to_string()))?;
+            let ov: ProjectOverviewWire =
+                serde_json::from_value(overview_val).map_err(|e| CliError::msg(e.to_string()))?;
+
             let rendered = match format.to_ascii_lowercase().as_str() {
-                "jsonl" => snapshot_to_jsonl(&snap).map_err(|e| e.to_string())?,
-                "markdown" | "md" => snapshot_to_markdown(&snap),
-                other => return Err(format!("unsupported export format: {other:?}")),
+                "jsonl" => render_export_jsonl(&ov, &questions, &decisions)?,
+                "markdown" | "md" => render_export_markdown(&ov, &questions, &decisions),
+                other => {
+                    return Err(CliError::msg(format!(
+                        "unsupported export format: {other:?}"
+                    )));
+                }
             };
             if let Some(path) = out {
-                std::fs::write(&path, rendered).map_err(|e| e.to_string())?;
+                std::fs::write(&path, rendered).map_err(|e| CliError::msg(e.to_string()))?;
                 println!("Exported {} to {}", format, path.display());
             } else {
                 print!("{rendered}");
             }
             Ok(())
         }
+
         Cmd::Pause { reason } => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            store
-                .set_project_paused(&actor, &proj.id, true, reason)
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let human_token = run_human_step_up(
+                &resolved.server.client,
+                &format!("pause project '{}'", resolved.name),
+                false,
+            )?;
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!("/v1/projects/{}/pause", resolved.project_id),
+                &human_token,
+                Some(&json!({ "paused": true, "reason": reason })),
+                Some(&new_idempotency_key()),
+                None,
+            )?;
             println!("PROJECT PAUSED");
             Ok(())
         }
+
         Cmd::Unpause => {
-            let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            store
-                .set_project_paused(&actor, &proj.id, false, None)
-                .map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let human_token = run_human_step_up(
+                &resolved.server.client,
+                &format!("unpause project '{}'", resolved.name),
+                false,
+            )?;
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!("/v1/projects/{}/pause", resolved.project_id),
+                &human_token,
+                Some(&json!({ "paused": false, "reason": null })),
+                Some(&new_idempotency_key()),
+                None,
+            )?;
             println!("PROJECT RESUMED");
             Ok(())
         }
+
         Cmd::Sync { sub } => match sub {
             SyncCmd::Status => {
-                let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-                let sync_store =
-                    estado_sync::store::SyncStore::open(store.db_path()).map_err(|e| e.to_string())?;
-                let connectors = sync_store
-                    .list_connectors(&proj.id)
-                    .map_err(|e| e.to_string())?;
-                if connectors.is_empty() {
-                    println!("No external sync connectors configured for {}.", proj.slug);
+                let resolved = resolve_project(&opts)?;
+                let auth = acquire_read_auth(&resolved, &opts)?;
+                let val = api_request(
+                    &resolved,
+                    "GET",
+                    &format!("/v1/projects/{}/sync/connectors", resolved.project_id),
+                    &auth.token,
+                    None,
+                    None,
+                    auth.session_path.as_deref(),
+                )?;
+                let arr = val.as_array().cloned().unwrap_or_default();
+                if arr.is_empty() {
+                    println!("No external sync connectors configured for {}.", resolved.slug);
                 } else {
-                    for c in connectors {
+                    for c in arr {
                         println!(
                             "{} [{}] {} policy={} enabled={}",
-                            c.id,
-                            c.provider.as_str(),
-                            c.name,
-                            c.inbound_trust_policy.as_str(),
-                            c.enabled
+                            c["id"].as_str().unwrap_or(""),
+                            c["provider"].as_str().unwrap_or(""),
+                            c["name"].as_str().unwrap_or(""),
+                            c["inbound_trust_policy"].as_str().unwrap_or(""),
+                            c["enabled"].as_bool().unwrap_or(false)
                         );
                     }
                 }
                 Ok(())
             }
             SyncCmd::Quarantine => {
-                let (store, proj, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-                let sync_store =
-                    estado_sync::store::SyncStore::open(store.db_path()).map_err(|e| e.to_string())?;
-                let caller = estado_sync::store::CallerAuth::human(actor.actor_principal_id, None);
-                let items = estado_sync::trust::list_quarantine_for_human(
-                    &sync_store,
-                    &caller,
-                    &proj.id,
-                    Some(estado_sync::store::QuarantineStatus::Pending),
-                )
-                    .map_err(|e| e.to_string())?;
-                if items.is_empty() {
+                let resolved = resolve_project(&opts)?;
+                let human_token = run_human_step_up(
+                    &resolved.server.client,
+                    &format!("inspect quarantine for '{}'", resolved.name),
+                    false,
+                )?;
+                let val = api_request(
+                    &resolved,
+                    "GET",
+                    &format!(
+                        "/v1/projects/{}/sync/quarantine?status=pending",
+                        resolved.project_id
+                    ),
+                    &human_token,
+                    None,
+                    None,
+                    None,
+                )?;
+                let arr = val.as_array().cloned().unwrap_or_default();
+                if arr.is_empty() {
                     println!("Quarantine is empty.");
                 } else {
-                    for it in items {
+                    for it in arr {
                         println!(
                             "{} [{}] author={} ({}) reason={}",
-                            it.id,
-                            it.payload_kind,
-                            it.external_author_handle.as_deref().unwrap_or("unknown"),
-                            it.external_author_id,
-                            it.reason
+                            it["id"].as_str().unwrap_or(""),
+                            it["payload_kind"].as_str().unwrap_or(""),
+                            it["external_author_handle"].as_str().unwrap_or("unknown"),
+                            it["external_author_id"].as_str().unwrap_or(""),
+                            it["reason"].as_str().unwrap_or(""),
                         );
                     }
                 }
                 Ok(())
             }
             SyncCmd::Dismiss { id } => {
-                let (store, _, actor) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-                let sync_store =
-                    estado_sync::store::SyncStore::open(store.db_path()).map_err(|e| e.to_string())?;
-                let caller = estado_sync::store::CallerAuth::human(actor.actor_principal_id, None);
-                estado_sync::trust::dismiss_quarantine_item(&sync_store, &caller, &id)
-                    .map_err(|e| e.to_string())?;
+                let resolved = resolve_project(&opts)?;
+                let human_token = run_human_step_up(
+                    &resolved.server.client,
+                    &format!("dismiss quarantine item {id}"),
+                    false,
+                )?;
+                let _ = api_request(
+                    &resolved,
+                    "POST",
+                    &format!(
+                        "/v1/projects/{}/sync/quarantine/{id}/decide",
+                        resolved.project_id
+                    ),
+                    &human_token,
+                    Some(&json!({ "decision": "dismissed" })),
+                    Some(&new_idempotency_key()),
+                    None,
+                )?;
                 println!("Dismissed quarantine item {id}");
                 Ok(())
             }
@@ -1553,14 +1909,18 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+
         Cmd::Worktrees { sub } => {
-            let (_store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let mgr = estado_runner::WorktreeManager::default_home().map_err(|e| e.to_string())?;
+            let resolved = resolve_project(&opts)?;
+            let mgr = estado_runner::WorktreeManager::default_home()
+                .map_err(|e| CliError::msg(e.to_string()))?;
             match sub {
                 WorktreeCmd::List => {
-                    let list = mgr.list_worktrees(&proj.id.0).map_err(|e| e.to_string())?;
+                    let list = mgr
+                        .list_worktrees(&resolved.project_id)
+                        .map_err(|e| CliError::msg(e.to_string()))?;
                     if list.is_empty() {
-                        println!("No managed worktrees for {}.", proj.slug);
+                        println!("No managed worktrees for {}.", resolved.slug);
                     } else {
                         for w in list {
                             println!(
@@ -1575,11 +1935,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 WorktreeCmd::Prune { force_dirty } => {
                     let root = project::main_worktree_path(
-                        cli.dir.as_deref().unwrap_or_else(|| Path::new(".")),
+                        opts.dir.as_deref().unwrap_or_else(|| Path::new(".")),
                     );
                     let rep = mgr
-                        .prune_worktrees(&root, &proj.id.0, force_dirty)
-                        .map_err(|e| e.to_string())?;
+                        .prune_worktrees(&root, &resolved.project_id, force_dirty)
+                        .map_err(|e| CliError::msg(e.to_string()))?;
                     println!(
                         "Pruned {} worktrees (preserved {} dirty)",
                         rep.removed.len(),
@@ -1589,16 +1949,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
+
         Cmd::Hooks { sub } => match sub {
             HooksCmd::Snippet { tool } => {
                 let snippet = estado_runner::generate_hook_snippets(&tool);
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&snippet).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&snippet)
+                        .map_err(|e| CliError::msg(e.to_string()))?
                 );
                 Ok(())
             }
         },
+
         Cmd::Harness { sub } => match sub {
             HarnessCmd::Presets => {
                 use estado_core::harness::{HarnessPreset, preset_policy};
@@ -1617,8 +1980,8 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             HarnessCmd::Validate { path } => {
                 let raw = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("read {}: {e}", path.display()))?;
-                let spec = estado_core::harness::parse_harness_yaml(&raw)?;
+                    .map_err(|e| CliError::msg(format!("read {}: {e}", path.display())))?;
+                let spec = estado_core::harness::parse_harness_yaml(&raw).map_err(CliError::msg)?;
                 println!(
                     "VALID: {} rule(s), auto_complete_on_pass={}, max_gate_retries={}",
                     spec.rules.len(),
@@ -1628,31 +1991,47 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
+
         Cmd::Insights { sub } => match sub {
             InsightsCmd::List => {
-                let (store, proj, _) = open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-                let analyst_store = estado_server::analyst_store::AnalystStore::open(store.db_path())
-                    .map_err(|e| e.to_string())?;
-                let reports = analyst_store
-                    .list_reports(&proj.id.0)
-                    .map_err(|e| e.to_string())?;
-                if reports.is_empty() {
-                    println!("No analyst performance reports published for {}.", proj.slug);
+                let resolved = resolve_project(&opts)?;
+                let auth = acquire_read_auth(&resolved, &opts)?;
+                let val = api_request(
+                    &resolved,
+                    "GET",
+                    &format!("/v1/projects/{}/insights", resolved.project_id),
+                    &auth.token,
+                    None,
+                    None,
+                    auth.session_path.as_deref(),
+                )?;
+                let arr = val.as_array().cloned().unwrap_or_default();
+                if arr.is_empty() {
+                    println!(
+                        "No analyst performance reports published for {}.",
+                        resolved.slug
+                    );
                 } else {
-                    for r in reports {
+                    for r in arr {
+                        let created = r["created_at_ms"].as_i64().unwrap_or(0);
+                        let recs = r["recommendations"]
+                            .as_array()
+                            .map(|a| a.len())
+                            .unwrap_or(0);
                         println!(
                             "{} [{}] seq={} recs={} created_at={}",
-                            r.id,
-                            r.trigger_kind,
-                            r.last_event_seq,
-                            r.recommendations.len(),
-                            clock::format_ms(r.created_at_ms)
+                            r["id"].as_str().unwrap_or(""),
+                            r["trigger_kind"].as_str().unwrap_or(""),
+                            r["last_event_seq"].as_i64().unwrap_or(0),
+                            recs,
+                            clock::format_ms(created),
                         );
                     }
                 }
                 Ok(())
             }
         },
+
         Cmd::Join {
             tool,
             slug,
@@ -1661,123 +2040,63 @@ fn run(cli: Cli) -> Result<(), String> {
             delivery,
             max_concurrent,
             json,
-        } => {
-            let (store, proj, owner_actor) =
-                open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            let owner_handle = cli
-                .actor
-                .as_deref()
-                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
-                .unwrap_or_else(default_handle);
-            agent_cmd::cmd_join(
-                &store,
-                &proj,
-                &owner_actor,
-                &owner_handle,
-                agent_cmd::JoinArgs {
-                    tool,
-                    slug,
-                    role,
-                    pool,
-                    delivery,
-                    max_concurrent,
-                    json,
-                },
-            )
-        }
-        Cmd::Leave { handle } => {
-            let (store, proj, owner_actor) =
-                open_project(cli.dir.as_deref(), cli.actor.as_deref())?;
-            agent_cmd::cmd_leave(
-                &store,
-                &proj,
-                &owner_actor,
-                handle.as_deref().or(cli.actor.as_deref()),
-            )
-        }
-        Cmd::Connect {
-            server,
-            project,
-            token,
-            delivery,
-        } => agent_cmd::cmd_connect(server, project, token, delivery),
+        } => agent_cmd::cmd_join(
+            &opts,
+            agent_cmd::JoinArgs {
+                tool,
+                slug,
+                role,
+                pool,
+                delivery,
+                max_concurrent,
+                json,
+            },
+        ),
+
+        Cmd::Leave { handle } => agent_cmd::cmd_leave(&opts, handle.as_deref()),
+
         Cmd::Heartbeat {
             state,
             short_quota,
             long_quota,
             approval,
-            remote,
-        } => {
-            let local = if remote {
-                None
-            } else {
-                open_project(cli.dir.as_deref(), None).ok()
-            };
-            let local_ref = local
-                .as_ref()
-                .map(|(s, p, _)| (s, p, cli.actor.as_deref()));
-            agent_cmd::cmd_heartbeat(
-                local_ref,
-                agent_cmd::HeartbeatArgs {
-                    state,
-                    short_quota,
-                    long_quota,
-                    approval,
-                    remote,
-                },
-            )
-        }
-        Cmd::Next { ttl, json, remote } => {
-            let local = if remote {
-                None
-            } else {
-                open_project(cli.dir.as_deref(), None).ok()
-            };
-            let local_ref = local
-                .as_ref()
-                .map(|(s, p, _)| (s, p, cli.actor.as_deref()));
-            agent_cmd::cmd_next(local_ref, ttl, json, remote)
-        }
+        } => agent_cmd::cmd_heartbeat(
+            &opts,
+            agent_cmd::HeartbeatArgs {
+                state,
+                short_quota,
+                long_quota,
+                approval,
+            },
+        ),
+
+        Cmd::Next { ttl, json } => agent_cmd::cmd_next(&opts, ttl, json),
+
         Cmd::Wait {
             timeout,
-            poll_ms,
             once,
             json,
-            remote,
-        } => {
-            let local = if remote {
-                None
-            } else {
-                open_project(cli.dir.as_deref(), None).ok()
-            };
-            let local_ref = local
-                .as_ref()
-                .map(|(s, p, _)| (s, p, cli.actor.as_deref()));
-            agent_cmd::cmd_wait(local_ref, timeout, poll_ms, once, json, remote)
-        }
+        } => agent_cmd::cmd_wait(&opts, timeout, once, json),
+
+        // -------------------------------------------------------------------
+        // `estado serve` — the ONLY command that opens SQLite directly
+        // -------------------------------------------------------------------
         Cmd::Serve {
             bind,
             db,
             web_dir,
             mode,
         } => {
-            let db_path = if let Some(explicit_db) = db {
-                explicit_db
-            } else if let Some(dir) = cli.dir.as_deref() {
-                if let Some(ptr) = find_project_pointer(dir) {
-                    PathBuf::from(ptr.db_path)
-                } else {
-                    let local_db = project::db_path(dir);
-                    if local_db.is_file() {
-                        local_db
-                    } else {
-                        central_v2_db_path()?
-                    }
-                }
-            } else {
-                central_v2_db_path()?
-            };
-            let store = SqliteStorage::open(&db_path).map_err(|e| e.to_string())?;
+            let db_path = central_serve_db_path(db)?;
+            let store =
+                SqliteStorage::open(&db_path).map_err(|e| CliError::msg(e.to_string()))?;
+            let existing_humans = store
+                .list_principals(false)
+                .map_err(|e| CliError::msg(e.to_string()))?
+                .into_iter()
+                .filter(|p| p.kind == PrincipalKind::Human)
+                .count();
+
             let server_mode = match mode.as_str() {
                 "team" => estado_server::ServerMode::Team,
                 _ => estado_server::ServerMode::LocalSolo,
@@ -1799,18 +2118,40 @@ fn run(cli: Cli) -> Result<(), String> {
                 ..estado_server::ServerConfig::default()
             };
             let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
-            let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-            let result: Result<(), String> = rt.block_on(async move {
-                let workers = estado_server::patrol_worker::spawn_background_workers(state.clone());
+
+            // Hardened first-time setup: stage a 5-min single-use bootstrap secret ONLY when
+            // no human principals exist yet; once any human exists, `bootstrap_secret` stays None.
+            let bootstrap_url = if existing_humans == 0 && server_mode == estado_server::ServerMode::LocalSolo {
+                let (raw_secret, secret_hash) = estado_server::tokens::mint_opaque_secret(32);
+                let expires_at_ms = clock::now_ms().saturating_add(5 * 60 * 1000);
+                {
+                    let mut guard = state
+                        .bootstrap_secret
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = Some((secret_hash, expires_at_ms));
+                }
+                Some(format!("http://{bind}/bootstrap#secret={raw_secret}"))
+            } else {
+                None
+            };
+
+            let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::msg(e.to_string()))?;
+            let result: CliResult<()> = rt.block_on(async move {
+                let workers =
+                    estado_server::patrol_worker::spawn_background_workers(state.clone());
                 let revocations = std::sync::Arc::clone(&state.revocations);
                 let app = estado_server::build_router(state);
                 let listener = tokio::net::TcpListener::bind(&bind)
                     .await
-                    .map_err(|e| format!("bind {bind}: {e}"))?;
+                    .map_err(|e| CliError::msg(format!("bind {bind}: {e}")))?;
                 println!(
                     "Estado v2 server listening on http://{bind} (DB: {})",
                     db_path.display()
                 );
+                if let Some(url) = bootstrap_url {
+                    println!("First-time setup URL (5m single-use): {url}");
+                }
 
                 let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
                 tokio::spawn(async move {
@@ -1837,7 +2178,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     let closed = revocations.shutdown_all();
                     workers.abort();
-                    eprintln!("Shutting down Estado v2 server (closed {closed} live SSE stream(s))...");
+                    eprintln!(
+                        "Shutting down Estado v2 server (closed {closed} live SSE stream(s))..."
+                    );
                     let _ = shutdown_tx.send(true);
                 });
 
@@ -1855,14 +2198,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 });
 
                 tokio::select! {
-                    res = &mut serve_fut => res.map_err(|e| e.to_string()),
+                    res = &mut serve_fut => res.map_err(|e| CliError::msg(e.to_string())),
                     _ = async {
                         while !*shutdown_rx.borrow() {
                             if shutdown_rx.changed().await.is_err() {
                                 break;
                             }
                         }
-                        // Cap graceful drain at 2s so keep-alive sockets never hang Ctrl+C.
                         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     } => Ok(()),
                 }
@@ -1873,13 +2215,113 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
+fn render_export_jsonl(
+    ov: &ProjectOverviewWire,
+    questions: &[Question],
+    decisions: &[Decision],
+) -> CliResult<String> {
+    let mut lines = Vec::new();
+    lines.push(
+        serde_json::to_string(&json!({ "kind": "project", "data": ov.project }))
+            .map_err(|e| CliError::msg(e.to_string()))?,
+    );
+    for m in &ov.milestones {
+        lines.push(
+            serde_json::to_string(&json!({ "kind": "milestone", "data": m }))
+                .map_err(|e| CliError::msg(e.to_string()))?,
+        );
+    }
+    for e in &ov.epics {
+        lines.push(
+            serde_json::to_string(&json!({ "kind": "epic", "data": e }))
+                .map_err(|e| CliError::msg(e.to_string()))?,
+        );
+    }
+    for t in &ov.tasks {
+        lines.push(
+            serde_json::to_string(&json!({ "kind": "task", "data": t }))
+                .map_err(|e| CliError::msg(e.to_string()))?,
+        );
+    }
+    for q in questions {
+        lines.push(
+            serde_json::to_string(&json!({ "kind": "question", "data": q }))
+                .map_err(|e| CliError::msg(e.to_string()))?,
+        );
+    }
+    for d in decisions {
+        lines.push(
+            serde_json::to_string(&json!({ "kind": "decision", "data": d }))
+                .map_err(|e| CliError::msg(e.to_string()))?,
+        );
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
+fn render_export_markdown(
+    ov: &ProjectOverviewWire,
+    questions: &[Question],
+    decisions: &[Decision],
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(&mut out, "# {}\n", ov.project.name);
+    if !ov.milestones.is_empty() {
+        let _ = writeln!(&mut out, "## Milestones");
+        for m in &ov.milestones {
+            let _ = writeln!(&mut out, "- **{}** {} ({})", m.code(), m.title, m.status.as_str());
+        }
+        out.push('\n');
+    }
+    if !ov.epics.is_empty() {
+        let _ = writeln!(&mut out, "## Epics");
+        for e in &ov.epics {
+            let _ = writeln!(&mut out, "- **{}** {} ({})", e.code(), e.title, e.status.as_str());
+        }
+        out.push('\n');
+    }
+    if !ov.tasks.is_empty() {
+        let _ = writeln!(&mut out, "## Tasks");
+        for t in &ov.tasks {
+            let _ = writeln!(
+                &mut out,
+                "- **{}** [P{} · {} · {} {}%] {}",
+                t.code,
+                t.priority,
+                t.size.as_str(),
+                t.status.as_str(),
+                t.effective_pct(),
+                t.title
+            );
+        }
+        out.push('\n');
+    }
+    if !questions.is_empty() {
+        let _ = writeln!(&mut out, "## Questions");
+        for q in questions {
+            let _ = writeln!(&mut out, "- **{}** ({}) {}", q.code(), q.state.as_str(), q.title);
+        }
+        out.push('\n');
+    }
+    if !decisions.is_empty() {
+        let _ = writeln!(&mut out, "## Decisions");
+        for d in decisions {
+            let _ = writeln!(&mut out, "- **{}** {}", d.code(), d.title);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("estado: {msg}");
-            ExitCode::from(1)
+        Err(err) => {
+            eprintln!("estado: {}", err.message);
+            ExitCode::from(err.code)
         }
     }
 }

@@ -26,6 +26,7 @@ fn seed_actor_and_project(store: &dyn Storage) -> (ActorContext, Principal, Proj
                 name: "Test Project".into(),
                 description: "Conformance project".into(),
                 root_path: None,
+                git_remote: None,
                 code_mode: CodeMode::LocalGit,
                 inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
             },

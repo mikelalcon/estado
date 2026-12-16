@@ -97,17 +97,18 @@ impl ProjectStore for SqliteStorage {
             let pid = ProjectId::new();
             tx.execute(
                 "INSERT INTO projects (
-                    id, slug, name, description, root_path, code_mode,
+                    id, slug, name, description, root_path, git_remote, code_mode,
                     paused, paused_reason, paused_at_ms, patrol_interval_secs,
                     inbound_trust_policy, max_gate_retries,
                     created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, NULL, 1800, ?7, 3, ?8, ?8)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, NULL, 1800, ?8, 3, ?9, ?9)",
                 params![
                     pid.0,
                     input.slug,
                     input.name,
                     input.description,
                     input.root_path.as_deref(),
+                    input.git_remote.as_deref(),
                     input.code_mode.as_str(),
                     input.inbound_trust_policy.as_str(),
                     now_ms,
@@ -195,6 +196,7 @@ impl ProjectStore for SqliteStorage {
             }
             let name = patch.name.unwrap_or(current.name);
             let description = patch.description.unwrap_or(current.description);
+            let git_remote = patch.git_remote.or(current.git_remote);
             let code_mode = patch.code_mode.unwrap_or(current.code_mode);
             let patrol = patch.patrol_interval_secs.unwrap_or(current.patrol_interval_secs);
             let trust = patch.inbound_trust_policy.unwrap_or(current.inbound_trust_policy);
@@ -202,14 +204,15 @@ impl ProjectStore for SqliteStorage {
 
             tx.execute(
                 "UPDATE projects SET
-                    name = ?2, description = ?3, code_mode = ?4,
-                    patrol_interval_secs = ?5, inbound_trust_policy = ?6,
-                    max_gate_retries = ?7, version = version + 1, updated_at_ms = ?8
-                 WHERE id = ?1 AND version = ?9",
+                    name = ?2, description = ?3, git_remote = ?4, code_mode = ?5,
+                    patrol_interval_secs = ?6, inbound_trust_policy = ?7,
+                    max_gate_retries = ?8, version = version + 1, updated_at_ms = ?9
+                 WHERE id = ?1 AND version = ?10",
                 params![
                     id.0,
                     name,
                     description,
+                    git_remote.as_deref(),
                     code_mode.as_str(),
                     patrol,
                     trust.as_str(),

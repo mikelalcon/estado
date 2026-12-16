@@ -13,7 +13,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use estado_core::clock;
-use estado_core::domain::PrincipalKind;
 use estado_core::identity::InboxTier;
 use estado_sync::aead::SecretKey;
 use estado_sync::error::SyncError;
@@ -51,7 +50,7 @@ fn require_db_path(state: &AppState) -> ApiResult<PathBuf> {
 }
 
 fn ensure_human_caller(auth: &AuthContext) -> ApiResult<()> {
-    if auth.principal.kind != PrincipalKind::Human || auth.credential.kind.is_agent_token() {
+    if !auth.is_human() {
         return Err(ApiError::Forbidden(
             "mobile push management is restricted to human principals".into(),
         ));

@@ -45,6 +45,8 @@ pub struct CreateProjectInput {
     pub name: String,
     pub description: String,
     pub root_path: Option<String>,
+    #[serde(default)]
+    pub git_remote: Option<String>,
     pub code_mode: CodeMode,
     pub inbound_trust_policy: InboundTrustPolicy,
 }
@@ -53,6 +55,8 @@ pub struct CreateProjectInput {
 pub struct UpdateProjectPatch {
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub git_remote: Option<String>,
     pub code_mode: Option<CodeMode>,
     pub patrol_interval_secs: Option<i64>,
     pub inbound_trust_policy: Option<InboundTrustPolicy>,

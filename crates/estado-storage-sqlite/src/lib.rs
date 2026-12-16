@@ -91,6 +91,7 @@ mod tests {
                     name: "Checks".into(),
                     description: String::new(),
                     root_path: None,
+                    git_remote: None,
                     code_mode: CodeMode::LocalGit,
                     inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
                 },
@@ -150,6 +151,7 @@ mod tests {
                     name: "WAL Wake".into(),
                     description: String::new(),
                     root_path: None,
+                    git_remote: None,
                     code_mode: CodeMode::LocalGit,
                     inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
                 },
@@ -231,11 +233,30 @@ mod tests {
                 verified: true,
             })
             .unwrap();
-        // Duplicate (provider, external_user_id) must fail
+        // Same-principal re-link updates idempotently; duplicate (provider, external_user_id) for another principal must fail
+        store
+            .link_external_identity(LinkExternalIdentityInput {
+                principal_id: mikel.id.clone(),
+                provider: "github".into(),
+                external_user_id: "gh-123".into(),
+                external_handle: None,
+                email: None,
+                verified: true,
+            })
+            .unwrap();
+        let other = store
+            .ensure_principal(EnsurePrincipalInput {
+                kind: PrincipalKind::Human,
+                handle: "other-user".into(),
+                display_name: "Other".into(),
+                owner_principal_id: None,
+                color: None,
+            })
+            .unwrap();
         assert!(
             store
                 .link_external_identity(LinkExternalIdentityInput {
-                    principal_id: mikel.id.clone(),
+                    principal_id: other.id,
                     provider: "github".into(),
                     external_user_id: "gh-123".into(),
                     external_handle: None,
@@ -262,6 +283,7 @@ mod tests {
                     name: "Phase 2".into(),
                     description: String::new(),
                     root_path: None,
+                    git_remote: None,
                     code_mode: CodeMode::LocalGit,
                     inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
                 },
@@ -292,6 +314,8 @@ mod tests {
                 project_id: None,
                 session_id: None,
                 parent_session_id: None,
+                parent_credential_id: None,
+                policy_json: None,
                 sliding_ttl_secs: 3600,
                 idle_expires_at_ms: now + 3_600_000,
                 absolute_expires_at_ms: now + 86_400_000,
@@ -334,6 +358,9 @@ mod tests {
                 user_code: "ABCD-EFGH".into(),
                 client_name: "estado-cli".into(),
                 scopes: vec!["project:read".into()],
+                grant_kind: "user_device".into(),
+                action_hint: None,
+                policy_json: None,
                 interval_secs: 5,
                 expires_at_ms: now + 600_000,
             })
@@ -488,5 +515,229 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn migration_0004_preserves_existing_rows_and_supports_spawner_cascade_revoke() {
+        use estado_core::clock;
+        use estado_core::identity::{CredentialKind, SpawnerPolicy};
+        use estado_core::storage::{
+            CreateCredentialInput, CreateDeviceCodeInput, IdentityStore, UpdateProjectPatch,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy_v3.db");
+        let now = clock::now_ms();
+
+        // Simulate an existing v3 SQLite DB (migrations 1..=3 applied) with existing rows
+        // including a pairing_code referencing a credential (FK test!).
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version INTEGER PRIMARY KEY,
+                     name TEXT NOT NULL,
+                     applied_at_ms INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+                .unwrap();
+            conn.execute_batch(include_str!("../migrations/0002_phase2_identity_party.sql"))
+                .unwrap();
+            conn.execute_batch(include_str!("../migrations/0003_awaiting_approval.sql"))
+                .unwrap();
+            for (v, name) in [
+                (1i64, "0001_init"),
+                (2, "0002_phase2_identity_party"),
+                (3, "0003_awaiting_approval"),
+            ] {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![v, name, now],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO principals (id, kind, handle, display_name, active, created_at_ms, updated_at_ms)
+                 VALUES ('pri_human', 'human', 'mikel', 'Mikel', 1, ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO credentials (
+                    id, principal_id, kind, token_prefix, token_hash, name, scopes_json,
+                    sliding_ttl_secs, idle_expires_at_ms, absolute_expires_at_ms, created_at_ms
+                 ) VALUES ('crd_existing', 'pri_human', 'user_device', 'est_u_old', X'AA11', 'old-laptop', '[\"project:read\"]', 3600, ?1, ?1, ?2)",
+                rusqlite::params![now + 3_600_000, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pairing_codes (
+                    code_hash, principal_id, created_by_cred_id, device_name, expires_at_ms, created_at_ms
+                 ) VALUES (X'BB22', 'pri_human', 'crd_existing', 'Phone', ?1, ?2)",
+                rusqlite::params![now + 300_000, now],
+            )
+            .unwrap();
+        }
+
+        // Opening SqliteStorage applies migration 0004 cleanly without losing existing rows.
+        let store = SqliteStorage::open(&db).unwrap();
+        let existing = store.get_credential("crd_existing").unwrap().unwrap();
+        assert_eq!(existing.name, "old-laptop");
+        assert_eq!(existing.parent_credential_id, None);
+        assert_eq!(existing.policy_json, None);
+
+        let human = store.get_principal(&estado_core::ids::PrincipalId("pri_human".into())).unwrap();
+        let actor = ActorContext::human(human.id.clone());
+
+        // Project.git_remote create & patch
+        let proj = store
+            .create_project(
+                &actor,
+                CreateProjectInput {
+                    slug: "repo-proj".into(),
+                    name: "Repo Proj".into(),
+                    description: String::new(),
+                    root_path: None,
+                    git_remote: Some("git@github.com:acme/estado.git".into()),
+                    code_mode: CodeMode::LocalGit,
+                    inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            proj.git_remote.as_deref(),
+            Some("git@github.com:acme/estado.git")
+        );
+        let updated = store
+            .update_project(
+                &actor,
+                &proj.id,
+                UpdateProjectPatch {
+                    git_remote: Some("https://github.com/acme/estado.git".into()),
+                    ..Default::default()
+                },
+                proj.version,
+            )
+            .unwrap();
+        assert_eq!(
+            updated.git_remote.as_deref(),
+            Some("https://github.com/acme/estado.git")
+        );
+
+        // Device code with grant_kind, action_hint, policy_json
+        let policy_val = serde_json::to_value(SpawnerPolicy::default()).unwrap();
+        store
+            .create_device_code(CreateDeviceCodeInput {
+                device_code_hash: b"spawner_dev_hash".to_vec(),
+                user_code: "SPWN-1234".into(),
+                client_name: "macbook".into(),
+                scopes: vec!["agent:enroll".into(), "project:read".into()],
+                grant_kind: "agent_spawner".into(),
+                action_hint: Some("enroll local coding agents".into()),
+                policy_json: Some(policy_val.clone()),
+                interval_secs: 5,
+                expires_at_ms: now + 600_000,
+            })
+            .unwrap();
+        let dc = store
+            .get_device_code_by_user_code("SPWN-1234")
+            .unwrap()
+            .unwrap();
+        assert_eq!(dc.grant_kind, "agent_spawner");
+        assert_eq!(
+            dc.action_hint.as_deref(),
+            Some("enroll local coding agents")
+        );
+        assert_eq!(dc.policy_json, Some(policy_val.clone()));
+
+        // AgentSpawner parent + 2 child AgentSession credentials + cascade revoke
+        let spawner = store
+            .create_credential(CreateCredentialInput {
+                principal_id: human.id.clone(),
+                owner_principal_id: None,
+                kind: CredentialKind::AgentSpawner,
+                token_prefix: "est_e_spwn".into(),
+                token_hash: b"spawner_tok_hash".to_vec(),
+                name: "macbook-spawner".into(),
+                scopes: vec!["agent:enroll".into(), "project:read".into()],
+                project_id: None,
+                session_id: None,
+                parent_session_id: None,
+                parent_credential_id: None,
+                policy_json: Some(policy_val),
+                sliding_ttl_secs: 90 * 86_400,
+                idle_expires_at_ms: now + 90 * 86_400_000,
+                absolute_expires_at_ms: now + 90 * 86_400_000,
+            })
+            .unwrap();
+        assert_eq!(spawner.kind, CredentialKind::AgentSpawner);
+
+        let agent = store
+            .ensure_principal(EnsurePrincipalInput {
+                kind: PrincipalKind::Agent,
+                handle: "mikel/claude-owl".into(),
+                display_name: "Claude Owl".into(),
+                owner_principal_id: Some(human.id.clone()),
+                color: None,
+            })
+            .unwrap();
+        let c1 = store
+            .create_credential(CreateCredentialInput {
+                principal_id: agent.id.clone(),
+                owner_principal_id: Some(human.id.clone()),
+                kind: CredentialKind::AgentSession,
+                token_prefix: "est_a_c1".into(),
+                token_hash: b"child1_hash".to_vec(),
+                name: "child-1".into(),
+                scopes: vec!["project:read".into(), "agent:work".into()],
+                project_id: Some(proj.id.clone()),
+                session_id: Some("s1".into()),
+                parent_session_id: None,
+                parent_credential_id: Some(spawner.id.clone()),
+                policy_json: None,
+                sliding_ttl_secs: 3600,
+                idle_expires_at_ms: now + 3_600_000,
+                absolute_expires_at_ms: now + 3_600_000,
+            })
+            .unwrap();
+        let c2 = store
+            .create_credential(CreateCredentialInput {
+                principal_id: agent.id.clone(),
+                owner_principal_id: Some(human.id.clone()),
+                kind: CredentialKind::AgentSession,
+                token_prefix: "est_a_c2".into(),
+                token_hash: b"child2_hash".to_vec(),
+                name: "child-2".into(),
+                scopes: vec!["project:read".into(), "agent:work".into()],
+                project_id: Some(proj.id.clone()),
+                session_id: Some("s2".into()),
+                parent_session_id: None,
+                parent_credential_id: Some(spawner.id.clone()),
+                policy_json: None,
+                sliding_ttl_secs: 3600,
+                idle_expires_at_ms: now + 3_600_000,
+                absolute_expires_at_ms: now + 3_600_000,
+            })
+            .unwrap();
+        assert_eq!(
+            store.count_active_child_credentials(&spawner.id, now).unwrap(),
+            2
+        );
+
+        let revoked_ids = store
+            .revoke_child_credentials(&spawner.id, &human.id, now)
+            .unwrap();
+        assert_eq!(revoked_ids.len(), 2);
+        assert!(revoked_ids.contains(&c1.id));
+        assert!(revoked_ids.contains(&c2.id));
+        assert_eq!(
+            store.count_active_child_credentials(&spawner.id, now).unwrap(),
+            0
+        );
+        assert!(store.authenticate_token(b"child1_hash", now).unwrap().is_none());
+        assert!(store.authenticate_token(b"child2_hash", now).unwrap().is_none());
     }
 }

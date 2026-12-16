@@ -7,6 +7,7 @@ use crate::identity::{
     DeviceCodeRecord, DeviceCodeStatus, EntityParticipant, ExternalIdentity, InboxItem, InboxTier,
     InviteRecord, OAuthStateRecord, ParticipantRole, PasskeyCredential, PoolMode, PresenceState,
     ProjectAgent, ProjectMembership, ProjectRole, QuotaState, ServerRole,
+    default_device_grant_kind,
 };
 use crate::ids::{MessageId, PrincipalId, ProjectId, TaskId, ThreadId};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,10 @@ pub struct CreateCredentialInput {
     pub project_id: Option<ProjectId>,
     pub session_id: Option<String>,
     pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub parent_credential_id: Option<String>,
+    #[serde(default)]
+    pub policy_json: Option<serde_json::Value>,
     pub sliding_ttl_secs: i64,
     pub idle_expires_at_ms: i64,
     pub absolute_expires_at_ms: i64,
@@ -56,6 +61,12 @@ pub struct CreateDeviceCodeInput {
     pub user_code: String,
     pub client_name: String,
     pub scopes: Vec<String>,
+    #[serde(default = "default_device_grant_kind")]
+    pub grant_kind: String,
+    #[serde(default)]
+    pub action_hint: Option<String>,
+    #[serde(default)]
+    pub policy_json: Option<serde_json::Value>,
     pub interval_secs: i64,
     pub expires_at_ms: i64,
 }
@@ -206,6 +217,24 @@ pub trait IdentityStore: Send + Sync {
         revoked_by: &PrincipalId,
         now_ms: i64,
     ) -> StorageResult<usize>;
+    fn count_active_child_credentials(
+        &self,
+        parent_credential_id: &str,
+        now_ms: i64,
+    ) -> StorageResult<u32>;
+    fn revoke_child_credentials(
+        &self,
+        parent_credential_id: &str,
+        revoked_by: &PrincipalId,
+        now_ms: i64,
+    ) -> StorageResult<Vec<String>>;
+    fn revoke_project_agent_credentials(
+        &self,
+        project_id: &ProjectId,
+        principal_id: &PrincipalId,
+        revoked_by: &PrincipalId,
+        now_ms: i64,
+    ) -> StorageResult<Vec<String>>;
 
     fn create_pairing_code(
         &self,
@@ -236,6 +265,13 @@ pub trait IdentityStore: Send + Sync {
     ) -> StorageResult<InviteRecord>;
 
     fn create_device_code(&self, input: CreateDeviceCodeInput) -> StorageResult<DeviceCodeRecord>;
+    fn get_device_code_by_user_code(&self, user_code: &str)
+    -> StorageResult<Option<DeviceCodeRecord>>;
+    fn update_device_code_policy(
+        &self,
+        user_code: &str,
+        policy_json: Option<serde_json::Value>,
+    ) -> StorageResult<()>;
     fn decide_device_code(
         &self,
         user_code: &str,

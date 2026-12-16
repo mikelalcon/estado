@@ -4,6 +4,7 @@
 
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
+use crate::revocation::StreamCloseReason;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -16,13 +17,14 @@ use estado_core::domain::{
     QuestionState, Room, SubscriptionState, Thread, ThreadSubscription,
 };
 use estado_core::identity::{
-    CredentialKind, InboxItem, InboxTier, resolve_handle_shorthand,
+    CredentialKind, DeliveryMode, InboxItem, InboxTier, PresenceState, QuotaState,
+    resolve_handle_shorthand,
 };
 use estado_core::ids::{EpicId, MessageId, PrincipalId, ProjectId, QuestionId, RoomId, TaskId, ThreadId};
 use estado_core::rbac::Action;
 use estado_core::storage::{
     AskQuestionInput, CreateRoomInput, EnqueueInboxInput, PostMessageInput, PromoteMessageResult,
-    RecordApprovalInput,
+    RecordApprovalInput, UpsertTelemetryInput,
 };
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
@@ -953,9 +955,7 @@ async fn record_approval(
     let kind = EntityKind::from_str(&entity_kind).map_err(ApiError::BadRequest)?;
     let pid = ProjectId(project_id);
     let actor = auth.actor_context();
-    let action = if auth.principal.kind == PrincipalKind::Human
-        && req.verdict == ApprovalVerdict::Approved
-    {
+    let action = if auth.is_human() && req.verdict == ApprovalVerdict::Approved {
         Action::HumanApprovalSignOff
     } else {
         Action::SubmitReviewVerdict
@@ -1147,9 +1147,17 @@ impl Stream for SseChannelStream {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct EventsStreamQuery {
     project_id: Option<String>,
+    #[serde(default)]
+    undelivered_only: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct AgentStreamQuery {
+    #[serde(default)]
+    undelivered_only: bool,
 }
 
 async fn events_stream(
@@ -1168,13 +1176,21 @@ async fn events_stream(
             .await?;
     }
 
-    Ok(spawn_inbox_sse_stream(state, auth, project_id, true))
+    Ok(spawn_inbox_sse_stream(
+        state,
+        auth,
+        project_id,
+        true,
+        query.undelivered_only,
+        false,
+    ))
 }
 
 async fn agent_me_stream(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(project_id): Path<String>,
+    Query(query): Query<AgentStreamQuery>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     if auth.principal.kind != PrincipalKind::Agent {
         return Err(ApiError::Forbidden(
@@ -1196,21 +1212,88 @@ async fn agent_me_stream(
         })
         .await?;
 
-    Ok(spawn_inbox_sse_stream(state, auth, Some(pid), true))
+    Ok(spawn_inbox_sse_stream(
+        state,
+        auth,
+        Some(pid),
+        true,
+        query.undelivered_only,
+        true,
+    ))
+}
+
+async fn refresh_agent_listening_telemetry(
+    state: &AppState,
+    principal_id: &PrincipalId,
+    project_id: &ProjectId,
+) {
+    let pid = principal_id.clone();
+    let proj = project_id.clone();
+    let store = Arc::clone(&state.storage);
+    let _ = tokio::task::spawn_blocking(move || {
+        let existing = store
+            .list_telemetry(&proj)
+            .ok()
+            .and_then(|list| list.into_iter().find(|t| t.principal_id == pid));
+        let delivery_mode = store
+            .get_project_agent(&proj, &pid)
+            .ok()
+            .flatten()
+            .map(|a| a.delivery_mode)
+            .or_else(|| existing.as_ref().map(|t| t.delivery_mode))
+            .unwrap_or(DeliveryMode::Push);
+        let input = match existing {
+            Some(prev) => UpsertTelemetryInput {
+                principal_id: pid,
+                project_id: proj,
+                presence_state: PresenceState::Listening,
+                delivery_mode,
+                short_term_pct: prev.short_term_pct,
+                short_term_resets_at_ms: prev.short_term_resets_at_ms,
+                long_term_pct: prev.long_term_pct,
+                long_term_resets_at_ms: prev.long_term_resets_at_ms,
+                quota_state: prev.quota_state,
+                current_task_id: prev.current_task_id,
+                approval_summary: prev.approval_summary,
+                approval_since_ms: prev.approval_since_ms,
+                approval_source: prev.approval_source,
+            },
+            None => UpsertTelemetryInput {
+                principal_id: pid,
+                project_id: proj,
+                presence_state: PresenceState::Listening,
+                delivery_mode,
+                short_term_pct: None,
+                short_term_resets_at_ms: None,
+                long_term_pct: None,
+                long_term_resets_at_ms: None,
+                quota_state: QuotaState::Unknown,
+                current_task_id: None,
+                approval_summary: None,
+                approval_since_ms: None,
+                approval_source: None,
+            },
+        };
+        let _ = store.upsert_telemetry(input);
+    })
+    .await;
 }
 
 /// Build a principal-scoped, backfill-then-tail SSE stream wired to `RevocationRegistry`.
 ///
 /// Guarantees:
 /// 1. Subscribes to `inbox_notifier` BEFORE initial backfill query (zero missed events).
-/// 2. Deduplicates emitted items by `item.id` across backfill + live wakeups.
-/// 3. Terminates cleanly in `<50ms` the instant `RevocationRegistry` revokes the credential,
-///    principal, or project membership.
+/// 2. Deduplicates emitted items by `item.id` across backfill + live wakeups (and supports
+///    `undelivered_only` across reconnects).
+/// 3. Terminates cleanly in `<50ms` with distinct `revoked` vs `server_shutdown` events.
+/// 4. Refreshes `PresenceState::Listening` telemetry on connect and every 30s for agent streams.
 fn spawn_inbox_sse_stream(
     state: AppState,
     auth: AuthContext,
     project_id: Option<ProjectId>,
     mark_delivered: bool,
+    undelivered_only: bool,
+    refresh_agent_presence: bool,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx_out) = mpsc::channel::<Result<Event, Infallible>>(64);
 
@@ -1224,6 +1307,11 @@ fn spawn_inbox_sse_stream(
     let principal_id = auth.principal.id;
 
     tokio::spawn(async move {
+        // Immediately mark agent Listening on stream connect.
+        if refresh_agent_presence && let Some(ref pid) = project_id {
+            refresh_agent_listening_telemetry(&state, &principal_id, pid).await;
+        }
+
         // Send an initial SSE comment so HTTP clients see headers flushed immediately.
         if tx
             .send(Ok(Event::default().comment("connected")))
@@ -1241,6 +1329,7 @@ fn spawn_inbox_sse_stream(
             &principal_id,
             project_id.as_ref(),
             mark_delivered,
+            undelivered_only,
             &mut seen_ids,
             &tx,
         )
@@ -1249,21 +1338,37 @@ fn spawn_inbox_sse_stream(
             return;
         }
 
+        let mut presence_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        presence_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
             tokio::select! {
                 biased;
 
-                _ = guard.revoked() => {
-                    let _ = tx.try_send(Ok(
-                        Event::default()
+                reason = guard.wait_closed() => {
+                    let ev = match reason {
+                        StreamCloseReason::ServerShutdown => Event::default()
+                            .event("server_shutdown")
+                            .data(r#"{"reason":"server_shutdown"}"#),
+                        StreamCloseReason::Revoked | StreamCloseReason::Open => Event::default()
                             .event("revoked")
                             .data(r#"{"reason":"revoked"}"#),
-                    ));
+                    };
+                    let _ = tx.try_send(Ok(ev));
                     break;
                 }
 
                 _ = tx.closed() => {
                     break;
+                }
+
+                _ = presence_interval.tick(), if refresh_agent_presence => {
+                    if let Some(ref pid) = project_id {
+                        refresh_agent_listening_telemetry(&state, &principal_id, pid).await;
+                    }
                 }
 
                 recv = notif_rx.recv() => {
@@ -1274,6 +1379,7 @@ fn spawn_inbox_sse_stream(
                                 &principal_id,
                                 project_id.as_ref(),
                                 mark_delivered,
+                                undelivered_only,
                                 &mut seen_ids,
                                 &tx,
                             ).await {
@@ -1301,6 +1407,7 @@ async fn flush_pending_inbox(
     principal_id: &PrincipalId,
     project_id: Option<&ProjectId>,
     mark_delivered: bool,
+    undelivered_only: bool,
     seen_ids: &mut HashSet<String>,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> bool {
@@ -1317,11 +1424,15 @@ async fn flush_pending_inbox(
         _ => return true,
     };
 
-    // Emit in chronological order and skip anything already streamed.
+    // Emit in chronological order and skip anything already streamed (or already delivered when requested).
     items.sort_by_key(|i| i.created_at_ms);
     let mut newly_delivered: Vec<String> = Vec::new();
 
     for item in items {
+        if undelivered_only && item.delivered_at_ms.is_some() {
+            seen_ids.insert(item.id);
+            continue;
+        }
         if !seen_ids.insert(item.id.clone()) {
             continue;
         }

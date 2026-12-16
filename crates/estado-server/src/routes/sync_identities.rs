@@ -63,7 +63,7 @@ pub fn router() -> Router<AppState> {
 }
 
 fn ensure_human(auth: &AuthContext, msg: &str) -> ApiResult<()> {
-    if auth.principal.kind != PrincipalKind::Human || auth.credential.kind.is_agent_token() {
+    if !auth.is_human() {
         return Err(ApiError::Forbidden(msg.into()));
     }
     Ok(())

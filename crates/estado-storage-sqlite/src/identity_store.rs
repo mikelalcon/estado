@@ -57,9 +57,19 @@ fn row_to_passkey(r: &Row<'_>) -> rusqlite::Result<PasskeyCredential> {
     })
 }
 
+fn parse_optional_json(raw: Option<String>) -> rusqlite::Result<Option<serde_json::Value>> {
+    match raw {
+        Some(s) => serde_json::from_str(&s).map(Some).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        }),
+        None => Ok(None),
+    }
+}
+
 fn row_to_credential(r: &Row<'_>) -> rusqlite::Result<CredentialRecord> {
     let kind_s: String = r.get("kind")?;
     let scopes_s: String = r.get("scopes_json")?;
+    let policy_s: Option<String> = r.get("policy_json")?;
     Ok(CredentialRecord {
         id: r.get("id")?,
         principal_id: PrincipalId(r.get("principal_id")?),
@@ -73,6 +83,8 @@ fn row_to_credential(r: &Row<'_>) -> rusqlite::Result<CredentialRecord> {
         project_id: r.get::<_, Option<String>>("project_id")?.map(ProjectId),
         session_id: r.get("session_id")?,
         parent_session_id: r.get("parent_session_id")?,
+        parent_credential_id: r.get("parent_credential_id")?,
+        policy_json: parse_optional_json(policy_s)?,
         sliding_ttl_secs: r.get("sliding_ttl_secs")?,
         idle_expires_at_ms: r.get("idle_expires_at_ms")?,
         absolute_expires_at_ms: r.get("absolute_expires_at_ms")?,
@@ -107,10 +119,14 @@ fn row_to_invite(r: &Row<'_>) -> rusqlite::Result<InviteRecord> {
 fn row_to_device_code(r: &Row<'_>) -> rusqlite::Result<DeviceCodeRecord> {
     let status_s: String = r.get("status")?;
     let scopes_s: String = r.get("scopes_json")?;
+    let policy_s: Option<String> = r.get("policy_json")?;
     Ok(DeviceCodeRecord {
         user_code: r.get("user_code")?,
         client_name: r.get("client_name")?,
         scopes: parse_json_vec(&scopes_s)?,
+        grant_kind: r.get("grant_kind")?,
+        action_hint: r.get("action_hint")?,
+        policy_json: parse_optional_json(policy_s)?,
         status: parse_enum(&status_s)?,
         principal_id: r.get::<_, Option<String>>("principal_id")?.map(PrincipalId),
         interval_secs: r.get("interval_secs")?,
@@ -537,18 +553,25 @@ impl IdentityStore for SqliteStorage {
         let now_ms = clock::now_ms();
         let id = format!("crd_{}", ulid::Ulid::new());
         let scopes_json = to_json_str(&input.scopes)?;
+        let policy_json = input
+            .policy_json
+            .as_ref()
+            .map(to_json_str)
+            .transpose()?;
         self.inner.pool.write_tx(|tx| {
             tx.execute(
                 "INSERT INTO credentials (
                     id, principal_id, owner_principal_id, kind, token_prefix, token_hash,
                     name, scopes_json, project_id, session_id, parent_session_id,
+                    parent_credential_id, policy_json,
                     sliding_ttl_secs, idle_expires_at_ms, absolute_expires_at_ms,
                     last_used_at_ms, revoked_at_ms, revoked_by, created_at_ms
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14,
-                    NULL, NULL, NULL, ?15
+                    ?12, ?13,
+                    ?14, ?15, ?16,
+                    NULL, NULL, NULL, ?17
                  )",
                 params![
                     id,
@@ -562,6 +585,8 @@ impl IdentityStore for SqliteStorage {
                     input.project_id.as_ref().map(|p| p.0.as_str()),
                     input.session_id,
                     input.parent_session_id,
+                    input.parent_credential_id,
+                    policy_json,
                     input.sliding_ttl_secs,
                     input.idle_expires_at_ms,
                     input.absolute_expires_at_ms,
@@ -716,6 +741,84 @@ impl IdentityStore for SqliteStorage {
         })
     }
 
+    fn count_active_child_credentials(
+        &self,
+        parent_credential_id: &str,
+        now_ms: i64,
+    ) -> StorageResult<u32> {
+        self.inner.pool.read(|conn| {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM credentials
+                     WHERE parent_credential_id = ?1
+                       AND revoked_at_ms IS NULL
+                       AND idle_expires_at_ms > ?2
+                       AND absolute_expires_at_ms > ?2",
+                    params![parent_credential_id, now_ms],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            Ok(n.max(0) as u32)
+        })
+    }
+
+    fn revoke_child_credentials(
+        &self,
+        parent_credential_id: &str,
+        revoked_by: &PrincipalId,
+        now_ms: i64,
+    ) -> StorageResult<Vec<String>> {
+        self.inner.pool.write_tx(|tx| {
+            let mut st = tx
+                .prepare(
+                    "UPDATE credentials
+                     SET revoked_at_ms = ?2, revoked_by = ?3
+                     WHERE parent_credential_id = ?1 AND revoked_at_ms IS NULL
+                     RETURNING id",
+                )
+                .map_err(map_sql_err)?;
+            let ids = st
+                .query_map(params![parent_credential_id, now_ms, revoked_by.0], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            Ok(ids)
+        })
+    }
+
+    fn revoke_project_agent_credentials(
+        &self,
+        project_id: &ProjectId,
+        principal_id: &PrincipalId,
+        revoked_by: &PrincipalId,
+        now_ms: i64,
+    ) -> StorageResult<Vec<String>> {
+        self.inner.pool.write_tx(|tx| {
+            let mut st = tx
+                .prepare(
+                    "UPDATE credentials
+                     SET revoked_at_ms = ?3, revoked_by = ?4
+                     WHERE project_id = ?1
+                       AND principal_id = ?2
+                       AND kind IN ('agent_session', 'subagent_ro')
+                       AND revoked_at_ms IS NULL
+                     RETURNING id",
+                )
+                .map_err(map_sql_err)?;
+            let ids = st
+                .query_map(
+                    params![project_id.0, principal_id.0, now_ms, revoked_by.0],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            Ok(ids)
+        })
+    }
+
     fn create_pairing_code(
         &self,
         code_hash: &[u8],
@@ -851,17 +954,31 @@ impl IdentityStore for SqliteStorage {
     fn create_device_code(&self, input: CreateDeviceCodeInput) -> StorageResult<DeviceCodeRecord> {
         let now_ms = clock::now_ms();
         let scopes_json = to_json_str(&input.scopes)?;
+        let policy_json = input
+            .policy_json
+            .as_ref()
+            .map(to_json_str)
+            .transpose()?;
+        let grant_kind = if input.grant_kind.trim().is_empty() {
+            "user_device".to_string()
+        } else {
+            input.grant_kind
+        };
         self.inner.pool.write_tx(|tx| {
             tx.execute(
                 "INSERT INTO device_codes (
-                    device_code_hash, user_code, client_name, scopes_json, status,
+                    device_code_hash, user_code, client_name, scopes_json,
+                    grant_kind, action_hint, policy_json, status,
                     principal_id, interval_secs, last_polled_at_ms, expires_at_ms, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, 'pending', NULL, ?5, NULL, ?6, ?7)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, ?8, NULL, ?9, ?10)",
                 params![
                     input.device_code_hash,
                     input.user_code,
                     input.client_name,
                     scopes_json,
+                    grant_kind,
+                    input.action_hint,
+                    policy_json,
                     input.interval_secs,
                     input.expires_at_ms,
                     now_ms,
@@ -874,6 +991,37 @@ impl IdentityStore for SqliteStorage {
                 row_to_device_code,
             )
             .map_err(map_sql_err)
+        })
+    }
+
+    fn get_device_code_by_user_code(
+        &self,
+        user_code: &str,
+    ) -> StorageResult<Option<DeviceCodeRecord>> {
+        self.inner.pool.read(|conn| {
+            conn.query_row(
+                "SELECT * FROM device_codes WHERE user_code = ?1",
+                [user_code],
+                row_to_device_code,
+            )
+            .optional()
+            .map_err(map_sql_err)
+        })
+    }
+
+    fn update_device_code_policy(
+        &self,
+        user_code: &str,
+        policy_json: Option<serde_json::Value>,
+    ) -> StorageResult<()> {
+        let serialized = policy_json.as_ref().map(to_json_str).transpose()?;
+        self.inner.pool.write_tx(|tx| {
+            tx.execute(
+                "UPDATE device_codes SET policy_json = ?2 WHERE user_code = ?1 AND status = 'pending'",
+                params![user_code, serialized],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
         })
     }
 

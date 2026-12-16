@@ -149,12 +149,13 @@ function buildConnectInstructions(params: {
   const { serverUrl, projectId, projectName, handle, token, tool, deliveryMode } =
     params;
 
-  const connectCmd = `estado-v2 connect --server ${serverUrl} --project ${projectId} --token ${token} --delivery ${deliveryMode}`;
+  const loginCmd = `estado-v2 login ${serverUrl}`;
   const cleanTool = tool.trim();
-  const localJoinCmd =
+  const autoJoinCmd =
     cleanTool && cleanTool !== "custom"
       ? `estado-v2 join --tool ${cleanTool}`
       : "estado-v2 join";
+  const envTokenCmd = `ESTADO_AGENT_TOKEN=${token} ESTADO_URL=${serverUrl} ESTADO_PROJECT=${projectId} estado-v2 next`;
 
   const startSteps: StartWorkStep[] =
     deliveryMode === "push"
@@ -202,8 +203,8 @@ function buildConnectInstructions(params: {
           : "2) Pull work with: estado-v2 next (or listen with: estado-v2 wait)";
 
   const agentPrompt = [
-    `Join Estado v2 project "${projectName || projectId}" as @${handle}:`,
-    `1) Run: ${connectCmd}`,
+    `Work in Estado v2 project "${projectName || projectId}" as @${handle}:`,
+    `1) Run: ${envTokenCmd}`,
     promptStep2,
     `3) Log updates with estado-v2 start / progress / checkpoint / done / ask.`,
   ].join("\n");
@@ -211,8 +212,9 @@ function buildConnectInstructions(params: {
   const startCommandsCopy = startSteps.map((s) => s.command).join("\n");
 
   return {
-    connectCmd,
-    localJoinCmd,
+    loginCmd,
+    autoJoinCmd,
+    envTokenCmd,
     startSteps,
     startCommandsCopy,
     agentPrompt,
@@ -507,13 +509,30 @@ export function PartyDrawer({
       {/* Body */}
       <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
         <div className="rounded-md border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
-          Local agents on this machine auto-connect with{" "}
+          Login once per machine with{" "}
           <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-emerald-300">
+            estado-v2 login &lt;server-url&gt;
+          </code>{" "}
+          (local or remote). Agents then auto-join automatically on their first
+          command (
+          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
             estado-v2 join
           </code>{" "}
-          (no tokens needed). Use{" "}
-          <strong className="font-medium text-zinc-200">+ Add Agent</strong>{" "}
-          for remote machines or explicit BYOA tokens.
+          /{" "}
+          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
+            next
+          </code>{" "}
+          /{" "}
+          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
+            wait
+          </code>
+          ) — zero token copy-paste! Use{" "}
+          <strong className="font-medium text-zinc-200">+ Add Agent</strong> for
+          CI, untrusted containers, or pre-minted{" "}
+          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
+            est_a_
+          </code>{" "}
+          tokens.
         </div>
 
         {error && (
@@ -562,14 +581,14 @@ export function PartyDrawer({
                   One-time token (save now — won&apos;t be shown again):
                 </p>
 
-                {/* Step 1: 1-line CLI connect */}
+                {/* Step 1: Pre-minted CI / Container command */}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                    <span>1. Connect (1-line CLI command)</span>
+                    <span>1. CI / Container (pre-minted est_a_ token)</span>
                     <button
                       type="button"
                       onClick={() =>
-                        void copyToClipboard("minted-connect", guide.connectCmd)
+                        void copyToClipboard("minted-connect", guide.envTokenCmd)
                       }
                       className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200"
                     >
@@ -587,7 +606,7 @@ export function PartyDrawer({
                     </button>
                   </div>
                   <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-[10px] text-emerald-300">
-                    {guide.connectCmd}
+                    {guide.envTokenCmd}
                   </pre>
                 </div>
 
@@ -696,7 +715,7 @@ export function PartyDrawer({
           >
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-zinc-100">
-                Add BYOA Agent
+                Pre-Mint Agent Token (CI / Containers)
               </span>
               <button
                 type="button"
@@ -706,6 +725,12 @@ export function PartyDrawer({
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
+            <p className="text-[10px] leading-snug text-zinc-500">
+              For CI pipelines, untrusted containers, or headless runners where
+              machine login isn&apos;t used. Regular dev machines auto-join
+              after{" "}
+              <code className="font-mono text-zinc-300">estado-v2 login</code>.
+            </p>
 
             <div className="grid grid-cols-2 gap-2">
               <div className="space-y-1">
@@ -954,8 +979,12 @@ export function PartyDrawer({
               No active agents joined
             </div>
             <p className="mt-1 text-[11px] text-zinc-500">
-              Add your first BYOA agent to mint a scoped token and start
-              dispatching work.
+              Run{" "}
+              <code className="font-mono text-zinc-300">
+                estado-v2 login {serverOrigin}
+              </code>{" "}
+              on any machine to let agents auto-join on first command, or
+              pre-mint a scoped token for CI/containers.
             </p>
             {!showAddForm && (
               <button
@@ -1157,25 +1186,23 @@ export function PartyDrawer({
                       tool: agent.tool || "custom",
                       deliveryMode: delivery,
                     });
-                    const localCopyKey = `local-${agent.principal_id}`;
-                    const connectCopyKey = `connect-${agent.principal_id}`;
+                    const loginCopyKey = `login-${agent.principal_id}`;
+                    const autoJoinCopyKey = `autojoin-${agent.principal_id}`;
+                    const envTokenCopyKey = `envtoken-${agent.principal_id}`;
                     const promptCopyKey = `prompt-${agent.principal_id}`;
                     return (
                       <div className="space-y-2 rounded-md border border-zinc-800 bg-zinc-950/90 p-2.5 text-[11px]">
                         <div className="space-y-1">
                           <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                            <span>Local (same machine, zero-token)</span>
+                            <span>1. Login once per machine (local or remote)</span>
                             <button
                               type="button"
                               onClick={() =>
-                                void copyToClipboard(
-                                  localCopyKey,
-                                  g.localJoinCmd,
-                                )
+                                void copyToClipboard(loginCopyKey, g.loginCmd)
                               }
                               className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200"
                             >
-                              {copiedField === localCopyKey ? (
+                              {copiedField === loginCopyKey ? (
                                 <>
                                   <Check className="h-2.5 w-2.5" />
                                   Copied
@@ -1189,24 +1216,55 @@ export function PartyDrawer({
                             </button>
                           </div>
                           <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1 font-mono text-[10px] text-emerald-300">
-                            {g.localJoinCmd}
+                            {g.loginCmd}
                           </pre>
                         </div>
 
                         <div className="space-y-1">
                           <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-                            <span>Remote / BYOA token</span>
+                            <span>2. Auto-join on first command (zero tokens)</span>
                             <button
                               type="button"
                               onClick={() =>
                                 void copyToClipboard(
-                                  connectCopyKey,
-                                  g.connectCmd,
+                                  autoJoinCopyKey,
+                                  g.autoJoinCmd,
+                                )
+                              }
+                              className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200"
+                            >
+                              {copiedField === autoJoinCopyKey ? (
+                                <>
+                                  <Check className="h-2.5 w-2.5" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-2.5 w-2.5" />
+                                  Copy
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1 font-mono text-[10px] text-zinc-200">
+                            {g.autoJoinCmd}
+                          </pre>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                            <span>CI / untrusted container (pre-minted est_a_)</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void copyToClipboard(
+                                  envTokenCopyKey,
+                                  g.envTokenCmd,
                                 )
                               }
                               className="inline-flex items-center gap-1 text-zinc-300 hover:text-zinc-100"
                             >
-                              {copiedField === connectCopyKey ? (
+                              {copiedField === envTokenCopyKey ? (
                                 <>
                                   <Check className="h-2.5 w-2.5 text-emerald-400" />
                                   Copied
@@ -1220,7 +1278,7 @@ export function PartyDrawer({
                             </button>
                           </div>
                           <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded border border-zinc-800/80 bg-zinc-900/70 px-2 py-1 font-mono text-[10px] text-zinc-300">
-                            {g.connectCmd}
+                            {g.envTokenCmd}
                           </pre>
                         </div>
 

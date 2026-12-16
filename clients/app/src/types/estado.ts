@@ -187,6 +187,7 @@ export interface Project {
   name: string;
   description: string;
   root_path: string | null;
+  git_remote?: string | null;
   code_mode: CodeMode;
   paused: boolean;
   paused_reason: string | null;
@@ -597,9 +598,32 @@ export type CredentialKind =
   | "local_auto"
   | "web_session"
   | "user_device"
+  | "agent_spawner"
   | "agent_session"
   | "agent_pat"
   | "subagent_ro";
+
+export interface SpawnerPolicy {
+  allowed_roles: AgentRoleProfile[];
+  allowed_pools: PoolMode[];
+  max_session_ttl_secs: number;
+  max_active_sessions: number;
+}
+
+export type DeviceGrantKind =
+  | "agent_spawner"
+  | "human_step_up"
+  | "user_device";
+
+export interface DeviceCodeInfo {
+  user_code: string;
+  client_name: string;
+  grant_kind: DeviceGrantKind;
+  action_hint: string | null;
+  policy: SpawnerPolicy | null;
+  status: "pending" | "approved" | "denied" | "expired" | string;
+  expires_at_ms: number;
+}
 
 export interface CredentialRecord {
   id: string;
@@ -612,6 +636,8 @@ export interface CredentialRecord {
   project_id: string | null;
   session_id: string | null;
   parent_session_id: string | null;
+  parent_credential_id?: string | null;
+  policy_json?: SpawnerPolicy | null;
   sliding_ttl_secs: number;
   idle_expires_at_ms: number;
   absolute_expires_at_ms: number;
@@ -629,6 +655,7 @@ export interface MintAgentTokenResponse {
 export interface RevokeCredentialResponse {
   revoked: boolean;
   closed_streams: number;
+  revoked_children?: number;
 }
 
 export interface InviteRecord {

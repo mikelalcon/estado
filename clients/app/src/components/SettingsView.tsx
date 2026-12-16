@@ -14,6 +14,7 @@ import {
   FolderGit2,
   GitBranch,
   KeyRound,
+  Laptop,
   Link2,
   Loader2,
   Lock,
@@ -624,8 +625,13 @@ export function SettingsView({
     try {
       const res = await transport.revokeCredential(cred.id);
       await loadCredentials();
+      const revokedChildren = res.revoked_children ?? 0;
+      const cascadeNote =
+        cred.kind === "agent_spawner" || revokedChildren > 0
+          ? `, cascade-revoked ${revokedChildren} child agent session${revokedChildren === 1 ? "" : "s"}`
+          : "";
       setNotice(
-        `Revoked "${cred.name}" (${cred.token_prefix}…) — instant SSE teardown closed ${res.closed_streams} live stream${res.closed_streams === 1 ? "" : "s"}.`,
+        `Revoked "${cred.name}" (${cred.token_prefix}…)${cascadeNote} — instant SSE teardown closed ${res.closed_streams} live stream${res.closed_streams === 1 ? "" : "s"}.`,
       );
     } catch (err) {
       setError(
@@ -915,6 +921,16 @@ export function SettingsView({
   );
   const activeCredentials = credentials.filter((c) => !c.revoked_at_ms);
   const revokedCredentials = credentials.filter((c) => Boolean(c.revoked_at_ms));
+  const activeChildCountByParent = activeCredentials.reduce((acc, cred) => {
+    if (cred.kind === "agent_session" && cred.parent_credential_id) {
+      acc.set(
+        cred.parent_credential_id,
+        (acc.get(cred.parent_credential_id) ?? 0) + 1,
+      );
+    }
+    return acc;
+  }, new Map<string, number>());
+  const credentialNameById = new Map(credentials.map((c) => [c.id, c.name]));
 
   const subTabs: Array<{
     key: SettingsSection;
@@ -2475,9 +2491,10 @@ export function SettingsView({
                 Credentials &amp; Agent Tokens
               </h1>
               <p className="mt-0.5 text-xs text-zinc-500">
-                Mint scoped `est_a_` tokens for BYOA agents or read-only
-                subagents. Revoking a credential immediately tears down live SSE
-                streams.
+                Manage logged-in CLI Machine Spawners (`est_e_`), active agent
+                sessions (`est_a_`), and pre-minted CI/subagent tokens. Revoking
+                a Machine Spawner cascade-kills all its child agent sessions and
+                immediately closes their live SSE streams.
               </p>
             </div>
 
@@ -2587,46 +2604,91 @@ export function SettingsView({
                 </div>
               ) : (
                 <div className="divide-y divide-zinc-800/80 overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/25">
-                  {activeCredentials.map((cred) => (
-                    <div
-                      key={cred.id}
-                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-medium text-zinc-100">
-                            {cred.name}
-                          </span>
-                          <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.2 font-mono text-[10px] text-zinc-300">
-                            {cred.token_prefix}…
-                          </span>
-                          <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.2 font-mono text-[10px] text-indigo-300">
-                            {cred.kind}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 text-[10px] text-zinc-500">
-                          <span className="font-mono">
-                            scopes: {cred.scopes.join(", ") || "none"}
-                          </span>
-                          <span>
-                            · last used:{" "}
-                            {cred.last_used_at_ms
-                              ? formatRelativeTime(cred.last_used_at_ms)
-                              : "never"}
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={revokeBusyId === cred.id}
-                        onClick={() => void handleRevokeCredential(cred)}
-                        className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                  {activeCredentials.map((cred) => {
+                    const isSpawner = cred.kind === "agent_spawner";
+                    const activeChildren = isSpawner
+                      ? (activeChildCountByParent.get(cred.id) ?? 0)
+                      : 0;
+                    const parentName = cred.parent_credential_id
+                      ? credentialNameById.get(cred.parent_credential_id)
+                      : undefined;
+                    return (
+                      <div
+                        key={cred.id}
+                        className={`flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 ${
+                          isSpawner
+                            ? "border-l-2 border-l-emerald-400/80 bg-emerald-500/[0.04]"
+                            : ""
+                        }`}
                       >
-                        <Trash2 className="h-3 w-3" />
-                        {revokeBusyId === cred.id ? "Revoking..." : "Revoke"}
-                      </button>
-                    </div>
-                  ))}
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {isSpawner && (
+                              <Laptop className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            )}
+                            <span className="text-xs font-medium text-zinc-100">
+                              {cred.name}
+                            </span>
+                            <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.2 font-mono text-[10px] text-zinc-300">
+                              {cred.token_prefix}…
+                            </span>
+                            {isSpawner ? (
+                              <>
+                                <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-medium text-emerald-300">
+                                  Machine Spawner
+                                </span>
+                                <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.2 font-mono text-[10px] text-sky-300 tabular-nums">
+                                  {activeChildren} active agent session
+                                  {activeChildren === 1 ? "" : "s"}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.2 font-mono text-[10px] text-indigo-300">
+                                {cred.kind}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] text-zinc-500">
+                            <span className="font-mono">
+                              scopes: {cred.scopes.join(", ") || "none"}
+                            </span>
+                            {isSpawner && cred.policy_json && (
+                              <span className="font-mono text-zinc-400">
+                                · roles:{" "}
+                                {cred.policy_json.allowed_roles.join(", ")} ·
+                                pools:{" "}
+                                {cred.policy_json.allowed_pools.join(", ")}
+                              </span>
+                            )}
+                            {!isSpawner && parentName && (
+                              <span className="font-mono text-sky-300/80">
+                                · spawned by {parentName}
+                              </span>
+                            )}
+                            <span>
+                              · last used:{" "}
+                              {cred.last_used_at_ms
+                                ? formatRelativeTime(cred.last_used_at_ms)
+                                : "never"}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={revokeBusyId === cred.id}
+                          onClick={() => void handleRevokeCredential(cred)}
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          {revokeBusyId === cred.id
+                            ? "Revoking..."
+                            : isSpawner
+                              ? "Revoke Machine & Kill Sessions"
+                              : "Revoke"}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 

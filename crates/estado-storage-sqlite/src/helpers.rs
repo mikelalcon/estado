@@ -253,6 +253,7 @@ pub fn row_to_project(r: &Row<'_>) -> rusqlite::Result<Project> {
         name: r.get("name")?,
         description: r.get("description")?,
         root_path: r.get("root_path")?,
+        git_remote: r.get("git_remote")?,
         code_mode: parse_enum(&cm)?,
         paused: paused != 0,
         paused_reason: r.get("paused_reason")?,

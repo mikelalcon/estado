@@ -25,6 +25,7 @@ import type {
   CreatePairResponse,
   CredentialRecord,
   DeliveryMode,
+  DeviceCodeInfo,
   EntityKind,
   Epic,
   ExternalIdentitiesResponse,
@@ -59,6 +60,7 @@ import type {
   RunAnalystResponse,
   SearchHit,
   ServerRole,
+  SpawnerPolicy,
   StoredPolicyLayer,
   SyncProvider,
   Task,
@@ -346,6 +348,32 @@ export class DemoTransport implements EstadoTransport {
       created_at_ms: Date.now() - 240 * 3_600_000,
     },
     {
+      id: "cred_demo_spawner",
+      principal_id: DEMO_AUTH.principal.id,
+      owner_principal_id: DEMO_AUTH.principal.id,
+      kind: "agent_spawner",
+      token_prefix: "est_e_mac01a",
+      name: "macbook-pro.local",
+      scopes: ["project:read", "agent:enroll"],
+      project_id: null,
+      session_id: null,
+      parent_session_id: null,
+      parent_credential_id: null,
+      policy_json: {
+        allowed_roles: ["worker", "reviewer", "coordinator", "generalist"],
+        allowed_pools: ["owner_pool", "manual"],
+        max_session_ttl_secs: 43_200,
+        max_active_sessions: 10,
+      },
+      sliding_ttl_secs: 30 * 86_400,
+      idle_expires_at_ms: Date.now() + 30 * 86_400_000,
+      absolute_expires_at_ms: Date.now() + 90 * 86_400_000,
+      last_used_at_ms: Date.now() - 90_000,
+      revoked_at_ms: null,
+      revoked_by: null,
+      created_at_ms: Date.now() - 72 * 3_600_000,
+    },
+    {
       id: "cred_demo_owl",
       principal_id: "pr_agy_owl",
       owner_principal_id: DEMO_AUTH.principal.id,
@@ -356,6 +384,7 @@ export class DemoTransport implements EstadoTransport {
       project_id: "prj_estado_v2",
       session_id: "sess_owl_01",
       parent_session_id: null,
+      parent_credential_id: "cred_demo_spawner",
       sliding_ttl_secs: 14 * 86_400,
       idle_expires_at_ms: Date.now() + 14 * 86_400_000,
       absolute_expires_at_ms: Date.now() + 14 * 86_400_000,
@@ -558,6 +587,40 @@ export class DemoTransport implements EstadoTransport {
 
   async loginWithPasskey(): Promise<AuthMeResponse> {
     return DEMO_AUTH;
+  }
+
+  async getDeviceCodeInfo(userCode: string): Promise<DeviceCodeInfo> {
+    const normalized = userCode.trim().toUpperCase();
+    const isStepUp = normalized.startsWith("STEP");
+    return {
+      user_code: normalized || "DEMO-42AB",
+      client_name: "workstation.local (estado-v2 CLI)",
+      grant_kind: isStepUp ? "human_step_up" : "agent_spawner",
+      action_hint: isStepUp
+        ? "pause project estado-v2 (emergency brake)"
+        : null,
+      policy: isStepUp
+        ? null
+        : {
+            allowed_roles: ["worker", "reviewer", "coordinator", "generalist"],
+            allowed_pools: ["owner_pool", "manual"],
+            max_session_ttl_secs: 43_200,
+            max_active_sessions: 10,
+          },
+      status: "pending",
+      expires_at_ms: Date.now() + 5 * 60_000,
+    };
+  }
+
+  async approveDeviceCode(input: {
+    user_code: string;
+    approve: boolean;
+    policy?: SpawnerPolicy;
+  }): Promise<{ status: string; user_code: string }> {
+    return {
+      status: input.approve ? "approved" : "denied",
+      user_code: input.user_code,
+    };
   }
 
   async listProjects(): Promise<Project[]> {
@@ -1839,10 +1902,25 @@ export class DemoTransport implements EstadoTransport {
 
   async revokeCredential(id: string): Promise<RevokeCredentialResponse> {
     const cred = this.credentials.find((c) => c.id === id);
-    if (!cred) return { revoked: false, closed_streams: 0 };
-    cred.revoked_at_ms = Date.now();
+    if (!cred) return { revoked: false, closed_streams: 0, revoked_children: 0 };
+    const now = Date.now();
+    cred.revoked_at_ms = now;
     cred.revoked_by = DEMO_AUTH.principal.id;
-    return { revoked: true, closed_streams: 1 };
+    let revokedChildren = 0;
+    if (cred.kind === "agent_spawner") {
+      for (const child of this.credentials) {
+        if (child.parent_credential_id === cred.id && !child.revoked_at_ms) {
+          child.revoked_at_ms = now;
+          child.revoked_by = DEMO_AUTH.principal.id;
+          revokedChildren += 1;
+        }
+      }
+    }
+    return {
+      revoked: true,
+      closed_streams: 1 + revokedChildren,
+      revoked_children: revokedChildren,
+    };
   }
 
   async listHarnessPresets(projectId?: string): Promise<HarnessPresetInfo[]> {

@@ -67,7 +67,7 @@ async fn join_analyst(
     Path(project_id): Path<String>,
     Json(req): Json<JoinAnalystReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    if auth.principal.kind != PrincipalKind::Human || auth.credential.kind.is_agent_token() {
+    if !auth.is_human() {
         return Err(ApiError::Forbidden(
             "only human principals may join an analyst agent".into(),
         ));
@@ -168,6 +168,8 @@ async fn join_analyst(
                 project_id: Some(pid),
                 session_id: req.session_id,
                 parent_session_id: None,
+                parent_credential_id: None,
+                policy_json: None,
                 sliding_ttl_secs: ttl_secs,
                 idle_expires_at_ms: now_ms + ttl_secs * 1_000,
                 absolute_expires_at_ms: now_ms + ttl_secs * 1_000,
