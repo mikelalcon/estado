@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   BarChart3,
   Bot,
+  Check,
   CheckCircle2,
+  ChevronDown,
   CloudOff,
   Crown,
   FolderGit2,
@@ -131,6 +133,7 @@ export function App() {
   );
 
   const [partyOpen, setPartyOpen] = useState(false);
+  const [mobileProjectSheetOpen, setMobileProjectSheetOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -765,6 +768,33 @@ export function App() {
     { key: "settings", label: "Settings", icon: Settings },
   ];
 
+  const getProjectSummaryCounts = (p: Project) => {
+    const isActive = p.id === activeProjectId;
+    let doneCount = p.done_tasks;
+    let totalCount = p.total_tasks;
+    let openQCount = p.open_questions;
+    if (
+      totalCount === undefined &&
+      isActive &&
+      overview?.project.id === p.id
+    ) {
+      const activeTasks = overview.tasks.filter(
+        (t) => t.deleted_at_ms === null && t.status !== "cancelled",
+      );
+      const parentIds = new Set(
+        activeTasks.map((t) => t.parent_task_id).filter(Boolean),
+      );
+      const leaves = activeTasks.filter(
+        (t) => t.parent_task_id !== null || !parentIds.has(t.id),
+      );
+      doneCount = leaves.filter((t) => t.status === "done").length;
+      totalCount = leaves.length;
+      openQCount = questions.filter((q) => q.state === "open").length;
+    }
+    const allDone = (totalCount ?? 0) > 0 && doneCount === totalCount;
+    return { doneCount, totalCount, openQCount, allDone };
+  };
+
   const presenceDotClass = (presence?: string) => {
     switch (presence) {
       case "awaiting_approval":
@@ -1193,83 +1223,256 @@ export function App() {
         </div>
       </aside>
 
-      {/* MOBILE COMPACT TOP BAR (< md only) */}
-      <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-950 px-2.5 md:hidden">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Terminal className="h-4 w-4 shrink-0 text-emerald-400" />
+      {/* MOBILE ROOMY TOP HEADER + TOUCH NAV (< md only) */}
+      <header className="flex shrink-0 flex-col border-b border-zinc-800/90 bg-zinc-950 pt-[env(safe-area-inset-top)] md:hidden">
+        {/* Primary Top Bar: ServerSwitcher + Thumb-friendly Project Picker + 44px Action Buttons */}
+        <div className="flex min-h-14 items-center gap-2 px-3 py-1.5">
           {transport.capabilities.multiServer && (
             <ServerSwitcher
               transport={transport}
               onServerChanged={() => void refreshWorkspace()}
             />
           )}
-          {projects.length > 0 ? (
-            <select
-              value={activeProjectId ?? ""}
-              onChange={(e) => selectProject(e.target.value)}
-              className="max-w-[130px] truncate rounded border border-zinc-800 bg-zinc-900 px-1.5 py-1 text-xs text-zinc-200"
+
+          {(() => {
+            const activeCounts = activeProject
+              ? getProjectSummaryCounts(activeProject)
+              : null;
+            return (
+              <button
+                type="button"
+                onClick={() => setMobileProjectSheetOpen(true)}
+                aria-label="Switch project"
+                className="flex min-h-[44px] min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 text-left text-sm font-medium text-zinc-100 transition active:bg-zinc-800"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <FolderGit2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                  <span className="truncate">
+                    {activeProject ? activeProject.name : "Projects"}
+                  </span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {activeCounts &&
+                    activeCounts.totalCount !== undefined &&
+                    activeCounts.totalCount > 0 && (
+                      <span
+                        className={`font-mono text-[11px] tabular-nums ${
+                          activeCounts.allDone
+                            ? "text-emerald-400"
+                            : "text-zinc-400"
+                        }`}
+                      >
+                        {activeCounts.doneCount ?? 0}/{activeCounts.totalCount}
+                      </span>
+                    )}
+                  {activeCounts &&
+                    activeCounts.openQCount !== undefined &&
+                    activeCounts.openQCount > 0 && (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300 tabular-nums">
+                        {activeCounts.openQCount}Q
+                      </span>
+                    )}
+                  <ChevronDown className="h-4 w-4 shrink-0 text-zinc-400" />
+                </span>
+              </button>
+            );
+          })()}
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {activeProjectId && (
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                title="Search project"
+                aria-label="Search project"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition active:bg-zinc-800"
+              >
+                <Search className="h-4 w-4" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setPartyOpen((o) => !o)}
+              title="Agents & Party"
+              aria-label="Agents & Party"
+              className="relative inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-300 transition active:bg-zinc-800"
             >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          <button
-            type="button"
-            onClick={openNewProjectModal}
-            title="New Project"
-            className="rounded border border-zinc-800 bg-zinc-900 p-1 text-zinc-300 hover:text-zinc-100"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
+              <Bot className="h-4 w-4 text-emerald-400" />
+              {awaitingApprovalCount > 0 && (
+                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-400 animate-approval-pulse" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title={`Sign out @${auth.principal.handle}`}
+              aria-label="Sign out"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-zinc-800 bg-zinc-900 text-zinc-400 transition active:bg-zinc-800"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
-        <nav className="flex items-center gap-0.5">
+        {/* Secondary Scrollable Touch Navigation Bar */}
+        <nav className="flex items-center gap-1 overflow-x-auto border-t border-zinc-900 px-2.5 py-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
+            const active = activeTab === item.key;
             return (
               <button
                 key={item.key}
                 type="button"
                 onClick={() => setActiveTab(item.key)}
-                title={item.label}
-                className={`relative rounded p-1.5 ${
-                  activeTab === item.key
+                className={`relative inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition ${
+                  active
                     ? "bg-zinc-800 text-zinc-100"
-                    : "text-zinc-400"
+                    : "text-zinc-400 active:bg-zinc-900"
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    item.key === "insights" ? "text-indigo-400" : ""
+                  }`}
+                />
+                <span>{item.label}</span>
                 {item.badge !== undefined && (
-                  <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-rose-400" />
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] tabular-nums ${
+                      item.badgeTone === "rose"
+                        ? "bg-rose-500/20 text-rose-300"
+                        : item.badgeTone === "amber"
+                          ? "bg-amber-500/20 text-amber-300"
+                          : item.badgeTone === "indigo"
+                            ? "bg-indigo-500/20 text-indigo-300"
+                            : "bg-zinc-700/80 text-zinc-200"
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
                 )}
               </button>
             );
           })}
         </nav>
-
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setPartyOpen((o) => !o)}
-            className="relative rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-300"
-          >
-            <Bot className="h-3.5 w-3.5 text-emerald-400" />
-            {awaitingApprovalCount > 0 && (
-              <span className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-amber-400 animate-approval-pulse" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            className="rounded border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-          </button>
-        </div>
       </header>
+
+      {/* MOBILE PROJECTS BOTTOM SHEET (< md only) */}
+      {mobileProjectSheetOpen && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-black/70 backdrop-blur-xs md:hidden"
+          onClick={() => setMobileProjectSheetOpen(false)}
+        >
+          <div
+            className="flex max-h-[82dvh] flex-col rounded-t-2xl border-t border-zinc-800 bg-zinc-950 pb-[env(safe-area-inset-bottom)] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-zinc-700" />
+            <div className="flex shrink-0 items-center justify-between border-b border-zinc-800/80 px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-semibold text-zinc-100">
+                  Projects
+                </span>
+                <span className="rounded-full bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-300 tabular-nums">
+                  {projects.length}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileProjectSheetOpen(false)}
+                aria-label="Close project picker"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg text-zinc-400 active:bg-zinc-900 active:text-zinc-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+              {projects.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/30 px-4 py-8 text-center text-xs text-zinc-400">
+                  No projects yet. Tap below to create your first project.
+                </div>
+              ) : (
+                projects.map((p) => {
+                  const isActive = p.id === activeProjectId;
+                  const { doneCount, totalCount, openQCount, allDone } =
+                    getProjectSummaryCounts(p);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        selectProject(p.id);
+                        setMobileProjectSheetOpen(false);
+                      }}
+                      className={`flex min-h-[56px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition ${
+                        isActive
+                          ? "border-emerald-500/45 bg-zinc-900 text-zinc-100"
+                          : "border-zinc-800/90 bg-zinc-900/40 text-zinc-300 active:bg-zinc-900"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-3">
+                        <span
+                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                            isActive ? "bg-emerald-400" : "bg-zinc-700"
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-medium text-zinc-100">
+                            {p.name}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-zinc-500">
+                            {p.slug}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        {p.paused && (
+                          <span className="rounded bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
+                            PAUSED
+                          </span>
+                        )}
+                        {totalCount !== undefined && totalCount > 0 && (
+                          <span
+                            className={`rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-xs tabular-nums ${
+                              allDone ? "text-emerald-400" : "text-zinc-300"
+                            }`}
+                          >
+                            {doneCount ?? 0}/{totalCount}
+                          </span>
+                        )}
+                        {openQCount !== undefined && openQCount > 0 && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-xs font-medium text-amber-300 tabular-nums">
+                            {openQCount}Q
+                          </span>
+                        )}
+                        {isActive && (
+                          <Check className="h-5 w-5 shrink-0 text-emerald-400" />
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="shrink-0 border-t border-zinc-800/80 p-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileProjectSheetOpen(false);
+                  openNewProjectModal();
+                }}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 px-4 text-sm font-medium text-zinc-950 transition active:bg-white"
+              >
+                <Plus className="h-4 w-4" />
+                New Project
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MAIN WORKSPACE + DOCKED RIGHT PARTY PANE */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">

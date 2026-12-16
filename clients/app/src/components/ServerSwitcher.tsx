@@ -130,24 +130,29 @@ export function ServerSwitcher({
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1 text-xs text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900"
+        title={active ? `Server: ${active.name}` : `All Servers (${servers.length})`}
+        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 text-xs text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900 md:min-h-0 md:min-w-0 md:rounded-md md:py-1"
       >
         {active ? (
           <>
-            <Server className="h-3.5 w-3.5 text-emerald-400" />
-            <span className="max-w-[120px] truncate">{active.name}</span>
+            <Server className="h-4 w-4 shrink-0 text-emerald-400 md:h-3.5 md:w-3.5" />
+            <span className="hidden max-w-[120px] truncate sm:inline">
+              {active.name}
+            </span>
           </>
         ) : (
           <>
-            <Layers className="h-3.5 w-3.5 text-indigo-400" />
-            <span>All Servers ({servers.length})</span>
+            <Layers className="h-4 w-4 shrink-0 text-indigo-400 md:h-3.5 md:w-3.5" />
+            <span className="hidden sm:inline">
+              All Servers ({servers.length})
+            </span>
           </>
         )}
-        <ChevronDown className="h-3 w-3 text-zinc-500" />
+        <ChevronDown className="hidden h-3 w-3 text-zinc-500 sm:inline" />
       </button>
 
       {open && (
-        <div className="absolute left-0 top-9 z-40 w-64 rounded-lg border border-zinc-800 bg-zinc-950 p-1.5 shadow-2xl">
+        <div className="absolute left-0 top-12 z-40 w-64 rounded-lg border border-zinc-800 bg-zinc-950 p-1.5 shadow-2xl md:top-9">
           <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
             Paired Estado Servers
           </div>
