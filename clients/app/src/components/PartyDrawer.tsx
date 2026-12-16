@@ -149,64 +149,64 @@ function buildConnectInstructions(params: {
   const { serverUrl, projectId, projectName, handle, token, tool, deliveryMode } =
     params;
 
-  const loginCmd = `estado-v2 login ${serverUrl}`;
+  const loginCmd = `estado login ${serverUrl}`;
   const cleanTool = tool.trim();
   const autoJoinCmd =
     cleanTool && cleanTool !== "custom"
-      ? `estado-v2 join --tool ${cleanTool}`
-      : "estado-v2 join";
-  const envTokenCmd = `ESTADO_AGENT_TOKEN=${token} ESTADO_URL=${serverUrl} ESTADO_PROJECT=${projectId} estado-v2 next`;
+      ? `estado join --tool ${cleanTool}`
+      : "estado join";
+  const envTokenCmd = `ESTADO_AGENT_TOKEN=${token} ESTADO_URL=${serverUrl} ESTADO_PROJECT=${projectId} estado next`;
 
   const startSteps: StartWorkStep[] =
     deliveryMode === "push"
       ? [
           {
-            command: "estado-v2 wait",
+            command: "estado wait",
             note: "auto-heartbeats online and wakes on replies, @mentions, or dispatches",
           },
           {
-            command: "estado-v2 next",
+            command: "estado next",
             note: "pull the highest-priority eligible task",
           },
         ]
       : deliveryMode === "cron"
         ? [
             {
-              command: "estado-v2 next",
+              command: "estado next",
               note:
                 cleanTool === "claude"
-                  ? "or pair with Claude /loop 5m running estado-v2 wait --once"
-                  : "or pair with a scheduled timer running estado-v2 wait --once",
+                  ? "or pair with Claude /loop 5m running estado wait --once"
+                  : "or pair with a scheduled timer running estado wait --once",
             },
           ]
         : deliveryMode === "runner"
           ? [
               {
-                command: "estado-v2 next",
+                command: "estado next",
                 note: "or launch a headless runner loop for isolated worktrees",
               },
             ]
           : [
               {
-                command: "estado-v2 heartbeat --state pull_only && estado-v2 next",
+                command: "estado heartbeat --state pull_only && estado next",
                 note: "mark pull-only online and claim the next eligible task",
               },
             ];
 
   const promptStep2 =
     deliveryMode === "pull_only"
-      ? "2) Pull work with: estado-v2 heartbeat --state pull_only && estado-v2 next"
+      ? "2) Pull work with: estado heartbeat --state pull_only && estado next"
       : deliveryMode === "cron"
-        ? "2) Pull work with: estado-v2 next (or poll with: estado-v2 wait --once)"
+        ? "2) Pull work with: estado next (or poll with: estado wait --once)"
         : deliveryMode === "runner"
-          ? "2) Pull work with: estado-v2 next (or run via headless runner)"
-          : "2) Pull work with: estado-v2 next (or listen with: estado-v2 wait)";
+          ? "2) Pull work with: estado next (or run via headless runner)"
+          : "2) Pull work with: estado next (or listen with: estado wait)";
 
   const agentPrompt = [
-    `Work in Estado v2 project "${projectName || projectId}" as @${handle}:`,
+    `Work in Estado project "${projectName || projectId}" as @${handle}:`,
     `1) Run: ${envTokenCmd}`,
     promptStep2,
-    `3) Log updates with estado-v2 start / progress / checkpoint / done / ask.`,
+    `3) Log updates with estado start / progress / checkpoint / done / ask.`,
   ].join("\n");
 
   const startCommandsCopy = startSteps.map((s) => s.command).join("\n");
@@ -479,10 +479,11 @@ export function PartyDrawer({
               if (showAddForm) setShowAddForm(false);
               else openAddAgentForm();
             }}
-            className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20"
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100"
+            title="Pre-mint a scoped agent token for CI pipelines or containers"
           >
             <Plus className="h-3 w-3" />
-            Add Agent
+            CI Token
           </button>
           <button
             type="button"
@@ -509,30 +510,29 @@ export function PartyDrawer({
       {/* Body */}
       <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
         <div className="rounded-md border border-zinc-800/80 bg-zinc-900/50 px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
-          Login once per machine with{" "}
-          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-emerald-300">
-            estado-v2 login &lt;server-url&gt;
-          </code>{" "}
-          (local or remote). Agents then auto-join automatically on their first
-          command (
-          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
-            estado-v2 join
-          </code>{" "}
-          /{" "}
-          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
-            next
-          </code>{" "}
-          /{" "}
-          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
-            wait
-          </code>
-          ) — zero token copy-paste! Use{" "}
-          <strong className="font-medium text-zinc-200">+ Add Agent</strong> for
-          CI, untrusted containers, or pre-minted{" "}
-          <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
-            est_a_
-          </code>{" "}
-          tokens.
+          <div className="font-medium text-zinc-200">
+            Connect agents from any laptop (local or remote):
+          </div>
+          <ol className="mt-1 list-decimal space-y-0.5 pl-4">
+            <li>
+              Once per machine:{" "}
+              <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-emerald-300">
+                estado install
+              </code>{" "}
+              then{" "}
+              <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-emerald-300">
+                estado login {serverOrigin}
+              </code>
+            </li>
+            <li>
+              Open Agy, Claude Code, or Codex in this repo — it auto-joins on
+              session start (or run{" "}
+              <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-zinc-200">
+                estado join
+              </code>
+              ).
+            </li>
+          </ol>
         </div>
 
         {error && (
@@ -729,7 +729,9 @@ export function PartyDrawer({
               For CI pipelines, untrusted containers, or headless runners where
               machine login isn&apos;t used. Regular dev machines auto-join
               after{" "}
-              <code className="font-mono text-zinc-300">estado-v2 login</code>.
+              <code className="font-mono text-zinc-300">estado install</code>{" "}
+              and{" "}
+              <code className="font-mono text-zinc-300">estado login</code>.
             </p>
 
             <div className="grid grid-cols-2 gap-2">
@@ -980,20 +982,22 @@ export function PartyDrawer({
             </div>
             <p className="mt-1 text-[11px] text-zinc-500">
               Run{" "}
+              <code className="font-mono text-zinc-300">estado install</code>{" "}
+              and{" "}
               <code className="font-mono text-zinc-300">
-                estado-v2 login {serverOrigin}
+                estado login {serverOrigin}
               </code>{" "}
-              on any machine to let agents auto-join on first command, or
-              pre-mint a scoped token for CI/containers.
+              once on your laptop, then open Agy/Claude/Codex in this repo — it
+              appears here automatically.
             </p>
             {!showAddForm && (
               <button
                 type="button"
                 onClick={openAddAgentForm}
-                className="mt-3 inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-emerald-400"
+                className="mt-3 inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800"
               >
                 <Plus className="h-3.5 w-3.5" />
-                Add Agent
+                Pre-mint CI / Container Token
               </button>
             )}
           </div>

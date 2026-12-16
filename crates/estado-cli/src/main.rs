@@ -5,6 +5,9 @@
 //! (`est_e_` machine spawner + scoped `est_a_` agent sessions + ephemeral TTY `est_u_` step-up).
 
 mod agent_cmd;
+mod assets;
+mod hook;
+mod install;
 mod session;
 
 use clap::{Parser, Subcommand};
@@ -347,6 +350,36 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Install embedded skill, rules, hooks, and CLI allowlists for Agy, Claude Code, and Codex.
+    Install {
+        #[arg(long)]
+        claude: bool,
+        #[arg(long)]
+        codex: bool,
+        #[arg(long)]
+        antigravity: bool,
+        /// Install `estado serve` as a user service (launchd on macOS, systemd on Linux).
+        #[arg(long)]
+        server: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove estado skill, rules, hooks, and allowlists installed by `estado install`.
+    Uninstall {
+        #[arg(long)]
+        claude: bool,
+        #[arg(long)]
+        codex: bool,
+        #[arg(long)]
+        antigravity: bool,
+        #[arg(long)]
+        server: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Internal hook entrypoint invoked by Claude Code, Codex, and Antigravity.
+    #[command(hide = true)]
+    Hook { agent: String, event: String },
     /// Run the Estado v2 HTTP/SSE + Web PWA server (the ONLY command that opens SQLite).
     Serve {
         #[arg(long, default_value = "127.0.0.1:7421")]
@@ -2081,6 +2114,27 @@ fn run(cli: Cli) -> CliResult<()> {
         // -------------------------------------------------------------------
         // `estado serve` — the ONLY command that opens SQLite directly
         // -------------------------------------------------------------------
+        Cmd::Install {
+            claude,
+            codex,
+            antigravity,
+            server,
+            dry_run,
+        } => install::run_install(true, claude, codex, antigravity, server, dry_run),
+
+        Cmd::Uninstall {
+            claude,
+            codex,
+            antigravity,
+            server,
+            dry_run,
+        } => install::run_install(false, claude, codex, antigravity, server, dry_run),
+
+        Cmd::Hook { agent, event } => {
+            hook::run_hook(&agent, &event);
+            Ok(())
+        }
+
         Cmd::Serve {
             bind,
             db,

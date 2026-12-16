@@ -1,200 +1,109 @@
 ---
 name: estado
-description: Record project progress in the estado log (tasks, subtasks, progress, stalls, open questions, decisions, commits) with the `estado` command. Use it whenever the project has a `.estado/` folder, and start it (`estado init`) whenever the work has 3+ steps, a written plan, or subagents — even if the user never mentions estado. Also use it for "where are we", "status", "what's pending", resuming after a restart, and to start tracking a session that is already underway (backfill with `estado import`).
+description: Coordinate project state, tasks, Context Capsules, questions, decisions, and live presence with humans and peer agents using `estado`. Use whenever a project is tracked by Estado (`.estado/project.json`, `.estado/local.json`, or auto-discovered on a logged-in Estado server).
 ---
 
-# estado: keep the project's progress log current
+# estado: collaborative project state for agents and humans
 
-The user watches this project's progress in the estado viewer instead of asking "where are we?".
-It replays `.estado/log`, appended via `estado`: tasks or questions you don't log are invisible,
-and the log also restores your state after a restart or compaction.
+Estado keeps tasks, Context Capsules, questions (`Q#`), decisions (`D#`), and live agent presence synchronized over **one unified HTTP/SSE protocol** — identical for local (`http://127.0.0.1:7421`) and remote (`https://...`) servers. Use CLI verbs directly — never hand-edit SQLite files or emit raw HTTP/`curl` calls.
 
-## When
+## 1. One-Time Machine Setup & Auto-Join (Identical Local & Remote)
 
-- The project has a `.estado/` folder (look in the current folder and its parents): always keep the log current.
-- There is no `.estado/`, but the work has 3+ steps, a written plan, or uses subagents:
-  run `estado init` in the project folder, then log the plan.
-- estado starts in a session that has already done work: backfill first (see "Adopting mid-session").
-- Small one-off questions or edits in a project without `.estado/`: don't start it.
+### Human setup (once per machine)
+```
+estado install                                    # install skill, rules & hooks for Agy/Claude/Codex
+estado login                                      # local server (default http://127.0.0.1:7421)
+estado login https://estado.team.com --name team  # remote server
+estado login "estado://pair?addr=...&fp=..."      # LAN self-signed TLS (pinned SHA-256)
+```
+- `estado login` approves a capability-capped **Machine Agent Spawner (`est_e_`)** via browser and saves it to `~/.estado/v2/servers.json` (`0600`).
+- `est_e_` can only read projects and enroll scoped agent sessions (`est_a_`) — never impersonate a human or approve human-only gates.
+- Optional repo binding (secret-free `.estado/project.json`): `estado attach` (otherwise projects auto-discover via `git remote origin` or canonical `root_path`).
 
-At session start you may get an estado summary injected by a hook. If not, run
-`estado status` before doing anything else in a project that has `.estado/`.
+### Agent session join & transparent auto-join
+```
+estado join --tool <agy|claude|codex>
+```
+- Enrolls an isolated `est_a_` agent session in `~/.estado/v2/sessions/<server>/<project>/<session_key>.json` (`0600`), with deterministic 6-layer isolation (`--as`/`--session` -> `ESTADO_SESSION`/`ESTADO_AGENT` -> agent runtime ID -> terminal pane ID -> process ancestry -> single-session guard) so parallel agents in the same repo never clobber each other.
+- Inside coding-agent runtimes (or via the SessionStart hook / `--auto-join`), the agent enrolls automatically and caches its `est_a_` session.
+- Pre-minted container/CI agents can alternatively set `ESTADO_AGENT_TOKEN` (`est_a_...`), `ESTADO_URL`, and `ESTADO_PROJECT` with zero login files.
 
-## Commands
+## 2. Core Work Loop
 
-`add`, `ask` and `decide` print the new id. Use that id afterwards; never guess ids.
-`[x]` means optional: leave it out or write the value, never the brackets.
+Use literal arguments only (no `$(...)`, pipes, redirects, or `&&`) so commands stay pre-approved. Quote text with `"..."` (or `'...'` if it contains `$`, backticks, or `!`).
 
 ```
-estado init [--detail]                    start the log in the current folder
-estado about "what is being built"        one line, max 100 characters (latest wins)
-estado name ["display name"]              show or set the project's display name (max 40 characters)
-estado reply M3 "answer"                  answer the user's message M3
-estado add "short title" [--priority P0-P3] [--body "…"]  new task -> 9
-estado add 9 "short title" [--priority P0-P3] [--body "…"] new subtask -> 9.1
-estado priority 9.1 P1                    set or change task priority (P0 urgent..P3 low)
-estado start 9.1 [--expect 15m]
-estado progress 9.1 40 "what happened" ["why it is slow"] [--expect 30m]
-estado stall 9.1 Q3                       waiting on question Q3
-estado stall 9.1 "waiting for CI"         waiting on something else
-estado resume 9.1 ["msg"]
-estado done 9.1 ["result"] [--body "…"]   mark done (+ optional wrap-up context)
-estado fail 9.1 "reason" [--body "…"]     mark failed (+ optional root-cause context)
-estado cancel 9.1 "reason"                decided not to do it (stays visible)
-estado rename 9.1 "new title"
-estado delete 9.1 ["reason"]              created by mistake (hidden)
-estado ask [9.2] "short question" --priority P1 --pick "what you'd choose" --sure 80
-          [--option "A"]... [--body "full context"] -> Q3 (--why aliases --body; max 9 options)
-estado pick Q3 ["new pick"] --sure 90     reevaluate confidence % and/or revise pick on Q3
-estado answer Q3 "summary of the answer"
-estado retire Q3 "why it no longer matters"
-estado decide [Q3] [9.1] "short decision" [--body "full reasoning"] [--alt "option: why not"]... -> D2
-estado committed 9.1 [sha]                default: HEAD of your current folder
-estado no-commit 9.1 ["why"]              this work needs no commit
-estado pushed 9.1 [remote/branch]         default: upstream of the current branch
-estado pr 9.1 42
-estado describe 9.1 "brief"               detail mode: what the task is (latest wins)
-estado context 9.1 "what changed, why..." detail mode: context note (all are kept)
-estado detail on|off ["reason"]           switch detail mode
-estado clean "reason"                     archive the plan and start fresh
-estado import FILE "how it was reconstructed"
-estado status                             compact summary; --full for everything
-estado handoff [9.1]                      Markdown brief for another agent (whole plan or one task)
-estado agents                             list active/recent agents, master role, claims, locks, inbox
-estado master [@agent|--take] [--note "…"] show, transfer, or take the single project master role
-estado offer 9.1 @agent ["note"]          offer/delegate a task to another agent
-estado accept 9.1                         accept an offered task (claims and starts it)
-estado lock RESOURCE ["reason"]           acquire advisory lock (`estado unlock RESOURCE` releases)
-estado msg @agent "text"                  message a peer agent (`estado inbox` delivers pending items)
-estado wait [--agent HANDLE]              background only, see "Questions the user recalls"
+estado status                                              overview, rollups, ETA, critical path, tasks
+estado next                                                atomically claim highest-priority eligible task (prints Context Capsule)
+estado add "<title>" [--priority P0..P3] [--body "<ctx>"]  add a planned/DEFINED task (or subtask with --parent <code>)
+estado start <code>                                        mark task IN_PROGRESS before editing files
+estado progress <code> <pct> "<msg>"                       log progress (0..99%) at meaningful milestones
+estado checkpoint <code> "<note>"                          record durable Context Capsule (branch/SHA/tests/remaining/pitfalls)
+estado done <code> "<msg>"                                 mark task DONE (100%; refuses unfinished subtasks without --force)
+estado ask "<title>" --pick "<choice>" --sure <0-100> [--task <code>] [--blocking] [--body "<context>"]
+estado stall <code> "<reason|Q#>"                          mark task STALLED on a blocker or open question Q#
+estado decide "<title>" [--question <Q#>] [--task <code>] [--body "<why>"] [--alt "<opt: why not>"]
+estado msg <room> "<text>"                                 post a message to a room thread
+estado search "<query>"                                    full-text FTS5 search across project entities
+estado resume <code>                                       print a task's Context Capsule brief for fresh-context handoff
+estado auth status                                         show active server, project, and isolated agent session
+estado leave                                               clean sign-off at session end (revokes est_a_ & removes session file)
 ```
 
-Use literal arguments only (no `$(...)`, pipes, redirects, `&&`) to stay pre-approved. Quote text with
-`"..."` (or `'...'` if it has `$`, backticks, or `!`); text starting with `-` goes after `--`.
-Global flags before the verb: `-C PATH` targets another folder; `--as HANDLE` (or `ESTADO_AGENT`) sets your identity.
+Human-only actions (`estado pause`, `estado unpause`, `estado answer`, `estado sync quarantine`) require an interactive TTY and trigger a 1-click browser step-up (ephemeral `est_u_` in RAM only) — non-interactive agent subshells are rejected immediately.
 
-## Lifecycle
+## 3. Live Presence, SSE Listener & Approvals
+
+### Stay online & wake on events (`estado wait`)
+For interactive push-capable agents (main session only — never run `wait` inside subagents):
+```
+estado wait
+```
+- Run in the background (Antigravity: `run_command` with `WaitMsBeforeAsync: 500`, without `IsDaemon`; Claude Code: Bash `run_in_background`).
+- Connects over SSE (`/v1/projects/{id}/agents/me/stream?undelivered_only=true`) so the server automatically maintains your `listening` presence.
+- Exits `0` and prints the wakeup payload as soon as a human reply, `@mention`, or dispatch arrives. Act on what it printed, then start `estado wait` again.
+- Automatically reconnects with jittered backoff (`250ms..10s`) on `server_shutdown` or transient network blips.
+- Exits **`41`** and clears the local session file if your credential was revoked — stop retrying and notify the user (or re-join if appropriate).
+- For timer/cron loops (e.g. Claude `/loop 5m`), use `estado wait --once` so idle polls cost zero tokens.
+- For pull-only interactive tools (e.g. Codex TUI), announce presence and pull on demand:
+  `estado heartbeat --state pull_only` then `estado next`.
+
+### Blocked on a human permission prompt
+If you hit an interactive approval gate (sandbox elevation, destructive command, deploy confirmation) and need the owner's attention in the Party drawer / mobile app:
+```
+estado heartbeat --state awaiting_approval --approval "<short summary of what needs approval>"
+```
+Once approved, resume normal `progress` / `checkpoint` / `heartbeat --state active` updates.
+
+## 4. Lifecycle
 
 ```
-task / subtask:  DEFINED -> IN_PROGRESS -> DONE
-                              |   ^      \-> FAILED -> (start again) -> IN_PROGRESS
-                              v   | resume
-                            STALLED (on a question or a reason)
-                 any state -> CANCELLED          delete = mistake, hidden
+task / subtask:  DEFINED -> IN_PROGRESS -> IN_REVIEW -> DONE (100%)
+                               |   ^
+                               v   | (resume / start)
+                            STALLED (on a Q# or reason)
 question:        OPEN -> ANSWERED | RETIRED
 ```
 
-When a question is answered, tasks stalled on it show as ready to resume. Resume them.
+## 5. Workflow Rules
 
-## Rules
+- **Claim before editing:** prefer `estado next` (atomic lease + Context Capsule brief) or `estado start <code>` before modifying code so teammates see what is in progress.
+- **Checkpoint before handoff or compaction:** run `estado checkpoint <code> "<note>"` (with `--branch`, `--sha`, `--tests pass|fail`, `--remaining`, `--pitfall`) after major steps so another agent or a fresh session can resume cleanly via `estado resume <code>`.
+- **Log transitions as they happen:** never batch `start`, `progress`, and `done` at the end.
+- **Questions first, plain language in chat:** log every decision point with `estado ask` (including `--pick` and honest `--sure` %) before asking the user in chat; label it with its `Q#` ID in plain prose (e.g., `Q4: ...? I'd pick X — 80% sure`). If a question blocks the task, also run `estado stall <code> Q4`.
+- **Keep titles short (<80 chars) and bodies self-contained:** pass `--body` on tasks, questions, and decisions so someone reading the UI understands full context without opening your terminal.
+- **No secrets:** never put tokens, credentials, or private keys in task bodies, checkpoints, questions, or room messages.
+- **Sign off cleanly:** run `estado leave` when ending your session.
 
-- Right after `estado init`, or when the summary says there is no description: `estado about`,
-  one line on what is being built. Run it again when your understanding changes.
-- Log the plan as soon as it exists: one `add` per task, subtasks under their parent; set
-  `--priority P0..P3` (or `estado priority ID Pn`) so it is clear why work is ordered this way.
-  `DEFINED` means proposed/planned/awaiting go-ahead — whenever you produce a plan, review/audit
-  findings, or concrete next-step phases, add them with `estado add` and log any go-ahead question
-  via `estado ask` *before* replying (never leave proposed work only in chat or an artifact).
-- Log every transition when it happens, not in a batch at the end: start, progress at
-  meaningful steps (a sentence, not an essay), stall, resume, done, fail, cancel.
-  Run `start` before you touch a step and `done` right after it: the viewer shows what
-  is in progress now and how long each step took, so a late `start` hides both.
-- Every question goes through `estado ask` first. While discussing an open question, use `estado pick Q3 ["new pick"] --sure PCT` to update confidence or revise your pick.
-  When answered, `estado answer`; when moot, `estado retire`.
-- A question that blocks a task: `estado ask 9.2 "…"`, then `estado stall 9.2 Q3`.
-  After the answer: `estado answer Q3 "…"`, then `estado resume 9.2`.
-- When a choice changes the plan, `estado decide` with a short title, `--body` explaining
-  the problem, reasoning, and tradeoffs for someone unfamiliar with the codebase, and
-  `--alt "option: why not"` for each real alternative not taken.
-- After committing: `estado committed ID`. Work that produces no commit (research, setup, a decision): `estado no-commit ID "why"`, so it doesn't show as not committed. After pushing or opening a PR: `estado pushed` / `estado pr`.
-- Starting over: retire questions that no longer matter, then `estado clean "reason"`.
-- **Title + Body:** keep titles and status lines short (under 80 characters) so lists stay
-  scannable, and pass `--body` (multi-line, up to 16 KiB) on tasks, questions, decisions,
-  and wrap-ups whenever there is non-trivial context. Write bodies for someone unfamiliar
-  with the problem so they can understand everything in the viewer without opening the
-  agent console. Never put secrets in the log.
-- Never edit `.estado/log` by hand; it is append-only and estado validates every line.
+## 6. Subagents
 
-## Detail mode
-
-`--body`, `estado describe`, and `estado context` always work. Turn detail mode on when the
-user wants full handoff notes on every task (`estado detail on` / `estado init --detail`):
-
-- `estado describe ID "..."` once per task, when you add it: the goal, constraints, and how
-  to know it is done. Describing again replaces the brief. Text may span several lines.
-- `estado context ID "..."` after each meaningful step: what changed, why, what is left,
-  gotchas, how to verify. Notes are kept in order; write what a newcomer needs, not a diary.
-- Up to 16 KiB per text. Never put secrets in either.
-- When backfilling in detail mode, include `TASK_DESCRIBED` / `TASK_CONTEXT` lines.
-- `estado handoff [ID]` prints the brief to give another agent or a subagent (`estado handoff 9.2`
-  output works as a subagent's prompt); it works with detail mode off too.
-
-## Questions the user recalls from the viewer
-The user can click an open question in the viewer to have you ask it again. Only if your
-session-start summary tells you to keep `estado wait` running (Claude Code, Antigravity),
-and only in the main session (never in subagents): keep it running in the background
-(Claude: Bash `run_in_background`; Antigravity: `run_command` with `WaitMsBeforeAsync: 500`,
-without `IsDaemon`). When it ends, do what it printed, then start it again. If it fails,
-tell the user once and don't restart it; if it says it's already running, leave it.
-What it prints is a question to put to the user again (ask it in plain words, labeled
-with its id), or their reply from the viewer: they accepted your pick or chose an option
-(confirm it in one line in chat, then `estado answer`), or rejected your pick (ask what
-they want instead).
-Other agents: don't run `estado wait`; a recalled question arrives with the user's next
-message, in the same form. `estado status` marks a recalled question as RECALLED until then.
-
-## Messages from the user
-
-The user can message you from the viewer; it reaches you like a recalled question. Read it
-like a message in your chat, whatever it is (a correction, a new focus, a question, an
-idea): finish what you are doing right now, then act on it. Answer every message with
-`estado reply M3 "…"` in a sentence or two; the user may be away from the terminal. A real
-question back goes through `estado ask`. `MESSAGE … WAITING` in `estado status` reaches
-you on its own: don't act on it from there.
-
-## Talking to the user
-
-The log-line format belongs to the log file. In chat, write normally:
-
-- Ask questions in plain language with id, pick, and honest confidence %, e.g. "Q3 (P2): compress
-  saves? I'd compress them, 80% sure". Log the same `--pick`, `--sure`, `--priority` (P0 blocks
-  everything, P1 blocks critical work, P2 important, P3 can wait), and `--option` for distinct choices.
-- When asked how things are going, summarize in plain sentences; don't paste raw log lines or `estado status`.
-
-## Subagents
-
-Give each subagent its task id and this block, so its progress and questions land in the
-log directly instead of in a long report:
+Never run `estado wait` inside a subagent. Give each subagent its task code and this snippet so its updates land directly in the project state:
 
 ```
-You are on estado task 9.2. Log with literal arguments only:
-estado start 9.2 · estado progress 9.2 PCT "msg" · estado ask 9.2 "question" --priority P2 --pick "x" --sure 70 · estado done 9.2 "result"
+You are on Estado task <code>. Log with literal arguments only:
+estado start <code> · estado progress <code> <pct> "<msg>" · estado checkpoint <code> "<note>" · estado done <code> "<msg>"
 ```
 
-## Adopting mid-session
+## 7. If `estado` is missing or not logged in
 
-When estado starts mid-session, reconstruct what you can before continuing:
-
-1. Gather tasks, states, commits, decisions, and open questions from chat, plans, and `git log`.
-2. Write `.estado/backfill.txt` (one event per line, ids above `estado status`, timestamps where known):
-
-   ```
-   2026-12-01T09:00:00+01:00 NEW_TASK 1 "Design the save format"
-   TASK_STARTED 1
-   2026-12-01T11:30:00+01:00 TASK_COMMITTED 1 a1b2c3d
-   TASK_DONE 1 "format v1"
-   NEW_TASK 2 "Region index"
-   OPEN_QUESTION Q1 2 "zstd or lz4?"
-   DECISION D1 1 "one file per region"
-   ```
-
-3. Run `estado import .estado/backfill.txt "reconstructed from <where>"`. It checks the
-   whole file and lists every bad line by number; fix them and run it again.
-   Delete `.estado/backfill.txt` once the import succeeds.
-
-Don't invent detail you don't have; imported lines are marked reconstructed. Format: `references/format.md`.
-
-## If `estado` is missing
-
-Tell the user once: "estado isn't installed: run `cargo install --path <estado clone>` then
-`estado install`". Then carry on without logging; don't write the log by hand.
+Tell the user once: "Run `estado login [server-url]` once to connect this machine." Then carry on without touching `.estado/` SQLite files by hand.

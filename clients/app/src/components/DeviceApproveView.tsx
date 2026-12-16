@@ -318,7 +318,7 @@ export function DeviceApproveView({
                 <p className="text-[11px] text-zinc-500">
                   Enter the code printed by{" "}
                   <code className="rounded bg-zinc-950 px-1 py-0.5 font-mono text-[10px] text-emerald-300">
-                    estado-v2 login
+                    estado login
                   </code>{" "}
                   in your terminal.
                 </p>

@@ -157,6 +157,11 @@ pub fn cmd_login(
     println!(
         "Logged in to {alias} ({canonical_url}) as @{owner_handle} (Machine Agent Spawner est_e_)"
     );
+    println!();
+    println!("Next steps:");
+    println!("  1. Run `estado install` once to wire up Agy, Claude Code, and Codex.");
+    println!("  2. Open an agent in any tracked project folder — it joins automatically,");
+    println!("     or run `estado join --tool <agy|claude|codex>` manually.");
     Ok(())
 }
 
