@@ -311,6 +311,40 @@ export interface PickHistoryEntry {
   created_at_ms: number;
 }
 
+export interface Decision {
+  id: string;
+  project_id: string;
+  num: number;
+  question_id: string | null;
+  task_id: string | null;
+  epic_id: string | null;
+  title: string;
+  body: string;
+  alternatives: string[];
+  status: DecisionStatus;
+  superseded_by_decision_id: string | null;
+  decided_by: string | null;
+  version: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface EventEnvelope {
+  id: string;
+  project_id: string;
+  seq: number;
+  kind: string;
+  entity_kind: string | null;
+  entity_id: string | null;
+  actor_principal_id: string;
+  actor_handle?: string | null;
+  owner_principal_id: string | null;
+  credential_id: string | null;
+  origin_connector_id: string | null;
+  payload: Record<string, unknown>;
+  created_at_ms: number;
+}
+
 export interface Approval {
   id: string;
   project_id: string;

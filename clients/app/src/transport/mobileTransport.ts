@@ -25,10 +25,13 @@ import type {
   CreateInviteResponse,
   CreatePairResponse,
   CredentialRecord,
+  Decision,
+  DecisionStatus,
   DeliveryMode,
   DeviceCodeInfo,
   EntityKind,
   Epic,
+  EventEnvelope,
   ExchangePairResponse,
   ExternalIdentitiesResponse,
   ExternalIdentity,
@@ -646,6 +649,34 @@ export class MobileTransport implements EstadoTransport {
     );
   }
 
+  async deleteProject(projectId: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `/v1/projects/${encodeURIComponent(projectId)}`,
+    );
+  }
+
+  listEvents(
+    projectId: string,
+    opts?: { sinceSeq?: number; limit?: number; order?: "desc" | "asc" },
+  ): Promise<EventEnvelope[]> {
+    const qs = new URLSearchParams();
+    if (opts?.sinceSeq !== undefined && opts.sinceSeq > 0) {
+      qs.set("since_seq", String(opts.sinceSeq));
+    }
+    if (opts?.limit !== undefined) {
+      qs.set("limit", String(opts.limit));
+    }
+    if (opts?.order) {
+      qs.set("order", opts.order);
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/events${suffix}`,
+    );
+  }
+
   searchProject(projectId: string, query: string): Promise<SearchHit[]> {
     return this.request(
       "GET",
@@ -791,6 +822,46 @@ export class MobileTransport implements EstadoTransport {
   }
 
   // --- Questions & Approvals ---
+
+  listDecisions(projectId: string): Promise<Decision[]> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/decisions`,
+      undefined,
+      { cacheKey: `decisions:${projectId}` },
+    );
+  }
+
+  createDecision(
+    projectId: string,
+    input: {
+      title: string;
+      body?: string;
+      alternatives?: string[];
+      status?: DecisionStatus;
+      question_id?: string | null;
+      task_id?: string | null;
+      epic_id?: string | null;
+    },
+  ): Promise<Decision> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/decisions`,
+      input,
+    );
+  }
+
+  supersedeDecision(
+    projectId: string,
+    decisionId: string,
+    newDecisionId: string,
+  ): Promise<Decision> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/decisions/${encodeURIComponent(decisionId)}/supersede`,
+      { new_decision_id: newDecisionId },
+    );
+  }
 
   listQuestions(projectId: string): Promise<Question[]> {
     return this.request(
@@ -1471,6 +1542,21 @@ export class MobileTransport implements EstadoTransport {
                     });
                   } catch {
                     // ignore
+                  }
+                } else if (eventType === "inbox_cleared") {
+                  try {
+                    const data = JSON.parse(payload) as { ids?: string[] };
+                    onEvent({
+                      type: "inbox_cleared",
+                      clearedIds: Array.isArray(data?.ids) ? data.ids : [],
+                      serverId: active.id,
+                    });
+                  } catch {
+                    onEvent({
+                      type: "inbox_cleared",
+                      clearedIds: [],
+                      serverId: active.id,
+                    });
                   }
                 } else if (eventType === "server_shutdown") {
                   void reader.cancel().catch(() => {});

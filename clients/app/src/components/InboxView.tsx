@@ -20,6 +20,7 @@ import {
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import { EntityChatPanel } from "./EntityChatPanel";
+import { MarkdownText } from "./MarkdownText";
 import type {
   AgentRosterEntry,
   ApprovalVerdict,
@@ -284,6 +285,9 @@ export function InboxView({
       const title =
         liveQ?.title ?? payloadStr(item, "title") ?? "Blocking question";
       const why = liveQ?.why ?? payloadStr(item, "why");
+      const qBodyText =
+        (liveQ?.body && liveQ.body.trim().length > 0 ? liveQ.body : null) ??
+        payloadStr(item, "body");
       const currentPick =
         liveQ?.current_pick ?? payloadStr(item, "current_pick");
       const pickSure =
@@ -320,7 +324,14 @@ export function InboxView({
             {title}
           </div>
           {why && (
-            <div className="mt-1 text-[11px] text-zinc-400">{why}</div>
+            <MarkdownText text={why} compact className="mt-1 text-zinc-400" />
+          )}
+          {qBodyText && (
+            <MarkdownText
+              text={qBodyText}
+              compact
+              className="mt-1.5 rounded-md border border-zinc-800/70 bg-zinc-950/60 px-2.5 py-2 text-zinc-300"
+            />
           )}
 
           {currentPick && (
@@ -365,7 +376,7 @@ export function InboxView({
                   </button>
                 </div>
               </div>
-              <div className="mt-1 text-xs text-zinc-200">{currentPick}</div>
+              <MarkdownText text={currentPick} className="mt-1 text-zinc-200" />
 
               {picksOpen && (
                 <div className="mt-2 space-y-1 border-t border-zinc-800/80 pt-2">
@@ -464,11 +475,11 @@ export function InboxView({
             {title}
           </div>
           {(note || reviewer) && (
-            <div className="mt-1 text-[11px] text-zinc-400">
+            <div className="mt-1 space-y-1 text-[11px] text-zinc-400">
               {reviewer && (
-                <span className="font-mono text-zinc-300">@{reviewer}: </span>
+                <span className="font-mono text-zinc-300">@{reviewer}</span>
               )}
-              {note}
+              {note && <MarkdownText text={note} compact className="text-zinc-400" />}
             </div>
           )}
 
@@ -561,7 +572,7 @@ export function InboxView({
             {formatRelativeTime(item.created_at_ms)}
           </span>
         </div>
-        <div className="mt-1 text-xs text-zinc-300">{body}</div>
+        <MarkdownText text={body} className="mt-1 text-zinc-300" />
         <div className="mt-2 flex items-center gap-2">
           {item.thread_id && onOpenThread && (
             <button
@@ -623,9 +634,7 @@ export function InboxView({
             {renderServerBadge(item)}
           </div>
           {detail && (
-            <div className="mt-0.5 line-clamp-2 text-[11px] text-zinc-400">
-              {detail}
-            </div>
+            <MarkdownText text={detail} compact className="mt-0.5 text-zinc-400" />
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -885,15 +894,26 @@ export function InboxView({
                     </span>
                   </div>
                   {q.why && (
-                    <div className="text-[11px] text-zinc-400">{q.why}</div>
+                    <MarkdownText text={q.why} compact className="text-zinc-400" />
+                  )}
+                  {q.body && q.body.trim().length > 0 && (
+                    <MarkdownText
+                      text={q.body}
+                      compact
+                      className="rounded-md border border-zinc-800/70 bg-zinc-950/60 px-2.5 py-2 text-zinc-300"
+                    />
                   )}
                   {q.current_pick && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-950/80 px-2.5 py-2 text-xs">
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <span className="text-[10px] uppercase tracking-wider text-zinc-500">
                           Pick ({q.current_pick_sure ?? 50}% sure):{" "}
                         </span>
-                        <span className="text-zinc-200">{q.current_pick}</span>
+                        <MarkdownText
+                          text={q.current_pick}
+                          compact
+                          className="mt-0.5 text-zinc-200"
+                        />
                       </div>
                       <button
                         type="button"

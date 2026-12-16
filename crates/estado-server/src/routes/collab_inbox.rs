@@ -92,6 +92,10 @@ pub fn router() -> Router<AppState> {
             post(answer_question),
         )
         .route(
+            "/v1/projects/{project_id}/questions/{question_id}/retire",
+            post(retire_question),
+        )
+        .route(
             "/v1/projects/{project_id}/questions/{question_id}/picks",
             get(list_pick_history),
         )
@@ -926,12 +930,14 @@ async fn answer_question(
             // Auto-clear open q:{question_id} inbox items for all project humans.
             let dedupe_key = format!("q:{}", answered.id.0);
             let memberships = store.list_memberships(&pid)?;
+            let mut notifications: Vec<(PrincipalId, String)> = Vec::new();
             for m in memberships {
-                let _ = store.cancel_inbox_by_dedupe(&m.principal_id, &dedupe_key, now_ms)?;
+                if store.cancel_inbox_by_dedupe(&m.principal_id, &dedupe_key, now_ms)? > 0 {
+                    notifications.push((m.principal_id, format!("cleared:{dedupe_key}")));
+                }
             }
 
             // Notify the asking principal (typically an agent) that the question was answered.
-            let mut notif = None;
             if let Some(asked_by) = &answered.asked_by
                 && asked_by != &actor.actor_principal_id
             {
@@ -956,19 +962,71 @@ async fn answer_question(
                     payload,
                     dedupe_key: Some(format!("q_answered:{}", answered.id.0)),
                 })? {
-                    notif = Some((asked_by.clone(), item.id));
+                    notifications.push((asked_by.clone(), item.id));
                 }
             }
 
-            Ok((answered, notif))
+            Ok((answered, notifications))
         })
         .await?;
 
-    if let Some((rid, item_id)) = notification {
+    for (rid, item_id) in notification {
         state.inbox_notifier.notify(&rid, item_id);
     }
 
     Ok(Json(answered))
+}
+
+#[derive(Deserialize, Default)]
+struct RetireQuestionReq {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn retire_question(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, question_id)): Path<(String, String)>,
+    body: Option<Json<RetireQuestionReq>>,
+) -> ApiResult<Json<Question>> {
+    let reason = body
+        .and_then(|Json(r)| r.reason)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "retired".to_string());
+    let pid = ProjectId(project_id);
+    let qid = QuestionId(question_id);
+    let actor = auth.actor_context();
+    let now_ms = clock::now_ms();
+
+    let (retired, cleared_notifs) = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let existing = store.get_question(&qid)?;
+            if existing.project_id != pid {
+                return Err(ApiError::NotFound(format!("question {}", qid.0)));
+            }
+            let retired = store.retire_question(&actor, &qid, reason)?;
+
+            // Auto-clear open q:{question_id} inbox items for all project members.
+            let dedupe_key = format!("q:{}", retired.id.0);
+            let memberships = store.list_memberships(&pid)?;
+            let mut cleared_notifs: Vec<(PrincipalId, String)> = Vec::new();
+            for m in memberships {
+                if store.cancel_inbox_by_dedupe(&m.principal_id, &dedupe_key, now_ms)? > 0 {
+                    cleared_notifs.push((m.principal_id, format!("cleared:{dedupe_key}")));
+                }
+            }
+
+            Ok((retired, cleared_notifs))
+        })
+        .await?;
+
+    for (rid, key) in cleared_notifs {
+        state.inbox_notifier.notify(&rid, key);
+    }
+
+    Ok(Json(retired))
 }
 
 async fn list_pick_history(
@@ -1295,21 +1353,30 @@ async fn refresh_agent_listening_telemetry(
             .or_else(|| existing.as_ref().map(|t| t.delivery_mode))
             .unwrap_or(DeliveryMode::Push);
         let input = match existing {
-            Some(prev) => UpsertTelemetryInput {
-                principal_id: pid,
-                project_id: proj,
-                presence_state: PresenceState::Listening,
-                delivery_mode,
-                short_term_pct: prev.short_term_pct,
-                short_term_resets_at_ms: prev.short_term_resets_at_ms,
-                long_term_pct: prev.long_term_pct,
-                long_term_resets_at_ms: prev.long_term_resets_at_ms,
-                quota_state: prev.quota_state,
-                current_task_id: prev.current_task_id,
-                approval_summary: prev.approval_summary,
-                approval_since_ms: prev.approval_since_ms,
-                approval_source: prev.approval_source,
-            },
+            Some(prev) => {
+                // Preserve `AwaitingApproval` so the 30s SSE keepalive doesn't clobber an active
+                // permission wait while `estado wait` is running in the background.
+                let is_awaiting = prev.presence_state == PresenceState::AwaitingApproval;
+                UpsertTelemetryInput {
+                    principal_id: pid,
+                    project_id: proj,
+                    presence_state: if is_awaiting {
+                        PresenceState::AwaitingApproval
+                    } else {
+                        PresenceState::Listening
+                    },
+                    delivery_mode,
+                    short_term_pct: prev.short_term_pct,
+                    short_term_resets_at_ms: prev.short_term_resets_at_ms,
+                    long_term_pct: prev.long_term_pct,
+                    long_term_resets_at_ms: prev.long_term_resets_at_ms,
+                    quota_state: prev.quota_state,
+                    current_task_id: prev.current_task_id,
+                    approval_summary: if is_awaiting { prev.approval_summary } else { None },
+                    approval_since_ms: if is_awaiting { prev.approval_since_ms } else { None },
+                    approval_source: if is_awaiting { prev.approval_source } else { None },
+                }
+            }
             None => UpsertTelemetryInput {
                 principal_id: pid,
                 project_id: proj,
@@ -1478,6 +1545,24 @@ async fn flush_pending_inbox(
 
     // Emit in chronological order and skip anything already streamed (or already delivered when requested).
     items.sort_by_key(|i| i.created_at_ms);
+    let current_ids: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+    let cleared_ids: Vec<String> = seen_ids
+        .iter()
+        .filter(|id| !current_ids.contains(*id))
+        .cloned()
+        .collect();
+    if !cleared_ids.is_empty() {
+        for id in &cleared_ids {
+            seen_ids.remove(id);
+        }
+        let ev = Event::default()
+            .event("inbox_cleared")
+            .data(json!({ "ids": cleared_ids }).to_string());
+        if tx.send(Ok(ev)).await.is_err() {
+            return false;
+        }
+    }
+
     let mut newly_delivered: Vec<String> = Vec::new();
 
     for item in items {

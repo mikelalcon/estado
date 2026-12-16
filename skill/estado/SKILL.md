@@ -40,12 +40,27 @@ Use literal arguments only (no `$(...)`, pipes, redirects, or `&&`) so commands 
 ```
 estado status                                              overview, rollups, ETA, critical path, tasks
 estado next                                                atomically claim highest-priority eligible task (prints Context Capsule)
-estado add "<title>" [--priority P0..P3] [--body "<ctx>"]  add a planned/DEFINED task (or subtask with --parent <code>)
+estado add "<title>" [--epic E#] [--milestone MS#] [--priority P0..P3] [--body "<ctx>"]  add a planned/DEFINED task
+estado add <parent> "<title>" [--priority P0..P3] [--body "<ctx>"]  add a subtask under an existing task
+estado milestone add <slug> "<title>" [--target YYYY-MM-DD]  create a Milestone (MS#)
+estado epic add "<title>" [--milestone MS#] [--outcome "<text>"]  create an Epic (E#)
+estado move <code> [--epic E#|none] [--milestone MS#|none]   link or unlink a task's Epic / Milestone
 estado start <code>                                        mark task IN_PROGRESS before editing files
 estado progress <code> <pct> "<msg>"                       log progress (0..99%) at meaningful milestones
 estado checkpoint <code> "<note>"                          record durable Context Capsule (branch/SHA/tests/remaining/pitfalls)
 estado done <code> "<msg>"                                 mark task DONE (100%; refuses unfinished subtasks without --force)
+estado fail <code> ["<reason>"]                            mark task FAILED (releases lease)
+estado cancel <code> ["<reason>"]                          mark task CANCELLED (releases lease)
+estado rename <code> "<title>"                             rename a task or subtask
+estado delete <code>                                       soft-delete a task or subtask
+estado release <code>                                      release your active lease on a task (returns to DEFINED)
+estado committed <code> [<sha>]                            record commit SHA on a task (defaults to git HEAD)
+estado no-commit <code>                                    mark a task as requiring no git commit
+estado pushed <code> [<branch>]                            record pushed git branch on a task (defaults to current branch)
+estado pr <code> <url>                                     attach a pull request URL to a task
 estado ask "<title>" --pick "<choice>" --sure <0-100> [--task <code>] [--blocking] [--body "<context>"]
+estado pick <Q#> "<choice>" --sure <0-100> [--rationale "<text>"]  update your pick on an open question
+estado retire <Q#> ["<reason>"]                            retire an obsolete open question
 estado stall <code> "<reason|Q#>"                          mark task STALLED on a blocker or open question Q#
 estado decide "<title>" [--question <Q#>] [--task <code>] [--body "<why>"] [--alt "<opt: why not>"]
 estado reply <thread_id> "<text>"                          reply inline to an existing room/entity thread (`thr_...`)
@@ -93,6 +108,7 @@ question:        OPEN -> ANSWERED | RETIRED
 
 ## 5. Workflow Rules
 
+- **Organize multi-task plans into Milestones → Epics → Tasks → Subtasks:** never dump a flat list of ungrouped tasks when planning a feature or roadmap. Create a Milestone (`estado milestone add`), group tracks into Epics (`estado epic add --milestone MS#`), attach tasks with `--epic E# --milestone MS#` (or `estado move <code> --epic E#`), and break multi-step tasks into subtasks (`estado add <code> "<subtask>"`).
 - **Claim before editing:** prefer `estado next` (atomic lease + Context Capsule brief) or `estado start <code>` before modifying code so teammates see what is in progress.
 - **Checkpoint before handoff or compaction:** run `estado checkpoint <code> "<note>"` (with `--branch`, `--sha`, `--tests pass|fail`, `--remaining`, `--pitfall`) after major steps so another agent or a fresh session can resume cleanly via `estado resume <code>`.
 - **Log transitions as they happen:** never batch `start`, `progress`, and `done` at the end.

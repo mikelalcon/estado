@@ -7,6 +7,7 @@ import {
   Flag,
   FolderGit2,
   GitBranch,
+  MessageSquare,
   MoveRight,
   Plus,
   Scissors,
@@ -17,15 +18,22 @@ import {
 import { formatDurationMs } from "../lib/workflow";
 import { ApiHttpError, type EstadoTransport } from "../transport/types";
 import type {
+  AgentRosterEntry,
   BurnupSeries,
   Epic,
   Milestone,
+  Principal,
   ProjectOverviewResponse,
 } from "../types/estado";
+import { EntityChatPanel } from "./EntityChatPanel";
+import { MarkdownText } from "./MarkdownText";
 
 interface OverviewViewProps {
   transport: EstadoTransport;
   overview: ProjectOverviewResponse;
+  currentPrincipal: Principal;
+  agents: AgentRosterEntry[];
+  liveTick?: number;
   onRefresh: () => Promise<void>;
   onOpenTask: (taskId: string) => void;
 }
@@ -108,10 +116,18 @@ function BurnupSparkline({ burnup }: { burnup: BurnupSeries }) {
 export function OverviewView({
   transport,
   overview,
+  currentPrincipal,
+  agents,
+  liveTick = 0,
   onRefresh,
   onOpenTask,
 }: OverviewViewProps) {
   const { project, milestones, epics, tasks, metrics } = overview;
+
+  // Inline Epic chat toggles
+  const [openEpicChatIds, setOpenEpicChatIds] = useState<
+    Record<string, boolean>
+  >({});
 
   // Parent Closing Guard confirmation modal
   const [closingGuard, setClosingGuard] = useState<{
@@ -666,95 +682,134 @@ export function OverviewView({
                     const epPct =
                       er?.pct ?? (epic.status === "done" ? 100 : 0);
 
+                    const chatOpen = Boolean(openEpicChatIds[epic.id]);
+
                     return (
-                      <div
-                        key={epic.id}
-                        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition hover:bg-zinc-900/40"
-                      >
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <FolderGit2 className="h-3.5 w-3.5 text-zinc-500" />
-                            <span className="font-mono text-[11px] text-zinc-400">
-                              E{epic.num}
-                            </span>
-                            <span className="text-xs font-medium text-zinc-100">
-                              {epic.title}
-                            </span>
-                            {er?.ready_to_close && (
-                              <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                                Ready to close
+                      <div key={epic.id} className="transition hover:bg-zinc-900/30">
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <FolderGit2 className="h-3.5 w-3.5 text-zinc-500" />
+                              <span className="font-mono text-[11px] text-zinc-400">
+                                E{epic.num}
                               </span>
-                            )}
-                            {(er?.stalled ?? 0) > 0 && (
-                              <span className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 tabular-nums">
-                                {er?.stalled} stalled
+                              <span className="text-xs font-medium text-zinc-100">
+                                {epic.title}
                               </span>
-                            )}
-                            {(er?.in_review ?? 0) > 0 && (
-                              <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-300 tabular-nums">
-                                {er?.in_review} in review
-                              </span>
-                            )}
-                          </div>
-                          {epic.outcome && (
-                            <p className="pl-5 text-[11px] text-zinc-400">
-                              {epic.outcome}
-                            </p>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-3">
-                          <div className="flex items-center gap-2">
-                            <div className="h-1.5 w-20 overflow-hidden rounded-full bg-zinc-800">
-                              <div
-                                className={`h-full ${
-                                  epPct === 100
-                                    ? "bg-emerald-400"
-                                    : "bg-sky-400"
-                                }`}
-                                style={{ width: `${epPct}%` }}
-                              />
+                              {er?.ready_to_close && (
+                                <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                                  Ready to close
+                                </span>
+                              )}
+                              {(er?.stalled ?? 0) > 0 && (
+                                <span className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300 tabular-nums">
+                                  {er?.stalled} stalled
+                                </span>
+                              )}
+                              {(er?.in_review ?? 0) > 0 && (
+                                <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-300 tabular-nums">
+                                  {er?.in_review} in review
+                                </span>
+                              )}
                             </div>
-                            <span className="w-8 text-right font-mono text-[11px] text-zinc-300 tabular-nums">
-                              {epPct}%
-                            </span>
-                            {er && (
-                              <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
-                                {er.done_tasks}/{er.total_tasks}
-                              </span>
+                            {epic.outcome && (
+                              <MarkdownText
+                                text={epic.outcome}
+                                compact
+                                className="pl-5 text-zinc-400"
+                              />
                             )}
                           </div>
 
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              title="Move epic to another milestone"
-                              onClick={() => openMoveModal(epic)}
-                              className="rounded border border-zinc-800 p-1 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
-                            >
-                              <MoveRight className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              title="Split tasks into new epic"
-                              onClick={() => openSplitModal(epic)}
-                              className="rounded border border-zinc-800 p-1 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
-                            >
-                              <Scissors className="h-3.5 w-3.5" />
-                            </button>
-                            {epic.status !== "done" && (
+                          <div className="flex items-center gap-3">
+                            <div className="flex items-center gap-2">
+                              <div className="h-1.5 w-20 overflow-hidden rounded-full bg-zinc-800">
+                                <div
+                                  className={`h-full ${
+                                    epPct === 100
+                                      ? "bg-emerald-400"
+                                      : "bg-sky-400"
+                                  }`}
+                                  style={{ width: `${epPct}%` }}
+                                />
+                              </div>
+                              <span className="w-8 text-right font-mono text-[11px] text-zinc-300 tabular-nums">
+                                {epPct}%
+                              </span>
+                              {er && (
+                                <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                                  {er.done_tasks}/{er.total_tasks}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1">
                               <button
                                 type="button"
-                                title="Close epic"
-                                disabled={busy}
-                                onClick={() => void handleCompleteEpic(epic, false)}
-                                className="rounded border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 hover:border-emerald-500/40 hover:text-emerald-300"
+                                title={`Discuss E${epic.num}`}
+                                onClick={() =>
+                                  setOpenEpicChatIds((prev) => ({
+                                    ...prev,
+                                    [epic.id]: !prev[epic.id],
+                                  }))
+                                }
+                                className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] transition ${
+                                  chatOpen
+                                    ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                                    : "border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
+                                }`}
                               >
-                                Close
+                                <MessageSquare className="h-3 w-3" />
+                                Chat
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                title="Move epic to another milestone"
+                                onClick={() => openMoveModal(epic)}
+                                className="rounded border border-zinc-800 p-1 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
+                              >
+                                <MoveRight className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Split tasks into new epic"
+                                onClick={() => openSplitModal(epic)}
+                                className="rounded border border-zinc-800 p-1 text-zinc-400 hover:border-zinc-700 hover:bg-zinc-900 hover:text-zinc-200"
+                              >
+                                <Scissors className="h-3.5 w-3.5" />
+                              </button>
+                              {epic.status !== "done" && (
+                                <button
+                                  type="button"
+                                  title="Close epic"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void handleCompleteEpic(epic, false)
+                                  }
+                                  className="rounded border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 hover:border-emerald-500/40 hover:text-emerald-300"
+                                >
+                                  Close
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </div>
+                        {chatOpen && (
+                          <div className="px-4 pb-3">
+                            <EntityChatPanel
+                              transport={transport}
+                              projectId={project.id}
+                              entityKind="epic"
+                              entityId={epic.id}
+                              entityLabel={`E${epic.num}`}
+                              currentPrincipal={currentPrincipal}
+                              agents={agents}
+                              liveTick={liveTick}
+                              compact
+                              onMessageSent={() => void onRefresh()}
+                            />
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -770,26 +825,63 @@ export function OverviewView({
               Backlog Epics (No Milestone)
             </div>
             <div className="divide-y divide-zinc-900">
-              {unassignedEpics.map((epic) => (
-                <div
-                  key={epic.id}
-                  className="flex items-center justify-between px-4 py-2.5 text-xs"
-                >
-                  <div>
-                    <span className="mr-2 font-mono text-zinc-500">
-                      E{epic.num}
-                    </span>
-                    <span className="text-zinc-200">{epic.title}</span>
+              {unassignedEpics.map((epic) => {
+                const chatOpen = Boolean(openEpicChatIds[epic.id]);
+                return (
+                  <div key={epic.id}>
+                    <div className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
+                      <div className="min-w-0">
+                        <span className="mr-2 font-mono text-zinc-500">
+                          E{epic.num}
+                        </span>
+                        <span className="text-zinc-200">{epic.title}</span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenEpicChatIds((prev) => ({
+                              ...prev,
+                              [epic.id]: !prev[epic.id],
+                            }))
+                          }
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] transition ${
+                            chatOpen
+                              ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                              : "border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          <MessageSquare className="h-3 w-3" />
+                          Chat
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openMoveModal(epic)}
+                          className="rounded border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                        >
+                          Assign Milestone
+                        </button>
+                      </div>
+                    </div>
+                    {chatOpen && (
+                      <div className="px-4 pb-3">
+                        <EntityChatPanel
+                          transport={transport}
+                          projectId={project.id}
+                          entityKind="epic"
+                          entityId={epic.id}
+                          entityLabel={`E${epic.num}`}
+                          currentPrincipal={currentPrincipal}
+                          agents={agents}
+                          liveTick={liveTick}
+                          compact
+                          onMessageSent={() => void onRefresh()}
+                        />
+                      </div>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openMoveModal(epic)}
-                    className="rounded border border-zinc-800 px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
-                  >
-                    Assign Milestone
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

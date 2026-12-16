@@ -11,10 +11,13 @@ import type {
   CreateInviteResponse,
   CreatePairResponse,
   CredentialRecord,
+  Decision,
+  DecisionStatus,
   DeliveryMode,
   DeviceCodeInfo,
   EntityKind,
   Epic,
+  EventEnvelope,
   ExternalIdentitiesResponse,
   ExternalIdentity,
   FolderInspectResponse,
@@ -88,8 +91,9 @@ export interface ServerProfile {
 export type ConnectionState = "connected" | "reconnecting" | "offline" | "demo";
 
 export interface StreamEvent {
-  type: "inbox_item" | "revoked" | "connected" | "reconnecting";
+  type: "inbox_item" | "inbox_cleared" | "revoked" | "connected" | "reconnecting";
   item?: InboxItem;
+  clearedIds?: string[];
   serverId?: string;
 }
 
@@ -163,6 +167,11 @@ export interface EstadoTransport {
     paused: boolean,
     reason?: string,
   ): Promise<Project>;
+  deleteProject(projectId: string): Promise<void>;
+  listEvents(
+    projectId: string,
+    opts?: { sinceSeq?: number; limit?: number; order?: "desc" | "asc" },
+  ): Promise<EventEnvelope[]>;
   searchProject(projectId: string, query: string): Promise<SearchHit[]>;
 
   // Milestones, Epics, Tasks
@@ -234,7 +243,25 @@ export interface EstadoTransport {
     force?: boolean,
   ): Promise<Task>;
 
-  // Questions & Approvals
+  // Questions, Decisions & Approvals
+  listDecisions(projectId: string): Promise<Decision[]>;
+  createDecision(
+    projectId: string,
+    input: {
+      title: string;
+      body?: string;
+      alternatives?: string[];
+      status?: DecisionStatus;
+      question_id?: string | null;
+      task_id?: string | null;
+      epic_id?: string | null;
+    },
+  ): Promise<Decision>;
+  supersedeDecision(
+    projectId: string,
+    decisionId: string,
+    newDecisionId: string,
+  ): Promise<Decision>;
   listQuestions(projectId: string): Promise<Question[]>;
   askQuestion(
     projectId: string,

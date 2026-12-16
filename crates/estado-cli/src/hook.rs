@@ -10,6 +10,8 @@
 //!   prompts with zero false positives on long-running approved commands.
 //! - `post-tool-use` / `prompt` / `stop`: fast O(1) marker-file check that clears any active
 //!   `awaiting_approval` alert back to `active` / `listening` as soon as the agent resumes.
+//! - `prompt` + `stop`: records a per-turn `<latest_seq> <git_turn_fingerprint>` baseline on
+//!   `prompt`, and on `stop` nudges once per turn if repo files changed without any Estado event.
 
 use crate::session::{
     AgentSessionFile, EnrollParams, GlobalOpts, ResolvedProject, enroll_agent_session,
@@ -153,7 +155,13 @@ fn extract_cwd(v: &Value, fallback_cwd: &Path) -> PathBuf {
     ) {
         return PathBuf::from(s);
     }
-    for key in ["workspaceRoots", "workspace_roots", "workspaces"] {
+    for key in [
+        "workspacePaths",
+        "workspace_paths",
+        "workspaceRoots",
+        "workspace_roots",
+        "workspaces",
+    ] {
         if let Some(first) = v
             .get(key)
             .and_then(Value::as_array)
@@ -203,6 +211,131 @@ fn session_start_json(agent: HookAgent, context: &str) -> String {
         }),
     };
     v.to_string()
+}
+
+const STOP_NUDGE_REASON: &str = "You edited repository files this turn without updating Estado. Log your status with `estado progress`, `estado checkpoint`, or `estado done` (and `estado ask` for open questions) before finishing.";
+
+fn stop_nudge_json(agent: HookAgent, reason: &str) -> String {
+    let v = match agent {
+        HookAgent::Claude | HookAgent::Codex => json!({
+            "decision": "block",
+            "reason": reason,
+        }),
+        HookAgent::Antigravity => json!({
+            "decision": "continue",
+            "reason": reason,
+        }),
+    };
+    v.to_string()
+}
+
+fn is_stop_continuing(v: &Value) -> bool {
+    v.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
+        || v.get("continuationActive").and_then(Value::as_bool) == Some(true)
+        || v.get("continuation_active").and_then(Value::as_bool) == Some(true)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TurnBaseline {
+    seq: i64,
+    fingerprint: String,
+    nudged: bool,
+}
+
+impl TurnBaseline {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split_whitespace();
+        let seq: i64 = parts.next()?.parse().ok()?;
+        let fingerprint = parts.next()?.to_string();
+        let nudged = parts.next() == Some("nudged");
+        Some(Self {
+            seq,
+            fingerprint,
+            nudged,
+        })
+    }
+
+    fn to_line(&self) -> String {
+        if self.nudged {
+            format!("{} {} nudged\n", self.seq, self.fingerprint)
+        } else {
+            format!("{} {}\n", self.seq, self.fingerprint)
+        }
+    }
+}
+
+fn turn_baseline_path(session_path: &Path) -> PathBuf {
+    let mut p = session_path.as_os_str().to_os_string();
+    p.push(".turn");
+    PathBuf::from(p)
+}
+
+fn fetch_latest_event_seq(resolved: &ResolvedProject, sess: &AgentSessionFile) -> Option<i64> {
+    let path = format!(
+        "/v1/projects/{}/events?limit=1&order=desc",
+        resolved.project_id
+    );
+    let (_, val) = resolved
+        .server
+        .client
+        .request_json("GET", &path, Some(&sess.agent_token), None, None)
+        .ok()?;
+    let arr = val.as_array()?;
+    match arr.first() {
+        Some(ev) => ev.get("seq").and_then(Value::as_i64),
+        None => Some(0),
+    }
+}
+
+fn record_turn_baseline(
+    session_path: &Path,
+    cwd: &Path,
+    latest_seq: impl FnOnce() -> Option<i64>,
+) {
+    let turn_path = turn_baseline_path(session_path);
+    match estado_core::git::turn_fingerprint(cwd) {
+        Some(fingerprint) => {
+            let seq = latest_seq().unwrap_or(0);
+            let baseline = TurnBaseline {
+                seq,
+                fingerprint,
+                nudged: false,
+            };
+            let _ = fs::write(turn_path, baseline.to_line());
+        }
+        None => {
+            let _ = fs::remove_file(turn_path);
+        }
+    }
+}
+
+fn maybe_stop_nudge(
+    agent: HookAgent,
+    session_path: &Path,
+    cwd: &Path,
+    continuing: bool,
+    latest_seq: impl FnOnce() -> Option<i64>,
+) -> Option<String> {
+    if continuing {
+        return None;
+    }
+    let turn_path = turn_baseline_path(session_path);
+    let raw = fs::read_to_string(&turn_path).ok()?;
+    let mut baseline = TurnBaseline::parse(&raw)?;
+    if baseline.nudged {
+        return None;
+    }
+    let now_fp = estado_core::git::turn_fingerprint(cwd)?;
+    if now_fp == baseline.fingerprint {
+        return None;
+    }
+    let now_seq = latest_seq()?;
+    if now_seq > baseline.seq {
+        return None;
+    }
+    baseline.nudged = true;
+    let _ = fs::write(&turn_path, baseline.to_line());
+    Some(stop_nudge_json(agent, STOP_NUDGE_REASON))
 }
 
 fn truncate_summary(raw: &str, max_chars: usize) -> String {
@@ -504,6 +637,25 @@ fn handle_approval_watchdog(extra: &[String]) {
         summary,
         "antigravity_permission_prompt",
     );
+
+    // Keep watching the transcript so that the instant the human approves and Antigravity
+    // advances past PLANNER_RESPONSE into executing the command, we clear `awaiting_approval`
+    // within ~0.5s instead of waiting for a long-running command to finish PostToolUse.
+    if let Some(ref tp) = transcript
+        && tp.is_file()
+    {
+        let awaiting_marker = awaiting_marker_path(&session_path);
+        for _ in 0..600 {
+            std::thread::sleep(Duration::from_millis(500));
+            if !awaiting_marker.exists() {
+                return;
+            }
+            if !last_transcript_step_is_planner_response(tp) {
+                clear_awaiting_if_needed(&resolved, &session_path, &sess, "active");
+                return;
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -570,23 +722,51 @@ pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
             }
             return;
         }
-        HookEvent::PostToolUse | HookEvent::Prompt | HookEvent::Stop => {
+        HookEvent::PostToolUse => {
             let Ok(resolved) = resolve_project(&opts) else {
                 return;
             };
             let Ok(Some((session_path, sess))) = find_agent_session(&resolved, &opts, None) else {
                 return;
             };
-            let next_state = if event == HookEvent::Stop {
-                if agent == HookAgent::Codex {
-                    "pull_only"
-                } else {
-                    "listening"
-                }
+            clear_awaiting_if_needed(&resolved, &session_path, &sess, "active");
+            return;
+        }
+        HookEvent::Prompt => {
+            let Ok(resolved) = resolve_project(&opts) else {
+                return;
+            };
+            let Ok(Some((session_path, sess))) = find_agent_session(&resolved, &opts, None) else {
+                return;
+            };
+            clear_awaiting_if_needed(&resolved, &session_path, &sess, "active");
+            record_turn_baseline(&session_path, &input.cwd, || {
+                fetch_latest_event_seq(&resolved, &sess)
+            });
+            return;
+        }
+        HookEvent::Stop => {
+            let Ok(resolved) = resolve_project(&opts) else {
+                return;
+            };
+            let Ok(Some((session_path, sess))) = find_agent_session(&resolved, &opts, None) else {
+                return;
+            };
+            let next_state = if agent == HookAgent::Codex {
+                "pull_only"
             } else {
-                "active"
+                "listening"
             };
             clear_awaiting_if_needed(&resolved, &session_path, &sess, next_state);
+            if let Some(out) = maybe_stop_nudge(
+                agent,
+                &session_path,
+                &input.cwd,
+                is_stop_continuing(&input.raw_json),
+                || fetch_latest_event_seq(&resolved, &sess),
+            ) {
+                println!("{out}");
+            }
             return;
         }
         HookEvent::SessionStart => {}
@@ -777,5 +957,94 @@ mod tests {
             extract_approval_summary(&agy),
             "Approval needed (run_command): Run full workspace tests"
         );
+    }
+
+    #[test]
+    fn turn_baseline_roundtrips_and_stop_nudge_schemas_match_each_tool() {
+        let b = TurnBaseline {
+            seq: 42,
+            fingerprint: "abc1234-0123456789abcdef".into(),
+            nudged: false,
+        };
+        assert_eq!(TurnBaseline::parse(&b.to_line()), Some(b.clone()));
+        let nudged = TurnBaseline {
+            nudged: true,
+            ..b
+        };
+        assert_eq!(TurnBaseline::parse(&nudged.to_line()), Some(nudged));
+
+        assert!(is_stop_continuing(&json!({ "stop_hook_active": true })));
+        assert!(is_stop_continuing(&json!({ "continuationActive": true })));
+        assert!(!is_stop_continuing(&json!({ "stop_hook_active": false })));
+
+        let claude: Value =
+            serde_json::from_str(&stop_nudge_json(HookAgent::Claude, "log work")).unwrap();
+        assert_eq!(claude["decision"], "block");
+        assert_eq!(claude["reason"], "log work");
+
+        let codex: Value =
+            serde_json::from_str(&stop_nudge_json(HookAgent::Codex, "log work")).unwrap();
+        assert_eq!(codex["decision"], "block");
+
+        let agy: Value =
+            serde_json::from_str(&stop_nudge_json(HookAgent::Antigravity, "log work")).unwrap();
+        assert_eq!(agy["decision"], "continue");
+        assert_eq!(agy["reason"], "log work");
+    }
+
+    #[test]
+    fn stop_nudge_fires_once_on_unlogged_git_edits_and_skips_when_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_ok = |args: &[&str]| {
+            Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git_ok(&["init", "-q"]) {
+            return;
+        }
+        fs::write(repo.join("file.txt"), "v1\n").unwrap();
+        assert!(git_ok(&["add", "file.txt"]));
+        assert!(git_ok(&["commit", "-q", "-m", "init"]));
+
+        let session_path = dir.path().join("sess.json");
+        record_turn_baseline(&session_path, &repo, || Some(10));
+
+        // 1. No file edits -> no nudge
+        assert!(maybe_stop_nudge(HookAgent::Claude, &session_path, &repo, false, || Some(10)).is_none());
+
+        // 2. Edit repo file without advancing latest_seq -> nudges once!
+        fs::write(repo.join("file.txt"), "v2 edited\n").unwrap();
+        let first = maybe_stop_nudge(HookAgent::Claude, &session_path, &repo, false, || Some(10));
+        assert!(first.is_some());
+        let parsed: Value = serde_json::from_str(&first.unwrap()).unwrap();
+        assert_eq!(parsed["decision"], "block");
+
+        // 3. Second Stop in the same turn -> self-limiting, does NOT nudge again
+        assert!(maybe_stop_nudge(HookAgent::Claude, &session_path, &repo, false, || Some(10)).is_none());
+
+        // 4. Fresh turn + edit + latest_seq advanced -> no nudge
+        record_turn_baseline(&session_path, &repo, || Some(10));
+        fs::write(repo.join("file.txt"), "v3 edited again\n").unwrap();
+        assert!(maybe_stop_nudge(HookAgent::Antigravity, &session_path, &repo, false, || Some(11)).is_none());
+
+        // 5. Fresh turn + edit + continuing=true -> no nudge
+        record_turn_baseline(&session_path, &repo, || Some(11));
+        fs::write(repo.join("file.txt"), "v4 edited\n").unwrap();
+        assert!(maybe_stop_nudge(HookAgent::Antigravity, &session_path, &repo, true, || Some(11)).is_none());
+
+        // 6. Same turn with continuing=false -> Antigravity emits decision=continue
+        let agy = maybe_stop_nudge(HookAgent::Antigravity, &session_path, &repo, false, || Some(11));
+        let parsed_agy: Value = serde_json::from_str(&agy.unwrap()).unwrap();
+        assert_eq!(parsed_agy["decision"], "continue");
     }
 }

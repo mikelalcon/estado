@@ -62,5 +62,27 @@ describe("SPA URL router (parseAppRoute / buildAppRoute)", () => {
       roomSlug: null,
       threadId: null,
     });
+
+    const timelineUrl = buildAppRoute({ projectSlug: "estado", tab: "timeline" });
+    assert.equal(timelineUrl, "/projects/estado/timeline");
+    assert.deepEqual(parseAppRoute(timelineUrl), {
+      projectSlug: "estado",
+      tab: "timeline",
+      roomSlug: null,
+      threadId: null,
+    });
+    assert.equal(parseAppRoute("/projects/estado/activity")?.tab, "timeline");
+
+    const decisionsUrl = buildAppRoute({
+      projectSlug: "estado",
+      tab: "decisions",
+    });
+    assert.equal(decisionsUrl, "/projects/estado/decisions");
+    assert.deepEqual(parseAppRoute(decisionsUrl), {
+      projectSlug: "estado",
+      tab: "decisions",
+      roomSlug: null,
+      threadId: null,
+    });
   });
 });

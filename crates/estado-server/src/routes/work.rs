@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use estado_core::domain::{
-    CapsuleEntityKind, CodeMode, ContextCapsule, Decision, DecisionStatus, Epic,
+    CapsuleEntityKind, CodeMode, ContextCapsule, Decision, DecisionStatus, Epic, EventEnvelope,
     InboundTrustPolicy, Milestone, PrincipalKind, Project, QuestionState, SearchEntityKind,
     SearchHit, Task, TaskDependency, TaskSize, TaskStatus, TestStatus,
 };
@@ -40,11 +40,12 @@ pub fn router() -> Router<AppState> {
         .route("/v1/projects/inspect-folder", post(inspect_folder))
         .route(
             "/v1/projects/{project_id}",
-            get(get_project).patch(update_project),
+            get(get_project).patch(update_project).delete(delete_project),
         )
         .route("/v1/projects/{project_id}/pause", post(set_project_paused))
         .route("/v1/projects/{project_id}/import-v1", post(import_v1_log))
         .route("/v1/projects/{project_id}/overview", get(project_overview))
+        .route("/v1/projects/{project_id}/events", get(list_events))
         .route("/v1/projects/{project_id}/search", get(search_project))
         .route(
             "/v1/projects/{project_id}/milestones",
@@ -505,6 +506,32 @@ async fn update_project(
     Ok(Json(proj))
 }
 
+async fn delete_project(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let pid = ProjectId(project_id.clone());
+    let pid_c = pid.clone();
+    let actor = auth.actor_context();
+    let agent_pids = state
+        .blocking(move |store| {
+            // Strictly human `project_admin` only (`Action::ManageProjectMembers` denies agents & spawners).
+            auth.authorize(store.as_ref(), Some(&pid_c), Action::ManageProjectMembers)?;
+            let agents = store.list_project_agents(&pid_c, false)?;
+            store.delete_project(&actor, &pid_c)?;
+            Ok(agents
+                .into_iter()
+                .map(|a| a.principal_id)
+                .collect::<Vec<_>>())
+        })
+        .await?;
+    for agent_pid in &agent_pids {
+        state.revocations.revoke_project_principal(&pid, agent_pid);
+    }
+    Ok(Json(json!({ "deleted": true, "project_id": project_id })))
+}
+
 #[derive(Deserialize)]
 struct PauseProjectReq {
     paused: bool,
@@ -631,6 +658,45 @@ async fn project_overview(
         })
         .await?;
     Ok(Json(out))
+}
+
+// ---------------------------------------------------------------------------
+// Project Events Timeline
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct ListEventsQuery {
+    #[serde(default)]
+    since_seq: i64,
+    limit: Option<usize>,
+    order: Option<String>,
+}
+
+async fn list_events(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(project_id): Path<String>,
+    Query(query): Query<ListEventsQuery>,
+) -> ApiResult<Json<Vec<EventEnvelope>>> {
+    let pid = ProjectId(project_id);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let descending = match query.order.as_deref().map(str::trim) {
+        Some(o) if o.eq_ignore_ascii_case("desc") => true,
+        Some(o) if o.eq_ignore_ascii_case("asc") => false,
+        _ => query.since_seq <= 0,
+    };
+    let since_seq = query.since_seq.max(0);
+    let events = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            if descending {
+                Ok(store.list_events_desc(&pid, since_seq, limit)?)
+            } else {
+                Ok(store.list_events(&pid, since_seq, limit)?)
+            }
+        })
+        .await?;
+    Ok(Json(events))
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,7 +1104,8 @@ async fn get_task(
 struct UpdateTaskReq {
     #[serde(flatten)]
     patch: UpdateTaskPatch,
-    expected_version: i64,
+    #[serde(default)]
+    expected_version: Option<i64>,
 }
 
 async fn update_task(
@@ -1053,7 +1120,12 @@ async fn update_task(
     let task = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
-            Ok(store.update_task(&actor, &tid, req.patch, req.expected_version)?)
+            let existing = store.get_task(&tid)?;
+            if existing.project_id != pid {
+                return Err(ApiError::NotFound(format!("task {}", tid.0)));
+            }
+            let expected = req.expected_version.unwrap_or(existing.version);
+            Ok(store.update_task(&actor, &tid, req.patch, expected)?)
         })
         .await?;
     Ok(Json(task))

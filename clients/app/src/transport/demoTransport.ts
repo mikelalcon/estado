@@ -24,10 +24,13 @@ import type {
   CreateInviteResponse,
   CreatePairResponse,
   CredentialRecord,
+  Decision,
+  DecisionStatus,
   DeliveryMode,
   DeviceCodeInfo,
   EntityKind,
   Epic,
+  EventEnvelope,
   ExternalIdentitiesResponse,
   ExternalIdentity,
   FolderInspectResponse,
@@ -306,6 +309,97 @@ export class DemoTransport implements EstadoTransport {
   readonly isDemo = true;
 
   private state: DemoState = createInitialDemoState();
+  private demoDecisions: Decision[] = [
+    {
+      id: "dec_demo_1",
+      project_id: "prj_demo_estado",
+      num: 1,
+      question_id: null,
+      task_id: null,
+      epic_id: "ep_demo_1",
+      title: "Use unified HTTP + SSE protocol for local & remote Estado",
+      body: "All CLI verbs, Web PWA, and Mobile clients speak the same `/v1/projects/{id}/*` HTTP/SSE contract so local solo mode and team servers share 100% of logic.",
+      alternatives: [
+        "Direct SQLite access from CLI: breaks remote collaboration and multi-agent leases",
+        "gRPC transport: adds browser proxy overhead for Web PWA",
+      ],
+      status: "accepted",
+      superseded_by_decision_id: null,
+      decided_by: DEMO_AUTH.principal.id,
+      version: 1,
+      created_at_ms: Date.now() - 86_400_000,
+      updated_at_ms: Date.now() - 86_400_000,
+    },
+    {
+      id: "dec_demo_2",
+      project_id: "prj_demo_estado",
+      num: 2,
+      question_id: null,
+      task_id: null,
+      epic_id: "ep_demo_2",
+      title: "Pure-React Markdown AST renderer without dangerouslySetInnerHTML",
+      body: "Render chat, task descriptions, capsules, and decision records with a pure-React parser strictly allowing `http:` and `https:` links.",
+      alternatives: [
+        "DOMPurify + marked: heavier bundle and raw HTML surface",
+      ],
+      status: "accepted",
+      superseded_by_decision_id: null,
+      decided_by: DEMO_AUTH.principal.id,
+      version: 1,
+      created_at_ms: Date.now() - 3_600_000,
+      updated_at_ms: Date.now() - 3_600_000,
+    },
+  ];
+  private demoEvents: EventEnvelope[] = [
+    {
+      id: "ev_demo_1",
+      project_id: "prj_demo_estado",
+      seq: 1,
+      kind: "project.created",
+      entity_kind: "project",
+      entity_id: "prj_demo_estado",
+      actor_principal_id: DEMO_AUTH.principal.id,
+      actor_handle: DEMO_AUTH.principal.handle,
+      owner_principal_id: DEMO_AUTH.principal.id,
+      credential_id: null,
+      origin_connector_id: null,
+      payload: { name: "Estado v2", slug: "estado" },
+      created_at_ms: Date.now() - 172_800_000,
+    },
+    {
+      id: "ev_demo_2",
+      project_id: "prj_demo_estado",
+      seq: 2,
+      kind: "decision.created",
+      entity_kind: "decision",
+      entity_id: "dec_demo_1",
+      actor_principal_id: DEMO_AUTH.principal.id,
+      actor_handle: DEMO_AUTH.principal.handle,
+      owner_principal_id: DEMO_AUTH.principal.id,
+      credential_id: null,
+      origin_connector_id: null,
+      payload: {
+        code: "D1",
+        title: "Use unified HTTP + SSE protocol for local & remote Estado",
+      },
+      created_at_ms: Date.now() - 86_400_000,
+    },
+    {
+      id: "ev_demo_3",
+      project_id: "prj_demo_estado",
+      seq: 3,
+      kind: "task.transitioned",
+      entity_kind: "task",
+      entity_id: "tsk_demo_2",
+      actor_principal_id: "pr_demo_claude",
+      actor_handle: "mikel/claude-1",
+      owner_principal_id: DEMO_AUTH.principal.id,
+      credential_id: null,
+      origin_connector_id: null,
+      payload: { code: "2", status: "in_progress", title: "Ship Calm Inbox UI" },
+      created_at_ms: Date.now() - 1_800_000,
+    },
+  ];
   private listeners = new Set<() => void>();
   private servers: ServerProfile[] = [
     {
@@ -1154,6 +1248,112 @@ export class DemoTransport implements EstadoTransport {
     t.completed_at_ms = Date.now();
     t.updated_at_ms = Date.now();
     return { ...t };
+  }
+
+  async deleteProject(projectId: string): Promise<void> {
+    const idx = this.state.projects.findIndex((p) => p.id === projectId);
+    if (idx === -1) throw new ApiHttpError(404, "Project not found");
+    this.state.projects.splice(idx, 1);
+    this.state.tasks = this.state.tasks.filter((t) => t.project_id !== projectId);
+    this.state.epics = this.state.epics.filter((e) => e.project_id !== projectId);
+    this.state.milestones = this.state.milestones.filter((m) => m.project_id !== projectId);
+    this.state.questions = this.state.questions.filter((q) => q.project_id !== projectId);
+    this.demoDecisions = this.demoDecisions.filter((d) => d.project_id !== projectId);
+    this.demoEvents = this.demoEvents.filter((ev) => ev.project_id !== projectId);
+  }
+
+  async listEvents(
+    projectId: string,
+    opts?: { sinceSeq?: number; limit?: number; order?: "desc" | "asc" },
+  ): Promise<EventEnvelope[]> {
+    const sinceSeq = opts?.sinceSeq ?? 0;
+    const limit = opts?.limit ?? 50;
+    const order = opts?.order ?? (sinceSeq <= 0 ? "desc" : "asc");
+    const filtered = this.demoEvents.filter(
+      (ev) => ev.project_id === projectId && ev.seq > sinceSeq,
+    );
+    const sorted = [...filtered].sort((a, b) =>
+      order === "desc" ? b.seq - a.seq : a.seq - b.seq,
+    );
+    return sorted.slice(0, limit).map((e) => ({ ...e }));
+  }
+
+  async listDecisions(projectId: string): Promise<Decision[]> {
+    return this.demoDecisions
+      .filter((d) => d.project_id === projectId)
+      .sort((a, b) => b.num - a.num)
+      .map((d) => ({ ...d, alternatives: [...d.alternatives] }));
+  }
+
+  async createDecision(
+    projectId: string,
+    input: {
+      title: string;
+      body?: string;
+      alternatives?: string[];
+      status?: DecisionStatus;
+      question_id?: string | null;
+      task_id?: string | null;
+      epic_id?: string | null;
+    },
+  ): Promise<Decision> {
+    const nextNum =
+      this.demoDecisions
+        .filter((d) => d.project_id === projectId)
+        .reduce((acc, d) => Math.max(acc, d.num), 0) + 1;
+    const now = Date.now();
+    const dec: Decision = {
+      id: `dec_${nextNum}_${now}`,
+      project_id: projectId,
+      num: nextNum,
+      question_id: input.question_id ?? null,
+      task_id: input.task_id ?? null,
+      epic_id: input.epic_id ?? null,
+      title: input.title,
+      body: input.body ?? "",
+      alternatives: input.alternatives ?? [],
+      status: input.status ?? "accepted",
+      superseded_by_decision_id: null,
+      decided_by: DEMO_AUTH.principal.id,
+      version: 1,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    this.demoDecisions.unshift(dec);
+    const nextSeq =
+      this.demoEvents.reduce((acc, e) => Math.max(acc, e.seq), 0) + 1;
+    this.demoEvents.push({
+      id: `ev_${nextSeq}_${now}`,
+      project_id: projectId,
+      seq: nextSeq,
+      kind: "decision.created",
+      entity_kind: "decision",
+      entity_id: dec.id,
+      actor_principal_id: DEMO_AUTH.principal.id,
+      actor_handle: DEMO_AUTH.principal.handle,
+      owner_principal_id: DEMO_AUTH.principal.id,
+      credential_id: null,
+      origin_connector_id: null,
+      payload: { code: `D${dec.num}`, title: dec.title },
+      created_at_ms: now,
+    });
+    return { ...dec, alternatives: [...dec.alternatives] };
+  }
+
+  async supersedeDecision(
+    projectId: string,
+    decisionId: string,
+    newDecisionId: string,
+  ): Promise<Decision> {
+    const target = this.demoDecisions.find(
+      (d) => d.project_id === projectId && d.id === decisionId,
+    );
+    if (!target) throw new ApiHttpError(404, "Decision not found");
+    target.status = "superseded";
+    target.superseded_by_decision_id = newDecisionId;
+    target.version += 1;
+    target.updated_at_ms = Date.now();
+    return { ...target, alternatives: [...target.alternatives] };
   }
 
   async listQuestions(projectId: string): Promise<Question[]> {

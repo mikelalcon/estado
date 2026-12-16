@@ -7,10 +7,17 @@ import {
   effectiveTaskPct,
   formatDurationMs,
   generateAgentSlug,
+  resolveActiveWorkingAgent,
   sortInProgress,
 } from "./workflow.ts";
 import { normalizeInsightReports } from "../transport/types.ts";
-import type { Question, Task, TaskSize, TaskStatus } from "../types/estado.ts";
+import type {
+  AgentRosterEntry,
+  Question,
+  Task,
+  TaskSize,
+  TaskStatus,
+} from "../types/estado.ts";
 
 function mkTask(overrides: Partial<Task> & { id: string; code: string }): Task {
   return {
@@ -415,6 +422,181 @@ describe("normalizeInsightReports — Suite 8 subtraction_pruning & prune recomm
     assert.equal(
       reports[0].metrics.find((m) => m.label === "Net Subtracted"),
       undefined,
+    );
+  });
+});
+
+function mkAgent(
+  overrides: Partial<AgentRosterEntry> & { principal_id: string; handle: string },
+): AgentRosterEntry {
+  return {
+    project_id: "prj_1",
+    display_name: overrides.handle,
+    owner_principal_id: "pr_owner",
+    tool: "agy",
+    role_profile: "worker",
+    is_coordinator: false,
+    pool_mode: "owner_pool",
+    max_concurrent_tasks: 1,
+    min_quota_pct: null,
+    capabilities: ["agy"],
+    delivery_mode: "push",
+    session_id: "sess_1",
+    worktree_path: null,
+    active: true,
+    joined_at_ms: 1_000,
+    left_at_ms: null,
+    telemetry: {
+      principal_id: overrides.principal_id,
+      project_id: "prj_1",
+      presence_state: "active",
+      delivery_mode: "push",
+      short_term_pct: null,
+      short_term_resets_at_ms: null,
+      long_term_pct: null,
+      long_term_resets_at_ms: null,
+      quota_state: "ok",
+      current_task_id: null,
+      approval_summary: null,
+      approval_since_ms: null,
+      approval_source: null,
+      last_heartbeat_at_ms: 1_000,
+      updated_at_ms: 1_000,
+    },
+    active_lease_count: 1,
+    ...overrides,
+  };
+}
+
+describe("resolveActiveWorkingAgent (#121 active agent pill)", () => {
+  it("returns active agent only when task/subtask is in_progress and agent is online", () => {
+    const hare = mkAgent({
+      principal_id: "pr_hare",
+      handle: "mikel/agy-hare",
+    });
+    const activeTask = mkTask({
+      id: "t_121",
+      code: "121",
+      status: "in_progress",
+      assignee_principal_id: "pr_hare",
+    });
+    assert.equal(resolveActiveWorkingAgent(activeTask, [hare])?.handle, "mikel/agy-hare");
+
+    // Works identically for subtasks
+    const activeSub = mkTask({
+      id: "t_121_1",
+      code: "121.1",
+      parent_task_id: "t_121",
+      status: "in_progress",
+      assignee_principal_id: "pr_hare",
+    });
+    assert.equal(resolveActiveWorkingAgent(activeSub, [hare])?.handle, "mikel/agy-hare");
+
+    // Hides badge on every non-in_progress status
+    for (const status of [
+      "defined",
+      "stalled",
+      "in_review",
+      "done",
+      "failed",
+      "cancelled",
+    ] as TaskStatus[]) {
+      const nonActive = mkTask({
+        id: `t_${status}`,
+        code: "121",
+        status,
+        assignee_principal_id: "pr_hare",
+      });
+      assert.equal(resolveActiveWorkingAgent(nonActive, [hare]), null);
+    }
+  });
+
+  it("hides badge when agent left or is offline, and supports telemetry current_task_id fallback", () => {
+    const leftAgent = mkAgent({
+      principal_id: "pr_left",
+      handle: "mikel/agy-left",
+      active: false,
+    });
+    const offlineAgent = mkAgent({
+      principal_id: "pr_off",
+      handle: "mikel/agy-off",
+      telemetry: {
+        principal_id: "pr_off",
+        project_id: "prj_1",
+        presence_state: "offline",
+        delivery_mode: "push",
+        short_term_pct: null,
+        short_term_resets_at_ms: null,
+        long_term_pct: null,
+        long_term_resets_at_ms: null,
+        quota_state: "unknown",
+        current_task_id: "t_off",
+        approval_summary: null,
+        approval_since_ms: null,
+        approval_source: null,
+        last_heartbeat_at_ms: 1_000,
+        updated_at_ms: 1_000,
+      },
+    });
+    const telemetryAgent = mkAgent({
+      principal_id: "pr_tel",
+      handle: "mikel/agy-fox",
+      telemetry: {
+        principal_id: "pr_tel",
+        project_id: "prj_1",
+        presence_state: "active",
+        delivery_mode: "push",
+        short_term_pct: null,
+        short_term_resets_at_ms: null,
+        long_term_pct: null,
+        long_term_resets_at_ms: null,
+        quota_state: "ok",
+        current_task_id: "t_unassigned",
+        approval_summary: null,
+        approval_since_ms: null,
+        approval_source: null,
+        last_heartbeat_at_ms: 1_000,
+        updated_at_ms: 1_000,
+      },
+    });
+
+    assert.equal(
+      resolveActiveWorkingAgent(
+        mkTask({
+          id: "t_left",
+          code: "1",
+          status: "in_progress",
+          assignee_principal_id: "pr_left",
+        }),
+        [leftAgent],
+      ),
+      null,
+    );
+
+    assert.equal(
+      resolveActiveWorkingAgent(
+        mkTask({
+          id: "t_off",
+          code: "2",
+          status: "in_progress",
+          assignee_principal_id: "pr_off",
+        }),
+        [offlineAgent],
+      ),
+      null,
+    );
+
+    assert.equal(
+      resolveActiveWorkingAgent(
+        mkTask({
+          id: "t_unassigned",
+          code: "3",
+          status: "in_progress",
+          assignee_principal_id: null,
+        }),
+        [telemetryAgent],
+      )?.handle,
+      "mikel/agy-fox",
     );
   });
 });

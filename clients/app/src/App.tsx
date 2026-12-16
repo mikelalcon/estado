@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
   Bot,
@@ -21,6 +22,7 @@ import {
   Play,
   Plus,
   QrCode,
+  Scale,
   Search,
   Settings,
   Sparkles,
@@ -31,6 +33,7 @@ import {
 import { AuthScreen } from "./components/AuthScreen";
 import { buildAppRoute, parseAppRoute, type AppTabKey } from "./lib/router";
 import { BoardView } from "./components/BoardView";
+import { DecisionsView } from "./components/DecisionsView";
 import { DeviceApproveView } from "./components/DeviceApproveView";
 import { InboxView } from "./components/InboxView";
 import { InsightsView } from "./components/InsightsView";
@@ -41,6 +44,7 @@ import { RoomsView } from "./components/RoomsView";
 import { SearchModal } from "./components/SearchModal";
 import { ServerSwitcher } from "./components/ServerSwitcher";
 import { SettingsView } from "./components/SettingsView";
+import { TimelineView } from "./components/TimelineView";
 import { createDemoTransport, createTransport } from "./transport";
 import type { ConnectionState, EstadoTransport } from "./transport/types";
 import type {
@@ -417,7 +421,7 @@ export function App() {
       if (ev.type === "revoked") {
         setAuth(null);
         setAuthError("Your session was revoked. Please sign in again.");
-      } else if (ev.type === "inbox_item") {
+      } else if (ev.type === "inbox_item" || ev.type === "inbox_cleared") {
         setLiveInboxTick((t) => t + 1);
         void refreshWorkspace();
       }
@@ -601,9 +605,22 @@ export function App() {
       setActiveTab("overview");
     } else if (hit.entity_kind === "question") {
       setActiveTab("inbox");
+    } else if (hit.entity_kind === "decision") {
+      setActiveTab("decisions");
     } else if (hit.entity_kind === "message") {
       setActiveTab("rooms");
     }
+  };
+
+  const handleProjectDeleted = async (deletedId: string) => {
+    const remaining = projects.filter((p) => p.id !== deletedId);
+    const nextProject = remaining[0] ?? null;
+    setSelectedTaskId(null);
+    setFocusRoomSlug(null);
+    setFocusThreadId(null);
+    setActiveProjectId(nextProject?.id ?? null);
+    setActiveTab(nextProject ? "board" : "inbox");
+    await refreshWorkspace(nextProject?.id);
   };
 
   const handleEnterDemo = () => {
@@ -711,6 +728,8 @@ export function App() {
       badge: unreadRoomItems.length > 0 ? unreadRoomItems.length : undefined,
       badgeTone: "amber",
     },
+    { key: "decisions", label: "Decisions", icon: Scale },
+    { key: "timeline", label: "Activity", icon: Activity },
     ...(insightsCount > 0
       ? [
           {
@@ -1284,6 +1303,9 @@ export function App() {
               <OverviewView
                 transport={transport}
                 overview={overview}
+                currentPrincipal={auth.principal}
+                agents={agents}
+                liveTick={liveInboxTick}
                 onRefresh={() => refreshWorkspace()}
                 onOpenTask={(tid) => {
                   setSelectedTaskId(tid);
@@ -1330,6 +1352,38 @@ export function App() {
               />
             )}
 
+            {activeTab === "decisions" && activeProjectId && overview && (
+              <DecisionsView
+                transport={transport}
+                projectId={activeProjectId}
+                currentPrincipal={auth.principal}
+                agents={agents}
+                epics={overview.epics}
+                tasks={overview.tasks}
+                questions={questions}
+                liveTick={liveInboxTick}
+                onRefreshProject={() => refreshWorkspace()}
+                onOpenTask={(tid) => {
+                  setSelectedTaskId(tid);
+                  setActiveTab("board");
+                }}
+              />
+            )}
+
+            {activeTab === "timeline" && activeProjectId && (
+              <TimelineView
+                transport={transport}
+                projectId={activeProjectId}
+                currentPrincipal={auth.principal}
+                agents={agents}
+                liveTick={liveInboxTick}
+                onOpenTask={(tid) => {
+                  setSelectedTaskId(tid);
+                  setActiveTab("board");
+                }}
+              />
+            )}
+
             {activeTab === "insights" && activeProjectId && insightsCount > 0 && (
               <InsightsView transport={transport} projectId={activeProjectId} />
             )}
@@ -1343,6 +1397,7 @@ export function App() {
                 insightsCount={insightsCount}
                 onRefresh={() => refreshWorkspace(activeProject.id)}
                 onOpenInsights={() => setActiveTab("insights")}
+                onProjectDeleted={handleProjectDeleted}
               />
             )}
 

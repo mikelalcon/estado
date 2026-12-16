@@ -288,4 +288,22 @@ impl ProjectStore for SqliteStorage {
         self.inner.hub.notify(&project.id, seq);
         Ok(project)
     }
+
+    fn delete_project(&self, _actor: &ActorContext, id: &ProjectId) -> StorageResult<()> {
+        self.inner.pool.write_tx(|tx| {
+            // Remove search documents first so `trg_sdocs_ad` cleans the FTS5 virtual table.
+            tx.execute(
+                "DELETE FROM search_documents WHERE project_id = ?1",
+                [&id.0],
+            )
+            .map_err(map_sql_err)?;
+            let rows = tx
+                .execute("DELETE FROM projects WHERE id = ?1", [&id.0])
+                .map_err(map_sql_err)?;
+            if rows == 0 {
+                return Err(StorageError::NotFound(format!("project {}", id.0)));
+            }
+            Ok(())
+        })
+    }
 }

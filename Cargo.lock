@@ -471,6 +471,8 @@ dependencies = [
  "estado-sync",
  "futures-util",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "mdns-sd",
  "qrcode",

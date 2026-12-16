@@ -2,6 +2,7 @@
 // and smart @mention shorthand helpers (Phase 3b / 79.1).
 
 import type {
+  AgentRosterEntry,
   Question,
   Task,
   TaskSize,
@@ -436,4 +437,42 @@ export function generateAgentSlug(
   let n = 2;
   while (taken.has(`${prefix}-${n}`)) n += 1;
   return `${prefix}-${n}`;
+}
+
+export function isAgentCurrentlyActive(agent: AgentRosterEntry): boolean {
+  if (!agent.active) return false;
+  if (agent.telemetry && agent.telemetry.presence_state === "offline") {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Resolve the agent actively working on a task or subtask (#121).
+ *
+ * Strictly returns an agent ONLY when `task.status === "in_progress"` and the
+ * agent is currently active/online (auto-clearing on `defined`, `stalled`,
+ * `in_review`, `done`, `failed`, `cancelled`, or when the agent leaves/goes offline).
+ */
+export function resolveActiveWorkingAgent(
+  task: Pick<Task, "id" | "status" | "assignee_principal_id" | "deleted_at_ms">,
+  agents: ReadonlyArray<AgentRosterEntry>,
+): AgentRosterEntry | null {
+  if (task.deleted_at_ms !== null) return null;
+  if (task.status !== "in_progress") return null;
+
+  if (task.assignee_principal_id) {
+    const matched = agents.find(
+      (a) => a.principal_id === task.assignee_principal_id,
+    );
+    if (matched) {
+      return isAgentCurrentlyActive(matched) ? matched : null;
+    }
+  }
+
+  const byTelemetry = agents.find(
+    (a) =>
+      isAgentCurrentlyActive(a) && a.telemetry?.current_task_id === task.id,
+  );
+  return byTelemetry ?? null;
 }

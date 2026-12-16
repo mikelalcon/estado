@@ -192,6 +192,44 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Mark a task as FAILED with an optional reason.
+    Fail {
+        code: String,
+        reason: Option<String>,
+    },
+    /// Mark a task as CANCELLED with an optional reason.
+    Cancel {
+        code: String,
+        reason: Option<String>,
+    },
+    /// Rename a task or subtask.
+    Rename { code: String, title: String },
+    /// Soft-delete a task or subtask.
+    Delete { code: String },
+    /// Release your active lease on a task (returning it to DEFINED).
+    Release { code: String },
+    /// Record a commit SHA on a task (defaults to current git HEAD).
+    Committed {
+        code: String,
+        sha: Option<String>,
+    },
+    /// Mark a task as requiring no git commit.
+    NoCommit { code: String },
+    /// Record the pushed git branch on a task (defaults to current git branch).
+    Pushed {
+        code: String,
+        branch: Option<String>,
+    },
+    /// Attach a pull request URL to a task.
+    Pr { code: String, url: String },
+    /// Move a task to an Epic (`E#` or `none`) and/or Milestone (`MS#` or `none`).
+    Move {
+        code: String,
+        #[arg(long)]
+        epic: Option<String>,
+        #[arg(long)]
+        milestone: Option<String>,
+    },
     /// Add a DAG dependency (`<TASK>` depends on `<DEPENDS_ON>`).
     Dep { task: String, depends_on: String },
     /// Record a durable Context Capsule checkpoint (branch/SHA/tests/remaining/pitfalls).
@@ -233,6 +271,20 @@ enum Cmd {
     },
     /// Answer an open Question (`Q#`) (requires TTY human step-up).
     Answer { code: String, summary: String },
+    /// Propose or update a pick on an open Question (`Q#`).
+    Pick {
+        code: String,
+        choice: String,
+        #[arg(long)]
+        sure: u8,
+        #[arg(long)]
+        rationale: Option<String>,
+    },
+    /// Retire an open Question (`Q#`) that is no longer relevant.
+    Retire {
+        code: String,
+        reason: Option<String>,
+    },
     /// Record a Decision (`D#`).
     Decide {
         title: String,
@@ -393,10 +445,11 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra: Vec<String>,
     },
-    /// Run the Estado v2 HTTP/SSE + Web PWA server (the ONLY command that opens SQLite).
+    /// Run the Estado v2 HTTP/HTTPS + SSE + Web PWA server (the ONLY command that opens SQLite).
     Serve {
-        #[arg(long, default_value = "127.0.0.1:7421")]
-        bind: String,
+        /// Address to bind (`127.0.0.1:7421` by default, or `0.0.0.0:7421` with `--lan`/`--qr`).
+        #[arg(long)]
+        bind: Option<String>,
         #[arg(long)]
         db: Option<PathBuf>,
         /// Override embedded Web UI assets with a local directory (for frontend dev).
@@ -407,6 +460,20 @@ enum Cmd {
         no_web: bool,
         #[arg(long, default_value = "local_solo")]
         mode: String,
+        /// Serve over HTTPS with a persisted self-signed certificate and SHA-256 fingerprint.
+        #[arg(long)]
+        tls: bool,
+        /// Expose on the LAN (`0.0.0.0:7421`), enable `--tls`, advertise mDNS (`_estado._tcp.local.`),
+        /// and print LAN/Tailscale URLs plus an `estado://pair` URL.
+        #[arg(long)]
+        lan: bool,
+        /// Print an ASCII QR pairing code for mobile/desktop pairing (implies `--tls` and `--lan`
+        /// when `--bind` is not explicitly specified).
+        #[arg(long)]
+        qr: bool,
+        /// Optional server display name included in the `estado://pair` URL.
+        #[arg(long)]
+        server_name: Option<String>,
     },
 }
 
@@ -677,6 +744,22 @@ fn fetch_questions(
     };
     let val = api_request(resolved, "GET", &path, token, None, None, session_path)?;
     serde_json::from_value(val).map_err(|e| CliError::msg(format!("parse questions: {e}")))
+}
+
+fn find_question_by_code(
+    resolved: &ResolvedProject,
+    token: &str,
+    session_path: Option<&Path>,
+    code: &str,
+) -> CliResult<Question> {
+    let parsed: QuestionCode = code
+        .trim()
+        .parse()
+        .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
+    fetch_questions(resolved, token, None, session_path)?
+        .into_iter()
+        .find(|q| q.num == parsed.0)
+        .ok_or_else(|| CliError::msg(format!("question {code} not found")))
 }
 
 fn attach_or_init_http(
@@ -1365,6 +1448,295 @@ fn run(cli: Cli) -> CliResult<()> {
             Ok(())
         }
 
+        Cmd::Fail { code, reason } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "fail task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let reason = reason
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "failed".to_string());
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/tasks/{}/transition",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                Some(&json!({ "transition": TaskTransition::Fail { reason } })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} FAILED", t.code);
+            Ok(())
+        }
+
+        Cmd::Cancel { code, reason } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "cancel task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let reason = reason
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "cancelled".to_string());
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/tasks/{}/transition",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                Some(&json!({ "transition": TaskTransition::Cancel { reason } })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} CANCELLED", t.code);
+            Ok(())
+        }
+
+        Cmd::Rename { code, title } => {
+            let trimmed_title = title.trim().to_string();
+            if trimmed_title.is_empty() {
+                return Err(CliError::msg("title cannot be empty"));
+            }
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "rename task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let val = api_request(
+                &resolved,
+                "PATCH",
+                &format!("/v1/projects/{}/tasks/{}", resolved.project_id, t.id.0),
+                &auth.token,
+                Some(&json!({
+                    "title": trimmed_title,
+                    "expected_version": t.version,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let updated: Task =
+                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
+            println!("{} RENAMED: {}", updated.code, updated.title);
+            Ok(())
+        }
+
+        Cmd::Delete { code } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "delete task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let _ = api_request(
+                &resolved,
+                "DELETE",
+                &format!("/v1/projects/{}/tasks/{}", resolved.project_id, t.id.0),
+                &auth.token,
+                None,
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} DELETED", t.code);
+            Ok(())
+        }
+
+        Cmd::Release { code } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "release task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let val = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/tasks/{}/release",
+                    resolved.project_id, t.id.0
+                ),
+                &auth.token,
+                Some(&json!({})),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            let updated: Task =
+                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
+            println!("{} RELEASED ({})", updated.code, updated.status.as_str());
+            Ok(())
+        }
+
+        Cmd::Committed { code, sha } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "record commit")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let resolved_sha = match sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => s.to_string(),
+                None => {
+                    let dir = cwd_or_dir(opts.dir.as_deref())?;
+                    estado_core::git::head_short(&dir).ok_or_else(|| {
+                        CliError::msg(
+                            "could not detect git HEAD SHA; pass <sha> explicitly",
+                        )
+                    })?
+                }
+            };
+            let _ = api_request(
+                &resolved,
+                "PATCH",
+                &format!("/v1/projects/{}/tasks/{}", resolved.project_id, t.id.0),
+                &auth.token,
+                Some(&json!({
+                    "commit_sha": resolved_sha,
+                    "no_commit": false,
+                    "expected_version": t.version,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} COMMITTED {}", t.code, resolved_sha);
+            Ok(())
+        }
+
+        Cmd::NoCommit { code } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "mark no-commit")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let _ = api_request(
+                &resolved,
+                "PATCH",
+                &format!("/v1/projects/{}/tasks/{}", resolved.project_id, t.id.0),
+                &auth.token,
+                Some(&json!({
+                    "no_commit": true,
+                    "expected_version": t.version,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} NO_COMMIT", t.code);
+            Ok(())
+        }
+
+        Cmd::Pushed { code, branch } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "record pushed branch")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let resolved_branch =
+                match branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(b) => b.to_string(),
+                    None => {
+                        let dir = cwd_or_dir(opts.dir.as_deref())?;
+                        estado_core::git::current_branch(&dir).ok_or_else(|| {
+                            CliError::msg(
+                                "could not detect current git branch; pass <branch> explicitly",
+                            )
+                        })?
+                    }
+                };
+            let _ = api_request(
+                &resolved,
+                "PATCH",
+                &format!("/v1/projects/{}/tasks/{}", resolved.project_id, t.id.0),
+                &auth.token,
+                Some(&json!({
+                    "branch": resolved_branch,
+                    "expected_version": t.version,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} PUSHED {}", t.code, resolved_branch);
+            Ok(())
+        }
+
+        Cmd::Pr { code, url } => {
+            let trimmed_url = url.trim().to_string();
+            if trimmed_url.is_empty() {
+                return Err(CliError::msg("PR url cannot be empty"));
+            }
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "attach PR")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let _ = api_request(
+                &resolved,
+                "PATCH",
+                &format!("/v1/projects/{}/tasks/{}", resolved.project_id, t.id.0),
+                &auth.token,
+                Some(&json!({
+                    "pr_url": trimmed_url,
+                    "expected_version": t.version,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} PR {}", t.code, trimmed_url);
+            Ok(())
+        }
+
+        Cmd::Move {
+            code,
+            epic,
+            milestone,
+        } => {
+            if epic.is_none() && milestone.is_none() {
+                return Err(CliError::msg(
+                    "pass at least one of --epic <E#|none> or --milestone <MS#|none>",
+                ));
+            }
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "move task")?;
+            let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let mut body = serde_json::Map::new();
+            body.insert("expected_version".to_string(), json!(t.version));
+            let mut summary_parts: Vec<String> = Vec::new();
+
+            if let Some(ec) = epic {
+                let trimmed = ec.trim();
+                if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+                    body.insert("epic_id".to_string(), serde_json::Value::Null);
+                    summary_parts.push("epic=none".to_string());
+                } else {
+                    let parsed: EpicCode = trimmed.parse().map_err(
+                        |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
+                    )?;
+                    let found = fetch_epics(&resolved, &auth.token, auth.session_path.as_deref())?
+                        .into_iter()
+                        .find(|e| e.num == parsed.0)
+                        .ok_or_else(|| CliError::msg(format!("epic {trimmed} not found")))?;
+                    body.insert("epic_id".to_string(), json!(found.id.0));
+                    summary_parts.push(format!("epic={}", found.code()));
+                }
+            }
+            if let Some(mc) = milestone {
+                let trimmed = mc.trim();
+                if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+                    body.insert("milestone_id".to_string(), serde_json::Value::Null);
+                    summary_parts.push("milestone=none".to_string());
+                } else {
+                    let parsed: MilestoneCode = trimmed.parse().map_err(
+                        |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
+                    )?;
+                    let found =
+                        fetch_milestones(&resolved, &auth.token, auth.session_path.as_deref())?
+                            .into_iter()
+                            .find(|m| m.num == parsed.0)
+                            .ok_or_else(|| {
+                                CliError::msg(format!("milestone {trimmed} not found"))
+                            })?;
+                    body.insert("milestone_id".to_string(), json!(found.id.0));
+                    summary_parts.push(format!("milestone={}", found.code()));
+                }
+            }
+
+            let _ = api_request(
+                &resolved,
+                "PATCH",
+                &format!("/v1/projects/{}/tasks/{}", resolved.project_id, t.id.0),
+                &auth.token,
+                Some(&serde_json::Value::Object(body)),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} MOVED ({})", t.code, summary_parts.join(", "));
+            Ok(())
+        }
+
         Cmd::Dep { task, depends_on } => {
             let resolved = resolve_project(&opts)?;
             let auth = acquire_work_auth(&resolved, &opts, "add dependency")?;
@@ -1555,13 +1927,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 &format!("answer question {code}"),
                 false,
             )?;
-            let parsed: QuestionCode = code
-                .parse()
-                .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
-            let q = fetch_questions(&resolved, &human_token, None, None)?
-                .into_iter()
-                .find(|q| q.num == parsed.0)
-                .ok_or_else(|| CliError::msg(format!("question {code} not found")))?;
+            let q = find_question_by_code(&resolved, &human_token, None, &code)?;
             let _ = api_request(
                 &resolved,
                 "POST",
@@ -1575,6 +1941,64 @@ fn run(cli: Cli) -> CliResult<()> {
                 None,
             )?;
             println!("{} ANSWERED", q.code());
+            Ok(())
+        }
+
+        Cmd::Pick {
+            code,
+            choice,
+            sure,
+            rationale,
+        } => {
+            if sure > 100 {
+                return Err(CliError::msg("--sure must be 0..=100"));
+            }
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "propose pick")?;
+            let q =
+                find_question_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/questions/{}/pick",
+                    resolved.project_id, q.id.0
+                ),
+                &auth.token,
+                Some(&json!({
+                    "pick_text": choice,
+                    "sure_pct": sure,
+                    "rationale": rationale,
+                })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} PICK {:?} ({sure}%)", q.code(), choice);
+            Ok(())
+        }
+
+        Cmd::Retire { code, reason } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_work_auth(&resolved, &opts, "retire question")?;
+            let q =
+                find_question_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
+            let reason = reason
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "retired".to_string());
+            let _ = api_request(
+                &resolved,
+                "POST",
+                &format!(
+                    "/v1/projects/{}/questions/{}/retire",
+                    resolved.project_id, q.id.0
+                ),
+                &auth.token,
+                Some(&json!({ "reason": reason })),
+                Some(&new_idempotency_key()),
+                auth.session_path.as_deref(),
+            )?;
+            println!("{} RETIRED", q.code());
             Ok(())
         }
 
@@ -2220,8 +2644,27 @@ fn run(cli: Cli) -> CliResult<()> {
             web_dir,
             no_web,
             mode,
+            tls,
+            lan,
+            qr,
+            server_name,
         } => {
+            let explicit_bind = bind.is_some();
+            let enable_lan = lan || (qr && !explicit_bind);
+            let use_tls = tls || lan || qr;
+            let bind = bind.unwrap_or_else(|| {
+                if enable_lan {
+                    "0.0.0.0:7421".to_string()
+                } else {
+                    "127.0.0.1:7421".to_string()
+                }
+            });
+
             let db_path = central_serve_db_path(db)?;
+            let data_dir = db_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
             let store =
                 SqliteStorage::open(&db_path).map_err(|e| CliError::msg(e.to_string()))?;
             let existing_humans = store
@@ -2235,14 +2678,6 @@ fn run(cli: Cli) -> CliResult<()> {
                 "team" => estado_server::ServerMode::Team,
                 _ => estado_server::ServerMode::LocalSolo,
             };
-            let public_base_url = format!("http://{bind}");
-            let mut allowed_origins = vec![public_base_url.clone()];
-            if let Some(port) = bind.rsplit_once(':').map(|(_, p)| p) {
-                allowed_origins.push(format!("http://127.0.0.1:{port}"));
-                allowed_origins.push(format!("http://localhost:{port}"));
-                allowed_origins.push(format!("https://127.0.0.1:{port}"));
-                allowed_origins.push(format!("https://localhost:{port}"));
-            }
             let web_status = if no_web {
                 "disabled (--no-web)".to_string()
             } else if let Some(ref d) = web_dir {
@@ -2252,110 +2687,228 @@ fn run(cli: Cli) -> CliResult<()> {
             } else {
                 "none (build clients/app or pass --web-dir)".to_string()
             };
-            let cfg = estado_server::ServerConfig {
-                mode: server_mode,
-                public_base_url: public_base_url.clone(),
-                allowed_origins,
-                webauthn_rp_origin: public_base_url,
-                web_dist_dir: web_dir,
-                disable_web: no_web,
-                ..estado_server::ServerConfig::default()
-            };
-            let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
-
-            // Hardened first-time setup: stage a 5-min single-use bootstrap secret ONLY when
-            // no human principals exist yet; once any human exists, `bootstrap_secret` stays None.
-            let bootstrap_url = if existing_humans == 0 && server_mode == estado_server::ServerMode::LocalSolo {
-                let (raw_secret, secret_hash) = estado_server::tokens::mint_opaque_secret(32);
-                let expires_at_ms = clock::now_ms().saturating_add(5 * 60 * 1000);
-                {
-                    let mut guard = state
-                        .bootstrap_secret
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *guard = Some((secret_hash, expires_at_ms));
-                }
-                Some(format!("http://{bind}/bootstrap#secret={raw_secret}"))
-            } else {
-                None
-            };
 
             let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::msg(e.to_string()))?;
             let result: CliResult<()> = rt.block_on(async move {
-                let workers =
-                    estado_server::patrol_worker::spawn_background_workers(state.clone());
-                let revocations = std::sync::Arc::clone(&state.revocations);
-                let app = estado_server::build_router(state);
-                let listener = tokio::net::TcpListener::bind(&bind)
-                    .await
-                    .map_err(|e| CliError::msg(format!("bind {bind}: {e}")))?;
-                println!(
-                    "Estado server listening on http://{bind} (DB: {}, Web UI: {web_status})",
-                    db_path.display()
-                );
-                if let Some(url) = bootstrap_url {
-                    println!("First-time setup URL (5m single-use): {url}");
-                }
-
-                let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-                tokio::spawn(async move {
-                    #[cfg(unix)]
-                    {
-                        let mut sigterm = tokio::signal::unix::signal(
-                            tokio::signal::unix::SignalKind::terminate(),
-                        )
-                        .ok();
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {}
-                            _ = async {
-                                if let Some(ref mut s) = sigterm {
-                                    s.recv().await;
-                                } else {
-                                    std::future::pending::<()>().await;
-                                }
-                            } => {}
+                if use_tls {
+                    let bind_addr: std::net::SocketAddr = bind.parse().map_err(|e| {
+                        CliError::msg(format!("invalid --bind socket address '{bind}': {e}"))
+                    })?;
+                    let mut tls_opts =
+                        estado_server::tls_serve::TlsServeOptions::new(bind_addr, data_dir)
+                            .with_mdns(enable_lan);
+                    if let Some(ref name) = server_name {
+                        tls_opts = tls_opts.with_server_name(name.clone());
+                    }
+                    let prepared = estado_server::tls_serve::PreparedTlsServer::bind(tls_opts)
+                        .await
+                        .map_err(|e| CliError::msg(e.to_string()))?;
+                    let setup = prepared.setup().clone();
+                    let primary_url = setup
+                        .urls
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| format!("https://{}", setup.bind_addr));
+                    let port = setup.bind_addr.port();
+                    let mut allowed_origins = setup.urls.clone();
+                    for candidate in [
+                        format!("https://127.0.0.1:{port}"),
+                        format!("https://localhost:{port}"),
+                        format!("http://127.0.0.1:{port}"),
+                        format!("http://localhost:{port}"),
+                    ] {
+                        if !allowed_origins.contains(&candidate) {
+                            allowed_origins.push(candidate);
                         }
                     }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = tokio::signal::ctrl_c().await;
-                    }
-                    let closed = revocations.shutdown_all();
-                    workers.abort();
-                    eprintln!(
-                        "Shutting down Estado v2 server (closed {closed} live SSE stream(s))..."
-                    );
-                    let _ = shutdown_tx.send(true);
-                });
 
-                let mut shutdown_wait = shutdown_rx.clone();
-                let mut serve_fut = std::pin::pin!(async {
-                    axum::serve(listener, app)
-                        .with_graceful_shutdown(async move {
-                            while !*shutdown_wait.borrow() {
-                                if shutdown_wait.changed().await.is_err() {
+                    let cfg = estado_server::ServerConfig {
+                        mode: server_mode,
+                        public_base_url: primary_url.clone(),
+                        allowed_origins,
+                        webauthn_rp_origin: primary_url.clone(),
+                        secure_cookies: true,
+                        web_dist_dir: web_dir,
+                        disable_web: no_web,
+                        ..estado_server::ServerConfig::default()
+                    };
+                    let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
+
+                    let bootstrap_url = if existing_humans == 0
+                        && server_mode == estado_server::ServerMode::LocalSolo
+                    {
+                        let (raw_secret, secret_hash) =
+                            estado_server::tokens::mint_opaque_secret(32);
+                        let expires_at_ms = clock::now_ms().saturating_add(5 * 60 * 1000);
+                        {
+                            let mut guard = state
+                                .bootstrap_secret
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *guard = Some((secret_hash, expires_at_ms));
+                        }
+                        Some(format!("{primary_url}/bootstrap#secret={raw_secret}"))
+                    } else {
+                        None
+                    };
+
+                    let workers =
+                        estado_server::patrol_worker::spawn_background_workers(state.clone());
+                    let revocations = std::sync::Arc::clone(&state.revocations);
+                    let app = estado_server::build_router(state);
+
+                    println!(
+                        "Estado server listening over HTTPS on {} (DB: {}, Web UI: {web_status})",
+                        setup.bind_addr,
+                        db_path.display()
+                    );
+                    for u in &setup.urls {
+                        println!("  URL: {u}");
+                    }
+                    println!("  TLS SHA-256: {}", setup.fingerprint);
+                    println!("  Pair URL: {}", setup.pair_url);
+                    if enable_lan && !setup.bind_addr.ip().is_loopback() {
+                        println!("  mDNS: advertising _estado._tcp.local.");
+                    }
+                    if qr {
+                        println!("\n{}\n", setup.qr_ascii);
+                    }
+                    if let Some(url) = bootstrap_url {
+                        println!("First-time setup URL (5m single-use): {url}");
+                    }
+
+                    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                    tokio::spawn(async move {
+                        wait_for_shutdown_signal().await;
+                        let closed = revocations.shutdown_all();
+                        workers.abort();
+                        eprintln!(
+                            "Shutting down Estado v2 server (closed {closed} live SSE stream(s))..."
+                        );
+                        let _ = shutdown_tx.send(true);
+                    });
+
+                    prepared
+                        .serve(app, shutdown_rx)
+                        .await
+                        .map_err(|e| CliError::msg(e.to_string()))
+                } else {
+                    let public_base_url = format!("http://{bind}");
+                    let mut allowed_origins = vec![public_base_url.clone()];
+                    if let Some(port) = bind.rsplit_once(':').map(|(_, p)| p) {
+                        allowed_origins.push(format!("http://127.0.0.1:{port}"));
+                        allowed_origins.push(format!("http://localhost:{port}"));
+                        allowed_origins.push(format!("https://127.0.0.1:{port}"));
+                        allowed_origins.push(format!("https://localhost:{port}"));
+                    }
+                    let cfg = estado_server::ServerConfig {
+                        mode: server_mode,
+                        public_base_url: public_base_url.clone(),
+                        allowed_origins,
+                        webauthn_rp_origin: public_base_url,
+                        web_dist_dir: web_dir,
+                        disable_web: no_web,
+                        ..estado_server::ServerConfig::default()
+                    };
+                    let state = estado_server::AppState::new(std::sync::Arc::new(store), cfg);
+
+                    // Hardened first-time setup: stage a 5-min single-use bootstrap secret ONLY when
+                    // no human principals exist yet; once any human exists, `bootstrap_secret` stays None.
+                    let bootstrap_url = if existing_humans == 0
+                        && server_mode == estado_server::ServerMode::LocalSolo
+                    {
+                        let (raw_secret, secret_hash) =
+                            estado_server::tokens::mint_opaque_secret(32);
+                        let expires_at_ms = clock::now_ms().saturating_add(5 * 60 * 1000);
+                        {
+                            let mut guard = state
+                                .bootstrap_secret
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *guard = Some((secret_hash, expires_at_ms));
+                        }
+                        Some(format!("http://{bind}/bootstrap#secret={raw_secret}"))
+                    } else {
+                        None
+                    };
+
+                    let workers =
+                        estado_server::patrol_worker::spawn_background_workers(state.clone());
+                    let revocations = std::sync::Arc::clone(&state.revocations);
+                    let app = estado_server::build_router(state);
+                    let listener = tokio::net::TcpListener::bind(&bind)
+                        .await
+                        .map_err(|e| CliError::msg(format!("bind {bind}: {e}")))?;
+                    println!(
+                        "Estado server listening on http://{bind} (DB: {}, Web UI: {web_status})",
+                        db_path.display()
+                    );
+                    if let Some(url) = bootstrap_url {
+                        println!("First-time setup URL (5m single-use): {url}");
+                    }
+
+                    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+                    tokio::spawn(async move {
+                        wait_for_shutdown_signal().await;
+                        let closed = revocations.shutdown_all();
+                        workers.abort();
+                        eprintln!(
+                            "Shutting down Estado v2 server (closed {closed} live SSE stream(s))..."
+                        );
+                        let _ = shutdown_tx.send(true);
+                    });
+
+                    let mut shutdown_wait = shutdown_rx.clone();
+                    let mut serve_fut = std::pin::pin!(async {
+                        axum::serve(listener, app)
+                            .with_graceful_shutdown(async move {
+                                while !*shutdown_wait.borrow() {
+                                    if shutdown_wait.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                            .await
+                    });
+
+                    tokio::select! {
+                        res = &mut serve_fut => res.map_err(|e| CliError::msg(e.to_string())),
+                        _ = async {
+                            while !*shutdown_rx.borrow() {
+                                if shutdown_rx.changed().await.is_err() {
                                     break;
                                 }
                             }
-                        })
-                        .await
-                });
-
-                tokio::select! {
-                    res = &mut serve_fut => res.map_err(|e| CliError::msg(e.to_string())),
-                    _ = async {
-                        while !*shutdown_rx.borrow() {
-                            if shutdown_rx.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    } => Ok(()),
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        } => Ok(()),
+                    }
                 }
             });
             rt.shutdown_timeout(std::time::Duration::from_secs(1));
             result
         }
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

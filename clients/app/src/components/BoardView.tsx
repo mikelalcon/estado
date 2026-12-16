@@ -14,13 +14,16 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
   bucketTasks,
   formatRelativeTime,
+  resolveActiveWorkingAgent,
   type BucketedTask,
 } from "../lib/workflow";
 import { ApiHttpError, type EstadoTransport } from "../transport/types";
 import { EntityChatPanel } from "./EntityChatPanel";
+import { MarkdownText } from "./MarkdownText";
 import type {
   AgentRosterEntry,
   Epic,
@@ -213,11 +216,33 @@ export function BoardView({
     selectedTaskId,
   ]);
 
-  const agentById = useMemo(
-    () => new Map(agents.map((a) => [a.principal_id, a])),
-    [agents],
+  const themeByPrincipalId = useMemo(
+    () =>
+      buildParticipantThemeMap(
+        agents.map((a) => a.principal_id),
+        currentPrincipal.id,
+      ),
+    [agents, currentPrincipal.id],
   );
   const epicById = useMemo(() => new Map(epics.map((e) => [e.id, e])), [epics]);
+
+  const renderActiveAgentPill = (agent: AgentRosterEntry) => {
+    const theme = participantTheme(
+      agent.principal_id,
+      currentPrincipal.id,
+      themeByPrincipalId,
+    );
+    const shortHandle = agent.handle.split("/").pop() || agent.handle;
+    return (
+      <span
+        title={`Actively worked by @${agent.handle}`}
+        className={`inline-flex max-w-[136px] shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.2 font-mono text-[10px] font-medium ${theme.chip}`}
+      >
+        <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-current" />
+        <span className="truncate">@{shortHandle}</span>
+      </span>
+    );
+  };
 
   const activeDetailTask = useMemo(
     () => tasks.find((t) => t.id === selectedTaskId) ?? null,
@@ -318,9 +343,7 @@ export function BoardView({
       cursorTaskId === task.id || selectedTaskId === task.id;
     const pStyle = PRIORITY_STYLES[task.priority] ?? PRIORITY_STYLES[2];
     const sStyle = STATUS_BADGE[task.status];
-    const assignee = task.assignee_principal_id
-      ? agentById.get(task.assignee_principal_id)
-      : null;
+    const activeAgent = resolveActiveWorkingAgent(task, agents);
     const epic = task.epic_id ? epicById.get(task.epic_id) : null;
     const isExpanded = Boolean(expandedParents[task.id]);
 
@@ -407,6 +430,7 @@ export function BoardView({
               >
                 {task.title}
               </span>
+              {activeAgent && renderActiveAgentPill(activeAgent)}
               {isBlocker && (
                 <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-medium text-rose-300">
                   Blocker
@@ -473,11 +497,6 @@ export function BoardView({
                 {rollup.pct}%
               </span>
             </div>
-            {assignee && effectiveLayout === "list" && (
-              <span className="max-w-[96px] truncate font-mono text-[10px] text-zinc-400">
-                @{assignee.handle.split("/").pop()}
-              </span>
-            )}
             {effectiveLayout === "list" && (
               <span
                 className={`rounded border px-1.5 py-0.5 text-[10px] ${sStyle.cls}`}
@@ -493,6 +512,7 @@ export function BoardView({
           <div className="border-t border-zinc-800/60 bg-zinc-950/60 divide-y divide-zinc-900">
             {subtasks.map((sub) => {
               const subBadge = STATUS_BADGE[sub.status];
+              const subAgent = resolveActiveWorkingAgent(sub, agents);
               return (
                 <div
                   key={sub.id}
@@ -512,6 +532,7 @@ export function BoardView({
                     >
                       {sub.title}
                     </span>
+                    {subAgent && renderActiveAgentPill(subAgent)}
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
                     <span className="font-mono text-[10px] text-zinc-500">
@@ -728,6 +749,13 @@ export function BoardView({
               <span className="font-mono text-[10px] text-zinc-500">
                 {activeDetailTask.size} · P{activeDetailTask.priority}
               </span>
+              {(() => {
+                const detailAgent = resolveActiveWorkingAgent(
+                  activeDetailTask,
+                  agents,
+                );
+                return detailAgent ? renderActiveAgentPill(detailAgent) : null;
+              })()}
             </div>
             <button
               type="button"
@@ -744,11 +772,34 @@ export function BoardView({
                 {activeDetailTask.title}
               </h2>
               {activeDetailTask.description && (
-                <p className="mt-1.5 whitespace-pre-wrap text-xs text-zinc-400">
-                  {activeDetailTask.description}
-                </p>
+                <MarkdownText
+                  text={activeDetailTask.description}
+                  className="mt-1.5 text-zinc-300"
+                />
               )}
             </div>
+
+            {(activeDetailTask.status_msg || activeDetailTask.stall_reason) && (
+              <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-3">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                  Capsule / Latest Note
+                </div>
+                {activeDetailTask.status_msg && (
+                  <MarkdownText
+                    text={activeDetailTask.status_msg}
+                    compact
+                    className="text-zinc-200"
+                  />
+                )}
+                {activeDetailTask.stall_reason && (
+                  <MarkdownText
+                    text={activeDetailTask.stall_reason}
+                    compact
+                    className="text-rose-300"
+                  />
+                )}
+              </div>
+            )}
 
             {drawerError && (
               <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
@@ -860,40 +911,44 @@ export function BoardView({
                       No subtasks yet.
                     </div>
                   ) : (
-                    activeDetailSubtasks.map((sub) => (
-                      <div
-                        key={sub.id}
-                        className="flex items-center justify-between gap-2 px-3 py-2"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <span className="mr-1.5 font-mono text-[10px] text-zinc-500">
-                            #{sub.code}
-                          </span>
-                          <span
-                            className={
-                              sub.status === "done"
-                                ? "text-zinc-500 line-through"
-                                : "text-zinc-200"
-                            }
-                          >
-                            {sub.title}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={drawerBusy}
-                          onClick={() =>
-                            void handleTransition(
-                              sub.id,
-                              sub.status === "done" ? "in_progress" : "done",
-                            )
-                          }
-                          className="shrink-0 rounded border border-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:text-zinc-100"
+                    activeDetailSubtasks.map((sub) => {
+                      const subAgent = resolveActiveWorkingAgent(sub, agents);
+                      return (
+                        <div
+                          key={sub.id}
+                          className="flex items-center justify-between gap-2 px-3 py-2"
                         >
-                          {sub.status === "done" ? "Reopen" : "Mark Done"}
-                        </button>
-                      </div>
-                    ))
+                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[10px] text-zinc-500">
+                              #{sub.code}
+                            </span>
+                            <span
+                              className={
+                                sub.status === "done"
+                                  ? "text-zinc-500 line-through"
+                                  : "text-zinc-200"
+                              }
+                            >
+                              {sub.title}
+                            </span>
+                            {subAgent && renderActiveAgentPill(subAgent)}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={drawerBusy}
+                            onClick={() =>
+                              void handleTransition(
+                                sub.id,
+                                sub.status === "done" ? "in_progress" : "done",
+                              )
+                            }
+                            className="shrink-0 rounded border border-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:text-zinc-100"
+                          >
+                            {sub.status === "done" ? "Reopen" : "Mark Done"}
+                          </button>
+                        </div>
+                      );
+                    })
                   )}
                 </div>
 

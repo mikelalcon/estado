@@ -743,6 +743,140 @@ fn init_refuses_legacy_v1_log_without_fresh_flag() {
         .stderr(predicate::str::contains("--fresh"));
 }
 
+#[test]
+fn v1_parity_cli_verbs_work_end_to_end_over_http() {
+    let srv = TestServer::start();
+    let empty_home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let project_id = srv.create_project("Parity Verbs", repo.path());
+
+    // Mint an agent session token for container mode so we can exercise all 11 HTTP verbs directly.
+    let (st, joined) = srv
+        .client()
+        .request_json(
+            "POST",
+            &format!("/v1/projects/{project_id}/agents/join"),
+            Some(&srv.admin_token),
+            Some(&json!({
+                "slug": "verb-bot",
+                "tool": "claude",
+                "role_profile": "worker",
+                "pool_mode": "shared_pool"
+            })),
+            None,
+        )
+        .unwrap();
+    assert_eq!(st, 201);
+    let agent_token = joined["token"].as_str().unwrap().to_string();
+
+    let run = |args: &[&str]| {
+        let mut c = estado_cmd(repo.path(), empty_home.path());
+        c.env("ESTADO_AGENT_TOKEN", &agent_token)
+            .env("ESTADO_URL", &srv.base_url)
+            .env("ESTADO_PROJECT", &project_id)
+            .args(args);
+        c
+    };
+
+    // Add 3 tasks (1, 2, 3)
+    run(&["add", "Task one"]).assert().success().stdout("1\n");
+    run(&["add", "Task two"]).assert().success().stdout("2\n");
+    run(&["add", "Task three"]).assert().success().stdout("3\n");
+
+    // Claim task 1 with `next`, then `release` it
+    run(&["next"]).assert().success().stdout(predicate::str::contains("Claimed #1"));
+    run(&["release", "1"]).assert().success().stdout(predicate::str::contains("1 RELEASED (defined)"));
+
+    // `rename`, `committed`, `no-commit`, `pushed`, `pr`
+    run(&["rename", "1", "Task one renamed"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 RENAMED: Task one renamed"));
+    run(&["committed", "1", "deadbeef"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 COMMITTED deadbeef"));
+    run(&["no-commit", "1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 NO_COMMIT"));
+    run(&["pushed", "1", "feat/verbs"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 PUSHED feat/verbs"));
+    run(&["pr", "1", "https://github.com/org/repo/pull/99"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 PR https://github.com/org/repo/pull/99"));
+
+    // Verify task 1 fields on server
+    let (_, tasks_val) = srv
+        .client()
+        .request_json(
+            "GET",
+            &format!("/v1/projects/{project_id}/tasks"),
+            Some(&agent_token),
+            None,
+            None,
+        )
+        .unwrap();
+    let t1 = tasks_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["code"] == "1")
+        .unwrap();
+    assert_eq!(t1["title"], "Task one renamed");
+    assert_eq!(t1["commit_sha"], "deadbeef");
+    assert_eq!(t1["no_commit"], true);
+    assert_eq!(t1["branch"], "feat/verbs");
+    assert_eq!(t1["pr_url"], "https://github.com/org/repo/pull/99");
+
+    // `fail` task 1, `cancel` task 2, `delete` task 3
+    run(&["fail", "1", "tests flaky"])
+        .assert()
+        .success()
+        .stdout("1 FAILED\n");
+    run(&["cancel", "2", "superseded"])
+        .assert()
+        .success()
+        .stdout("2 CANCELLED\n");
+    run(&["delete", "3"])
+        .assert()
+        .success()
+        .stdout("3 DELETED\n");
+
+    // `ask`, `pick`, `retire`
+    run(&["ask", "Use YAML or TOML?", "--pick", "TOML", "--sure", "70"])
+        .assert()
+        .success()
+        .stdout("Q1\n");
+    run(&["pick", "Q1", "YAML", "--sure", "90", "--rationale", "matches existing configs"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Q1 PICK \"YAML\" (90%)"));
+    run(&["retire", "Q1", "config format locked elsewhere"])
+        .assert()
+        .success()
+        .stdout("Q1 RETIRED\n");
+
+    let (_, qs_val) = srv
+        .client()
+        .request_json(
+            "GET",
+            &format!("/v1/projects/{project_id}/questions"),
+            Some(&agent_token),
+            None,
+            None,
+        )
+        .unwrap();
+    let q1 = &qs_val.as_array().unwrap()[0];
+    assert_eq!(q1["current_pick"], "YAML");
+    assert_eq!(q1["current_pick_sure"], 90);
+    assert_eq!(q1["state"], "retired");
+    assert_eq!(q1["retire_reason"], "config format locked elsewhere");
+}
+
 fn walk_json_files(root: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(root) else {

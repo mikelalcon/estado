@@ -458,6 +458,18 @@ impl PartyStore for SqliteStorage {
             if changed == 0 {
                 return Err(StorageError::NotFound("active project agent not found".into()));
             }
+            tx.execute(
+                "DELETE FROM task_leases WHERE project_id = ?1 AND holder_principal_id = ?2",
+                params![project_id.0, principal_id.0],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE tasks
+                 SET assignee_principal_id = NULL, version = version + 1, updated_at_ms = ?3
+                 WHERE project_id = ?1 AND assignee_principal_id = ?2 AND status != 'done'",
+                params![project_id.0, principal_id.0, now_ms],
+            )
+            .map_err(map_sql_err)?;
             append_event(
                 tx,
                 project_id,

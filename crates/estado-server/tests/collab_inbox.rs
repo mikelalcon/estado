@@ -1005,3 +1005,45 @@ async fn live_sse_stream_delivers_events_and_closes_on_revocation() {
     .expect("agent SSE stream must terminate cleanly within 200ms after revocation");
     assert!(t1.elapsed() < Duration::from_millis(200));
 }
+
+#[tokio::test]
+async fn retire_question_endpoint_retires_and_clears_inbox() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    // Agent asks a blocking question -> enqueues Blocking inbox item for project humans
+    let (st, q) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions"),
+        &fx.agent_tok,
+        Some(json!({
+            "title": "Obsolete caching question?",
+            "blocking": true,
+            "pick": ["Redis", 60]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q["id"].as_str().unwrap();
+
+    let (_, admin_before) = send_json(&app, Method::GET, "/v1/inbox", &fx.admin_tok, None).await;
+    assert_eq!(admin_before["counts"]["blocking"], 1);
+
+    // Agent retires the question with reason -> state becomes retired and blocking inbox item clears!
+    let (st, retired) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions/{qid}/retire"),
+        &fx.agent_tok,
+        Some(json!({ "reason": "no longer needed after refactor" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(retired["state"], "retired");
+    assert_eq!(retired["retire_reason"], "no longer needed after refactor");
+
+    let (_, admin_after) = send_json(&app, Method::GET, "/v1/inbox", &fx.admin_tok, None).await;
+    assert_eq!(admin_after["counts"]["blocking"], 0);
+}

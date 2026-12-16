@@ -59,6 +59,15 @@ pub fn head_short(dir: &Path) -> Option<String> {
     run(dir, &["rev-parse", "--short", "HEAD"]).filter(|s| !s.is_empty())
 }
 
+/// Current local branch name (returns `None` on detached HEAD or non-git directories).
+pub fn current_branch(dir: &Path) -> Option<String> {
+    run(dir, &["symbolic-ref", "--short", "HEAD"])
+        .or_else(|| {
+            run(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD")
+        })
+        .filter(|s| !s.is_empty())
+}
+
 /// Configured URL for the `origin` git remote, if any.
 pub fn origin_url(dir: &Path) -> Option<String> {
     run(dir, &["remote", "get-url", "origin"]).filter(|s| !s.is_empty())
@@ -241,6 +250,17 @@ mod tests {
         assert!(g(d.path(), &["remote", "add", "origin", url]));
         assert!(g(d.path(), &["push", "-q", "-u", "origin", "main"]));
         assert_eq!(upstream(d.path()).as_deref(), Some("origin/main"));
+    }
+
+    #[test]
+    fn current_branch_reports_local_branch_name() {
+        if !have_git() {
+            return;
+        }
+        let d = repo();
+        assert_eq!(current_branch(d.path()).as_deref(), Some("main"));
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(current_branch(plain.path()), None);
     }
 
     fn set_mtime(p: &Path, secs: u64) {

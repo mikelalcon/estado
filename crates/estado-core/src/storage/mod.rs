@@ -22,9 +22,17 @@ use crate::ids::{
     DecisionId, EpicId, MessageId, MilestoneId, PrincipalId, ProjectId, QuestionId, RoomId, TaskId,
     ThreadId,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
 use std::time::Duration;
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 
 // ---------------------------------------------------------------------------
 // Input / Filter / Outcome DTOs
@@ -140,12 +148,18 @@ pub struct UpdateTaskPatch {
     pub description: Option<String>,
     pub priority: Option<u8>,
     pub size: Option<TaskSize>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub epic_id: Option<Option<EpicId>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub milestone_id: Option<Option<MilestoneId>>,
     pub area_tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub assignee_principal_id: Option<Option<PrincipalId>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub branch: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub commit_sha: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub pr_url: Option<Option<String>>,
     pub no_commit: Option<bool>,
 }
@@ -373,6 +387,7 @@ pub trait ProjectStore: Send + Sync {
         paused: bool,
         reason: Option<String>,
     ) -> StorageResult<Project>;
+    fn delete_project(&self, actor: &ActorContext, id: &ProjectId) -> StorageResult<()>;
 }
 
 pub trait WorkStore: Send + Sync {
@@ -666,6 +681,16 @@ pub trait EventStore: Send + Sync {
         since_seq: i64,
         limit: usize,
     ) -> StorageResult<Vec<EventEnvelope>>;
+    fn list_events_desc(
+        &self,
+        project_id: &ProjectId,
+        since_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<EventEnvelope>> {
+        let mut events = self.list_events(project_id, since_seq, limit)?;
+        events.reverse();
+        Ok(events)
+    }
     fn latest_seq(&self, project_id: &ProjectId) -> StorageResult<i64>;
     fn subscribe(&self, project_id: &ProjectId, since_seq: i64) -> StorageResult<EventStream>;
 }

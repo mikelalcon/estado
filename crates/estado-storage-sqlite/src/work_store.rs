@@ -941,12 +941,26 @@ impl WorkStore for SqliteStorage {
             } else {
                 None
             };
+            let new_assignee: Option<String> = match new_status {
+                TaskStatus::InProgress => cur
+                    .assignee_principal_id
+                    .as_ref()
+                    .map(|p| p.0.clone())
+                    .or_else(|| Some(actor.actor_principal_id.0.clone())),
+                TaskStatus::Defined => None,
+                TaskStatus::Stalled
+                | TaskStatus::Cancelled
+                | TaskStatus::Failed
+                | TaskStatus::InReview
+                | TaskStatus::Done => cur.assignee_principal_id.as_ref().map(|p| p.0.clone()),
+            };
 
             tx.execute(
                 "UPDATE tasks SET
                     status = ?2, pct = ?3, status_msg = ?4,
                     stall_reason = ?5, stall_question_id = ?6,
                     review_cycle = ?7, completed_at_ms = ?8,
+                    assignee_principal_id = ?10,
                     version = version + 1, updated_at_ms = ?9
                  WHERE id = ?1",
                 params![
@@ -959,6 +973,7 @@ impl WorkStore for SqliteStorage {
                     review_cycle as i64,
                     completed_at,
                     now_ms,
+                    new_assignee.as_deref(),
                 ],
             )
             .map_err(map_sql_err)?;
@@ -976,7 +991,10 @@ impl WorkStore for SqliteStorage {
                 )?;
             }
 
-            if matches!(new_status, TaskStatus::Cancelled | TaskStatus::Failed) {
+            if matches!(
+                new_status,
+                TaskStatus::Defined | TaskStatus::Stalled | TaskStatus::Cancelled | TaskStatus::Failed
+            ) {
                 tx.execute("DELETE FROM task_leases WHERE task_id = ?1", [&id.0])
                     .map_err(map_sql_err)?;
             }
@@ -1422,7 +1440,7 @@ impl WorkStore for SqliteStorage {
             tx.execute(
                 "UPDATE tasks SET
                     status = 'in_progress',
-                    assignee_principal_id = COALESCE(assignee_principal_id, ?2),
+                    assignee_principal_id = ?2,
                     branch = COALESCE(?3, branch),
                     stall_reason = NULL,
                     stall_question_id = NULL,
@@ -1542,6 +1560,7 @@ impl WorkStore for SqliteStorage {
             if pct_sql == 0 {
                 tx.execute(
                     "UPDATE tasks SET status = 'defined', pct = 0, status_msg = COALESCE(?2, status_msg),
+                     assignee_principal_id = NULL,
                      version = version + 1, updated_at_ms = ?3 WHERE id = ?1",
                     params![task_id.0, note.as_deref(), now_ms],
                 )
@@ -1549,6 +1568,7 @@ impl WorkStore for SqliteStorage {
             } else {
                 tx.execute(
                     "UPDATE tasks SET status = 'stalled', stall_reason = COALESCE(?2, stall_reason),
+                     assignee_principal_id = NULL,
                      version = version + 1, updated_at_ms = ?3 WHERE id = ?1",
                     params![task_id.0, note.as_deref(), now_ms],
                 )
@@ -1612,6 +1632,7 @@ impl WorkStore for SqliteStorage {
                     .map_err(map_sql_err)?;
                 tx.execute(
                     "UPDATE tasks SET status = 'stalled', stall_reason = 'lease expired',
+                     assignee_principal_id = NULL,
                      version = version + 1, updated_at_ms = ?2
                      WHERE id = ?1 AND status = 'in_progress'",
                     params![lease.task_id.0, now_ms],

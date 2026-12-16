@@ -24,7 +24,7 @@ use estado_core::patrol::{PatrolDigest, PatrolThresholds};
 use estado_core::rbac::{Action, sanitize_agent_scopes};
 use estado_core::storage::{
     ClaimOutcome, ClaimRequest, CoordinatorTransferResult, CreateCredentialInput,
-    EnqueueInboxInput, EnsurePrincipalInput, TaskFilter, UpsertProjectAgentInput,
+    EnqueueInboxInput, EnsurePrincipalInput, TaskFilter, TaskTransition, UpsertProjectAgentInput,
     UpsertTelemetryInput,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -63,6 +63,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/v1/projects/{project_id}/tasks/{task_id}/handoff",
             post(handoff_task),
+        )
+        .route(
+            "/v1/projects/{project_id}/tasks/{task_id}/release",
+            post(release_task),
         )
         .route(
             "/v1/projects/{project_id}/agents/me/telemetry",
@@ -1118,6 +1122,92 @@ async fn handoff_task(
     Ok(Json(task))
 }
 
+#[derive(Default, Deserialize)]
+struct ReleaseTaskReq {
+    target_status: Option<TaskStatus>,
+    note: Option<String>,
+}
+
+async fn release_task(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, task_id)): Path<(String, String)>,
+    body: Option<Json<ReleaseTaskReq>>,
+) -> ApiResult<Json<Task>> {
+    let pid = ProjectId(project_id);
+    let tid = TaskId(task_id);
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let actor = auth.actor_context();
+    let target_status = req.target_status.unwrap_or(TaskStatus::Defined);
+    if !matches!(target_status, TaskStatus::Defined | TaskStatus::Stalled) {
+        return Err(ApiError::BadRequest(
+            "target_status must be defined or stalled".into(),
+        ));
+    }
+    let now_ms = clock::now_ms();
+
+    let task = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
+            let existing = store.get_task(&tid)?;
+            if existing.project_id != pid {
+                return Err(ApiError::NotFound(format!(
+                    "task {} not found in project {}",
+                    tid.0, pid.0
+                )));
+            }
+
+            let active_lease = store
+                .list_active_leases(&pid, now_ms)?
+                .into_iter()
+                .find(|l| l.task_id == tid);
+
+            if let Some(lease) = active_lease {
+                if lease.holder_principal_id != auth.principal.id {
+                    return Err(ApiError::Conflict(format!(
+                        "task {} is leased by another principal ({})",
+                        existing.code, lease.holder_principal_id.0
+                    )));
+                }
+                return Ok(store.release_lease(
+                    &actor,
+                    &tid,
+                    &lease.lease_token,
+                    target_status,
+                    req.note,
+                )?);
+            }
+
+            // No active lease: gracefully transition an active/stalled task back to target_status.
+            if matches!(
+                existing.status,
+                TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Failed
+            ) {
+                return Err(ApiError::BadRequest(format!(
+                    "cannot release task {} in terminal status {}",
+                    existing.code,
+                    existing.status.as_str()
+                )));
+            }
+            if existing.status == target_status {
+                return Ok(existing);
+            }
+            let transition = match target_status {
+                TaskStatus::Defined => TaskTransition::Reopen,
+                TaskStatus::Stalled => TaskTransition::Stall {
+                    reason: req.note.unwrap_or_else(|| "released".into()),
+                    question_id: None,
+                    stall_kind: Some("released".into()),
+                },
+                _ => unreachable!(),
+            };
+            Ok(store.transition_task(&actor, &tid, transition, None)?)
+        })
+        .await?;
+
+    Ok(Json(task))
+}
+
 // ---------------------------------------------------------------------------
 // 3. Ephemeral Telemetry (76.7 — NEVER touches `events`)
 // ---------------------------------------------------------------------------
@@ -1212,7 +1302,10 @@ async fn upsert_my_telemetry(
                         notify_owner = Some((owner_id, item.id));
                     }
                 } else {
-                    store.cancel_inbox_by_dedupe(&owner_id, &dedupe_key, now_ms)?;
+                    let cancelled = store.cancel_inbox_by_dedupe(&owner_id, &dedupe_key, now_ms)?;
+                    if cancelled > 0 {
+                        notify_owner = Some((owner_id, format!("cleared:{dedupe_key}")));
+                    }
                 }
             }
 

@@ -1410,6 +1410,30 @@ impl EventStore for SqliteStorage {
         })
     }
 
+    fn list_events_desc(
+        &self,
+        project_id: &ProjectId,
+        since_seq: i64,
+        limit: usize,
+    ) -> StorageResult<Vec<EventEnvelope>> {
+        self.inner.pool.read(|conn| {
+            let mut st = conn
+                .prepare(
+                    "SELECT * FROM events
+                     WHERE project_id = ?1 AND seq > ?2
+                     ORDER BY seq DESC
+                     LIMIT ?3",
+                )
+                .map_err(map_sql_err)?;
+            let out = st
+                .query_map(params![project_id.0, since_seq, limit as i64], row_to_event)
+                .map_err(map_sql_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sql_err)?;
+            Ok(out)
+        })
+    }
+
     fn latest_seq(&self, project_id: &ProjectId) -> StorageResult<i64> {
         self.inner.pool.read(|conn| {
             conn.query_row(

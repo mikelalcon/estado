@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, MessageSquare, Send } from "lucide-react";
+import { Bot, Loader2, MessageSquare, Send } from "lucide-react";
 import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
   buildMentionCandidates,
@@ -7,6 +7,7 @@ import {
   type MentionCandidate,
 } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
+import { MarkdownText } from "./MarkdownText";
 import type {
   AgentRosterEntry,
   EntityKind,
@@ -100,6 +101,11 @@ export function EntityChatPanel({
     }
     return map;
   }, [agents, currentPrincipal]);
+
+  const agentPrincipalIds = useMemo(
+    () => new Set(agents.map((a) => a.principal_id)),
+    [agents],
+  );
 
   const themeByPrincipalId = useMemo(
     () =>
@@ -200,6 +206,11 @@ export function EntityChatPanel({
                 principalLabelById.get(msg.author_principal_id)) ||
               "system";
             const isSelf = msg.author_principal_id === currentPrincipal.id;
+            const isAgent =
+              !isSelf &&
+              msg.author_principal_id !== null &&
+              (agentPrincipalIds.has(msg.author_principal_id) ||
+                author.includes("/"));
             const theme = participantTheme(
               msg.author_principal_id,
               currentPrincipal.id,
@@ -212,9 +223,15 @@ export function EntityChatPanel({
               >
                 <div className="flex items-center gap-1.5">
                   <span
-                    className={`font-mono text-[11px] font-semibold ${theme.handle}`}
+                    className={`inline-flex items-center gap-1 font-mono text-[11px] font-semibold ${theme.handle}`}
                   >
-                    {author}
+                    {isAgent && (
+                      <Bot
+                        className="h-3.5 w-3.5 shrink-0"
+                        aria-label="Agent"
+                      />
+                    )}
+                    <span>{author}</span>
                   </span>
                   {isSelf && (
                     <span className="rounded bg-blue-500/20 px-1 py-0.2 text-[9px] font-medium uppercase tracking-wider text-blue-200">
@@ -225,11 +242,10 @@ export function EntityChatPanel({
                     {formatRelativeTime(msg.created_at_ms)}
                   </span>
                 </div>
-                <p
-                  className={`mt-1 whitespace-pre-wrap text-xs leading-relaxed ${theme.body}`}
-                >
-                  {msg.body}
-                </p>
+                <MarkdownText
+                  text={msg.body}
+                  className={`mt-1 ${theme.body}`}
+                />
               </div>
             );
           })

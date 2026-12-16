@@ -416,7 +416,11 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
     .await;
     assert_eq!(john_inbox["counts"]["blocking"], 0);
 
-    // Agent resumes (`active`) -> owner's Blocking alert MUST auto-clear to 0!
+    // Subscribe to Mikel's live inbox notifier before the agent resumes so we verify
+    // that cancelling the approval alert wakes live SSE streams (#122).
+    let mut mikel_notif_rx = state.inbox_notifier.subscribe(&mikel.id);
+
+    // Agent resumes (`active`) -> owner's Blocking alert MUST auto-clear to 0 and notify SSE!
     let resp = app
         .clone()
         .oneshot(
@@ -431,6 +435,14 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    let notif = tokio::time::timeout(std::time::Duration::from_secs(1), mikel_notif_rx.recv())
+        .await
+        .expect("clearing awaiting_approval must wake owner inbox SSE stream")
+        .expect("broadcast channel should stay open");
+    assert!(
+        notif.starts_with("cleared:approval:"),
+        "expected cleared approval signal, got {notif:?}"
+    );
 
     let mikel_after = read_json(
         app.oneshot(
@@ -676,4 +688,266 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
 
     // 4. Legacy v1 log file is byte-for-byte untouched
     assert_eq!(std::fs::read_to_string(&v1_log_path).unwrap(), v1_log_contents);
+}
+
+#[tokio::test]
+async fn project_delete_events_timeline_patch_task_and_release_routes() {
+    let (_dir, state, mikel_tok, john_tok) = setup_human_state(None);
+    let app = build_router(state.clone());
+
+    // 1. Create project as human admin Mikel
+    let resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            "/v1/projects",
+            &mikel_tok,
+            json!({ "slug": "parity-proj", "name": "Parity Project" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let proj = read_json(resp).await;
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    // Add John as Member (not ProjectAdmin)
+    let john = state
+        .storage
+        .get_principal_by_handle("john")
+        .unwrap()
+        .unwrap();
+    let mikel = state
+        .storage
+        .get_principal_by_handle("mikel")
+        .unwrap()
+        .unwrap();
+    state
+        .storage
+        .upsert_membership(
+            &ActorContext::human(mikel.id.clone()),
+            &estado_core::ids::ProjectId(pid.clone()),
+            &john.id,
+            ProjectRole::Member,
+        )
+        .unwrap();
+
+    // Join an agent owned by Mikel
+    let join_resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/v1/projects/{pid}/agents/join"),
+            &mikel_tok,
+            json!({ "slug": "dev-fox", "tool": "claude", "role_profile": "worker" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(join_resp.status(), StatusCode::CREATED);
+    let join_json = read_json(join_resp).await;
+    let agent_tok = join_json["token"].as_str().unwrap().to_string();
+
+    // 2. Create task & verify PATCH updates title, branch, commit_sha, pr_url, no_commit (without expected_version!)
+    let task_resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/v1/projects/{pid}/tasks"),
+            &agent_tok,
+            json!({ "title": "Original title", "priority": 1 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(task_resp.status(), StatusCode::CREATED);
+    let task = read_json(task_resp).await;
+    let tid = task["id"].as_str().unwrap().to_string();
+
+    let patched = read_json(
+        app.clone()
+            .oneshot(json_req(
+                Method::PATCH,
+                &format!("/v1/projects/{pid}/tasks/{tid}"),
+                &agent_tok,
+                json!({
+                    "title": "Renamed title",
+                    "branch": "feat/parity",
+                    "commit_sha": "abc1234",
+                    "pr_url": "https://github.com/org/repo/pull/42",
+                    "no_commit": false
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(patched["title"], "Renamed title");
+    assert_eq!(patched["branch"], "feat/parity");
+    assert_eq!(patched["commit_sha"], "abc1234");
+    assert_eq!(patched["pr_url"], "https://github.com/org/repo/pull/42");
+    assert_eq!(patched["no_commit"], false);
+
+    // Setting no_commit=true and clearing commit_sha=null preserves branch & pr_url
+    let patched2 = read_json(
+        app.clone()
+            .oneshot(json_req(
+                Method::PATCH,
+                &format!("/v1/projects/{pid}/tasks/{tid}"),
+                &agent_tok,
+                json!({
+                    "no_commit": true,
+                    "commit_sha": null
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(patched2["no_commit"], true);
+    assert!(patched2["commit_sha"].is_null());
+    assert_eq!(patched2["branch"], "feat/parity");
+    assert_eq!(patched2["pr_url"], "https://github.com/org/repo/pull/42");
+
+    // 3. Claim task as agent, verify John cannot release agent's lease (409), then agent releases it cleanly!
+    let claim_resp = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/v1/projects/{pid}/tasks/{tid}/claim"),
+            &agent_tok,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(claim_resp.status(), StatusCode::OK);
+
+    let other_release = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/v1/projects/{pid}/tasks/{tid}/release"),
+            &john_tok,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(other_release.status(), StatusCode::CONFLICT);
+
+    let self_release = app
+        .clone()
+        .oneshot(json_req(
+            Method::POST,
+            &format!("/v1/projects/{pid}/tasks/{tid}/release"),
+            &agent_tok,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(self_release.status(), StatusCode::OK);
+    let released_task = read_json(self_release).await;
+    assert_eq!(released_task["status"], "defined");
+
+    // 4. GET /v1/projects/{pid}/events: newest-first by default when since_seq=0, chronological when since_seq>0
+    let desc_events = read_json(
+        app.clone()
+            .oneshot(
+                Request::get(format!("/v1/projects/{pid}/events?since_seq=0&limit=3"))
+                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let desc_arr = desc_events.as_array().unwrap();
+    assert_eq!(desc_arr.len(), 3);
+    assert!(
+        desc_arr[0]["seq"].as_i64().unwrap() > desc_arr[1]["seq"].as_i64().unwrap(),
+        "default since_seq=0 should return newest-first"
+    );
+    assert_eq!(desc_arr[0]["kind"], "task.lease_released");
+
+    let asc_events = read_json(
+        app.clone()
+            .oneshot(
+                Request::get(format!("/v1/projects/{pid}/events?since_seq=1&limit=50"))
+                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let asc_arr = asc_events.as_array().unwrap();
+    assert!(asc_arr.len() >= 2);
+    assert!(
+        asc_arr[0]["seq"].as_i64().unwrap() < asc_arr[1]["seq"].as_i64().unwrap(),
+        "since_seq > 0 should return chronological order"
+    );
+
+    // 5. DELETE /v1/projects/{pid}: strictly human project_admin only
+    let member_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/projects/{pid}"))
+                .header(header::AUTHORIZATION, format!("Bearer {john_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_del.status(), StatusCode::FORBIDDEN);
+
+    let agent_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/projects/{pid}"))
+                .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_del.status(), StatusCode::FORBIDDEN);
+
+    let admin_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/v1/projects/{pid}"))
+                .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_del.status(), StatusCode::OK);
+    let del_json = read_json(admin_del).await;
+    assert_eq!(del_json["deleted"], true);
+
+    // Project is gone from GET /v1/projects and GET /v1/projects/{pid}
+    let list_after = read_json(
+        app.clone()
+            .oneshot(
+                Request::get("/v1/projects")
+                    .header(header::AUTHORIZATION, format!("Bearer {mikel_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        !list_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == pid)
+    );
 }
