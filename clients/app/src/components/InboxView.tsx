@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -49,6 +49,8 @@ interface InboxViewProps {
   onRefresh: () => Promise<void>;
   onOpenThread?: (threadId: string) => void;
   onOpenTask?: (taskId: string) => void;
+  focusQuestionNum?: number | null;
+  onFocusQuestionHandled?: () => void;
 }
 
 function payloadStr(item: InboxItem, key: string): string | null {
@@ -72,10 +74,14 @@ export function InboxView({
   onRefresh,
   onOpenThread,
   onOpenTask,
+  focusQuestionNum = null,
+  onFocusQuestionHandled,
 }: InboxViewProps) {
-  const [openQuestionChatIds, setOpenQuestionChatIds] = useState<
-    Record<string, boolean>
-  >({});
+  const [selectedQuestion, setSelectedQuestion] = useState<{
+    qId: string;
+    projectId: string;
+    inboxItem: InboxItem | null;
+  } | null>(null);
   const [backgroundOpen, setBackgroundOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
@@ -102,6 +108,40 @@ export function InboxView({
   );
 
   useBackHandler(showAskForm, () => setShowAskForm(false));
+  useBackHandler(selectedQuestion !== null, () => setSelectedQuestion(null));
+
+  useEffect(() => {
+    if (!focusQuestionNum) return;
+    const code = `Q${focusQuestionNum}`;
+    const matchedQ = questions.find((q) => q.num === focusQuestionNum) ?? null;
+    const matchedInbox =
+      inbox.blocking.find(
+        (item) =>
+          (item.kind === "question.asked" || item.entity_kind === "question") &&
+          ((matchedQ &&
+            (payloadStr(item, "question_id") === matchedQ.id ||
+              item.entity_id === matchedQ.id)) ||
+            payloadStr(item, "code") === code),
+      ) ?? null;
+    if (matchedQ) {
+      setSelectedQuestion({
+        qId: matchedQ.id,
+        projectId: matchedQ.project_id || projectId,
+        inboxItem: matchedInbox,
+      });
+    } else if (matchedInbox) {
+      const qId =
+        payloadStr(matchedInbox, "question_id") ??
+        matchedInbox.entity_id ??
+        matchedInbox.id;
+      setSelectedQuestion({
+        qId,
+        projectId: matchedInbox.project_id || projectId,
+        inboxItem: matchedInbox,
+      });
+    }
+    onFocusQuestionHandled?.();
+  }, [focusQuestionNum, questions, inbox.blocking, projectId, onFocusQuestionHandled]);
 
   const handleAskQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -159,23 +199,6 @@ export function InboxView({
         // ignore
       }
     }
-  };
-
-  const handleAnswerQuestion = (
-    item: InboxItem,
-    questionId: string,
-    summary: string,
-  ) => {
-    const trimmed = summary.trim();
-    if (!trimmed) return;
-    void runAction(item.id, async () => {
-      await transport.answerQuestion(
-        item.project_id || projectId,
-        questionId,
-        trimmed,
-      );
-      setReplyDrafts((prev) => ({ ...prev, [questionId]: "" }));
-    });
   };
 
   const handleApproval = (
@@ -286,7 +309,7 @@ export function InboxView({
       );
     }
 
-    // 2. Blocking Question (Q#) with inline current pick + % confidence + accept/answer
+    // 2. Blocking Question (Q#) — compact scannable row; click to open full detail drawer
     if (item.kind === "question.asked" || item.entity_kind === "question") {
       const qId =
         payloadStr(item, "question_id") ?? item.entity_id ?? item.id;
@@ -295,172 +318,57 @@ export function InboxView({
         payloadStr(item, "code") ?? (liveQ ? `Q${liveQ.num}` : "Q#");
       const title =
         liveQ?.title ?? payloadStr(item, "title") ?? "Blocking question";
-      const why = liveQ?.why ?? payloadStr(item, "why");
-      const qBodyText =
-        (liveQ?.body && liveQ.body.trim().length > 0 ? liveQ.body : null) ??
-        payloadStr(item, "body");
       const currentPick =
         liveQ?.current_pick ?? payloadStr(item, "current_pick");
       const pickSure =
         liveQ?.current_pick_sure ?? payloadNum(item, "current_pick_sure");
       const askedBy = payloadStr(item, "asked_by_handle");
-      const draft = replyDrafts[qId] ?? "";
-      const picksOpen = Boolean(expandedPicks[qId]);
-      const history = pickHistoryByQ[qId] ?? [];
+      const isSelected = selectedQuestion?.qId === qId;
 
       return (
-        <div
+        <button
           key={item.id}
-          className="border-l-2 border-l-rose-500/80 px-4 py-3.5 transition hover:bg-zinc-900/40"
+          type="button"
+          onClick={() =>
+            setSelectedQuestion({
+              qId,
+              projectId: item.project_id || projectId,
+              inboxItem: item,
+            })
+          }
+          className={`flex w-full items-center justify-between gap-3 border-l-2 border-l-rose-500/80 px-4 py-2.5 text-left transition ${
+            isSelected
+              ? "bg-rose-500/10"
+              : "hover:bg-zinc-900/50 active:bg-zinc-900/70"
+          }`}
         >
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="inline-flex items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-rose-300">
-                <HelpCircle className="h-3 w-3" />
-                {code}
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-rose-300">
+              <HelpCircle className="h-3 w-3" />
+              {code}
+            </span>
+            <span className="truncate text-xs font-medium text-zinc-100">
+              {title}
+            </span>
+            {askedBy && (
+              <span className="hidden shrink-0 font-mono text-[11px] text-zinc-500 sm:inline">
+                @{askedBy}
               </span>
-              {askedBy && (
-                <span className="font-mono text-[11px] text-zinc-400">
-                  from @{askedBy}
-                </span>
-              )}
-              {renderServerBadge(item)}
-            </div>
+            )}
+            {renderServerBadge(item)}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {currentPick && (
+              <span className="hidden rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300 tabular-nums sm:inline">
+                Pick {pickSure ?? 50}%
+              </span>
+            )}
             <span className="text-[11px] text-zinc-500 tabular-nums">
               {formatRelativeTime(item.created_at_ms)}
             </span>
+            <ChevronRight className="h-3.5 w-3.5 text-zinc-600" />
           </div>
-
-          <div className="mt-1.5 text-xs font-medium text-zinc-100">
-            {title}
-          </div>
-          {why && (
-            <MarkdownText text={why} compact className="mt-1 text-zinc-400" />
-          )}
-          {qBodyText && (
-            <MarkdownText
-              text={qBodyText}
-              compact
-              className="mt-1.5 rounded-md border border-zinc-800/70 bg-zinc-950/60 px-2.5 py-2 text-zinc-300"
-            />
-          )}
-
-          {currentPick && (
-            <div className="mt-2.5 rounded-md border border-zinc-800/90 bg-zinc-950/80 p-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                  <span className="font-medium text-zinc-300">
-                    Recommended Pick
-                  </span>
-                  {pickSure !== null && (
-                    <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-emerald-300 tabular-nums">
-                      <span className="inline-block h-1.5 w-14 overflow-hidden rounded-full bg-zinc-800">
-                        <span
-                          className="block h-full bg-emerald-400"
-                          style={{ width: `${Math.min(100, Math.max(0, pickSure))}%` }}
-                        />
-                      </span>
-                      {pickSure}% sure
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void togglePickHistory(qId, item.project_id || projectId)
-                    }
-                    className="text-[11px] text-zinc-500 hover:text-zinc-300"
-                  >
-                    {picksOpen ? "Hide picks" : "Pick history"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      handleAnswerQuestion(item, qId, currentPick)
-                    }
-                    className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-medium text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
-                  >
-                    <ThumbsUp className="h-3 w-3" />
-                    Accept Pick
-                  </button>
-                </div>
-              </div>
-              <MarkdownText text={currentPick} className="mt-1 text-zinc-200" />
-
-              {picksOpen && (
-                <div className="mt-2 space-y-1 border-t border-zinc-800/80 pt-2">
-                  {history.length === 0 ? (
-                    <div className="text-[11px] text-zinc-500">
-                      No earlier picks recorded.
-                    </div>
-                  ) : (
-                    history.map((h) => (
-                      <div
-                        key={h.id}
-                        className="flex items-start justify-between gap-2 text-[11px] text-zinc-400"
-                      >
-                        <div>
-                          <span className="text-zinc-200">{h.pick_text}</span>
-                          {h.rationale && (
-                            <span className="text-zinc-500">
-                              {" "}
-                              — {h.rationale}
-                            </span>
-                          )}
-                        </div>
-                        <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
-                          {h.sure_pct}%
-                        </span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Inline custom answer reply */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleAnswerQuestion(item, qId, draft);
-            }}
-            className="mt-2.5 flex gap-2"
-          >
-            <input
-              type="text"
-              value={draft}
-              onChange={(e) =>
-                setReplyDrafts((prev) => ({ ...prev, [qId]: e.target.value }))
-              }
-              placeholder={`Reply to ${code} with your decision...`}
-              className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-            />
-            <VoiceMicButton
-              compact
-              disabled={busy}
-              title={`Dictate answer for ${code}`}
-              onTranscript={(text) =>
-                setReplyDrafts((prev) => {
-                  const cur = prev[qId] ?? "";
-                  return {
-                    ...prev,
-                    [qId]: cur.trim().length > 0 ? `${cur.trimEnd()} ${text}` : text,
-                  };
-                })
-              }
-            />
-            <button
-              type="submit"
-              disabled={busy || !draft.trim()}
-              className="shrink-0 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-800 disabled:opacity-40"
-            >
-              Answer
-            </button>
-          </form>
-        </div>
+        </button>
       );
     }
 
@@ -909,154 +817,49 @@ export function InboxView({
           </div>
           <div className="divide-y divide-zinc-800/80">
             {extraOpenQuestions.map((q) => {
-              const busy = busyId === q.id;
-              const draft = replyDrafts[q.id] ?? "";
+              const isSelected = selectedQuestion?.qId === q.id;
               return (
-                <div key={q.id} className="space-y-2 px-4 py-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-300">
-                        Q{q.num}
+                <button
+                  key={q.id}
+                  type="button"
+                  onClick={() =>
+                    setSelectedQuestion({
+                      qId: q.id,
+                      projectId: q.project_id || projectId,
+                      inboxItem: null,
+                    })
+                  }
+                  className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition ${
+                    isSelected
+                      ? "bg-indigo-500/10"
+                      : "hover:bg-zinc-900/50 active:bg-zinc-900/70"
+                  }`}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-300">
+                      Q{q.num}
+                    </span>
+                    {q.blocking && (
+                      <span className="shrink-0 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300">
+                        blocking
                       </span>
-                      {q.blocking && (
-                        <span className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.2 text-[10px] text-rose-300">
-                          blocking
-                        </span>
-                      )}
-                      <span className="text-xs font-medium text-zinc-100">
-                        {q.title}
-                      </span>
-                    </div>
-                    <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums">
-                      {formatRelativeTime(q.created_at_ms)}
+                    )}
+                    <span className="truncate text-xs font-medium text-zinc-100">
+                      {q.title}
                     </span>
                   </div>
-                  {q.why && (
-                    <MarkdownText text={q.why} compact className="text-zinc-400" />
-                  )}
-                  {q.body && q.body.trim().length > 0 && (
-                    <MarkdownText
-                      text={q.body}
-                      compact
-                      className="rounded-md border border-zinc-800/70 bg-zinc-950/60 px-2.5 py-2 text-zinc-300"
-                    />
-                  )}
-                  {q.current_pick && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-950/80 px-2.5 py-2 text-xs">
-                      <div className="min-w-0 flex-1">
-                        <span className="text-[10px] uppercase tracking-wider text-zinc-500">
-                          Pick ({q.current_pick_sure ?? 50}% sure):{" "}
-                        </span>
-                        <MarkdownText
-                          text={q.current_pick}
-                          compact
-                          className="mt-0.5 text-zinc-200"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(q.id, async () => {
-                            await transport.answerQuestion(
-                              q.project_id || projectId,
-                              q.id,
-                              q.current_pick!,
-                            );
-                          })
-                        }
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2 py-1 text-[11px] font-medium text-zinc-950 hover:bg-emerald-400 disabled:opacity-50"
-                      >
-                        <ThumbsUp className="h-3 w-3" />
-                        Accept Pick
-                      </button>
-                    </div>
-                  )}
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const trimmed = draft.trim();
-                      if (!trimmed) return;
-                      void runAction(q.id, async () => {
-                        await transport.answerQuestion(
-                          q.project_id || projectId,
-                          q.id,
-                          trimmed,
-                        );
-                        setReplyDrafts((prev) => ({ ...prev, [q.id]: "" }));
-                      });
-                    }}
-                    className="flex gap-2"
-                  >
-                    <input
-                      type="text"
-                      value={draft}
-                      onChange={(e) =>
-                        setReplyDrafts((prev) => ({
-                          ...prev,
-                          [q.id]: e.target.value,
-                        }))
-                      }
-                      placeholder={`Answer Q${q.num}...`}
-                      className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-                    />
-                    <VoiceMicButton
-                      compact
-                      disabled={busy}
-                      title={`Dictate answer for Q${q.num}`}
-                      onTranscript={(text) =>
-                        setReplyDrafts((prev) => {
-                          const cur = prev[q.id] ?? "";
-                          return {
-                            ...prev,
-                            [q.id]:
-                              cur.trim().length > 0
-                                ? `${cur.trimEnd()} ${text}`
-                                : text,
-                          };
-                        })
-                      }
-                    />
-                    <button
-                      type="submit"
-                      disabled={busy || !draft.trim()}
-                      className="shrink-0 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-40"
-                    >
-                      Answer
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setOpenQuestionChatIds((prev) => ({
-                          ...prev,
-                          [q.id]: !prev[q.id],
-                        }))
-                      }
-                      className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1.5 text-xs transition ${
-                        openQuestionChatIds[q.id]
-                          ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
-                          : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
-                      }`}
-                    >
-                      <MessageSquare className="h-3.5 w-3.5" />
-                      Chat
-                    </button>
-                  </form>
-                  {openQuestionChatIds[q.id] && (
-                    <EntityChatPanel
-                      transport={transport}
-                      projectId={q.project_id || projectId}
-                      entityKind="question"
-                      entityId={q.id}
-                      entityLabel={`Q${q.num}`}
-                      currentPrincipal={currentPrincipal}
-                      agents={agents}
-                      liveTick={liveTick}
-                      compact
-                      onMessageSent={() => void onRefresh()}
-                    />
-                  )}
-                </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {q.current_pick && (
+                      <span className="hidden rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300 tabular-nums sm:inline">
+                        Pick {q.current_pick_sure ?? 50}%
+                      </span>
+                    )}
+                    <span className="text-[11px] text-zinc-500 tabular-nums">
+                      {formatRelativeTime(q.created_at_ms)}
+                    </span>
+                    <ChevronRight className="h-3.5 w-3.5 text-zinc-600" />
+                  </div>
+                </button>
               );
             })}
           </div>
@@ -1142,6 +945,295 @@ export function InboxView({
       </section>
         </div>
       </div>
+      {/* Question Detail Drawer (click any compact question row to inspect, answer, or chat) */}
+      {selectedQuestion && (() => {
+        const { qId, projectId: qProjectId, inboxItem } = selectedQuestion;
+        const liveQ = questions.find((q) => q.id === qId) ?? null;
+        const code =
+          (inboxItem ? payloadStr(inboxItem, "code") : null) ??
+          (liveQ ? `Q${liveQ.num}` : "Q#");
+        const title =
+          liveQ?.title ??
+          (inboxItem ? payloadStr(inboxItem, "title") : null) ??
+          "Question";
+        const isBlocking =
+          liveQ?.blocking ?? Boolean(inboxItem);
+        const why =
+          liveQ?.why ?? (inboxItem ? payloadStr(inboxItem, "why") : null);
+        const qBodyText =
+          (liveQ?.body && liveQ.body.trim().length > 0 ? liveQ.body : null) ??
+          (inboxItem ? payloadStr(inboxItem, "body") : null);
+        const currentPick =
+          liveQ?.current_pick ??
+          (inboxItem ? payloadStr(inboxItem, "current_pick") : null);
+        const pickSure =
+          liveQ?.current_pick_sure ??
+          (inboxItem ? payloadNum(inboxItem, "current_pick_sure") : null);
+        const askedBy = inboxItem ? payloadStr(inboxItem, "asked_by_handle") : null;
+        const createdAt =
+          liveQ?.created_at_ms ?? inboxItem?.created_at_ms ?? Date.now();
+        const busy = busyId === (inboxItem?.id ?? qId) || busyId === qId;
+        const draft = replyDrafts[qId] ?? "";
+        const picksOpen = Boolean(expandedPicks[qId]);
+        const history = pickHistoryByQ[qId] ?? [];
+
+        const submitAnswer = (answerText: string) => {
+          const trimmed = answerText.trim();
+          if (!trimmed) return;
+          if (inboxItem) {
+            void runAction(inboxItem.id, async () => {
+              await transport.answerQuestion(
+                inboxItem.project_id || qProjectId,
+                qId,
+                trimmed,
+              );
+              await transport.ackInboxItem(inboxItem.id);
+              setReplyDrafts((prev) => ({ ...prev, [qId]: "" }));
+              setSelectedQuestion(null);
+            });
+          } else {
+            void runAction(qId, async () => {
+              await transport.answerQuestion(qProjectId, qId, trimmed);
+              setReplyDrafts((prev) => ({ ...prev, [qId]: "" }));
+              setSelectedQuestion(null);
+            });
+          }
+        };
+
+        return (
+          <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs">
+            <div
+              className="hidden flex-1 sm:block"
+              onClick={() => setSelectedQuestion(null)}
+            />
+            <div className="flex h-full w-full flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl sm:max-w-xl">
+              <div className="flex items-center justify-between gap-2 border-b border-zinc-800/90 px-4 py-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span
+                    className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+                      isBlocking
+                        ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                        : "border-indigo-500/30 bg-indigo-500/10 text-indigo-300"
+                    }`}
+                  >
+                    <HelpCircle className="h-3 w-3" />
+                    {code}
+                  </span>
+                  {isBlocking && (
+                    <span className="rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300">
+                      blocking
+                    </span>
+                  )}
+                  {askedBy && (
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      from @{askedBy}
+                    </span>
+                  )}
+                  {inboxItem && renderServerBadge(inboxItem)}
+                  <span className="text-[11px] text-zinc-500 tabular-nums">
+                    {formatRelativeTime(createdAt)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedQuestion(null)}
+                  aria-label="Close question detail"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+                <div>
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    {title}
+                  </h2>
+                  {why && (
+                    <MarkdownText
+                      text={why}
+                      compact
+                      className="mt-2 text-zinc-400"
+                    />
+                  )}
+                  {qBodyText && (
+                    <MarkdownText
+                      text={qBodyText}
+                      compact
+                      className="mt-2.5 rounded-md border border-zinc-800/70 bg-zinc-900/40 px-3 py-2.5 text-zinc-300"
+                    />
+                  )}
+                </div>
+
+                {currentPick && (
+                  <div className="rounded-lg border border-zinc-800/90 bg-zinc-900/40 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                        <span className="font-medium text-zinc-200">
+                          Recommended Pick
+                        </span>
+                        {pickSure !== null && (
+                          <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-emerald-300 tabular-nums">
+                            <span className="inline-block h-1.5 w-14 overflow-hidden rounded-full bg-zinc-800">
+                              <span
+                                className="block h-full bg-emerald-400"
+                                style={{
+                                  width: `${Math.min(100, Math.max(0, pickSure))}%`,
+                                }}
+                              />
+                            </span>
+                            {pickSure}% sure
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void togglePickHistory(qId, qProjectId)}
+                          className="text-[11px] text-zinc-500 hover:text-zinc-300"
+                        >
+                          {picksOpen ? "Hide picks" : "Pick history"}
+                        </button>
+                        {(!liveQ || liveQ.state === "open") && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => submitAnswer(currentPick)}
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-2.5 py-1 text-[11px] font-medium text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                          >
+                            <ThumbsUp className="h-3 w-3" />
+                            Accept Pick
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <MarkdownText
+                      text={currentPick}
+                      className="mt-1.5 text-zinc-200"
+                    />
+
+                    {picksOpen && (
+                      <div className="mt-2.5 space-y-1.5 border-t border-zinc-800/80 pt-2">
+                        {history.length === 0 ? (
+                          <div className="text-[11px] text-zinc-500">
+                            No earlier picks recorded.
+                          </div>
+                        ) : (
+                          history.map((h) => (
+                            <div
+                              key={h.id}
+                              className="flex items-start justify-between gap-2 text-[11px] text-zinc-400"
+                            >
+                              <div>
+                                <span className="text-zinc-200">
+                                  {h.pick_text}
+                                </span>
+                                {h.rationale && (
+                                  <span className="text-zinc-500">
+                                    {" "}
+                                    — {h.rationale}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                                {h.sure_pct}%
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {liveQ?.state === "answered" && liveQ.answer_summary && (
+                  <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3">
+                    <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                      Answered
+                    </div>
+                    <MarkdownText
+                      text={liveQ.answer_summary}
+                      compact
+                      className="text-emerald-100"
+                    />
+                  </div>
+                )}
+
+                {(!liveQ || liveQ.state === "open") && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      submitAnswer(draft);
+                    }}
+                    className="space-y-2 rounded-lg border border-zinc-800/80 bg-zinc-900/25 p-3"
+                  >
+                    <label className="block text-[11px] font-medium text-zinc-400">
+                      Your Answer
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={draft}
+                        onChange={(e) =>
+                          setReplyDrafts((prev) => ({
+                            ...prev,
+                            [qId]: e.target.value,
+                          }))
+                        }
+                        placeholder={`Reply to ${code} with your decision...`}
+                        className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+                      />
+                      <VoiceMicButton
+                        compact
+                        disabled={busy}
+                        title={`Dictate answer for ${code}`}
+                        onTranscript={(text) =>
+                          setReplyDrafts((prev) => {
+                            const cur = prev[qId] ?? "";
+                            return {
+                              ...prev,
+                              [qId]:
+                                cur.trim().length > 0
+                                  ? `${cur.trimEnd()} ${text}`
+                                  : text,
+                            };
+                          })
+                        }
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy || !draft.trim()}
+                        className="shrink-0 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-40"
+                      >
+                        Answer
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div>
+                  <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                    <MessageSquare className="h-3.5 w-3.5 text-indigo-400" />
+                    Discussion
+                  </div>
+                  <EntityChatPanel
+                    transport={transport}
+                    projectId={qProjectId}
+                    entityKind="question"
+                    entityId={qId}
+                    entityLabel={code}
+                    currentPrincipal={currentPrincipal}
+                    agents={agents}
+                    liveTick={liveTick}
+                    compact
+                    onMessageSent={() => void onRefresh()}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

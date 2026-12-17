@@ -135,6 +135,27 @@ describe("parseInline", () => {
     );
   });
 
+  it("parses standalone Q# question refs without matching identifiers, code, or URLs", () => {
+    assert.deepEqual(
+      parseInline("Waiting on Q11 (also Q4) and `Q9` not fooQ12 or https://example.com/Q7."),
+      [
+        { type: "text", text: "Waiting on " },
+        { type: "question_ref", num: 11, raw: "Q11" },
+        { type: "text", text: " (also " },
+        { type: "question_ref", num: 4, raw: "Q4" },
+        { type: "text", text: ") and " },
+        { type: "code", text: "Q9" },
+        { type: "text", text: " not fooQ12 or " },
+        {
+          type: "link",
+          href: "https://example.com/Q7",
+          children: [{ type: "text", text: "https://example.com/Q7" }],
+        },
+        { type: "text", text: "." },
+      ],
+    );
+  });
+
   it("keeps raw HTML payloads as plain text nodes and handles backslash escapes", () => {
     assert.deepEqual(parseInline('<script>alert("xss")</script>'), [
       { type: "text", text: '<script>alert("xss")</script>' },

@@ -168,6 +168,8 @@ export function BoardView({
           target.tagName === "SELECT" ||
           target.isContentEditable);
       if (inInput) return;
+      // Never capture browser/OS modifier shortcuts (Cmd+C, Ctrl+C, Cmd+V, etc.).
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === "/") {
         e.preventDefault();

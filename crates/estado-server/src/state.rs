@@ -173,6 +173,9 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(storage: Arc<dyn Storage>, config: ServerConfig) -> Self {
+        // Clear any pre-restart `listening`/`active` presence rows persisted in SQLite so
+        // unreachable agents never appear connected after a server restart.
+        let _ = storage.reset_all_presence_offline();
         Self {
             storage,
             revocations: Arc::new(RevocationRegistry::new()),

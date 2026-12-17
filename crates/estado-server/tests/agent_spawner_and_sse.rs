@@ -900,3 +900,144 @@ async fn sse_server_shutdown_event_and_undelivered_only_prevents_duplicates() {
     assert!(txt2.contains("Second ping @agy-owl"));
     assert!(!txt2.contains("First ping @agy-owl"));
 }
+
+#[tokio::test]
+async fn agent_presence_goes_offline_on_sse_disconnect_and_server_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("restart.db");
+    let store = Arc::new(SqliteStorage::open(&db_path).unwrap());
+    let state = AppState::new(store.clone(), ServerConfig::default());
+    let app = build_router(state.clone());
+
+    let (admin_tok, _) = bootstrap_admin(&state, &app, "maya").await;
+    let (st, proj) = send_json(
+        &app,
+        Method::POST,
+        "/v1/projects",
+        Some(&admin_tok),
+        Some(json!({ "slug": "presence-test", "name": "Presence Test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    // Join an agent and connect its SSE stream
+    let (st, join) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        Some(&admin_tok),
+        Some(json!({ "tool": "agy", "slug": "agy-owl" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let agent_pid = join["principal"]["id"].as_str().unwrap().to_string();
+    let agent_tok = join["token"].as_str().unwrap().to_string();
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/v1/projects/{pid}/agents/me/stream?undelivered_only=true"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let _ = tokio::time::timeout(Duration::from_millis(500), body.frame())
+        .await
+        .unwrap();
+
+    // While SSE stream is connected, agent shows `listening`.
+    let (st, agents) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/agents"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["principal_id"] == agent_pid)
+            .unwrap()["telemetry"]["presence_state"],
+        "listening"
+    );
+
+    // Drop the SSE response body (simulating a killed SSH tunnel / dropped TCP stream).
+    drop(body);
+    let mut went_offline = false;
+    for _ in 0..30 {
+        let (_, agents) = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/projects/{pid}/agents"),
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+        if agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["principal_id"] == agent_pid)
+            .unwrap()["telemetry"]["presence_state"]
+            == "offline"
+        {
+            went_offline = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        went_offline,
+        "agent must transition to offline as soon as its SSE stream disconnects"
+    );
+
+    // Now mark the agent `active` via telemetry, then simulate a full server restart on the same DB.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/v1/projects/{pid}/agents/me/telemetry"),
+        Some(&agent_tok),
+        Some(json!({ "presence_state": "active" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    drop(app);
+    drop(state);
+    drop(store);
+
+    let restarted_store = Arc::new(SqliteStorage::open(&db_path).unwrap());
+    let restarted_app = build_router(AppState::new(restarted_store, ServerConfig::default()));
+
+    // After restart, unreachable agent MUST report `offline` (never stale `active`/`listening`).
+    let (st, agents_after_restart) = send_json(
+        &restarted_app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/agents"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        agents_after_restart
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["principal_id"] == agent_pid)
+            .unwrap()["telemetry"]["presence_state"],
+        "offline",
+        "restarted server must reset pre-restart agent presence to offline"
+    );
+}

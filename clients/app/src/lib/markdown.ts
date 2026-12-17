@@ -18,6 +18,7 @@ export type InlineNode =
   | { type: "strike"; children: InlineNode[] }
   | { type: "link"; href: string; children: InlineNode[] }
   | { type: "mention"; handle: string; raw: string }
+  | { type: "question_ref"; num: number; raw: string }
   | { type: "line_break" };
 
 export type BlockNode =
@@ -38,6 +39,7 @@ const ORDERED_ITEM_RE = /^[ ]{0,3}(\d+)\.[ \t]+(.*)$/;
 const HR_RE = /^[ ]{0,3}(?:(?:-[ ]*){3,}|(?:\*[ ]*){3,}|(?:_[ ]*){3,})$/;
 
 const MENTION_RE = /^@([a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)?)/;
+const QUESTION_REF_RE = /^Q(\d+)(?![a-zA-Z0-9_])/;
 const BARE_URL_RE = /^https?:\/\/[^\s<>"'`]+/;
 
 /**
@@ -579,6 +581,26 @@ export function parseInline(
           });
           i += m[0].length;
           continue;
+        }
+      }
+    }
+
+    // 9. Tracked Question reference (`Q11`, `Q4`) when not embedded inside an identifier/URL
+    if (ch === "Q") {
+      const prev = i > 0 ? text[i - 1] : "";
+      if (!prev || !/[a-zA-Z0-9._/+-]/.test(prev)) {
+        const m = text.slice(i).match(QUESTION_REF_RE);
+        if (m) {
+          const num = Number.parseInt(m[1], 10);
+          if (Number.isFinite(num) && num > 0) {
+            nodes.push({
+              type: "question_ref",
+              num,
+              raw: m[0],
+            });
+            i += m[0].length;
+            continue;
+          }
         }
       }
     }

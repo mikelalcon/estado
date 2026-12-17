@@ -362,6 +362,11 @@ pub trait PartyStore: Send + Sync {
 
     fn upsert_telemetry(&self, input: UpsertTelemetryInput) -> StorageResult<AgentTelemetry>;
     fn list_telemetry(&self, project_id: &ProjectId) -> StorageResult<Vec<AgentTelemetry>>;
+    /// Mark all non-offline `agent_telemetry` rows offline (used on server startup so
+    /// pre-restart presence never leaks into a fresh server process).
+    fn reset_all_presence_offline(&self) -> StorageResult<usize> {
+        Ok(0)
+    }
 
     fn add_entity_participant(
         &self,

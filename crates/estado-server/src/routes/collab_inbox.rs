@@ -1398,6 +1398,57 @@ async fn refresh_agent_listening_telemetry(
     .await;
 }
 
+async fn mark_agent_offline_on_disconnect(
+    state: &AppState,
+    principal_id: &PrincipalId,
+    project_id: &ProjectId,
+    force_offline: bool,
+) {
+    if state
+        .revocations
+        .has_active_stream(principal_id, Some(project_id))
+    {
+        return;
+    }
+    let pid = principal_id.clone();
+    let proj = project_id.clone();
+    let store = Arc::clone(&state.storage);
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(prev) = store
+            .list_telemetry(&proj)
+            .ok()
+            .and_then(|list| list.into_iter().find(|t| t.principal_id == pid))
+        else {
+            return;
+        };
+        if prev.presence_state == PresenceState::Offline {
+            return;
+        }
+        // On normal TCP disconnect, mark `Listening` agents immediately offline (while leaving
+        // explicit `Active`/`AwaitingApproval` heartbeats to TTL expiry). On explicit revocation
+        // or server shutdown, mark offline unconditionally.
+        if !force_offline && prev.presence_state != PresenceState::Listening {
+            return;
+        }
+        let _ = store.upsert_telemetry(UpsertTelemetryInput {
+            principal_id: pid,
+            project_id: proj,
+            presence_state: PresenceState::Offline,
+            delivery_mode: prev.delivery_mode,
+            short_term_pct: prev.short_term_pct,
+            short_term_resets_at_ms: prev.short_term_resets_at_ms,
+            long_term_pct: prev.long_term_pct,
+            long_term_resets_at_ms: prev.long_term_resets_at_ms,
+            quota_state: prev.quota_state,
+            current_task_id: prev.current_task_id,
+            approval_summary: None,
+            approval_since_ms: None,
+            approval_source: None,
+        });
+    })
+    .await;
+}
+
 /// Build a principal-scoped, backfill-then-tail SSE stream wired to `RevocationRegistry`.
 ///
 /// Guarantees:
@@ -1431,30 +1482,28 @@ fn spawn_inbox_sse_stream(
             refresh_agent_listening_telemetry(&state, &principal_id, pid).await;
         }
 
+        let mut close_reason = StreamCloseReason::Open;
+
         // Send an initial SSE comment so HTTP clients see headers flushed immediately.
-        if tx
+        let mut connected = tx
             .send(Ok(Event::default().comment("connected")))
             .await
-            .is_err()
-        {
-            return;
-        }
+            .is_ok();
 
         let mut seen_ids: HashSet<String> = HashSet::new();
 
         // Initial backfill of pending inbox items.
-        if !flush_pending_inbox(
-            &state,
-            &principal_id,
-            project_id.as_ref(),
-            mark_delivered,
-            undelivered_only,
-            &mut seen_ids,
-            &tx,
-        )
-        .await
-        {
-            return;
+        if connected {
+            connected = flush_pending_inbox(
+                &state,
+                &principal_id,
+                project_id.as_ref(),
+                mark_delivered,
+                undelivered_only,
+                &mut seen_ids,
+                &tx,
+            )
+            .await;
         }
 
         let mut presence_interval = tokio::time::interval_at(
@@ -1463,55 +1512,62 @@ fn spawn_inbox_sse_stream(
         );
         presence_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        loop {
-            tokio::select! {
-                biased;
+        if connected {
+            loop {
+                tokio::select! {
+                    biased;
 
-                reason = guard.wait_closed() => {
-                    let ev = match reason {
-                        StreamCloseReason::ServerShutdown => Event::default()
-                            .event("server_shutdown")
-                            .data(r#"{"reason":"server_shutdown"}"#),
-                        StreamCloseReason::Revoked | StreamCloseReason::Open => Event::default()
-                            .event("revoked")
-                            .data(r#"{"reason":"revoked"}"#),
-                    };
-                    let _ = tx.try_send(Ok(ev));
-                    break;
-                }
-
-                _ = tx.closed() => {
-                    break;
-                }
-
-                _ = presence_interval.tick(), if refresh_agent_presence => {
-                    if let Some(ref pid) = project_id {
-                        refresh_agent_listening_telemetry(&state, &principal_id, pid).await;
+                    reason = guard.wait_closed() => {
+                        close_reason = reason;
+                        let ev = match reason {
+                            StreamCloseReason::ServerShutdown => Event::default()
+                                .event("server_shutdown")
+                                .data(r#"{"reason":"server_shutdown"}"#),
+                            StreamCloseReason::Revoked | StreamCloseReason::Open => Event::default()
+                                .event("revoked")
+                                .data(r#"{"reason":"revoked"}"#),
+                        };
+                        let _ = tx.try_send(Ok(ev));
+                        break;
                     }
-                }
 
-                recv = notif_rx.recv() => {
-                    match recv {
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if !flush_pending_inbox(
-                                &state,
-                                &principal_id,
-                                project_id.as_ref(),
-                                mark_delivered,
-                                undelivered_only,
-                                &mut seen_ids,
-                                &tx,
-                            ).await {
-                                break;
-                            }
+                    _ = tx.closed() => {
+                        break;
+                    }
+
+                    _ = presence_interval.tick(), if refresh_agent_presence => {
+                        if let Some(ref pid) = project_id {
+                            refresh_agent_listening_telemetry(&state, &principal_id, pid).await;
                         }
-                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+
+                    recv = notif_rx.recv() => {
+                        match recv {
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if !flush_pending_inbox(
+                                    &state,
+                                    &principal_id,
+                                    project_id.as_ref(),
+                                    mark_delivered,
+                                    undelivered_only,
+                                    &mut seen_ids,
+                                    &tx,
+                                ).await {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
                     }
                 }
             }
         }
         // Dropping `guard` here immediately unregisters this stream from `RevocationRegistry`.
         drop(guard);
+        if refresh_agent_presence && let Some(ref pid) = project_id {
+            let force_offline = close_reason != StreamCloseReason::Open;
+            mark_agent_offline_on_disconnect(&state, &principal_id, pid, force_offline).await;
+        }
     });
 
     Sse::new(SseChannelStream { rx: rx_out }).keep_alive(

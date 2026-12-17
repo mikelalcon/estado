@@ -44,6 +44,7 @@ import { DecisionsView } from "./components/DecisionsView";
 import { DeviceApproveView } from "./components/DeviceApproveView";
 import { InboxView } from "./components/InboxView";
 import { InsightsView } from "./components/InsightsView";
+import { QuestionLinkContext } from "./components/MarkdownText";
 import { OverviewView } from "./components/OverviewView";
 import { PairDeviceModal } from "./components/PairDeviceModal";
 import { PartyDrawer } from "./components/PartyDrawer";
@@ -126,6 +127,11 @@ export function App() {
     initialRouteRef.current?.tab ?? "board",
   );
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [focusQuestionNum, setFocusQuestionNum] = useState<number | null>(null);
+  const handleOpenQuestionNum = useCallback((num: number) => {
+    setFocusQuestionNum(num);
+    setActiveTab("inbox");
+  }, []);
   const [focusRoomSlug, setFocusRoomSlug] = useState<string | null>(
     initialRouteRef.current?.roomSlug ?? null,
   );
@@ -407,6 +413,26 @@ export function App() {
     });
   }, [auth, isDeviceRoute, activeProjectId, transport, refreshWorkspace]);
 
+  // Refresh agent presence & workspace state on SSE reconnect and every 20s while visible
+  const prevConnStateRef = useRef<ConnectionState>(connState);
+  useEffect(() => {
+    const prev = prevConnStateRef.current;
+    prevConnStateRef.current = connState;
+    if (auth && !isDeviceRoute && prev !== "connected" && connState === "connected") {
+      void refreshWorkspace();
+    }
+  }, [auth, isDeviceRoute, connState, refreshWorkspace]);
+
+  useEffect(() => {
+    if (!auth || isDeviceRoute) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshWorkspace();
+      }
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [auth, isDeviceRoute, refreshWorkspace]);
+
   // Keep native desktop tray badge in sync with blocking "Needs You" count
   useEffect(() => {
     const count = Math.max(0, inbox.counts.blocking);
@@ -453,7 +479,7 @@ export function App() {
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
-      if (!inInput && e.key === "/") {
+      if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === "/") {
         e.preventDefault();
         setSearchOpen(true);
       }
@@ -798,6 +824,7 @@ export function App() {
   };
 
   return (
+    <QuestionLinkContext.Provider value={handleOpenQuestionNum}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100 md:flex-row">
       {/* DESKTOP PERSISTENT APP SIDEBAR (Left Rail) */}
       <aside
@@ -1505,6 +1532,8 @@ export function App() {
                   setSelectedTaskId(tid);
                   setActiveTab("board");
                 }}
+                focusQuestionNum={focusQuestionNum}
+                onFocusQuestionHandled={() => setFocusQuestionNum(null)}
               />
             )}
 
@@ -1964,6 +1993,7 @@ export function App() {
         />
       )}
     </div>
+    </QuestionLinkContext.Provider>
   );
 }
 export default App;

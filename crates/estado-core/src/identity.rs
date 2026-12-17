@@ -736,6 +736,14 @@ pub struct EntityParticipant {
     pub created_at_ms: i64,
 }
 
+/// Max age (ms) before a `Listening` agent without SSE/heartbeat refresh is treated as offline.
+/// Live SSE streams refresh presence every 30s, so 90s equals 3 missed refreshes.
+pub const TELEMETRY_LISTENING_STALE_MS: i64 = 90_000;
+/// Max age (ms) before an `Active` or `AwaitingApproval` agent without updates is treated as offline.
+pub const TELEMETRY_ACTIVE_STALE_MS: i64 = 180_000;
+/// Max age (ms) before a `PullOnly` agent without heartbeats is treated as offline.
+pub const TELEMETRY_PULL_ONLY_STALE_MS: i64 = 300_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTelemetry {
     pub principal_id: PrincipalId,
@@ -753,6 +761,33 @@ pub struct AgentTelemetry {
     pub approval_source: Option<String>,
     pub last_heartbeat_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+impl AgentTelemetry {
+    /// Returns `true` when a non-offline presence record has missed heartbeats beyond its TTL.
+    pub fn is_stale(&self, now_ms: i64) -> bool {
+        let last_seen = self.last_heartbeat_at_ms.max(self.updated_at_ms);
+        let age_ms = now_ms.saturating_sub(last_seen);
+        match self.presence_state {
+            PresenceState::Offline => false,
+            PresenceState::Listening => age_ms > TELEMETRY_LISTENING_STALE_MS,
+            PresenceState::Active | PresenceState::AwaitingApproval => {
+                age_ms > TELEMETRY_ACTIVE_STALE_MS
+            }
+            PresenceState::PullOnly => age_ms > TELEMETRY_PULL_ONLY_STALE_MS,
+        }
+    }
+
+    /// Downgrades stale non-offline telemetry to `PresenceState::Offline` (and clears stale approval metadata).
+    pub fn effective(mut self, now_ms: i64) -> Self {
+        if self.is_stale(now_ms) {
+            self.presence_state = PresenceState::Offline;
+            self.approval_summary = None;
+            self.approval_since_ms = None;
+            self.approval_source = None;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -818,5 +853,34 @@ mod tests {
         assert_eq!(QuotaState::derive(Some(18), Some(60)), QuotaState::Low);
         assert_eq!(QuotaState::derive(Some(4), Some(60)), QuotaState::Exhausted);
         assert_eq!(QuotaState::derive(None, None), QuotaState::Unknown);
+    }
+
+    #[test]
+    fn stale_telemetry_downgrades_to_offline() {
+        let base = AgentTelemetry {
+            principal_id: PrincipalId::new(),
+            project_id: ProjectId::new(),
+            presence_state: PresenceState::Listening,
+            delivery_mode: DeliveryMode::Push,
+            short_term_pct: Some(70),
+            short_term_resets_at_ms: None,
+            long_term_pct: None,
+            long_term_resets_at_ms: None,
+            quota_state: QuotaState::Ok,
+            current_task_id: None,
+            approval_summary: None,
+            approval_since_ms: None,
+            approval_source: None,
+            last_heartbeat_at_ms: 1_000_000,
+            updated_at_ms: 1_000_000,
+        };
+        assert!(!base.is_stale(1_000_000 + TELEMETRY_LISTENING_STALE_MS));
+        assert!(base.is_stale(1_000_000 + TELEMETRY_LISTENING_STALE_MS + 1));
+
+        let downgraded = base
+            .clone()
+            .effective(1_000_000 + TELEMETRY_LISTENING_STALE_MS + 1);
+        assert_eq!(downgraded.presence_state, PresenceState::Offline);
+        assert_eq!(downgraded.short_term_pct, Some(70));
     }
 }

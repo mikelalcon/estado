@@ -1,4 +1,12 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Check, Copy } from "lucide-react";
 import {
   parseMarkdown,
@@ -6,6 +14,10 @@ import {
   type BlockNode,
   type InlineNode,
 } from "../lib/markdown";
+
+export const QuestionLinkContext = createContext<
+  ((questionNum: number) => void) | null
+>(null);
 
 export interface MarkdownTextProps {
   text: string;
@@ -99,7 +111,11 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-function renderInlineNodes(nodes: InlineNode[], keyPrefix: string) {
+function renderInlineNodes(
+  nodes: InlineNode[],
+  keyPrefix: string,
+  onOpenQuestion: ((questionNum: number) => void) | null,
+) {
   return nodes.map((node, idx) => {
     const key = `${keyPrefix}-${idx}`;
     switch (node.type) {
@@ -119,25 +135,29 @@ function renderInlineNodes(nodes: InlineNode[], keyPrefix: string) {
       case "bold":
         return (
           <strong key={key} className="font-semibold">
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, onOpenQuestion)}
           </strong>
         );
       case "italic":
         return (
           <em key={key} className="italic">
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, onOpenQuestion)}
           </em>
         );
       case "strike":
         return (
           <del key={key} className="line-through opacity-75">
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, onOpenQuestion)}
           </del>
         );
       case "link": {
         const safeHref = sanitizeHttpUrl(node.href);
         if (!safeHref) {
-          return <Fragment key={key}>{renderInlineNodes(node.children, key)}</Fragment>;
+          return (
+            <Fragment key={key}>
+              {renderInlineNodes(node.children, key, onOpenQuestion)}
+            </Fragment>
+          );
         }
         return (
           <a
@@ -147,7 +167,7 @@ function renderInlineNodes(nodes: InlineNode[], keyPrefix: string) {
             rel="noopener noreferrer"
             className="break-all text-indigo-300 underline decoration-indigo-400/60 underline-offset-2 transition hover:text-indigo-200 hover:decoration-indigo-300"
           >
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, onOpenQuestion)}
           </a>
         );
       }
@@ -160,16 +180,45 @@ function renderInlineNodes(nodes: InlineNode[], keyPrefix: string) {
             {node.raw}
           </span>
         );
+      case "question_ref":
+        if (onOpenQuestion) {
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenQuestion(node.num);
+              }}
+              title={`Open ${node.raw}`}
+              className="mx-0.5 inline-flex items-center rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.2 font-mono text-[11px] font-medium text-indigo-300 underline decoration-indigo-400/50 underline-offset-2 transition hover:border-indigo-400 hover:bg-indigo-500/25 hover:text-indigo-200"
+            >
+              {node.raw}
+            </button>
+          );
+        }
+        return (
+          <span
+            key={key}
+            className="mx-0.5 inline-flex items-center rounded border border-indigo-500/30 bg-indigo-500/10 px-1 font-mono text-[11px] font-medium text-indigo-300"
+          >
+            {node.raw}
+          </span>
+        );
     }
   });
 }
 
-function renderBlockNodes(blocks: BlockNode[], keyPrefix: string) {
+function renderBlockNodes(
+  blocks: BlockNode[],
+  keyPrefix: string,
+  onOpenQuestion: ((questionNum: number) => void) | null,
+) {
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-b${idx}`;
     switch (block.type) {
       case "heading": {
-        const content = renderInlineNodes(block.children, key);
+        const content = renderInlineNodes(block.children, key, onOpenQuestion);
         if (block.level === 1) {
           return (
             <h1
@@ -204,7 +253,7 @@ function renderBlockNodes(blocks: BlockNode[], keyPrefix: string) {
             key={key}
             className="space-y-1 border-l-2 border-zinc-600/80 pl-2.5 text-zinc-300/90"
           >
-            {renderBlockNodes(block.children, key)}
+            {renderBlockNodes(block.children, key, onOpenQuestion)}
           </blockquote>
         );
       case "list":
@@ -217,7 +266,7 @@ function renderBlockNodes(blocks: BlockNode[], keyPrefix: string) {
             >
               {block.items.map((item, itemIdx) => (
                 <li key={`${key}-li${itemIdx}`} className="break-words pl-0.5">
-                  {renderInlineNodes(item, `${key}-li${itemIdx}`)}
+                  {renderInlineNodes(item, `${key}-li${itemIdx}`, onOpenQuestion)}
                 </li>
               ))}
             </ol>
@@ -230,7 +279,7 @@ function renderBlockNodes(blocks: BlockNode[], keyPrefix: string) {
           >
             {block.items.map((item, itemIdx) => (
               <li key={`${key}-li${itemIdx}`} className="break-words pl-0.5">
-                {renderInlineNodes(item, `${key}-li${itemIdx}`)}
+                {renderInlineNodes(item, `${key}-li${itemIdx}`, onOpenQuestion)}
               </li>
             ))}
           </ul>
@@ -240,7 +289,7 @@ function renderBlockNodes(blocks: BlockNode[], keyPrefix: string) {
       case "paragraph":
         return (
           <p key={key} className="break-words">
-            {renderInlineNodes(block.children, key)}
+            {renderInlineNodes(block.children, key, onOpenQuestion)}
           </p>
         );
     }
@@ -252,6 +301,7 @@ export function MarkdownText({
   className = "",
   compact = false,
 }: MarkdownTextProps) {
+  const onOpenQuestion = useContext(QuestionLinkContext);
   const blocks = useMemo(() => parseMarkdown(text), [text]);
   if (blocks.length === 0) return null;
 
@@ -263,7 +313,7 @@ export function MarkdownText({
           : "space-y-1.5 text-xs leading-relaxed"
       } ${className}`.trim()}
     >
-      {renderBlockNodes(blocks, "md")}
+      {renderBlockNodes(blocks, "md", onOpenQuestion)}
     </div>
   );
 }

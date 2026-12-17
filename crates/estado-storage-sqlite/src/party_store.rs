@@ -672,6 +672,7 @@ impl PartyStore for SqliteStorage {
     }
 
     fn list_telemetry(&self, project_id: &ProjectId) -> StorageResult<Vec<AgentTelemetry>> {
+        let now_ms = clock::now_ms();
         self.inner.pool.read(|conn| {
             let mut st = conn
                 .prepare(
@@ -682,8 +683,30 @@ impl PartyStore for SqliteStorage {
                 .query_map([&project_id.0], row_to_telemetry)
                 .map_err(map_sql_err)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sql_err)?;
+                .map_err(map_sql_err)?
+                .into_iter()
+                .map(|t| t.effective(now_ms))
+                .collect();
             Ok(out)
+        })
+    }
+
+    fn reset_all_presence_offline(&self) -> StorageResult<usize> {
+        let now_ms = clock::now_ms();
+        self.inner.pool.write_tx(|tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE agent_telemetry
+                     SET presence_state = 'offline',
+                         approval_summary = NULL,
+                         approval_since_ms = NULL,
+                         approval_source = NULL,
+                         updated_at_ms = ?1
+                     WHERE presence_state != 'offline'",
+                    params![now_ms],
+                )
+                .map_err(map_sql_err)?;
+            Ok(updated)
         })
     }
 

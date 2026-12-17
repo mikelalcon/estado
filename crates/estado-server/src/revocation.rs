@@ -133,6 +133,23 @@ impl RevocationRegistry {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// Returns `true` if `principal_id` currently holds at least one live SSE stream
+    /// (optionally scoped to `project_id`).
+    pub fn has_active_stream(
+        &self,
+        principal_id: &PrincipalId,
+        project_id: Option<&ProjectId>,
+    ) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|e| {
+            &e.principal_id == principal_id
+                && match project_id {
+                    Some(pid) => e.project_id.as_ref() == Some(pid),
+                    None => true,
+                }
+        })
+    }
+
     fn unregister(&self, id: u64) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|e| e.id != id);
