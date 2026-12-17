@@ -1041,3 +1041,99 @@ async fn agent_presence_goes_offline_on_sse_disconnect_and_server_restart() {
         "restarted server must reset pre-restart agent presence to offline"
     );
 }
+
+#[tokio::test]
+async fn role_change_notifies_agent_and_sse_backfill_emits_batch_end() {
+    let (_dir, store) = open_temp_storage();
+    let state = AppState::new(store, ServerConfig::default());
+    let app = build_router(state.clone());
+    let (admin_tok, _) = bootstrap_admin(&state, &app, "maya").await;
+
+    let (st, proj) = send_json(
+        &app,
+        Method::POST,
+        "/v1/projects",
+        Some(&admin_tok),
+        Some(json!({ "slug": "role-notify", "name": "Role Notify" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj["id"].as_str().unwrap().to_string();
+
+    // Agent joins as reviewer
+    let (st, join) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        Some(&admin_tok),
+        Some(json!({ "tool": "claude", "slug": "claude-owl", "role_profile": "reviewer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let agent_pid = join["principal"]["id"].as_str().unwrap().to_string();
+    let agent_tok = join["token"].as_str().unwrap().to_string();
+
+    // While agent is NOT connected to SSE, change role to coordinator AND assign coordinator
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/v1/projects/{pid}/agents/{agent_pid}/role"),
+        Some(&admin_tok),
+        Some(json!({ "role_profile": "coordinator" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/coordinator"),
+        Some(&admin_tok),
+        Some(json!({ "agent_principal_id": agent_pid, "handoff_note": "You own triage now" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Connect SSE stream -> BOTH items must arrive in order, terminated by `: batch_end`!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/v1/projects/{pid}/agents/me/stream?undelivered_only=true"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+
+    let mut combined = String::new();
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_millis(500), body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(bytes) = frame.into_data() {
+                    combined.push_str(&String::from_utf8_lossy(&bytes));
+                    if combined.contains(": batch_end") {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        combined.contains("agent.role_changed"),
+        "expected agent.role_changed in SSE backfill, got: {combined}"
+    );
+    assert!(
+        combined.contains("coordinator.takeover"),
+        "expected coordinator.takeover in SSE backfill, got: {combined}"
+    );
+    assert!(
+        combined.contains(": batch_end"),
+        "expected : batch_end boundary marker after backfill burst, got: {combined}"
+    );
+}

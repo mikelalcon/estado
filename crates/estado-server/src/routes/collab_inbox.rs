@@ -1642,13 +1642,20 @@ async fn flush_pending_inbox(
         newly_delivered.push(item.id);
     }
 
-    if mark_delivered && !newly_delivered.is_empty() {
-        let store = Arc::clone(&state.storage);
-        let now_ms = clock::now_ms();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = store.mark_inbox_delivered(&newly_delivered, now_ms);
-        })
-        .await;
+    if !newly_delivered.is_empty() {
+        // Signal the end of this backfill/burst so one-shot CLI listeners (`estado wait`)
+        // drain every queued item in the burst instead of exiting after only the first frame.
+        if tx.send(Ok(Event::default().comment("batch_end"))).await.is_err() {
+            return false;
+        }
+        if mark_delivered {
+            let store = Arc::clone(&state.storage);
+            let now_ms = clock::now_ms();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = store.mark_inbox_delivered(&newly_delivered, now_ms);
+            })
+            .await;
+        }
     }
 
     true

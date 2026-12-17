@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Bot, Loader2, MessageSquare, Send } from "lucide-react";
 import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
@@ -16,6 +16,10 @@ import type {
   Principal,
   Thread,
 } from "../types/estado";
+
+export const ThreadReadContext = createContext<
+  ((threadId: string) => void) | null
+>(null);
 
 interface EntityChatPanelProps {
   transport: EstadoTransport;
@@ -50,6 +54,7 @@ export function EntityChatPanel({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const markThreadRead = useContext(ThreadReadContext);
 
   useEffect(() => {
     let cancelled = false;
@@ -89,6 +94,13 @@ export function EntityChatPanel({
       .then((msgs) => setMessages(msgs))
       .catch(() => {});
   }, [transport, projectId, thread, liveTick]);
+
+  // Viewing or receiving replies in an inline entity chat marks the exact same
+  // underlying thread as read in Rooms (so unread badges clear in both places).
+  useEffect(() => {
+    if (!thread || loading) return;
+    markThreadRead?.(thread.id);
+  }, [thread, loading, messages.length, markThreadRead]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });

@@ -413,6 +413,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show pending unacked inbox notifications (mentions, replies, role changes) without blocking.
+    Inbox {
+        #[arg(long)]
+        json: bool,
+    },
     /// Install embedded skill, rules, hooks, and CLI allowlists for Agy, Claude Code, and Codex.
     Install {
         #[arg(long)]
@@ -2664,6 +2669,8 @@ fn run(cli: Cli) -> CliResult<()> {
             once,
             json,
         } => agent_cmd::cmd_wait(&opts, timeout, once, json),
+
+        Cmd::Inbox { json } => agent_cmd::cmd_inbox(&opts, json),
 
         // -------------------------------------------------------------------
         // `estado serve` — the ONLY command that opens SQLite directly

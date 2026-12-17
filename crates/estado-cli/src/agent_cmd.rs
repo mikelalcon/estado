@@ -355,6 +355,27 @@ pub fn cmd_join(opts: &GlobalOpts, args: JoinArgs) -> CliResult<()> {
             Some(s) => format!(" --server {s}"),
             None => String::new(),
         };
+        let as_flag = format!(" --as {}", sess.handle);
+        // Surface any pending inbox items queued for this agent immediately on join/rejoin.
+        let inbox_path = format!(
+            "/v1/inbox?project_id={}",
+            url_encode_query(&resolved.project_id)
+        );
+        if let Ok((_, inbox_resp)) = resolved.server.client.request_json(
+            "GET",
+            &inbox_path,
+            Some(&sess.agent_token),
+            None,
+            None,
+        ) {
+            let pending = collect_inbox_items(&inbox_resp);
+            if !pending.is_empty() {
+                println!("Pending inbox ({}):", pending.len());
+                for item in pending {
+                    println!("  {}", format_inbox_item_line(item, &proj_flag, &as_flag));
+                }
+            }
+        }
         println!(
             "Next: estado{srv_flag}{proj_flag} wait --as {}  (or `estado{srv_flag}{proj_flag} next --as {}`)",
             sess.handle, sess.handle
@@ -518,6 +539,17 @@ pub fn cmd_next(opts: &GlobalOpts, ttl_secs: i64, json_out: bool) -> CliResult<(
     Ok(())
 }
 
+fn collect_inbox_items(resp: &Value) -> Vec<&Value> {
+    let mut items: Vec<&Value> = Vec::new();
+    for key in ["blocking", "ready_fyi", "background"] {
+        if let Some(arr) = resp.get(key).and_then(Value::as_array) {
+            items.extend(arr.iter());
+        }
+    }
+    items.sort_by_key(|i| i["created_at_ms"].as_i64().unwrap_or(0));
+    items
+}
+
 fn format_inbox_item_line(
     item: &Value,
     project_flag: &str,
@@ -531,6 +563,64 @@ fn format_inbox_item_line(
         .or_else(|| item.get("thread_id"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
+
+    match kind {
+        "agent.role_changed" => {
+            let old_role = item.pointer("/payload/old_role").and_then(Value::as_str).unwrap_or("?");
+            let new_role = item.pointer("/payload/new_role").and_then(Value::as_str).unwrap_or("?");
+            let by = item
+                .pointer("/payload/changed_by")
+                .and_then(Value::as_str)
+                .map(|h| format!(" by @{h}"))
+                .unwrap_or_default();
+            let coord_note = if item
+                .pointer("/payload/is_coordinator")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                " You are also the project coordinator."
+            } else {
+                ""
+            };
+            return format!(
+                "[{tier}] {kind} ({id}): Your role changed from {old_role} to {new_role}{by} (active immediately, no rejoin needed).{coord_note}"
+            );
+        }
+        "coordinator.takeover" => {
+            let by = item
+                .pointer("/payload/changed_by")
+                .and_then(Value::as_str)
+                .map(|h| format!(" by @{h}"))
+                .unwrap_or_default();
+            let note = item
+                .pointer("/payload/handoff_note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|n| format!(" Note: {n}"))
+                .unwrap_or_default();
+            return format!(
+                "[{tier}] {kind} ({id}): You were promoted to project coordinator{by} (active immediately, no rejoin needed).{note}"
+            );
+        }
+        "coordinator.step_down" => {
+            let new_h = item
+                .pointer("/payload/new_coordinator_handle")
+                .and_then(Value::as_str)
+                .map(|h| format!(" to @{h}"))
+                .unwrap_or_default();
+            let note = item
+                .pointer("/payload/handoff_note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|n| format!(" Note: {n}"))
+                .unwrap_or_default();
+            return format!(
+                "[{tier}] {kind} ({id}): Coordinator role handed off{new_h}.{note}"
+            );
+        }
+        _ => {}
+    }
+
     let summary = item
         .pointer("/payload/body")
         .or_else(|| item.pointer("/payload/title"))
@@ -566,6 +656,27 @@ fn format_inbox_item_line(
     } else {
         format!("[{tier}] {kind} ({id}): {summary}")
     }
+}
+
+fn emit_wait_items(items: &[Value], project_flag: &str, as_flag: &str, json_out: bool) -> CliResult<()> {
+    if json_out {
+        let out = if items.len() == 1 {
+            serde_json::to_string_pretty(&items[0])
+        } else {
+            serde_json::to_string_pretty(&items)
+        }
+        .map_err(|e| CliError::msg(e.to_string()))?;
+        println!("{out}");
+    } else {
+        for item in items {
+            println!("{}", format_inbox_item_line(item, project_flag, as_flag));
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_inbox(opts: &GlobalOpts, json_out: bool) -> CliResult<()> {
+    cmd_wait(opts, None, true, json_out)
 }
 
 fn backoff_with_jitter(idx: usize) -> Duration {
@@ -627,12 +738,7 @@ pub fn cmd_wait(
             return Ok(());
         }
 
-        let mut items: Vec<&Value> = Vec::new();
-        for key in ["blocking", "ready_fyi", "background"] {
-            if let Some(arr) = resp.get(key).and_then(Value::as_array) {
-                items.extend(arr.iter());
-            }
-        }
+        let items = collect_inbox_items(&resp);
         if items.is_empty() {
             println!("No pending inbox items");
         } else {
@@ -707,6 +813,7 @@ pub fn cmd_wait(
         };
 
         let mut last_activity = Instant::now();
+        let mut received: Vec<Value> = Vec::new();
         loop {
             match stream.next_item() {
                 Ok(SseItem::Frame(frame)) => {
@@ -718,21 +825,12 @@ pub fn cmd_wait(
                         "inbox_item" => {
                             let parsed: Value = serde_json::from_str(&frame.data)
                                 .unwrap_or_else(|_| json!({ "raw": frame.data }));
-                            if json_out {
-                                println!(
-                                    "{}",
-                                    serde_json::to_string_pretty(&parsed)
-                                        .unwrap_or(frame.data)
-                                );
-                            } else {
-                                println!(
-                                    "{}",
-                                    format_inbox_item_line(&parsed, &project_flag, &as_flag)
-                                );
-                            }
-                            return Ok(());
+                            received.push(parsed);
                         }
                         "revoked" => {
+                            if !received.is_empty() {
+                                emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
+                            }
                             if let Some(ref sp) = auth.session_path {
                                 remove_session_file(sp);
                             }
@@ -742,14 +840,24 @@ pub fn cmd_wait(
                             ));
                         }
                         "server_shutdown" => {
+                            if !received.is_empty() {
+                                emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
+                                return Ok(());
+                            }
                             // Server is restarting — reconnect cleanly with jittered backoff.
                             break;
                         }
                         _ => {}
                     }
                 }
-                Ok(SseItem::Comment(_)) => {
+                Ok(SseItem::Comment(comment)) => {
                     last_activity = Instant::now();
+                    if !received.is_empty()
+                        && (comment == "batch_end" || comment == "ping")
+                    {
+                        emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
+                        return Ok(());
+                    }
                     if let Some(dl) = deadline
                         && Instant::now() >= dl
                     {
@@ -762,6 +870,10 @@ pub fn cmd_wait(
                     }
                 }
                 Ok(SseItem::Timeout) => {
+                    if !received.is_empty() {
+                        emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
+                        return Ok(());
+                    }
                     if let Some(dl) = deadline
                         && Instant::now() >= dl
                     {
@@ -778,11 +890,18 @@ pub fn cmd_wait(
                     }
                 }
                 Ok(SseItem::Eof) => {
+                    if !received.is_empty() {
+                        emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
+                        return Ok(());
+                    }
                     break;
                 }
                 Err(V2ClientError::AuthRejected {
                     status, message, ..
                 }) => {
+                    if !received.is_empty() {
+                        emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
+                    }
                     if let Some(ref sp) = auth.session_path {
                         remove_session_file(sp);
                     }
@@ -792,6 +911,10 @@ pub fn cmd_wait(
                     ));
                 }
                 Err(V2ClientError::Transport(_)) => {
+                    if !received.is_empty() {
+                        emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
+                        return Ok(());
+                    }
                     break;
                 }
                 Err(e) => return Err(e.into()),
@@ -811,5 +934,43 @@ fn sleep_backoff_capped(backoff_idx: usize, deadline: Option<Instant>) {
     };
     if !actual.is_zero() {
         std::thread::sleep(actual);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_role_change_and_coordinator_notifications_clearly() {
+        let role_item = json!({
+            "id": "inb_1",
+            "tier": "ready_fyi",
+            "kind": "agent.role_changed",
+            "payload": {
+                "old_role": "reviewer",
+                "new_role": "coordinator",
+                "changed_by": "maya",
+                "is_coordinator": true
+            }
+        });
+        let line = format_inbox_item_line(&role_item, "", "");
+        assert!(line.contains("reviewer to coordinator"));
+        assert!(line.contains("by @maya"));
+        assert!(line.contains("no rejoin needed"));
+        assert!(line.contains("project coordinator"));
+
+        let takeover = json!({
+            "id": "inb_2",
+            "tier": "ready_fyi",
+            "kind": "coordinator.takeover",
+            "payload": {
+                "changed_by": "maya",
+                "handoff_note": "Take over triage"
+            }
+        });
+        let tline = format_inbox_item_line(&takeover, "", "");
+        assert!(tline.contains("promoted to project coordinator"));
+        assert!(tline.contains("Take over triage"));
     }
 }

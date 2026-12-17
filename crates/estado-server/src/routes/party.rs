@@ -535,8 +535,9 @@ async fn update_agent_role(
     let pid = ProjectId(project_id);
     let target = PrincipalId(principal_id);
     let actor = auth.actor_context();
+    let changed_by = auth.principal.handle.clone();
 
-    let updated = state
+    let (updated, notify): (ProjectAgent, Option<(PrincipalId, String)>) = state
         .blocking(move |store| {
             let Some(existing) = store.get_project_agent(&pid, &target)? else {
                 return Err(ApiError::NotFound(format!(
@@ -559,10 +560,40 @@ async fn update_agent_role(
                 ));
             }
 
+            let old_role = existing.role_profile;
             let agent = store.set_project_agent_role(&actor, &pid, &target, req.role_profile)?;
-            Ok(agent)
+            let mut notify = None;
+            if old_role != agent.role_profile
+                && let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
+                    project_id: pid.clone(),
+                    recipient_principal_id: target.clone(),
+                    tier: InboxTier::ReadyFyi,
+                    kind: "agent.role_changed".into(),
+                    entity_kind: None,
+                    entity_id: None,
+                    thread_id: None,
+                    message_id: None,
+                    payload: json!({
+                        "project_id": pid.0,
+                        "agent_principal_id": target.0,
+                        "agent_handle": agent.handle,
+                        "old_role": old_role.as_str(),
+                        "new_role": agent.role_profile.as_str(),
+                        "is_coordinator": agent.is_coordinator,
+                        "changed_by": changed_by,
+                    }),
+                    dedupe_key: None,
+                })?
+            {
+                notify = Some((target.clone(), item.id));
+            }
+            Ok((agent, notify))
         })
         .await?;
+
+    if let Some((recipient, item_id)) = notify {
+        state.inbox_notifier.notify(&recipient, item_id);
+    }
 
     Ok(Json(updated))
 }
@@ -1369,6 +1400,7 @@ async fn reassign_coordinator(
     let pid = ProjectId(project_id);
     let new_coord_id = PrincipalId(req.agent_principal_id);
     let actor = auth.actor_context();
+    let changed_by = auth.principal.handle.clone();
     let handoff_note = req.handoff_note.clone();
 
     let (transfer, notifications): (CoordinatorTransferResult, Vec<(PrincipalId, String)>) = state
@@ -1400,6 +1432,7 @@ async fn reassign_coordinator(
                         "previous_coordinator": prev_id.0,
                         "new_coordinator": transfer.new_coordinator.principal_id.0,
                         "new_coordinator_handle": transfer.new_coordinator.handle,
+                        "changed_by": changed_by,
                         "handoff_note": handoff_note,
                     }),
                     dedupe_key: None,
@@ -1421,6 +1454,8 @@ async fn reassign_coordinator(
                     "project_id": pid.0,
                     "previous_coordinator": transfer.previous_coordinator.as_ref().map(|p| &p.0),
                     "new_coordinator": transfer.new_coordinator.principal_id.0,
+                    "new_role": transfer.new_coordinator.role_profile.as_str(),
+                    "changed_by": changed_by,
                     "handoff_note": handoff_note,
                 }),
                 dedupe_key: None,

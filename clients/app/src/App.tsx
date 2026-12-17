@@ -42,6 +42,7 @@ import { buildAppRoute, parseAppRoute, type AppTabKey } from "./lib/router";
 import { BoardView } from "./components/BoardView";
 import { DecisionsView } from "./components/DecisionsView";
 import { DeviceApproveView } from "./components/DeviceApproveView";
+import { ThreadReadContext } from "./components/EntityChatPanel";
 import { InboxView } from "./components/InboxView";
 import { InsightsView } from "./components/InsightsView";
 import { QuestionLinkContext } from "./components/MarkdownText";
@@ -598,7 +599,9 @@ export function App() {
         };
       });
       try {
-        await Promise.all(matching.map((i) => transport.ackInboxItem(i.id)));
+        await Promise.all(
+          matching.map((i) => transport.ackInboxItem(i.id, i.server_id)),
+        );
         await refreshWorkspace();
       } catch {
         // Non-fatal: will retry on next open or refresh
@@ -825,6 +828,7 @@ export function App() {
 
   return (
     <QuestionLinkContext.Provider value={handleOpenQuestionNum}>
+    <ThreadReadContext.Provider value={handleMarkThreadRead}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100 md:flex-row">
       {/* DESKTOP PERSISTENT APP SIDEBAR (Left Rail) */}
       <aside
@@ -1993,6 +1997,7 @@ export function App() {
         />
       )}
     </div>
+    </ThreadReadContext.Provider>
     </QuestionLinkContext.Provider>
   );
 }
