@@ -725,6 +725,63 @@ impl CollabStore for SqliteStorage {
         Ok(dec)
     }
 
+    fn update_decision(
+        &self,
+        actor: &ActorContext,
+        decision_id: &DecisionId,
+        input: CreateDecisionInput,
+    ) -> StorageResult<Decision> {
+        let now_ms = clock::now_ms();
+        let (dec, seq) = self.inner.pool.write_tx(|tx| {
+            let cur = tx
+                .query_row(
+                    "SELECT * FROM decisions WHERE id = ?1",
+                    [&decision_id.0],
+                    row_to_decision,
+                )
+                .map_err(map_sql_err)?;
+            let alts_json = to_json_str(&input.alternatives)?;
+            tx.execute(
+                "UPDATE decisions
+                 SET question_id = ?2, task_id = ?3, epic_id = ?4,
+                     title = ?5, body = ?6, alternatives_json = ?7,
+                     updated_at_ms = ?8
+                 WHERE id = ?1",
+                params![
+                    decision_id.0,
+                    input.question_id.as_ref().map(|q| q.0.as_str()),
+                    input.task_id.as_ref().map(|t| t.0.as_str()),
+                    input.epic_id.as_ref().map(|e| e.0.as_str()),
+                    input.title,
+                    input.body,
+                    alts_json,
+                    now_ms,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            let seq = append_event(
+                tx,
+                &cur.project_id,
+                actor,
+                "decision.updated",
+                Some("decision"),
+                Some(&decision_id.0),
+                &json!({ "num": cur.num, "title": input.title }),
+                now_ms,
+            )?;
+            let dec = tx
+                .query_row(
+                    "SELECT * FROM decisions WHERE id = ?1",
+                    [&decision_id.0],
+                    row_to_decision,
+                )
+                .map_err(map_sql_err)?;
+            Ok((dec, seq))
+        })?;
+        self.inner.hub.notify(&dec.project_id, seq);
+        Ok(dec)
+    }
+
     fn supersede_decision(
         &self,
         actor: &ActorContext,

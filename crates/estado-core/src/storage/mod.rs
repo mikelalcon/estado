@@ -594,6 +594,16 @@ pub trait CollabStore: Send + Sync {
         actor: &ActorContext,
         input: CreateDecisionInput,
     ) -> StorageResult<Decision>;
+    fn update_decision(
+        &self,
+        _actor: &ActorContext,
+        _decision_id: &DecisionId,
+        _input: CreateDecisionInput,
+    ) -> StorageResult<Decision> {
+        Err(crate::error::StorageError::Validation(
+            "update_decision not implemented".into(),
+        ))
+    }
     fn supersede_decision(
         &self,
         actor: &ActorContext,

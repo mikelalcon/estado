@@ -113,6 +113,8 @@ pub struct V1Question {
 pub struct V1Decision {
     pub num: u32,
     pub code: String,
+    pub question_code: Option<String>,
+    pub task_code: Option<String>,
     pub title: String,
     pub body: String,
     pub alternatives: Vec<String>,
@@ -749,14 +751,41 @@ pub fn parse_v1_log(contents: &str) -> V1LogSnapshot {
                 if args.len() >= 2
                     && let Some(num) = parse_prefixed_num(args[0].as_str(), 'D')
                 {
-                    let title = args[1].as_str().trim().to_string();
-                    decisions.entry(num).or_insert_with(|| V1Decision {
-                        num,
-                        code: format!("D{num}"),
-                        title,
-                        body: String::new(),
-                        alternatives: Vec::new(),
-                    });
+                    // Format: `DECISION Dn [Qn] [task] "decision and why"`
+                    let mut idx = 1usize;
+                    let mut question_code: Option<String> = None;
+                    let mut task_code: Option<String> = None;
+                    while idx + 1 < args.len() && !args[idx].is_quoted() {
+                        let tok = args[idx].as_str().trim();
+                        if question_code.is_none() && is_question_code(tok) {
+                            question_code = Some(tok.to_ascii_uppercase());
+                            idx += 1;
+                            continue;
+                        }
+                        if task_code.is_none()
+                            && (tok.parse::<u32>().is_ok() || parse_subtask_code(tok).is_some())
+                        {
+                            task_code = Some(tok.to_string());
+                            idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    let title = args
+                        .get(idx)
+                        .map(|t| t.as_str().trim().to_string())
+                        .unwrap_or_default();
+                    if !title.is_empty() {
+                        decisions.entry(num).or_insert_with(|| V1Decision {
+                            num,
+                            code: format!("D{num}"),
+                            question_code,
+                            task_code,
+                            title,
+                            body: String::new(),
+                            alternatives: Vec::new(),
+                        });
+                    }
                 }
             }
             "DECISION_BODY" => {
@@ -1168,25 +1197,75 @@ pub fn import_v1_log_into_project(
         apply_task_final_state(store, actor, tr, qid)?;
     }
 
-    // Pass 4: Import decisions.
+    // Pass 4: Import decisions (and repair any previously broken ref-only titles in place).
     if opts.include_decisions {
-        let existing_decisions = store.list_decisions(project_id)?;
+        let mut existing_decisions = store.list_decisions(project_id)?;
         let mut existing_d_titles: HashSet<String> = existing_decisions
-            .into_iter()
+            .iter()
             .map(|d| norm_key(&d.title))
             .collect();
 
         for v1d in &snapshot.decisions {
+            let linked_q_id = v1d
+                .question_code
+                .as_deref()
+                .and_then(|c| v1_q_code_to_id.get(c))
+                .cloned();
+            let linked_t_id = v1d
+                .task_code
+                .as_deref()
+                .and_then(|c| v1_code_to_task_id.get(c))
+                .cloned();
+
             if existing_d_titles.contains(&norm_key(&v1d.title)) {
                 summary.skipped_existing += 1;
                 continue;
             }
+
+            // Repair decisions created by earlier importer builds that stored the
+            // leading unquoted task/Q# ref (e.g. "2" or "Q5") as the title.
+            let matches_broken_ref = |d: &crate::domain::Decision| {
+                let t = d.title.trim();
+                v1d.task_code
+                    .as_deref()
+                    .is_some_and(|c| t.eq_ignore_ascii_case(c))
+                    || v1d
+                        .question_code
+                        .as_deref()
+                        .is_some_and(|c| t.eq_ignore_ascii_case(c))
+            };
+            let broken_idx = existing_decisions
+                .iter()
+                .position(|d| matches_broken_ref(d) && d.num == v1d.num)
+                .or_else(|| existing_decisions.iter().position(matches_broken_ref));
+            if let Some(idx) = broken_idx {
+                let target_id = existing_decisions[idx].id.clone();
+                let repaired = store.update_decision(
+                    actor,
+                    &target_id,
+                    CreateDecisionInput {
+                        project_id: project_id.clone(),
+                        question_id: linked_q_id,
+                        task_id: linked_t_id,
+                        epic_id: existing_decisions[idx].epic_id.clone(),
+                        title: v1d.title.clone(),
+                        body: v1d.body.clone(),
+                        alternatives: v1d.alternatives.clone(),
+                        status: existing_decisions[idx].status,
+                    },
+                )?;
+                existing_decisions[idx] = repaired;
+                summary.decisions_imported += 1;
+                existing_d_titles.insert(norm_key(&v1d.title));
+                continue;
+            }
+
             store.create_decision(
                 actor,
                 CreateDecisionInput {
                     project_id: project_id.clone(),
-                    question_id: None,
-                    task_id: None,
+                    question_id: linked_q_id,
+                    task_id: linked_t_id,
                     epic_id: None,
                     title: v1d.title.clone(),
                     body: v1d.body.clone(),
@@ -1294,5 +1373,42 @@ mod tests {
         assert_eq!(preview.questions_total, 2);
         assert_eq!(preview.questions_open, 1);
         assert_eq!(preview.decisions_total, 1);
+    }
+
+    #[test]
+    fn parses_v1_decisions_with_optional_question_and_task_refs() {
+        let log = r#"# estado log v1
+2026-12-10T10:00:00+00:00 DECISION D1 2 "Hand-written parser for speed"
+2026-12-10T10:01:00+00:00 DECISION D2 Q3 9.2 "Compress saves with zstd: 2x faster"
+2026-12-10T10:02:00+00:00 DECISION D3 Q5 "Keep cache bounded with LRU"
+2026-12-10T10:03:00+00:00 DECISION D4 "Plain decision without refs"
+2026-12-10T10:04:00+00:00 DECISION_BODY D2 "Benchmarked on 200MB world"
+"#;
+        let snap = parse_v1_log(log);
+        assert_eq!(snap.decisions.len(), 4);
+
+        assert_eq!(snap.decisions[0].code, "D1");
+        assert_eq!(snap.decisions[0].question_code, None);
+        assert_eq!(snap.decisions[0].task_code.as_deref(), Some("2"));
+        assert_eq!(snap.decisions[0].title, "Hand-written parser for speed");
+
+        assert_eq!(snap.decisions[1].code, "D2");
+        assert_eq!(snap.decisions[1].question_code.as_deref(), Some("Q3"));
+        assert_eq!(snap.decisions[1].task_code.as_deref(), Some("9.2"));
+        assert_eq!(
+            snap.decisions[1].title,
+            "Compress saves with zstd: 2x faster"
+        );
+        assert_eq!(snap.decisions[1].body, "Benchmarked on 200MB world");
+
+        assert_eq!(snap.decisions[2].code, "D3");
+        assert_eq!(snap.decisions[2].question_code.as_deref(), Some("Q5"));
+        assert_eq!(snap.decisions[2].task_code, None);
+        assert_eq!(snap.decisions[2].title, "Keep cache bounded with LRU");
+
+        assert_eq!(snap.decisions[3].code, "D4");
+        assert_eq!(snap.decisions[3].question_code, None);
+        assert_eq!(snap.decisions[3].task_code, None);
+        assert_eq!(snap.decisions[3].title, "Plain decision without refs");
     }
 }
