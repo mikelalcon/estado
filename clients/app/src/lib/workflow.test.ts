@@ -244,6 +244,55 @@ describe("bucketTasks & sortInProgress", () => {
       orderedIds,
     );
   });
+
+  it("supports sorting by task number and latest progress/update (including subtask updates)", () => {
+    const t10 = mkTask({
+      id: "t10",
+      code: "10",
+      task_num: 10,
+      status: "in_progress",
+      priority: 3,
+      updated_at_ms: 1_000,
+    });
+    const t10Sub = mkTask({
+      id: "t10_1",
+      parent_task_id: "t10",
+      code: "10.1",
+      task_num: 10,
+      sub_num: 1,
+      status: "in_progress",
+      priority: 3,
+      updated_at_ms: 9_500,
+    });
+    const t2 = mkTask({
+      id: "t2",
+      code: "2",
+      task_num: 2,
+      status: "in_progress",
+      priority: 0,
+      updated_at_ms: 5_000,
+    });
+    const t7 = mkTask({
+      id: "t7",
+      code: "7",
+      task_num: 7,
+      status: "in_progress",
+      priority: 1,
+      updated_at_ms: 7_000,
+    });
+
+    const byNum = bucketTasks([t10, t10Sub, t2, t7], [], "num");
+    assert.deepEqual(
+      byNum.in_progress.map((b) => b.task.id),
+      ["t2", "t7", "t10"],
+    );
+
+    const byUpdated = bucketTasks([t10, t10Sub, t2, t7], [], "updated");
+    assert.deepEqual(
+      byUpdated.in_progress.map((b) => b.task.id),
+      ["t10", "t7", "t2"],
+    );
+  });
 });
 
 describe("formatting & mention autocomplete helpers", () => {

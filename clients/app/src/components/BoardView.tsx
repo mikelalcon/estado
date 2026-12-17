@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   AlertOctagon,
   AlertTriangle,
+  ArrowUpDown,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -19,8 +20,10 @@ import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
   bucketTasks,
   formatRelativeTime,
+  latestActivityMs,
   resolveActiveWorkingAgent,
   type BucketedTask,
+  type TaskSortMode,
 } from "../lib/workflow";
 import { ApiHttpError, type EstadoTransport } from "../transport/types";
 import { EntityChatPanel } from "./EntityChatPanel";
@@ -115,6 +118,20 @@ export function BoardView({
   >({});
   const [cursorTaskId, setCursorTaskId] = useState<string | null>(null);
   const [epicFilter, setEpicFilter] = useState<string>("all");
+  const [sortMode, setSortMode] = useState<TaskSortMode>(() => {
+    if (typeof window === "undefined") return "priority";
+    const saved = window.localStorage.getItem("estado.board.sort");
+    return saved === "updated" || saved === "num" || saved === "priority"
+      ? saved
+      : "priority";
+  });
+
+  const handleSortChange = (next: TaskSortMode) => {
+    setSortMode(next);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("estado.board.sort", next);
+    }
+  };
 
   // Quick create task
   const [newTaskTitle, setNewTaskTitle] = useState("");
@@ -146,8 +163,8 @@ export function BoardView({
   }, [tasks, epicFilter]);
 
   const board = useMemo(
-    () => bucketTasks(filteredTasks, questions),
-    [filteredTasks, questions],
+    () => bucketTasks(filteredTasks, questions, sortMode),
+    [filteredTasks, questions, sortMode],
   );
 
   const flatVisibleIds = useMemo(() => {
@@ -500,6 +517,14 @@ export function BoardView({
 
           {/* Metadata right rail */}
           <div className="hidden shrink-0 items-center gap-2 sm:flex">
+            {sortMode === "updated" && (
+              <span
+                title="Latest progress / update"
+                className="font-mono text-[10px] text-zinc-500 tabular-nums"
+              >
+                {formatRelativeTime(latestActivityMs(item))}
+              </span>
+            )}
             {epic && effectiveLayout === "list" && (
               <span className="rounded border border-zinc-800/80 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
                 E{epic.num}
@@ -631,7 +656,11 @@ export function BoardView({
           </div>
           {key === "in_progress" && (
             <span className="text-[10px] text-zinc-500">
-              blockers &amp; in review pinned first
+              {sortMode === "updated"
+                ? "latest progress & updates first"
+                : sortMode === "num"
+                  ? "sorted by task #"
+                  : "blockers & in review pinned first"}
             </span>
           )}
         </button>
@@ -668,6 +697,35 @@ export function BoardView({
               </option>
             ))}
           </select>
+
+          <div
+            className="inline-flex items-center rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]"
+            role="group"
+            aria-label="Sort tasks"
+          >
+            <ArrowUpDown className="mx-1.5 h-3 w-3 text-zinc-500" />
+            {(
+              [
+                { key: "priority", label: "Priority", title: "Sort by priority (P0..P3)" },
+                { key: "updated", label: "Latest", title: "Sort by latest progress / update" },
+                { key: "num", label: "#", title: "Sort by task number" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                title={opt.title}
+                onClick={() => handleSortChange(opt.key)}
+                className={`rounded px-2 py-0.5 transition ${
+                  sortMode === opt.key
+                    ? "bg-zinc-800 font-medium text-zinc-100"
+                    : "text-zinc-500 hover:text-zinc-300"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
 
           <form onSubmit={handleQuickCreate} className="flex items-center gap-1.5">
             <input

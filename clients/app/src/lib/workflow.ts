@@ -131,16 +131,27 @@ export function computeWeightedRollup(
   };
 }
 
+export type TaskSortMode = "priority" | "updated" | "num";
+
+export function latestActivityMs(item: BucketedTask): number {
+  let latest = item.task.updated_at_ms;
+  for (const s of item.subtasks) {
+    if (s.updated_at_ms > latest) latest = s.updated_at_ms;
+  }
+  return latest;
+}
+
 /**
  * Classify top-level parent tasks into `in_progress` | `pending` | `done`,
  * deriving each parent's bucket from its active subtasks:
  * - A `defined` parent with ANY active subtask (`in_progress`, `in_review`, `stalled`, `failed`)
  *   lifts into `in_progress`!
- * - `in_progress` items are sorted via `sortInProgress`.
+ * - Each bucket is sorted according to `sortMode` (`priority` | `updated` | `num`).
  */
 export function bucketTasks(
   tasks: ReadonlyArray<Task>,
   openQuestions: ReadonlyArray<Question> = [],
+  sortMode: TaskSortMode = "priority",
 ): BucketedBoard {
   const live = tasks.filter((t) => t.deleted_at_ms === null);
 
@@ -248,21 +259,53 @@ export function bucketTasks(
     }
   }
 
-  pending.sort(
-    (a, b) =>
-      a.task.priority - b.task.priority || a.task.task_num - b.task.task_num,
-  );
-  done.sort(
+  return {
+    in_progress: sortBucketedTasks(inProgress, sortMode, "in_progress"),
+    pending: sortBucketedTasks(pending, sortMode, "pending"),
+    done: sortBucketedTasks(done, sortMode, "done"),
+  };
+}
+
+export function sortBucketedTasks(
+  items: ReadonlyArray<BucketedTask>,
+  sortMode: TaskSortMode,
+  bucket: WorkflowBucket,
+): BucketedTask[] {
+  if (sortMode === "num") {
+    return [...items].sort((a, b) => a.task.task_num - b.task.task_num);
+  }
+  if (sortMode === "updated") {
+    return [...items].sort((a, b) => {
+      const aTs =
+        bucket === "done"
+          ? (a.task.completed_at_ms ?? latestActivityMs(a))
+          : latestActivityMs(a);
+      const bTs =
+        bucket === "done"
+          ? (b.task.completed_at_ms ?? latestActivityMs(b))
+          : latestActivityMs(b);
+      if (bTs !== aTs) return bTs - aTs;
+      if (a.task.priority !== b.task.priority) {
+        return a.task.priority - b.task.priority;
+      }
+      return a.task.task_num - b.task.task_num;
+    });
+  }
+  // Default: "priority"
+  if (bucket === "in_progress") {
+    return sortInProgress(items);
+  }
+  if (bucket === "pending") {
+    return [...items].sort(
+      (a, b) =>
+        a.task.priority - b.task.priority || a.task.task_num - b.task.task_num,
+    );
+  }
+  return [...items].sort(
     (a, b) =>
       (b.task.completed_at_ms ?? b.task.updated_at_ms) -
       (a.task.completed_at_ms ?? a.task.updated_at_ms),
   );
-
-  return {
-    in_progress: sortInProgress(inProgress),
-    pending,
-    done,
-  };
 }
 
 /**
