@@ -98,11 +98,11 @@ pub fn notes(installing: bool) -> Vec<String> {
     if installing {
         if mac() {
             vec![format!(
-                "server: load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{LABEL}.plist`"
+                "server: load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{LABEL}.plist` (logs: ~/.estado/v2/serve.log)"
             )]
         } else {
             vec![format!(
-                "server: enable it with `systemctl --user daemon-reload && systemctl --user enable --now {UNIT}`"
+                "server: enable it with `systemctl --user daemon-reload && systemctl --user enable --now {UNIT}` (logs: journalctl --user -u {UNIT} -f)"
             )]
         }
     } else {

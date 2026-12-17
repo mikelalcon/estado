@@ -58,18 +58,34 @@ pub fn discover_by_fingerprint(fingerprint: &str, timeout: Duration) -> Vec<Stri
     if want.len() < 12 {
         return Vec::new();
     }
-    let Ok(mdns) = ServiceDaemon::new() else {
-        return Vec::new();
+    let started = Instant::now();
+    let mdns = match ServiceDaemon::new() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "mDNS daemon unavailable for LAN discovery");
+            return Vec::new();
+        }
     };
-    let Ok(rx) = mdns.browse(SERVICE_TYPE) else {
-        let _ = mdns.shutdown();
-        return Vec::new();
+    let rx = match mdns.browse(SERVICE_TYPE) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, service = SERVICE_TYPE, "mDNS browse failed");
+            let _ = mdns.shutdown();
+            return Vec::new();
+        }
     };
 
-    let deadline = Instant::now() + timeout;
+    tracing::debug!(
+        fp_prefix = %want,
+        timeout_ms = timeout.as_millis() as u64,
+        "starting mDNS discovery"
+    );
+
+    let deadline = started + timeout;
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     let mut grace_until: Option<Instant> = None;
+    let mut timed_out = false;
 
     loop {
         let now = Instant::now();
@@ -78,6 +94,9 @@ pub fn discover_by_fingerprint(fingerprint: &str, timeout: Duration) -> Vec<Stri
             None => deadline,
         };
         if now >= stop_at {
+            if found.is_empty() {
+                timed_out = true;
+            }
             break;
         }
         let wait = stop_at.saturating_duration_since(now);
@@ -100,6 +119,7 @@ pub fn discover_by_fingerprint(fingerprint: &str, timeout: Duration) -> Vec<Stri
                 for ip in v4s {
                     let addr = format!("{ip}:{port}");
                     if seen.insert(addr.clone()) {
+                        tracing::debug!(fp_prefix = %want, addr = %addr, "mDNS discovery hit");
                         found.push(addr);
                     }
                 }
@@ -109,12 +129,24 @@ pub fn discover_by_fingerprint(fingerprint: &str, timeout: Duration) -> Vec<Stri
                 }
             }
             Ok(_) => {}
-            Err(_) => break,
+            Err(_) => {
+                if found.is_empty() {
+                    timed_out = true;
+                }
+                break;
+            }
         }
     }
 
     let _ = mdns.stop_browse(SERVICE_TYPE);
     let _ = mdns.shutdown();
+    tracing::debug!(
+        fp_prefix = %want,
+        hits = found.len(),
+        timed_out,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "mDNS discovery finished"
+    );
     found
 }
 

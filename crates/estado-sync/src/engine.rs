@@ -282,6 +282,13 @@ impl SyncEngine {
         if let Some(link) = &existing_link
             && link.last_content_hash == effective_hash
         {
+            tracing::debug!(
+                connector_id,
+                project_id = %project_id.0,
+                task_id = %task.id.0,
+                external_id = %link.external_id,
+                "sync push skipped unchanged task"
+            );
             return Ok(PushTaskReport {
                 task_id: task.id,
                 external_id: link.external_id.clone(),
@@ -325,6 +332,15 @@ impl SyncEngine {
                 last_content_hash: effective_hash,
             })?;
 
+        tracing::info!(
+            connector_id,
+            project_id = %project_id.0,
+            task_id = %task.id.0,
+            external_id = %outcome.external_id,
+            redacted_count = outcome.redaction.redacted_count,
+            "sync push task completed"
+        );
+
         Ok(PushTaskReport {
             task_id: task.id,
             external_id: outcome.external_id,
@@ -363,6 +379,14 @@ impl SyncEngine {
                 body: marked,
             })
             .await?;
+        tracing::info!(
+            connector_id,
+            task_id = %task_id.0,
+            message_id,
+            external_id = %outcome.external_id,
+            redacted_count = outcome.redaction.redacted_count,
+            "sync push comment completed"
+        );
         Ok(outcome)
     }
 
@@ -395,6 +419,11 @@ impl SyncEngine {
             .await?;
 
         if batch.not_modified {
+            tracing::debug!(
+                connector_id,
+                project_id = %project_id.0,
+                "sync pull not modified"
+            );
             return Ok(PollReport {
                 not_modified: true,
                 ..PollReport::default()
@@ -413,6 +442,14 @@ impl SyncEngine {
                     continue;
                 }
                 TrustDecision::Quarantine { reason } => {
+                    tracing::warn!(
+                        connector_id,
+                        project_id = %project_id.0,
+                        external_id = %issue.external_id,
+                        payload_kind = "issue",
+                        reason = %reason,
+                        "sync inbound issue quarantined"
+                    );
                     self.sync_store.insert_quarantine(InsertQuarantineInput {
                         connector_id: connector_id.to_string(),
                         project_id: project_id.clone(),
@@ -543,6 +580,12 @@ impl SyncEngine {
                             has_unsatisfied_harness_gates(&task.id),
                         );
                         if was_clamped {
+                            tracing::warn!(
+                                connector_id,
+                                project_id = %project_id.0,
+                                task_id = %task.id.0,
+                                "harness safety clamp held remote Done at InReview"
+                            );
                             report.clamped_to_in_review += 1;
                         }
 
@@ -571,6 +614,16 @@ impl SyncEngine {
 
                         // Log any 3-way conflicts visibly on the task entity thread timeline.
                         if !task_conflicts.is_empty() {
+                            let conflict_fields: Vec<&str> =
+                                task_conflicts.iter().map(|c| c.field.as_str()).collect();
+                            tracing::warn!(
+                                connector_id,
+                                project_id = %project_id.0,
+                                task_id = %cur_task.id.0,
+                                conflict_count = task_conflicts.len(),
+                                fields = ?conflict_fields,
+                                "sync 3-way conflict detected"
+                            );
                             let thread = self.storage.ensure_entity_thread(
                                 &effective_actor,
                                 project_id,
@@ -646,6 +699,12 @@ impl SyncEngine {
                                 has_unsatisfied_harness_gates(&task.id),
                             );
                             if was_clamped {
+                                tracing::warn!(
+                                    connector_id,
+                                    project_id = %project_id.0,
+                                    task_id = %task.id.0,
+                                    "harness safety clamp held new closed remote issue at InReview"
+                                );
                                 report.clamped_to_in_review += 1;
                             }
                             task = self.apply_status_transition(
@@ -693,6 +752,14 @@ impl SyncEngine {
                     continue;
                 }
                 TrustDecision::Quarantine { reason } => {
+                    tracing::warn!(
+                        connector_id,
+                        project_id = %project_id.0,
+                        external_id = %comment.external_id,
+                        payload_kind = "comment",
+                        reason = %reason,
+                        "sync inbound comment quarantined"
+                    );
                     let linked_task_id = self
                         .sync_store
                         .get_link_by_external(connector_id, &comment.issue_external_id)?
@@ -782,6 +849,20 @@ impl SyncEngine {
             batch.next_cursor.as_deref(),
             batch.next_etag.as_deref(),
         )?;
+
+        tracing::info!(
+            connector_id,
+            project_id = %project_id.0,
+            tasks_created = report.tasks_created,
+            tasks_updated = report.tasks_updated,
+            comments_ingested = report.comments_ingested,
+            quarantined = report.quarantined,
+            conflicts = report.conflicts.len(),
+            clamped = report.clamped_to_in_review,
+            echo_suppressed = report.echo_suppressed,
+            dropped_outbound_only = report.dropped_outbound_only,
+            "sync pull cycle completed"
+        );
 
         Ok(report)
     }

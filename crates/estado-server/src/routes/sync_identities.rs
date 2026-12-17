@@ -180,6 +180,11 @@ async fn verify_github_token(token: &str) -> ApiResult<VerifiedRemoteIdentity> {
             .map_err(|e| ApiError::Internal(format!("github verification failed: {e}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::warn!(
+                provider = "github",
+                exit_code = ?output.status.code(),
+                "external identity verification request failed"
+            );
             return Err(ApiError::BadRequest(format!(
                 "GitHub API verification failed: {}",
                 stderr.trim()
@@ -260,6 +265,11 @@ async fn verify_linear_token(token: &str) -> ApiResult<VerifiedRemoteIdentity> {
             .map_err(|e| ApiError::Internal(format!("linear verification failed: {e}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::warn!(
+                provider = "linear",
+                exit_code = ?output.status.code(),
+                "external identity verification request failed"
+            );
             return Err(ApiError::BadRequest(format!(
                 "Linear API verification failed: {}",
                 stderr.trim()
@@ -399,6 +409,7 @@ async fn link_my_identity(
     };
 
     let pid = auth.principal.id.clone();
+    let actor_handle = auth.principal.handle.clone();
     let linked = state
         .blocking(move |store| {
             Ok(store.link_external_identity(LinkExternalIdentityInput {
@@ -411,6 +422,14 @@ async fn link_my_identity(
             })?)
         })
         .await?;
+
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        identity_id = %linked.id,
+        provider = %linked.provider,
+        verified = linked.verified,
+        "external identity linked"
+    );
 
     Ok((StatusCode::CREATED, Json(linked)))
 }
@@ -450,6 +469,7 @@ async fn link_github_via_gh_cli(
 
     let remote = parse_github_user_json(&stdout)?;
     let pid = auth.principal.id.clone();
+    let actor_handle = auth.principal.handle.clone();
     let linked = state
         .blocking(move |store| {
             Ok(store.link_external_identity(LinkExternalIdentityInput {
@@ -463,6 +483,14 @@ async fn link_github_via_gh_cli(
         })
         .await?;
 
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        identity_id = %linked.id,
+        provider = "github",
+        via = "gh_cli",
+        "external identity linked"
+    );
+
     Ok((StatusCode::CREATED, Json(linked)))
 }
 
@@ -473,9 +501,17 @@ async fn unlink_my_identity(
 ) -> ApiResult<Json<Value>> {
     ensure_human(&auth, "only human principals may unlink external accounts")?;
     let pid = auth.principal.id.clone();
+    let actor_handle = auth.principal.handle.clone();
+    let identity_id_log = identity_id.clone();
     let unlinked = state
         .blocking(move |store| Ok(store.unlink_external_identity(&pid, &identity_id)?))
         .await?;
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        identity_id = %identity_id_log,
+        unlinked,
+        "external identity unlinked"
+    );
     Ok(Json(json!({ "unlinked": unlinked })))
 }
 
@@ -514,7 +550,10 @@ async fn admin_link_member_identity(
         .filter(|s| !s.is_empty());
 
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let target_pid = PrincipalId(target_principal_id);
+    let target_pid_log = target_pid.0.clone();
+    let actor_handle = auth.principal.handle.clone();
     let linked = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::ManageProjectMembers)?;
@@ -535,6 +574,15 @@ async fn admin_link_member_identity(
             })?)
         })
         .await?;
+
+    tracing::info!(
+        project_id = %pid_log,
+        actor = %format!("@{actor_handle}"),
+        target_principal_id = %target_pid_log,
+        identity_id = %linked.id,
+        provider = %linked.provider,
+        "member external identity linked by admin"
+    );
 
     Ok((StatusCode::CREATED, Json(linked)))
 }
@@ -617,6 +665,7 @@ async fn create_connector(
 
     let pid = ProjectId(project_id);
     let db_path = require_db_path(&state)?;
+    let actor_handle = auth.principal.handle.clone();
     let secret_plaintext = req
         .token
         .map(|s| s.trim().to_string())
@@ -647,6 +696,17 @@ async fn create_connector(
         })
         .await?;
 
+    tracing::info!(
+        project_id = %connector.project_id.0,
+        connector_id = %connector.id,
+        provider = ?connector.provider,
+        enabled = connector.enabled,
+        trust_policy = ?connector.inbound_trust_policy,
+        has_secret = connector.has_secret,
+        actor = %format!("@{actor_handle}"),
+        "sync connector created"
+    );
+
     Ok((StatusCode::CREATED, Json(connector)))
 }
 
@@ -668,6 +728,7 @@ async fn update_connector_policy(
     )?;
     let pid = ProjectId(project_id);
     let db_path = require_db_path(&state)?;
+    let actor_handle = auth.principal.handle.clone();
     let updated = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::ManageProjectMembers)?;
@@ -683,6 +744,14 @@ async fn update_connector_policy(
                 .map_err(map_sync_err)
         })
         .await?;
+    tracing::info!(
+        project_id = %updated.project_id.0,
+        connector_id = %updated.id,
+        enabled = updated.enabled,
+        trust_policy = ?updated.inbound_trust_policy,
+        actor = %format!("@{actor_handle}"),
+        "sync connector updated"
+    );
     Ok(Json(updated))
 }
 
@@ -696,7 +765,10 @@ async fn delete_connector(
         "only human project admins may delete sync connectors",
     )?;
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
+    let cid_log = connector_id.clone();
     let db_path = require_db_path(&state)?;
+    let actor_handle = auth.principal.handle.clone();
     let deleted = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::ManageProjectMembers)?;
@@ -706,6 +778,13 @@ async fn delete_connector(
                 .map_err(map_sync_err)
         })
         .await?;
+    tracing::info!(
+        project_id = %pid_log,
+        connector_id = %cid_log,
+        deleted,
+        actor = %format!("@{actor_handle}"),
+        "sync connector deleted"
+    );
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -764,6 +843,7 @@ async fn decide_quarantine(
     let decision = QuarantineStatus::from_str(req.decision.trim()).map_err(map_sync_err)?;
     let pid = ProjectId(project_id);
     let db_path = require_db_path(&state)?;
+    let actor_handle = auth.principal.handle.clone();
     let caller = CallerAuth::human(auth.principal.id.clone(), Some(auth.credential.kind));
     let updated = state
         .blocking(move |store| {
@@ -780,5 +860,12 @@ async fn decide_quarantine(
                 .map_err(map_sync_err)
         })
         .await?;
+    tracing::info!(
+        project_id = %updated.project_id.0,
+        item_id = %updated.id,
+        decision = ?updated.status,
+        actor = %format!("@{actor_handle}"),
+        "quarantine item decided"
+    );
     Ok(Json(updated))
 }

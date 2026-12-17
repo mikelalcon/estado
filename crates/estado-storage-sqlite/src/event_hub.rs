@@ -21,17 +21,41 @@ impl EventHub {
     pub fn subscribe(&self, project_id: &ProjectId) -> mpsc::Receiver<i64> {
         let (tx, rx) = mpsc::sync_channel(64);
         let mut map = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(project_id.clone()).or_default().push(tx);
+        let list = map.entry(project_id.clone()).or_default();
+        list.push(tx);
+        tracing::debug!(
+            project_id = %project_id.0,
+            subscribers = list.len(),
+            "event hub subscriber registered"
+        );
         rx
     }
 
     pub fn notify(&self, project_id: &ProjectId, seq: i64) {
         let mut map = self.subs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(list) = map.get_mut(project_id) {
+            let mut dropped_full = 0usize;
+            let mut disconnected = 0usize;
             list.retain(|tx| match tx.try_send(seq) {
-                Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
-                Err(mpsc::TrySendError::Disconnected(_)) => false,
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_)) => {
+                    dropped_full += 1;
+                    true
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    disconnected += 1;
+                    false
+                }
             });
+            if dropped_full > 0 || disconnected > 0 {
+                tracing::debug!(
+                    project_id = %project_id.0,
+                    seq,
+                    dropped_full,
+                    disconnected,
+                    "event hub notify delivery skipped lagging or disconnected subscribers"
+                );
+            }
         }
     }
 }
@@ -60,26 +84,47 @@ impl<S: EventStore + 'static> SqliteEventStream<S> {
         }
     }
 
-    fn refill(&mut self) -> StorageResult<()> {
+    fn refill(&mut self) -> StorageResult<usize> {
         let batch = self
             .store
             .list_events(&self.project_id, self.cursor_seq, 128)?;
+        let count = batch.len();
         if let Some(last) = batch.last() {
             self.cursor_seq = last.seq;
         }
         self.buffer.extend(batch);
-        Ok(())
+        Ok(count)
     }
 }
 
 impl<S: EventStore + 'static> EventStreamImpl for SqliteEventStream<S> {
     fn recv_timeout(&mut self, timeout: Duration) -> StorageResult<Option<EventEnvelope>> {
         let deadline = Instant::now() + timeout;
+        let mut polled_wal = false;
         loop {
             if let Some(ev) = self.buffer.pop_front() {
                 return Ok(Some(ev));
             }
-            self.refill()?;
+            let added = match self.refill() {
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::warn!(
+                        project_id = %self.project_id.0,
+                        cursor_seq = self.cursor_seq,
+                        error = %err,
+                        "sqlite event stream refill failed"
+                    );
+                    return Err(err);
+                }
+            };
+            if added > 0 && polled_wal {
+                tracing::debug!(
+                    project_id = %self.project_id.0,
+                    events = added,
+                    cursor_seq = self.cursor_seq,
+                    "cross-process WAL wakeup delivered events"
+                );
+            }
             if let Some(ev) = self.buffer.pop_front() {
                 return Ok(Some(ev));
             }
@@ -90,8 +135,20 @@ impl<S: EventStore + 'static> EventStreamImpl for SqliteEventStream<S> {
             // Wait on in-process signal, capping slice at 50ms so cross-process WAL writes wake promptly.
             let slice = remaining.min(Duration::from_millis(50));
             match self.rx.recv_timeout(slice) {
-                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                Ok(_) => {
+                    polled_wal = false;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    polled_wal = true;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    tracing::warn!(
+                        project_id = %self.project_id.0,
+                        cursor_seq = self.cursor_seq,
+                        "sqlite event hub channel disconnected"
+                    );
+                    return Ok(None);
+                }
             }
         }
     }

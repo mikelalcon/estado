@@ -51,6 +51,13 @@ pub fn redact_secrets(input: &str) -> (String, RedactionReport) {
     let step3 = redact_known_tokens(&step2, &mut report);
     let step4 = redact_secret_assignments(&step3, &mut report);
     let step5 = redact_high_entropy_near_context(&step4, &mut report);
+    if report.redacted_count > 0 {
+        tracing::warn!(
+            redacted_count = report.redacted_count,
+            rules = ?report.rules_triggered,
+            "outbound secret redaction triggered"
+        );
+    }
     (step5, report)
 }
 

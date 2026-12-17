@@ -53,7 +53,14 @@ impl Advertiser {
         if self.daemon.is_none() {
             match ServiceDaemon::new() {
                 Ok(d) => self.daemon = Some(d),
-                Err(_) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        port = self.port,
+                        "failed to initialize mDNS daemon; LAN discovery disabled"
+                    );
+                    return;
+                }
             }
         }
         let Some(daemon) = &self.daemon else { return };
@@ -62,16 +69,44 @@ impl Advertiser {
         let host = format!("estado-{tag}.local.");
         let ip_refs: Vec<IpAddr> = ips.iter().copied().map(IpAddr::V4).collect();
         let props = [("fp", self.fp_prefix.as_str())];
-        if let Ok(info) = ServiceInfo::new(
+        match ServiceInfo::new(
             SERVICE_TYPE,
             &instance,
             &host,
             ip_refs.as_slice(),
             self.port,
             &props[..],
-        ) && daemon.register(info).is_ok()
-        {
-            self.ips = ips;
+        ) {
+            Ok(info) => match daemon.register(info) {
+                Ok(()) => {
+                    tracing::info!(
+                        service_type = SERVICE_TYPE,
+                        instance = %instance,
+                        port = self.port,
+                        ips = ?ips,
+                        "mDNS service registered"
+                    );
+                    self.ips = ips;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        service_type = SERVICE_TYPE,
+                        instance = %instance,
+                        port = self.port,
+                        error = %err,
+                        "mDNS service registration failed"
+                    );
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    service_type = SERVICE_TYPE,
+                    instance = %instance,
+                    port = self.port,
+                    error = %err,
+                    "failed to build mDNS service info"
+                );
+            }
         }
     }
 }
@@ -79,6 +114,7 @@ impl Advertiser {
 impl Drop for Advertiser {
     fn drop(&mut self) {
         if let Some(d) = self.daemon.take() {
+            tracing::debug!(port = self.port, "mDNS advertiser shutting down");
             let _ = d.shutdown();
         }
     }

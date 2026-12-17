@@ -35,7 +35,18 @@ impl SqliteStorage {
     }
 
     pub fn open_with_readers(path: &Path, read_pool_size: usize) -> StorageResult<Self> {
-        let pool = SqlitePool::open(path, read_pool_size)?;
+        let pool = match SqlitePool::open(path, read_pool_size) {
+            Ok(pool) => pool,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    read_pool_size,
+                    error = %err,
+                    "failed to open sqlite storage"
+                );
+                return Err(err);
+            }
+        };
         Ok(Self {
             inner: Arc::new(SqliteInner {
                 pool,

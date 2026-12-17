@@ -6,6 +6,9 @@ use rusqlite::{Connection, OpenFlags};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const SLOW_QUERY_THRESHOLD: Duration = Duration::from_millis(100);
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase2_identity_party.sql");
@@ -18,6 +21,17 @@ pub fn map_sql_err(e: rusqlite::Error) -> StorageError {
         rusqlite::Error::QueryReturnedNoRows => StorageError::NotFound("row not found".into()),
         rusqlite::Error::SqliteFailure(err, msg) => {
             let detail = msg.unwrap_or_else(|| err.to_string());
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) {
+                tracing::warn!(
+                    code = ?err.code,
+                    extended_code = err.extended_code,
+                    error = %detail,
+                    "sqlite database busy or locked"
+                );
+            }
             match err.extended_code {
                 2067 | 1555 => StorageError::AlreadyExists(detail),
                 275 => StorageError::Validation(detail),
@@ -77,6 +91,8 @@ fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
             )
             .map_err(map_sql_err)?;
         if !applied {
+            let started = Instant::now();
+            tracing::info!(version, name, "applying sqlite schema migration");
             // SQLite table-rebuild migrations require foreign_keys OFF outside the transaction.
             conn.execute_batch("PRAGMA foreign_keys = OFF;")
                 .map_err(map_sql_err)?;
@@ -94,7 +110,26 @@ fn run_migrations(conn: &mut Connection) -> StorageResult<()> {
                 Ok(())
             })();
             let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
-            res?;
+            match res {
+                Ok(()) => {
+                    tracing::info!(
+                        version,
+                        name,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "applied sqlite schema migration"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        version,
+                        name,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        "sqlite schema migration failed"
+                    );
+                    return Err(err);
+                }
+            }
         }
     }
     Ok(())
@@ -184,9 +219,18 @@ impl SqlitePool {
         )
         .map_err(map_sql_err)?;
         apply_common_pragmas(&writer, false)?;
+        let journal_mode: String = writer
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap_or_else(|_| "unknown".to_string());
         run_migrations(&mut writer)?;
 
         let readers = ReadPool::open(path, read_pool_size)?;
+        tracing::info!(
+            path = %path.display(),
+            journal_mode = %journal_mode,
+            read_pool_size = read_pool_size.max(1),
+            "opened sqlite database"
+        );
         Ok(Self {
             path: path.to_path_buf(),
             writer: Mutex::new(writer),
@@ -202,16 +246,36 @@ impl SqlitePool {
     where
         F: FnOnce(&Connection) -> StorageResult<T>,
     {
+        let started = Instant::now();
         let conn = self.readers.get();
-        f(&conn)
+        let out = f(&conn);
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_QUERY_THRESHOLD {
+            tracing::debug!(
+                op = "read",
+                elapsed_ms = elapsed.as_millis() as u64,
+                "slow sqlite query"
+            );
+        }
+        out
     }
 
     pub fn read_mut<F, T>(&self, f: F) -> StorageResult<T>
     where
         F: FnOnce(&mut Connection) -> StorageResult<T>,
     {
+        let started = Instant::now();
         let mut conn = self.readers.get();
-        f(&mut conn)
+        let out = f(&mut conn);
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_QUERY_THRESHOLD {
+            tracing::debug!(
+                op = "read_mut",
+                elapsed_ms = elapsed.as_millis() as u64,
+                "slow sqlite query"
+            );
+        }
+        out
     }
 
     /// Execute an atomic `BEGIN IMMEDIATE` write transaction on the serialized writer connection.
@@ -219,12 +283,21 @@ impl SqlitePool {
     where
         F: FnOnce(&rusqlite::Transaction<'_>) -> StorageResult<T>,
     {
+        let started = Instant::now();
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
         let out = f(&tx)?;
         tx.commit().map_err(map_sql_err)?;
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_QUERY_THRESHOLD {
+            tracing::debug!(
+                op = "write_tx",
+                elapsed_ms = elapsed.as_millis() as u64,
+                "slow sqlite write transaction"
+            );
+        }
         Ok(out)
     }
 
@@ -232,7 +305,17 @@ impl SqlitePool {
     where
         F: FnOnce(&mut Connection) -> StorageResult<T>,
     {
+        let started = Instant::now();
         let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+        let out = f(&mut guard);
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_QUERY_THRESHOLD {
+            tracing::debug!(
+                op = "with_writer",
+                elapsed_ms = elapsed.as_millis() as u64,
+                "slow sqlite writer operation"
+            );
+        }
+        out
     }
 }

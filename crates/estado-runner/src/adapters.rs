@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Object-safe boxed future alias used by runner traits.
@@ -431,6 +431,10 @@ impl ClaudePrintAdapter {
         F: Fn(&str) -> Option<String>,
     {
         if self.require_api_key && !has_claude_api_billing(&req.env_overrides, env_lookup) {
+            tracing::warn!(
+                adapter = "claude_print",
+                "blocked by ToS guardrail: missing ANTHROPIC_API_KEY or cloud billing flag"
+            );
             return Err(RunnerError::TosBlocked(
                 "ClaudePrintAdapter requires ANTHROPIC_API_KEY or a cloud-billing flag (CLAUDE_CODE_USE_BEDROCK/VERTEX/FOUNDRY)".into(),
             ));
@@ -762,9 +766,30 @@ where
             cmd.env(k, v);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RunnerError::Adapter(format!("failed to spawn {}: {e}", spec.program)))?;
+        let started = Instant::now();
+        let mut child = match cmd.spawn() {
+            Ok(child) => {
+                tracing::info!(
+                    program = %spec.program,
+                    pid = child.id(),
+                    workdir = %spec.workdir.display(),
+                    "spawned adapter process"
+                );
+                child
+            }
+            Err(e) => {
+                tracing::warn!(
+                    program = %spec.program,
+                    workdir = %spec.workdir.display(),
+                    error = %e,
+                    "failed to spawn adapter process"
+                );
+                return Err(RunnerError::Adapter(format!(
+                    "failed to spawn {}: {e}",
+                    spec.program
+                )));
+            }
+        };
 
         if let Some(payload) = spec.stdin_payload
             && let Some(mut stdin) = child.stdin.take()
@@ -817,17 +842,39 @@ where
             .wait()
             .map_err(|e| RunnerError::Adapter(format!("wait failed: {e}")))?;
         let exit_code = status.code().unwrap_or(-1);
+        let duration_secs = started.elapsed().as_secs_f64();
 
         if let Some(msg) = failure_msg {
+            tracing::warn!(
+                program = %spec.program,
+                exit_code,
+                duration_secs,
+                error = %msg,
+                "adapter process reported turn failure"
+            );
             return Err(RunnerError::Adapter(msg));
         }
         if !status.success() {
             let msg = format!("{} exited with code {exit_code}", spec.program);
+            tracing::warn!(
+                program = %spec.program,
+                exit_code,
+                duration_secs,
+                "adapter process exited with non-zero status"
+            );
             if !saw_terminal {
                 let _ = event_tx.blocking_send(AdapterEvent::Failed(msg.clone()));
             }
             return Err(RunnerError::Adapter(msg));
         }
+
+        tracing::info!(
+            program = %spec.program,
+            exit_code,
+            duration_secs,
+            has_session_id = session_id.is_some(),
+            "adapter process exited"
+        );
 
         if !saw_terminal {
             let _ = event_tx.blocking_send(AdapterEvent::Completed {

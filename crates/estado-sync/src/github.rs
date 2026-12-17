@@ -135,6 +135,12 @@ impl<T: GitHubTransport> GitHubConnector<T> {
             .await?;
 
         if !(200..300).contains(&resp.status) {
+            tracing::warn!(
+                owner = %self.config.owner,
+                repo = %self.config.repo,
+                status = resp.status,
+                "GitHub create_draft_pr request failed"
+            );
             return Err(SyncError::Connector(format!(
                 "GitHub create_draft_pr failed with HTTP {}: {}",
                 resp.status, resp.body
@@ -239,6 +245,13 @@ impl<T: GitHubTransport> SyncConnector for GitHubConnector<T> {
             };
 
             if !(200..300).contains(&resp.status) {
+                tracing::warn!(
+                    owner = %self.config.owner,
+                    repo = %self.config.repo,
+                    is_create,
+                    status = resp.status,
+                    "GitHub push_issue request failed"
+                );
                 return Err(SyncError::Connector(format!(
                     "GitHub push_issue failed with HTTP {}: {}",
                     resp.status, resp.body

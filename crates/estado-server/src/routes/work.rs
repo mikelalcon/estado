@@ -387,6 +387,7 @@ async fn create_project(
     let should_import_v1 = req.import_v1_log;
 
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let creator_id = auth.principal.id.clone();
     let project = state
         .blocking(move |store| {
@@ -406,18 +407,34 @@ async fn create_project(
             if should_import_v1 && let Some(ref root) = root_path_for_import {
                 let v1_log = root.join(".estado").join("log");
                 if v1_log.is_file() {
-                    import_v1_log_into_project(
+                    let summary = import_v1_log_into_project(
                         store.as_ref(),
                         &actor,
                         &p.id,
                         &v1_log,
                         &V1ImportOptions::default(),
                     )?;
+                    tracing::info!(
+                        project_id = %p.id.0,
+                        tasks = summary.tasks_imported,
+                        subtasks = summary.subtasks_imported,
+                        questions = summary.questions_imported,
+                        decisions = summary.decisions_imported,
+                        skipped = summary.skipped_existing,
+                        "v1 log imported during project creation"
+                    );
                 }
             }
             Ok(p)
         })
         .await?;
+    tracing::info!(
+        project_id = %project.id.0,
+        slug = %project.slug,
+        actor = %format!("@{actor_handle}"),
+        import_v1_log = should_import_v1,
+        "project created"
+    );
     Ok((StatusCode::CREATED, Json(project)))
 }
 
@@ -428,8 +445,10 @@ async fn import_v1_log(
     body: Option<Json<V1ImportOptions>>,
 ) -> ApiResult<Json<V1ImportSummary>> {
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let opts = body.map(|Json(o)| o).unwrap_or_default();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
 
     let summary = state
         .blocking(move |store| {
@@ -461,6 +480,16 @@ async fn import_v1_log(
             )?)
         })
         .await?;
+    tracing::info!(
+        project_id = %pid_log,
+        actor = %format!("@{actor_handle}"),
+        tasks = summary.tasks_imported,
+        subtasks = summary.subtasks_imported,
+        questions = summary.questions_imported,
+        decisions = summary.decisions_imported,
+        skipped = summary.skipped_existing,
+        "v1 log imported into project"
+    );
     Ok(Json(summary))
 }
 
@@ -532,6 +561,7 @@ async fn delete_project(
     let pid = ProjectId(project_id.clone());
     let pid_c = pid.clone();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let agent_pids = state
         .blocking(move |store| {
             // Strictly human `project_admin` only (`Action::ManageProjectMembers` denies agents & spawners).
@@ -547,6 +577,12 @@ async fn delete_project(
     for agent_pid in &agent_pids {
         state.revocations.revoke_project_principal(&pid, agent_pid);
     }
+    tracing::warn!(
+        project_id = %project_id,
+        actor = %format!("@{actor_handle}"),
+        revoked_agents = agent_pids.len(),
+        "project deleted"
+    );
     Ok(Json(json!({ "deleted": true, "project_id": project_id })))
 }
 
@@ -564,12 +600,21 @@ async fn set_project_paused(
 ) -> ApiResult<Json<Project>> {
     let pid = ProjectId(project_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
+    let reason_log = req.reason.clone();
     let proj = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::EmergencyPause)?;
             Ok(store.set_project_paused(&actor, &pid, req.paused, req.reason)?)
         })
         .await?;
+    tracing::warn!(
+        project_id = %proj.id.0,
+        actor = %format!("@{actor_handle}"),
+        paused = proj.paused,
+        reason = ?reason_log,
+        "project emergency pause updated"
+    );
     Ok(Json(proj))
 }
 
@@ -1046,6 +1091,7 @@ async fn create_task(
 ) -> ApiResult<(StatusCode, Json<Task>)> {
     let pid = ProjectId(project_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let task = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
@@ -1065,6 +1111,14 @@ async fn create_task(
             )?)
         })
         .await?;
+    tracing::info!(
+        project_id = %task.project_id.0,
+        task_id = %task.id.0,
+        code = %task.code,
+        priority = task.priority,
+        actor = %format!("@{actor_handle}"),
+        "task created"
+    );
     Ok((StatusCode::CREATED, Json(task)))
 }
 
@@ -1076,7 +1130,9 @@ async fn create_subtask(
 ) -> ApiResult<(StatusCode, Json<Task>)> {
     let pid = ProjectId(project_id);
     let parent_id = TaskId(parent_task_id);
+    let parent_id_log = parent_id.0.clone();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let task = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
@@ -1095,6 +1151,15 @@ async fn create_subtask(
             )?)
         })
         .await?;
+    tracing::info!(
+        project_id = %task.project_id.0,
+        task_id = %task.id.0,
+        parent_task_id = %parent_id_log,
+        code = %task.code,
+        priority = task.priority,
+        actor = %format!("@{actor_handle}"),
+        "subtask created"
+    );
     Ok((StatusCode::CREATED, Json(task)))
 }
 
@@ -1164,12 +1229,21 @@ async fn transition_task(
     let pid = ProjectId(project_id);
     let tid = TaskId(task_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let task = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
             Ok(store.transition_task(&actor, &tid, req.transition, req.expected_version)?)
         })
         .await?;
+    tracing::info!(
+        project_id = %task.project_id.0,
+        task_id = %task.id.0,
+        code = %task.code,
+        status = task.status.as_str(),
+        actor = %format!("@{actor_handle}"),
+        "task transitioned"
+    );
     Ok(Json(task))
 }
 
@@ -1182,13 +1256,24 @@ async fn complete_task(
     let pid = ProjectId(project_id);
     let tid = TaskId(task_id);
     let req = body.map(|b| b.0).unwrap_or_default();
+    let force = req.force;
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let task = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
             Ok(store.complete_task(&actor, &tid, req.msg, req.force)?)
         })
         .await?;
+    tracing::info!(
+        project_id = %task.project_id.0,
+        task_id = %task.id.0,
+        code = %task.code,
+        status = task.status.as_str(),
+        force,
+        actor = %format!("@{actor_handle}"),
+        "task completed"
+    );
     Ok(Json(task))
 }
 
@@ -1198,8 +1283,11 @@ async fn soft_delete_task(
     Path((project_id, task_id)): Path<(String, String)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let tid = TaskId(task_id);
+    let tid_log = tid.0.clone();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
@@ -1207,6 +1295,12 @@ async fn soft_delete_task(
             Ok(())
         })
         .await?;
+    tracing::info!(
+        project_id = %pid_log,
+        task_id = %tid_log,
+        actor = %format!("@{actor_handle}"),
+        "task deleted"
+    );
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1432,6 +1526,7 @@ async fn create_decision(
 ) -> ApiResult<(StatusCode, Json<Decision>)> {
     let pid = ProjectId(project_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let dec = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
@@ -1450,6 +1545,14 @@ async fn create_decision(
             )?)
         })
         .await?;
+    tracing::info!(
+        project_id = %dec.project_id.0,
+        decision_id = %dec.id.0,
+        code = %dec.code(),
+        status = dec.status.as_str(),
+        actor = %format!("@{actor_handle}"),
+        "decision created"
+    );
     Ok((StatusCode::CREATED, Json(dec)))
 }
 
@@ -1467,12 +1570,22 @@ async fn supersede_decision(
     let pid = ProjectId(project_id);
     let old_id = DecisionId(decision_id);
     let new_id = DecisionId(req.new_decision_id);
+    let new_id_log = new_id.0.clone();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let dec = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
             Ok(store.supersede_decision(&actor, &old_id, &new_id)?)
         })
         .await?;
+    tracing::info!(
+        project_id = %dec.project_id.0,
+        decision_id = %dec.id.0,
+        code = %dec.code(),
+        superseded_by = %new_id_log,
+        actor = %format!("@{actor_handle}"),
+        "decision superseded"
+    );
     Ok(Json(dec))
 }

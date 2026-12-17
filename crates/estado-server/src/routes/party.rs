@@ -197,7 +197,9 @@ async fn join_agent(
         ));
     }
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let owner_id = auth.principal.id.clone();
+    let owner_handle = auth.principal.handle.clone();
     let actor = auth.actor_context();
     let minted = mint_agent_token();
     let now_ms = clock::now_ms();
@@ -410,6 +412,35 @@ async fn join_agent(
         })
         .await?;
 
+    let agent_handle = body
+        .get("principal")
+        .and_then(|p| p.get("handle"))
+        .and_then(|h| h.as_str())
+        .unwrap_or("unknown");
+    let role_str = body
+        .get("agent")
+        .and_then(|a| a.get("role_profile"))
+        .and_then(|r| r.as_str())
+        .unwrap_or("subagent_ro");
+    let pool_str = body
+        .get("agent")
+        .and_then(|a| a.get("pool_mode"))
+        .and_then(|p| p.as_str())
+        .unwrap_or("-");
+    let subagent_ro = body
+        .get("subagent_ro")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    tracing::info!(
+        project_id = %pid_log,
+        actor = %format!("@{owner_handle}"),
+        agent = %format!("@{agent_handle}"),
+        role = role_str,
+        pool = pool_str,
+        subagent_ro,
+        "agent joined project"
+    );
+
     Ok((StatusCode::CREATED, Json(body)))
 }
 
@@ -531,9 +562,11 @@ async fn update_agent_role(
     Json(req): Json<UpdateRoleReq>,
 ) -> ApiResult<Json<ProjectAgent>> {
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let target = PrincipalId(principal_id);
     let actor = auth.actor_context();
     let changed_by = auth.principal.handle.clone();
+    let changed_by_log = changed_by.clone();
 
     let (updated, notify): (ProjectAgent, Option<(PrincipalId, String)>) = state
         .blocking(move |store| {
@@ -592,6 +625,15 @@ async fn update_agent_role(
     if let Some((recipient, item_id)) = notify {
         state.inbox_notifier.notify(&recipient, item_id);
     }
+
+    tracing::info!(
+        project_id = %pid_log,
+        actor = %format!("@{changed_by_log}"),
+        agent = %format!("@{}", updated.handle),
+        role = updated.role_profile.as_str(),
+        is_coordinator = updated.is_coordinator,
+        "agent role updated"
+    );
 
     Ok(Json(updated))
 }
@@ -652,6 +694,13 @@ async fn leave_agent(
         closed_streams += state.revocations.revoke_credential(cid);
     }
     closed_streams += state.revocations.revoke_project_principal(&pid, &target);
+    tracing::info!(
+        project_id = %pid.0,
+        agent_principal_id = %target.0,
+        closed_streams,
+        revoked_credentials = revoked_cred_ids.len(),
+        "agent left project"
+    );
     Ok(Json(json!({
         "left": true,
         "closed_streams": closed_streams,
@@ -796,8 +845,10 @@ async fn pull_next_task(
     body: Option<Json<NextTaskReq>>,
 ) -> ApiResult<Json<Value>> {
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let now_ms = clock::now_ms();
     let ttl_secs = req.lease_ttl_secs.unwrap_or(180);
 
@@ -959,6 +1010,13 @@ async fn pull_next_task(
                 )?;
                 match outcome {
                     ClaimOutcome::Claimed { task, lease } => {
+                        tracing::info!(
+                            project_id = %pid_log,
+                            task_id = %task.id.0,
+                            code = %task.code,
+                            actor = %format!("@{actor_handle}"),
+                            "task claimed via pull"
+                        );
                         return Ok(json!({
                             "claimed": true,
                             "task": task,
@@ -966,6 +1024,13 @@ async fn pull_next_task(
                         }));
                     }
                     ClaimOutcome::ConcurrencyLimit { active, max } => {
+                        tracing::debug!(
+                            project_id = %pid_log,
+                            actor = %format!("@{actor_handle}"),
+                            active,
+                            max,
+                            "pull_next_task hit concurrency limit"
+                        );
                         return Ok(json!({
                             "claimed": false,
                             "reason": format!("concurrency_limit ({active}/{max})"),
@@ -979,9 +1044,16 @@ async fn pull_next_task(
                 }
             }
 
+            let reason = last_reject_reason.unwrap_or("no_eligible_tasks");
+            tracing::debug!(
+                project_id = %pid_log,
+                actor = %format!("@{actor_handle}"),
+                reason,
+                "pull_next_task found no eligible task"
+            );
             Ok(json!({
                 "claimed": false,
-                "reason": last_reject_reason.unwrap_or("no_eligible_tasks"),
+                "reason": reason,
             }))
         })
         .await?;
@@ -1005,9 +1077,13 @@ async fn claim_task(
     body: Option<Json<ClaimTaskReq>>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let tid = TaskId(task_id);
+    let tid_log = tid.0.clone();
     let req = body.map(|Json(r)| r).unwrap_or_default();
+    let force = req.force;
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
 
     let (status, payload) = state
         .blocking(move |store| {
@@ -1034,43 +1110,83 @@ async fn claim_task(
             )?;
 
             let pair = match outcome {
-                ClaimOutcome::Claimed { task, lease } => (
-                    StatusCode::OK,
-                    json!({
-                        "claimed": true,
-                        "task": task,
-                        "lease": lease,
-                    }),
-                ),
+                ClaimOutcome::Claimed { task, lease } => {
+                    tracing::info!(
+                        project_id = %pid_log,
+                        task_id = %task.id.0,
+                        code = %task.code,
+                        force,
+                        actor = %format!("@{actor_handle}"),
+                        "task claimed"
+                    );
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "claimed": true,
+                            "task": task,
+                            "lease": lease,
+                        }),
+                    )
+                }
                 ClaimOutcome::AlreadyClaimed {
                     holder,
                     expires_at_ms,
-                } => (
-                    StatusCode::CONFLICT,
-                    json!({
-                        "claimed": false,
-                        "outcome": "already_claimed",
-                        "holder": holder,
-                        "expires_at_ms": expires_at_ms,
-                    }),
-                ),
-                ClaimOutcome::DependenciesUnmet { blocking_ids } => (
-                    StatusCode::CONFLICT,
-                    json!({
-                        "claimed": false,
-                        "outcome": "dependencies_unmet",
-                        "blocking_ids": blocking_ids,
-                    }),
-                ),
-                ClaimOutcome::ConcurrencyLimit { active, max } => (
-                    StatusCode::CONFLICT,
-                    json!({
-                        "claimed": false,
-                        "outcome": "concurrency_limit",
-                        "active": active,
-                        "max": max,
-                    }),
-                ),
+                } => {
+                    tracing::debug!(
+                        project_id = %pid_log,
+                        task_id = %tid_log,
+                        actor = %format!("@{actor_handle}"),
+                        outcome = "already_claimed",
+                        "task claim conflict"
+                    );
+                    (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "claimed": false,
+                            "outcome": "already_claimed",
+                            "holder": holder,
+                            "expires_at_ms": expires_at_ms,
+                        }),
+                    )
+                }
+                ClaimOutcome::DependenciesUnmet { blocking_ids } => {
+                    tracing::debug!(
+                        project_id = %pid_log,
+                        task_id = %tid_log,
+                        actor = %format!("@{actor_handle}"),
+                        outcome = "dependencies_unmet",
+                        blocking_count = blocking_ids.len(),
+                        "task claim conflict"
+                    );
+                    (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "claimed": false,
+                            "outcome": "dependencies_unmet",
+                            "blocking_ids": blocking_ids,
+                        }),
+                    )
+                }
+                ClaimOutcome::ConcurrencyLimit { active, max } => {
+                    tracing::debug!(
+                        project_id = %pid_log,
+                        task_id = %tid_log,
+                        actor = %format!("@{actor_handle}"),
+                        outcome = "concurrency_limit",
+                        active,
+                        max,
+                        "task claim conflict"
+                    );
+                    (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "claimed": false,
+                            "outcome": "concurrency_limit",
+                            "active": active,
+                            "max": max,
+                        }),
+                    )
+                }
             };
             Ok(pair)
         })
@@ -1129,6 +1245,7 @@ async fn handoff_task(
     let pid = ProjectId(project_id);
     let tid = TaskId(task_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let target_status = req.target_status.unwrap_or(TaskStatus::Defined);
 
     let task = state
@@ -1144,6 +1261,15 @@ async fn handoff_task(
             Ok(store.release_lease(&actor, &tid, &req.lease_token, target_status, req.note)?)
         })
         .await?;
+
+    tracing::info!(
+        project_id = %task.project_id.0,
+        task_id = %task.id.0,
+        code = %task.code,
+        status = task.status.as_str(),
+        actor = %format!("@{actor_handle}"),
+        "task handed off"
+    );
 
     Ok(Json(task))
 }
@@ -1164,6 +1290,7 @@ async fn release_task(
     let tid = TaskId(task_id);
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let target_status = req.target_status.unwrap_or(TaskStatus::Defined);
     if !matches!(target_status, TaskStatus::Defined | TaskStatus::Stalled) {
         return Err(ApiError::BadRequest(
@@ -1230,6 +1357,15 @@ async fn release_task(
             Ok(store.transition_task(&actor, &tid, transition, None)?)
         })
         .await?;
+
+    tracing::info!(
+        project_id = %task.project_id.0,
+        task_id = %task.id.0,
+        code = %task.code,
+        status = task.status.as_str(),
+        actor = %format!("@{actor_handle}"),
+        "task released"
+    );
 
     Ok(Json(task))
 }
@@ -1393,9 +1529,11 @@ async fn reassign_coordinator(
     Json(req): Json<ReassignCoordinatorReq>,
 ) -> ApiResult<Json<CoordinatorTransferResult>> {
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let new_coord_id = PrincipalId(req.agent_principal_id);
     let actor = auth.actor_context();
     let changed_by = auth.principal.handle.clone();
+    let changed_by_log = changed_by.clone();
     let handoff_note = req.handoff_note.clone();
 
     let (transfer, notifications): (CoordinatorTransferResult, Vec<(PrincipalId, String)>) = state
@@ -1461,6 +1599,14 @@ async fn reassign_coordinator(
     for (recipient, item_id) in notifications {
         state.inbox_notifier.notify(&recipient, item_id);
     }
+
+    tracing::info!(
+        project_id = %pid_log,
+        actor = %format!("@{changed_by_log}"),
+        new_coordinator = %format!("@{}", transfer.new_coordinator.handle),
+        previous_coordinator = ?transfer.previous_coordinator.as_ref().map(|p| p.0.as_str()),
+        "project coordinator reassigned"
+    );
 
     Ok(Json(transfer))
 }

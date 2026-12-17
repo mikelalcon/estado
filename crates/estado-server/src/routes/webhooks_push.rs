@@ -3,8 +3,8 @@
 use crate::auth::AuthContext;
 use crate::error::{ApiError, ApiResult};
 use crate::push::{
-    DispatchContext, MockPushTransport, PushDeliveryRecord, PushDevice, PushDispatcher,
-    PushPayload, PushPlatform, PushStore, RegisterPushDeviceInput,
+    DispatchContext, MockPushTransport, PushDeliveryRecord, PushDeliveryStatus, PushDevice,
+    PushDispatcher, PushPayload, PushPlatform, PushStore, RegisterPushDeviceInput,
 };
 use crate::state::AppState;
 use axum::body::Bytes;
@@ -183,9 +183,17 @@ async fn github_webhook(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Json<WebhookHttpResponse>> {
-    let signature = header_str(&headers, "x-hub-signature-256")
-        .ok_or_else(|| ApiError::Unauthorized("missing X-Hub-Signature-256 header".into()))?
-        .to_string();
+    let Some(signature) = header_str(&headers, "x-hub-signature-256").map(str::to_string) else {
+        tracing::warn!(
+            provider = "github",
+            connector_id = %connector_id,
+            reason = "missing_signature",
+            "webhook rejected"
+        );
+        return Err(ApiError::Unauthorized(
+            "missing X-Hub-Signature-256 header".into(),
+        ));
+    };
     let delivery_id = header_str(&headers, "x-github-delivery")
         .ok_or_else(|| ApiError::BadRequest("missing X-GitHub-Delivery header".into()))?
         .to_string();
@@ -194,6 +202,8 @@ async fn github_webhook(
         .to_string();
 
     let db_path = require_db_path(&state)?;
+    let cid_log = connector_id.clone();
+    let event_log = event_name.clone();
     let outcome = state
         .blocking(move |store| {
             let sync_store = SyncStore::open(&db_path).map_err(map_sync_error)?;
@@ -201,18 +211,52 @@ async fn github_webhook(
                 .get_connector(&connector_id)
                 .map_err(map_sync_error)?;
             if connector.provider != SyncProvider::Github {
+                tracing::warn!(
+                    provider = "github",
+                    connector_id = %connector_id,
+                    actual_provider = ?connector.provider,
+                    reason = "provider_mismatch",
+                    "webhook rejected"
+                );
                 return Err(ApiError::BadRequest(format!(
                     "connector {connector_id} is not a github connector"
                 )));
             }
             if !connector.enabled {
+                tracing::warn!(
+                    provider = "github",
+                    connector_id = %connector_id,
+                    project_id = %connector.project_id.0,
+                    reason = "connector_disabled",
+                    "webhook rejected"
+                );
                 return Err(ApiError::Forbidden(format!(
                     "connector {connector_id} is disabled"
                 )));
             }
 
-            let secret = resolve_webhook_secret(&sync_store, &connector)?;
+            let secret = match resolve_webhook_secret(&sync_store, &connector) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(
+                        provider = "github",
+                        connector_id = %connector_id,
+                        project_id = %connector.project_id.0,
+                        reason = "missing_secret",
+                        "webhook rejected"
+                    );
+                    return Err(err);
+                }
+            };
             if !verify_github_signature(&secret, &raw_body, &signature) {
+                tracing::warn!(
+                    provider = "github",
+                    connector_id = %connector_id,
+                    project_id = %connector.project_id.0,
+                    delivery_id = %delivery_id,
+                    reason = "invalid_signature",
+                    "webhook signature verification failed"
+                );
                 return Err(ApiError::Unauthorized(
                     "invalid GitHub webhook HMAC-SHA256 signature".into(),
                 ));
@@ -234,7 +278,40 @@ async fn github_webhook(
         })
         .await?;
 
-    Ok(Json(outcome.into()))
+    let resp: WebhookHttpResponse = outcome.into();
+    if resp.duplicate {
+        tracing::debug!(
+            provider = "github",
+            connector_id = %cid_log,
+            event = %event_log,
+            delivery_id = %resp.delivery_id,
+            "duplicate webhook delivery ignored"
+        );
+    } else {
+        tracing::info!(
+            provider = "github",
+            connector_id = %cid_log,
+            event = %event_log,
+            delivery_id = %resp.delivery_id,
+            tasks_created = resp.tasks_created,
+            tasks_updated = resp.tasks_updated,
+            comments_ingested = resp.comments_ingested,
+            quarantined = resp.quarantined,
+            echo_suppressed = resp.echo_suppressed,
+            "webhook processed"
+        );
+        if resp.quarantined > 0 {
+            tracing::warn!(
+                provider = "github",
+                connector_id = %cid_log,
+                delivery_id = %resp.delivery_id,
+                quarantined = resp.quarantined,
+                "webhook created quarantine items"
+            );
+        }
+    }
+
+    Ok(Json(resp))
 }
 
 async fn linear_webhook(
@@ -243,12 +320,21 @@ async fn linear_webhook(
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> ApiResult<Json<WebhookHttpResponse>> {
-    let signature = header_str(&headers, "linear-signature")
-        .ok_or_else(|| ApiError::Unauthorized("missing Linear-Signature header".into()))?
-        .to_string();
+    let Some(signature) = header_str(&headers, "linear-signature").map(str::to_string) else {
+        tracing::warn!(
+            provider = "linear",
+            connector_id = %connector_id,
+            reason = "missing_signature",
+            "webhook rejected"
+        );
+        return Err(ApiError::Unauthorized(
+            "missing Linear-Signature header".into(),
+        ));
+    };
     let header_delivery_id = header_str(&headers, "linear-delivery").map(str::to_string);
 
     let db_path = require_db_path(&state)?;
+    let cid_log = connector_id.clone();
     let outcome = state
         .blocking(move |store| {
             let sync_store = SyncStore::open(&db_path).map_err(map_sync_error)?;
@@ -256,18 +342,51 @@ async fn linear_webhook(
                 .get_connector(&connector_id)
                 .map_err(map_sync_error)?;
             if connector.provider != SyncProvider::Linear {
+                tracing::warn!(
+                    provider = "linear",
+                    connector_id = %connector_id,
+                    actual_provider = ?connector.provider,
+                    reason = "provider_mismatch",
+                    "webhook rejected"
+                );
                 return Err(ApiError::BadRequest(format!(
                     "connector {connector_id} is not a linear connector"
                 )));
             }
             if !connector.enabled {
+                tracing::warn!(
+                    provider = "linear",
+                    connector_id = %connector_id,
+                    project_id = %connector.project_id.0,
+                    reason = "connector_disabled",
+                    "webhook rejected"
+                );
                 return Err(ApiError::Forbidden(format!(
                     "connector {connector_id} is disabled"
                 )));
             }
 
-            let secret = resolve_webhook_secret(&sync_store, &connector)?;
+            let secret = match resolve_webhook_secret(&sync_store, &connector) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(
+                        provider = "linear",
+                        connector_id = %connector_id,
+                        project_id = %connector.project_id.0,
+                        reason = "missing_secret",
+                        "webhook rejected"
+                    );
+                    return Err(err);
+                }
+            };
             if !verify_linear_signature(&secret, &raw_body, &signature) {
+                tracing::warn!(
+                    provider = "linear",
+                    connector_id = %connector_id,
+                    project_id = %connector.project_id.0,
+                    reason = "invalid_signature",
+                    "webhook signature verification failed"
+                );
                 return Err(ApiError::Unauthorized(
                     "invalid Linear webhook HMAC-SHA256 signature".into(),
                 ));
@@ -306,7 +425,38 @@ async fn linear_webhook(
         })
         .await?;
 
-    Ok(Json(outcome.into()))
+    let resp: WebhookHttpResponse = outcome.into();
+    if resp.duplicate {
+        tracing::debug!(
+            provider = "linear",
+            connector_id = %cid_log,
+            delivery_id = %resp.delivery_id,
+            "duplicate webhook delivery ignored"
+        );
+    } else {
+        tracing::info!(
+            provider = "linear",
+            connector_id = %cid_log,
+            delivery_id = %resp.delivery_id,
+            tasks_created = resp.tasks_created,
+            tasks_updated = resp.tasks_updated,
+            comments_ingested = resp.comments_ingested,
+            quarantined = resp.quarantined,
+            echo_suppressed = resp.echo_suppressed,
+            "webhook processed"
+        );
+        if resp.quarantined > 0 {
+            tracing::warn!(
+                provider = "linear",
+                connector_id = %cid_log,
+                delivery_id = %resp.delivery_id,
+                quarantined = resp.quarantined,
+                "webhook created quarantine items"
+            );
+        }
+    }
+
+    Ok(Json(resp))
 }
 
 // ===========================================================================
@@ -334,6 +484,7 @@ async fn register_push_device(
     ensure_human_caller(&auth)?;
     let db_path = require_db_path(&state)?;
     let principal_id = auth.principal.id;
+    let actor_handle = auth.principal.handle;
 
     let device = state
         .blocking(move |_| {
@@ -351,6 +502,14 @@ async fn register_push_device(
             })
         })
         .await?;
+
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        device_id = %device.id,
+        platform = device.platform.as_str(),
+        private_push = device.private_push,
+        "push device registered"
+    );
 
     Ok((StatusCode::CREATED, Json(device)))
 }
@@ -381,6 +540,7 @@ async fn delete_push_device(
     ensure_human_caller(&auth)?;
     let db_path = require_db_path(&state)?;
     let principal_id = auth.principal.id;
+    let actor_handle = auth.principal.handle;
     let did = device_id.clone();
 
     state
@@ -389,6 +549,12 @@ async fn delete_push_device(
             push_store.delete_device(&did, &principal_id)
         })
         .await?;
+
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        device_id = %device_id,
+        "push device deleted"
+    );
 
     Ok(Json(json!({
         "deleted": true,
@@ -480,6 +646,32 @@ async fn send_test_push(
     let deliveries = dispatcher
         .dispatch_for_principal(&auth.principal.id, &payload, &ctx)
         .await?;
+
+    let mut sent_count = 0usize;
+    let mut failed_count = 0usize;
+    for d in &deliveries {
+        match d.status {
+            PushDeliveryStatus::Sent => sent_count += 1,
+            PushDeliveryStatus::Failed => {
+                failed_count += 1;
+                tracing::warn!(
+                    actor = %format!("@{}", auth.principal.handle),
+                    device_id = %d.device_id,
+                    error = ?d.error,
+                    "push delivery failed"
+                );
+            }
+            _ => {}
+        }
+    }
+    tracing::info!(
+        actor = %format!("@{}", auth.principal.handle),
+        total = deliveries.len(),
+        sent = sent_count,
+        failed = failed_count,
+        has_active_sse,
+        "test push dispatched"
+    );
 
     Ok(Json(json!({
         "deliveries": deliveries,

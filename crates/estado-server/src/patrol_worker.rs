@@ -37,6 +37,11 @@ pub async fn run_lease_sweep_at(state: &AppState, now_ms: i64) -> Vec<(ProjectId
                 if let Ok(reaped) = store.reap_expired_leases(&actor, &proj.id, now_ms)
                     && !reaped.is_empty()
                 {
+                    tracing::warn!(
+                        project_id = %proj.id.0,
+                        reaped_count = reaped.len(),
+                        "reaped expired task leases"
+                    );
                     results.push((proj.id, reaped));
                 }
             }
@@ -127,6 +132,14 @@ pub async fn run_patrol_for_project_at(
             Ok((Some(digest), notify))
         })
         .await?;
+
+    if let Some(ref digest) = maybe_digest {
+        tracing::info!(
+            project_id = %project_id.0,
+            findings = digest.findings.len(),
+            "patrol digest emitted"
+        );
+    }
 
     if let Some((coord_id, item_id)) = maybe_notify {
         state.inbox_notifier.notify(&coord_id, item_id);

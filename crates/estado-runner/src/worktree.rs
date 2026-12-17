@@ -94,6 +94,13 @@ impl WorktreeManager {
         if wt_path.exists() && core_git::is_repo(&wt_path) {
             let head_sha = head_sha(&wt_path)?;
             let current_branch = current_branch(&wt_path);
+            tracing::debug!(
+                project_id,
+                task_code,
+                path = %wt_path.display(),
+                head_sha = %head_sha,
+                "reused worker worktree"
+            );
             return Ok(WorktreeHandle {
                 path: wt_path,
                 branch: current_branch.or(Some(branch)),
@@ -123,6 +130,15 @@ impl WorktreeManager {
         }
 
         let head_sha = head_sha(&wt_path)?;
+        tracing::info!(
+            project_id,
+            task_code,
+            branch = %branch,
+            path = %wt_path.display(),
+            head_sha = %head_sha,
+            branch_existed = branch_exists,
+            "created worker worktree"
+        );
         Ok(WorktreeHandle {
             path: wt_path,
             branch: Some(branch),
@@ -171,6 +187,13 @@ impl WorktreeManager {
                 run_git_checked(&wt_path, &["checkout", "--detach", &resolved_sha], false)?;
             }
             let head_sha = head_sha(&wt_path)?;
+            tracing::debug!(
+                project_id,
+                task_code,
+                path = %wt_path.display(),
+                head_sha = %head_sha,
+                "reused reviewer worktree"
+            );
             return Ok(WorktreeHandle {
                 path: wt_path,
                 branch: None,
@@ -188,6 +211,13 @@ impl WorktreeManager {
         )?;
 
         let head_sha = head_sha(&wt_path)?;
+        tracing::info!(
+            project_id,
+            task_code,
+            path = %wt_path.display(),
+            head_sha = %head_sha,
+            "created detached reviewer worktree"
+        );
         Ok(WorktreeHandle {
             path: wt_path,
             branch: None,
@@ -277,6 +307,12 @@ impl WorktreeManager {
                     {
                         report.removed.push(info.path);
                     } else {
+                        tracing::warn!(
+                            project_id,
+                            path = %info.path.display(),
+                            error = %err,
+                            "failed to remove worktree during prune"
+                        );
                         report.skipped_errors.push((info.path, err.to_string()));
                     }
                 }
@@ -284,6 +320,14 @@ impl WorktreeManager {
         }
 
         let _ = run_git_checked(repo_root, &["worktree", "prune"], false);
+        tracing::info!(
+            project_id,
+            force_dirty,
+            removed = report.removed.len(),
+            preserved_dirty = report.preserved_dirty.len(),
+            skipped_errors = report.skipped_errors.len(),
+            "pruned project worktrees"
+        );
         Ok(report)
     }
 

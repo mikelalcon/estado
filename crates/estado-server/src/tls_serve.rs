@@ -220,6 +220,14 @@ impl PreparedTlsServer {
             qr_ascii,
         };
 
+        tracing::info!(
+            bind_addr = %setup.bind_addr,
+            fingerprint = %setup.fingerprint,
+            urls_count = setup.urls.len(),
+            mdns = opts.enable_mdns,
+            "bound HTTPS/TLS listener"
+        );
+
         Ok(Self {
             listener,
             tls_config,
@@ -258,6 +266,11 @@ impl PreparedTlsServer {
             ..
         } = self;
 
+        tracing::info!(
+            bind_addr = %setup.bind_addr,
+            "HTTPS/TLS server loop started"
+        );
+
         let mut connections: JoinSet<()> = JoinSet::new();
 
         loop {
@@ -269,19 +282,29 @@ impl PreparedTlsServer {
                 accepted = listener.accept() => {
                     while connections.try_join_next().is_some() {}
                     match accepted {
-                        Ok((tcp, _peer)) => {
+                        Ok((tcp, peer)) => {
                             let _ = tcp.set_nodelay(true);
                             let cfg = Arc::clone(&tls_config);
                             let app = router.clone();
                             let mut conn_shutdown = shutdown_rx.clone();
                             connections.spawn(async move {
-                                serve_connection(tcp, cfg, app, &mut conn_shutdown).await;
+                                serve_connection(tcp, peer, cfg, app, &mut conn_shutdown).await;
                             });
                         }
                         Err(err) if is_transient_accept_error(&err) => {
+                            tracing::warn!(
+                                bind_addr = %setup.bind_addr,
+                                error = %err,
+                                "transient TCP accept error on TLS listener"
+                            );
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                         Err(err) => {
+                            tracing::error!(
+                                bind_addr = %setup.bind_addr,
+                                error = %err,
+                                "fatal TCP accept error on TLS listener"
+                            );
                             return Err(TlsServeError::Io(format!(
                                 "accept {}: {err}",
                                 setup.bind_addr
@@ -294,11 +317,23 @@ impl PreparedTlsServer {
 
         // Stop accepting new TCP connections immediately while draining active ones.
         drop(listener);
+        tracing::info!(
+            bind_addr = %setup.bind_addr,
+            active_connections = connections.len(),
+            "HTTPS/TLS listener shutting down"
+        );
 
-        let _ = tokio::time::timeout(drain_timeout, async {
+        let drained = tokio::time::timeout(drain_timeout, async {
             while connections.join_next().await.is_some() {}
         })
         .await;
+        if drained.is_err() && !connections.is_empty() {
+            tracing::warn!(
+                bind_addr = %setup.bind_addr,
+                remaining_connections = connections.len(),
+                "TLS connection drain timed out; aborting remaining connections"
+            );
+        }
         connections.abort_all();
 
         Ok(())
@@ -333,6 +368,13 @@ pub async fn serve_dual(
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), TlsServeError> {
     let drain_timeout = tls_server.drain_timeout;
+    let http_addr = http_listener.local_addr().ok();
+    let tls_addr = tls_server.setup().bind_addr;
+    tracing::info!(
+        http_addr = ?http_addr,
+        tls_addr = %tls_addr,
+        "dual HTTP+HTTPS listeners starting"
+    );
     let http_router = router.clone();
     let mut http_shutdown = shutdown_rx.clone();
     let mut http_drain_shutdown = shutdown_rx.clone();
@@ -357,6 +399,11 @@ pub async fn serve_dual(
 
     let tls_fut = tls_server.serve(router, shutdown_rx);
     tokio::try_join!(http_fut, tls_fut)?;
+    tracing::info!(
+        http_addr = ?http_addr,
+        tls_addr = %tls_addr,
+        "dual HTTP+HTTPS listeners stopped"
+    );
     Ok(())
 }
 
@@ -381,30 +428,46 @@ pub fn ensure_tls_cert(
     let cert_path = tls_dir.join("cert.pem");
     let key_path = tls_dir.join("key.pem");
 
-    let (cert_der, key_der) = match (fs::read(&cert_path), fs::read(&key_path)) {
-        (Ok(cert_pem), Ok(key_pem)) => {
-            let cert = CertificateDer::from_pem_slice(&cert_pem)
-                .map_err(|e| TlsServeError::Cert(format!("{}: {e}", cert_path.display())))?;
-            let key = PrivateKeyDer::from_pem_slice(&key_pem)
-                .map_err(|e| TlsServeError::Cert(format!("{}: {e}", key_path.display())))?;
-            (cert.to_vec(), key)
-        }
-        _ => {
-            let sans = collect_cert_sans(bind_addr);
-            let certified = rcgen::generate_simple_self_signed(sans)
-                .map_err(|e| TlsServeError::Cert(format!("generate self-signed cert: {e}")))?;
-            creds::write_private(&key_path, certified.signing_key.serialize_pem().as_bytes())
-                .map_err(|e| TlsServeError::Io(e.to_string()))?;
-            creds::write_private(&cert_path, certified.cert.pem().as_bytes())
-                .map_err(|e| TlsServeError::Io(e.to_string()))?;
-            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                certified.signing_key.serialize_der(),
-            ));
-            (certified.cert.der().to_vec(), key_der)
-        }
-    };
+    let (cert_der, key_der, generated, sans_count) =
+        match (fs::read(&cert_path), fs::read(&key_path)) {
+            (Ok(cert_pem), Ok(key_pem)) => {
+                let cert = CertificateDer::from_pem_slice(&cert_pem)
+                    .map_err(|e| TlsServeError::Cert(format!("{}: {e}", cert_path.display())))?;
+                let key = PrivateKeyDer::from_pem_slice(&key_pem)
+                    .map_err(|e| TlsServeError::Cert(format!("{}: {e}", key_path.display())))?;
+                (cert.to_vec(), key, false, 0usize)
+            }
+            _ => {
+                let sans = collect_cert_sans(bind_addr);
+                let sans_count = sans.len();
+                let certified = rcgen::generate_simple_self_signed(sans)
+                    .map_err(|e| TlsServeError::Cert(format!("generate self-signed cert: {e}")))?;
+                creds::write_private(&key_path, certified.signing_key.serialize_pem().as_bytes())
+                    .map_err(|e| TlsServeError::Io(e.to_string()))?;
+                creds::write_private(&cert_path, certified.cert.pem().as_bytes())
+                    .map_err(|e| TlsServeError::Io(e.to_string()))?;
+                let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                    certified.signing_key.serialize_der(),
+                ));
+                (certified.cert.der().to_vec(), key_der, true, sans_count)
+            }
+        };
 
     let fingerprint = creds::fingerprint(&cert_der);
+    if generated {
+        tracing::info!(
+            fingerprint = %fingerprint,
+            cert_path = %cert_path.display(),
+            sans_count,
+            "generated new self-signed TLS certificate"
+        );
+    } else {
+        tracing::info!(
+            fingerprint = %fingerprint,
+            cert_path = %cert_path.display(),
+            "loaded existing self-signed TLS certificate"
+        );
+    }
     Ok(TlsMaterial {
         cert_der,
         key_der,
@@ -721,6 +784,7 @@ fn is_transient_accept_error(err: &io::Error) -> bool {
 
 async fn serve_connection(
     tcp: TcpStream,
+    peer: SocketAddr,
     tls_config: Arc<ServerConfig>,
     router: Router,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -731,7 +795,27 @@ async fn serve_connection(
         res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept_tls(tcp, tls_config)) => {
             match res {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(_)) | Err(_) => return,
+                Ok(Err(err)) => {
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    ) {
+                        tracing::debug!(%peer, error = %err, "TLS handshake closed before completion");
+                    } else {
+                        tracing::warn!(%peer, error = %err, "TLS handshake failed");
+                    }
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        %peer,
+                        timeout_secs = TLS_HANDSHAKE_TIMEOUT.as_secs(),
+                        "TLS handshake timed out"
+                    );
+                    return;
+                }
             }
         }
     };
@@ -752,7 +836,11 @@ async fn serve_connection(
     );
 
     tokio::select! {
-        _ = &mut conn => {}
+        res = &mut conn => {
+            if let Err(err) = res {
+                tracing::debug!(%peer, error = %err, "HTTPS connection ended with error");
+            }
+        }
         _ = wait_shutdown(shutdown_rx) => {
             conn.as_mut().graceful_shutdown();
             let _ = conn.await;

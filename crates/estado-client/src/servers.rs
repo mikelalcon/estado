@@ -184,10 +184,36 @@ pub fn check_server_name(name: &str) -> Result<String, String> {
 pub fn load_servers_checked(home: &Path) -> Result<Vec<SavedServer>, String> {
     let path = servers_file(home);
     match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| format!("invalid JSON in {}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+        Ok(text) => match serde_json::from_str::<Vec<SavedServer>>(&text) {
+            Ok(servers) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    count = servers.len(),
+                    "loaded servers config"
+                );
+                Ok(servers)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "corrupted servers config JSON"
+                );
+                Err(format!("invalid JSON in {}: {e}", path.display()))
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(path = %path.display(), "servers config file not found");
+            Ok(Vec::new())
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "failed to read servers config"
+            );
+            Err(format!("cannot read {}: {e}", path.display()))
+        }
     }
 }
 
@@ -244,13 +270,21 @@ pub fn save_server(home: &Path, mut entry: SavedServer) -> Result<Vec<SavedServe
     entry.fingerprint = entry.fingerprint.to_ascii_lowercase();
     let _lock = lock_servers(home)?;
     let mut all = load_servers_checked(home)?;
+    let server_name = entry.name.clone();
     if let Some(existing) = all.iter_mut().find(|s| s.name == entry.name) {
         *existing = entry;
     } else {
         all.push(entry);
     }
     let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    write_private_file(&servers_file(home), format!("{json}\n").as_bytes())?;
+    let path = servers_file(home);
+    write_private_file(&path, format!("{json}\n").as_bytes())?;
+    tracing::debug!(
+        path = %path.display(),
+        server = %server_name,
+        count = all.len(),
+        "saved server config"
+    );
     Ok(all)
 }
 
@@ -269,7 +303,14 @@ pub fn prepend_server_addr(home: &Path, name: &str, addr: &str) -> Result<bool, 
     entry.addrs.insert(0, addr.to_string());
     entry.addrs.truncate(8);
     let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    write_private_file(&servers_file(home), format!("{json}\n").as_bytes())?;
+    let path = servers_file(home);
+    write_private_file(&path, format!("{json}\n").as_bytes())?;
+    tracing::debug!(
+        path = %path.display(),
+        server = %name,
+        addr = %addr,
+        "updated server address priority"
+    );
     Ok(true)
 }
 
@@ -283,7 +324,14 @@ pub fn remove_server(home: &Path, name: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let json = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
-    write_private_file(&servers_file(home), format!("{json}\n").as_bytes())?;
+    let path = servers_file(home);
+    write_private_file(&path, format!("{json}\n").as_bytes())?;
+    tracing::debug!(
+        path = %path.display(),
+        server = %name,
+        remaining = all.len(),
+        "removed server config"
+    );
     Ok(true)
 }
 

@@ -146,6 +146,7 @@ async fn create_room(
     }
     let pid = ProjectId(project_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let room = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
@@ -161,6 +162,14 @@ async fn create_room(
             )?)
         })
         .await?;
+    tracing::info!(
+        project_id = %room.project_id.0,
+        room_id = %room.id.0,
+        slug = %room.slug,
+        coordinator_watch = room.coordinator_watch,
+        actor = %format!("@{actor_handle}"),
+        "room created"
+    );
     Ok((StatusCode::CREATED, Json(room)))
 }
 
@@ -185,8 +194,11 @@ async fn archive_room(
     Path((project_id, room_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let rid = RoomId(room_id);
+    let rid_log = rid.0.clone();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
@@ -194,6 +206,12 @@ async fn archive_room(
             Ok(())
         })
         .await?;
+    tracing::info!(
+        project_id = %pid_log,
+        room_id = %rid_log,
+        actor = %format!("@{actor_handle}"),
+        "room archived"
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -203,8 +221,11 @@ async fn delete_thread(
     Path((project_id, thread_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     let pid = ProjectId(project_id);
+    let pid_log = pid.0.clone();
     let tid = ThreadId(thread_id);
+    let tid_log = tid.0.clone();
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
@@ -212,6 +233,12 @@ async fn delete_thread(
             Ok(())
         })
         .await?;
+    tracing::info!(
+        project_id = %pid_log,
+        thread_id = %tid_log,
+        actor = %format!("@{actor_handle}"),
+        "thread deleted"
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -233,6 +260,7 @@ async fn create_room_thread(
     let pid = ProjectId(project_id);
     let rid = RoomId(room_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
 
     let thread = state
         .blocking(move |store| {
@@ -267,6 +295,14 @@ async fn create_room_thread(
             Ok(thread)
         })
         .await?;
+
+    tracing::info!(
+        project_id = %thread.project_id.0,
+        room_id = ?thread.room_id.as_ref().map(|r| r.0.as_str()),
+        thread_id = %thread.id.0,
+        actor = %format!("@{actor_handle}"),
+        "thread created"
+    );
 
     Ok((StatusCode::CREATED, Json(thread)))
 }
@@ -397,6 +433,7 @@ async fn post_message(
     let tid = ThreadId(thread_id);
     let actor = auth.actor_context();
     let author_handle = auth.principal.handle.clone();
+    let author_handle_log = author_handle.clone();
 
     let (msg, notifications) = state
         .blocking(move |store| {
@@ -594,9 +631,20 @@ async fn post_message(
         })
         .await?;
 
+    let inbox_enqueued = notifications.len();
     for (rid, item_id) in notifications {
         state.inbox_notifier.notify(&rid, item_id);
     }
+
+    tracing::info!(
+        project_id = %msg.project_id.0,
+        thread_id = %msg.thread_id.0,
+        message_id = %msg.id.0,
+        actor = %format!("@{author_handle_log}"),
+        mentions_count = msg.mentions.len(),
+        inbox_enqueued,
+        "message posted"
+    );
 
     Ok((StatusCode::CREATED, Json(msg)))
 }
@@ -743,6 +791,7 @@ async fn ask_question(
     let pid = ProjectId(project_id);
     let actor = auth.actor_context();
     let asked_by_handle = auth.principal.handle.clone();
+    let asked_by_log = asked_by_handle.clone();
 
     let (q, notifications) = state
         .blocking(move |store| {
@@ -815,9 +864,21 @@ async fn ask_question(
         })
         .await?;
 
+    let inbox_enqueued = notifications.len();
     for (rid, item_id) in notifications {
         state.inbox_notifier.notify(&rid, item_id);
     }
+
+    tracing::info!(
+        project_id = %q.project_id.0,
+        question_id = %q.id.0,
+        code = %q.code(),
+        blocking = q.blocking,
+        priority = q.priority,
+        inbox_enqueued,
+        actor = %format!("@{asked_by_log}"),
+        "question asked"
+    );
 
     Ok((StatusCode::CREATED, Json(q)))
 }
@@ -916,6 +977,7 @@ async fn answer_question(
     let qid = QuestionId(question_id);
     let actor = auth.actor_context();
     let answered_by_handle = auth.principal.handle.clone();
+    let answered_by_log = answered_by_handle.clone();
     let now_ms = clock::now_ms();
 
     let (answered, notification) = state
@@ -976,6 +1038,14 @@ async fn answer_question(
         state.inbox_notifier.notify(&rid, item_id);
     }
 
+    tracing::info!(
+        project_id = %answered.project_id.0,
+        question_id = %answered.id.0,
+        code = %answered.code(),
+        actor = %format!("@{answered_by_log}"),
+        "question answered"
+    );
+
     Ok(Json(answered))
 }
 
@@ -999,6 +1069,7 @@ async fn retire_question(
     let pid = ProjectId(project_id);
     let qid = QuestionId(question_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let now_ms = clock::now_ms();
 
     let (retired, cleared_notifs) = state
@@ -1027,6 +1098,14 @@ async fn retire_question(
     for (rid, key) in cleared_notifs {
         state.inbox_notifier.notify(&rid, key);
     }
+
+    tracing::info!(
+        project_id = %retired.project_id.0,
+        question_id = %retired.id.0,
+        code = %retired.code(),
+        actor = %format!("@{actor_handle}"),
+        "question retired"
+    );
 
     Ok(Json(retired))
 }
@@ -1342,18 +1421,39 @@ async fn refresh_agent_listening_telemetry(
     let pid = principal_id.clone();
     let proj = project_id.clone();
     let store = Arc::clone(&state.storage);
-    let _ = tokio::task::spawn_blocking(move || {
-        let existing = store
-            .list_telemetry(&proj)
-            .ok()
-            .and_then(|list| list.into_iter().find(|t| t.principal_id == pid));
-        let delivery_mode = store
-            .get_project_agent(&proj, &pid)
-            .ok()
-            .flatten()
-            .map(|a| a.delivery_mode)
-            .or_else(|| existing.as_ref().map(|t| t.delivery_mode))
-            .unwrap_or(DeliveryMode::Push);
+    let res = tokio::task::spawn_blocking(move || {
+        let existing = match store.list_telemetry(&proj) {
+            Ok(list) => list.into_iter().find(|t| t.principal_id == pid),
+            Err(err) => {
+                tracing::warn!(
+                    principal_id = %pid.0,
+                    project_id = %proj.0,
+                    error = %err,
+                    "failed to read telemetry during SSE listening refresh"
+                );
+                None
+            }
+        };
+        let delivery_mode = match store.get_project_agent(&proj, &pid) {
+            Ok(opt) => opt
+                .map(|a| a.delivery_mode)
+                .or_else(|| existing.as_ref().map(|t| t.delivery_mode))
+                .unwrap_or(DeliveryMode::Push),
+            Err(err) => {
+                tracing::warn!(
+                    principal_id = %pid.0,
+                    project_id = %proj.0,
+                    error = %err,
+                    "failed to look up project agent during SSE listening refresh"
+                );
+                existing
+                    .as_ref()
+                    .map(|t| t.delivery_mode)
+                    .unwrap_or(DeliveryMode::Push)
+            }
+        };
+        let pid_log = pid.0.clone();
+        let proj_log = proj.0.clone();
         let input = match existing {
             Some(prev) => {
                 // Preserve `AwaitingApproval` so the 30s SSE keepalive doesn't clobber an active
@@ -1407,9 +1507,24 @@ async fn refresh_agent_listening_telemetry(
                 approval_source: None,
             },
         };
-        let _ = store.upsert_telemetry(input);
+        if let Err(err) = store.upsert_telemetry(input) {
+            tracing::warn!(
+                principal_id = %pid_log,
+                project_id = %proj_log,
+                error = %err,
+                "failed to persist agent listening telemetry"
+            );
+        }
     })
     .await;
+    if let Err(err) = res {
+        tracing::warn!(
+            principal_id = %principal_id.0,
+            project_id = %project_id.0,
+            error = %err,
+            "agent listening telemetry task failed"
+        );
+    }
 }
 
 async fn mark_agent_offline_on_disconnect(
@@ -1427,12 +1542,20 @@ async fn mark_agent_offline_on_disconnect(
     let pid = principal_id.clone();
     let proj = project_id.clone();
     let store = Arc::clone(&state.storage);
-    let _ = tokio::task::spawn_blocking(move || {
-        let Some(prev) = store
-            .list_telemetry(&proj)
-            .ok()
-            .and_then(|list| list.into_iter().find(|t| t.principal_id == pid))
-        else {
+    let res = tokio::task::spawn_blocking(move || {
+        let list = match store.list_telemetry(&proj) {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(
+                    principal_id = %pid.0,
+                    project_id = %proj.0,
+                    error = %err,
+                    "failed to read telemetry on agent SSE disconnect"
+                );
+                return;
+            }
+        };
+        let Some(prev) = list.into_iter().find(|t| t.principal_id == pid) else {
             return;
         };
         if prev.presence_state == PresenceState::Offline {
@@ -1444,7 +1567,9 @@ async fn mark_agent_offline_on_disconnect(
         if !force_offline && prev.presence_state != PresenceState::Listening {
             return;
         }
-        let _ = store.upsert_telemetry(UpsertTelemetryInput {
+        let pid_log = pid.0.clone();
+        let proj_log = proj.0.clone();
+        if let Err(err) = store.upsert_telemetry(UpsertTelemetryInput {
             principal_id: pid,
             project_id: proj,
             presence_state: PresenceState::Offline,
@@ -1458,9 +1583,24 @@ async fn mark_agent_offline_on_disconnect(
             approval_summary: None,
             approval_since_ms: None,
             approval_source: None,
-        });
+        }) {
+            tracing::warn!(
+                principal_id = %pid_log,
+                project_id = %proj_log,
+                error = %err,
+                "failed to persist offline telemetry on agent disconnect"
+            );
+        }
     })
     .await;
+    if let Err(err) = res {
+        tracing::warn!(
+            principal_id = %principal_id.0,
+            project_id = %project_id.0,
+            error = %err,
+            "agent offline telemetry task failed"
+        );
+    }
 }
 
 /// Build a principal-scoped, backfill-then-tail SSE stream wired to `RevocationRegistry`.
@@ -1489,8 +1629,17 @@ fn spawn_inbox_sse_stream(
     );
     let mut notif_rx = state.inbox_notifier.subscribe(&auth.principal.id);
     let principal_id = auth.principal.id;
+    let actor_handle = auth.principal.handle;
 
     tokio::spawn(async move {
+        let started_at = tokio::time::Instant::now();
+        tracing::info!(
+            actor = %format!("@{actor_handle}"),
+            project_id = ?project_id.as_ref().map(|p| p.0.as_str()),
+            agent_stream = refresh_agent_presence,
+            "sse stream connected"
+        );
+
         // Immediately mark agent Listening on stream connect.
         if refresh_agent_presence && let Some(ref pid) = project_id {
             refresh_agent_listening_telemetry(&state, &principal_id, pid).await;
@@ -1557,7 +1706,26 @@ fn spawn_inbox_sse_stream(
 
                     recv = notif_rx.recv() => {
                         match recv {
-                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            Ok(_) => {
+                                if !flush_pending_inbox(
+                                    &state,
+                                    &principal_id,
+                                    project_id.as_ref(),
+                                    mark_delivered,
+                                    undelivered_only,
+                                    &mut seen_ids,
+                                    &tx,
+                                ).await {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    actor = %format!("@{actor_handle}"),
+                                    project_id = ?project_id.as_ref().map(|p| p.0.as_str()),
+                                    skipped,
+                                    "sse inbox broadcast lagged; backfilling from storage"
+                                );
                                 if !flush_pending_inbox(
                                     &state,
                                     &principal_id,
@@ -1578,6 +1746,19 @@ fn spawn_inbox_sse_stream(
         }
         // Dropping `guard` here immediately unregisters this stream from `RevocationRegistry`.
         drop(guard);
+        let reason_str = match close_reason {
+            StreamCloseReason::Open => "client_closed",
+            StreamCloseReason::Revoked => "revoked",
+            StreamCloseReason::ServerShutdown => "server_shutdown",
+        };
+        tracing::info!(
+            actor = %format!("@{actor_handle}"),
+            project_id = ?project_id.as_ref().map(|p| p.0.as_str()),
+            agent_stream = refresh_agent_presence,
+            reason = reason_str,
+            duration_secs = started_at.elapsed().as_secs(),
+            "sse stream disconnected"
+        );
         if refresh_agent_presence && let Some(ref pid) = project_id {
             let force_offline = close_reason != StreamCloseReason::Open;
             mark_agent_offline_on_disconnect(&state, &principal_id, pid, force_offline).await;
@@ -1610,7 +1791,24 @@ async fn flush_pending_inbox(
 
     let mut items = match fetched {
         Ok(Ok(items)) => items,
-        _ => return true,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                principal_id = %principal_id.0,
+                project_id = ?project_id.map(|p| p.0.as_str()),
+                error = %err,
+                "sse inbox backfill query failed"
+            );
+            return true;
+        }
+        Err(err) => {
+            tracing::warn!(
+                principal_id = %principal_id.0,
+                project_id = ?project_id.map(|p| p.0.as_str()),
+                error = %err,
+                "sse inbox backfill blocking task failed"
+            );
+            return true;
+        }
     };
 
     // Emit in chronological order and skip anything already streamed (or already delivered when requested).
@@ -1669,10 +1867,31 @@ async fn flush_pending_inbox(
         if mark_delivered {
             let store = Arc::clone(&state.storage);
             let now_ms = clock::now_ms();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = store.mark_inbox_delivered(&newly_delivered, now_ms);
+            let pid_log = principal_id.0.clone();
+            let count = newly_delivered.len();
+            let res = tokio::task::spawn_blocking(move || {
+                store.mark_inbox_delivered(&newly_delivered, now_ms)
             })
             .await;
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        principal_id = %pid_log,
+                        count,
+                        error = %err,
+                        "failed to mark SSE inbox items delivered"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        principal_id = %pid_log,
+                        count,
+                        error = %err,
+                        "mark_inbox_delivered blocking task failed"
+                    );
+                }
+            }
         }
     }
 

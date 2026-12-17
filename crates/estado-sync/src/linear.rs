@@ -142,6 +142,12 @@ impl ComplexityBudget {
                 .reset_at_ms
                 .map(|r| r.saturating_sub(current_ms).max(0))
                 .unwrap_or(60_000);
+            tracing::warn!(
+                remaining = st.remaining,
+                min_reserve = st.min_reserve,
+                retry_after_ms,
+                "Linear GraphQL complexity budget throttled"
+            );
             return Err(SyncError::Connector(format!(
                 "linear_rate_limited: complexity remaining {} below min_reserve {} (retry_after_ms={retry_after_ms})",
                 st.remaining, st.min_reserve

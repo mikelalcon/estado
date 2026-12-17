@@ -327,6 +327,14 @@ pub fn cmd_join(opts: &GlobalOpts, args: JoinArgs) -> CliResult<()> {
             max_concurrent: args.max_concurrent,
         },
     )?;
+    tracing::debug!(
+        project_id = %resolved.project_id,
+        handle = %sess.handle,
+        tool = %sess.tool,
+        delivery_mode = ?sess.delivery_mode,
+        session_key = %sess.session_key,
+        "agent joined project"
+    );
 
     if args.json {
         // Redact raw token from stdout JSON to keep secrets out of agent transcripts!
@@ -415,11 +423,31 @@ pub fn cmd_leave(opts: &GlobalOpts, handle: Option<&str>) -> CliResult<()> {
         None,
         Some(&new_idempotency_key()),
     ) {
-        Ok(_) => {}
-        Err(V2ClientError::AuthRejected { .. }) => {
+        Ok(_) => {
+            tracing::debug!(
+                project_id = %resolved.project_id,
+                handle = %sess.handle,
+                "agent left project"
+            );
+        }
+        Err(V2ClientError::AuthRejected { status, .. }) => {
+            tracing::warn!(
+                project_id = %resolved.project_id,
+                handle = %sess.handle,
+                status,
+                "agent leave rejected by server; removing local session"
+            );
             // Already revoked/expired on server — still remove local session file cleanly.
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            tracing::warn!(
+                project_id = %resolved.project_id,
+                handle = %sess.handle,
+                error = %e,
+                "agent leave request failed"
+            );
+            return Err(e.into());
+        }
     }
     remove_session_file(&sess_path);
     println!("Left '{}' (@{} offline)", resolved.name, sess.handle);
@@ -735,6 +763,11 @@ pub fn cmd_wait(
             Err(V2ClientError::AuthRejected {
                 status, message, ..
             }) => {
+                tracing::warn!(
+                    project_id = %resolved.project_id,
+                    status,
+                    "wait --once credential rejected; cleared local session"
+                );
                 if let Some(ref sp) = auth.session_path {
                     remove_session_file(sp);
                 }
@@ -745,10 +778,21 @@ pub fn cmd_wait(
                     ),
                 ));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                tracing::warn!(
+                    project_id = %resolved.project_id,
+                    error = %e,
+                    "wait --once inbox request failed"
+                );
+                return Err(e.into());
+            }
         };
 
         if json_out {
+            tracing::debug!(
+                project_id = %resolved.project_id,
+                "wait --once returned JSON inbox"
+            );
             println!(
                 "{}",
                 serde_json::to_string_pretty(&resp).map_err(|e| CliError::msg(e.to_string()))?
@@ -757,6 +801,11 @@ pub fn cmd_wait(
         }
 
         let items = collect_inbox_items(&resp);
+        tracing::debug!(
+            project_id = %resolved.project_id,
+            count = items.len(),
+            "wait --once completed"
+        );
         if items.is_empty() {
             println!("No pending inbox items");
         } else {
@@ -803,12 +852,24 @@ pub fn cmd_wait(
             read_timeout,
         ) {
             Ok(s) => {
+                tracing::debug!(
+                    project_id = %resolved.project_id,
+                    handle = auth.session.as_ref().map(|s| s.handle.as_str()),
+                    reconnected = backoff_idx > 0,
+                    has_last_event_id = last_event_id.is_some(),
+                    "wait SSE stream connected"
+                );
                 backoff_idx = 0;
                 s
             }
             Err(V2ClientError::AuthRejected {
                 status, message, ..
             }) => {
+                tracing::warn!(
+                    project_id = %resolved.project_id,
+                    status,
+                    "wait SSE credential rejected; cleared local session"
+                );
                 if let Some(ref sp) = auth.session_path {
                     remove_session_file(sp);
                 }
@@ -819,17 +880,36 @@ pub fn cmd_wait(
                     ),
                 ));
             }
-            Err(V2ClientError::Transport(_)) => {
+            Err(V2ClientError::Transport(err)) => {
+                tracing::warn!(
+                    project_id = %resolved.project_id,
+                    backoff_idx,
+                    error = %err,
+                    "wait SSE connect transport error; backing off"
+                );
                 sleep_backoff_capped(backoff_idx, deadline);
                 backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
                 continue;
             }
             Err(V2ClientError::HttpStatus { status, .. }) if status >= 500 => {
+                tracing::warn!(
+                    project_id = %resolved.project_id,
+                    status,
+                    backoff_idx,
+                    "wait SSE connect server error; backing off"
+                );
                 sleep_backoff_capped(backoff_idx, deadline);
                 backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
                 continue;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                tracing::warn!(
+                    project_id = %resolved.project_id,
+                    error = %e,
+                    "wait SSE connect fatal error"
+                );
+                return Err(e.into());
+            }
         };
 
         let mut last_activity = Instant::now();
@@ -848,6 +928,10 @@ pub fn cmd_wait(
                             received.push(parsed);
                         }
                         "revoked" => {
+                            tracing::warn!(
+                                project_id = %resolved.project_id,
+                                "wait received SSE revoked event; cleared local session"
+                            );
                             if !received.is_empty() {
                                 emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
                             }
@@ -860,6 +944,11 @@ pub fn cmd_wait(
                             ));
                         }
                         "server_shutdown" => {
+                            tracing::debug!(
+                                project_id = %resolved.project_id,
+                                pending_items = received.len(),
+                                "wait received server_shutdown; reconnecting"
+                            );
                             if !received.is_empty() {
                                 emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
                                 return Ok(());
@@ -873,12 +962,18 @@ pub fn cmd_wait(
                 Ok(SseItem::Comment(comment)) => {
                     last_activity = Instant::now();
                     if !received.is_empty() && (comment == "batch_end" || comment == "ping") {
+                        tracing::debug!(
+                            project_id = %resolved.project_id,
+                            items = received.len(),
+                            "wait woke up with inbox items"
+                        );
                         emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
                         return Ok(());
                     }
                     if let Some(dl) = deadline
                         && Instant::now() >= dl
                     {
+                        tracing::debug!(project_id = %resolved.project_id, "wait timed out");
                         if json_out {
                             println!(r#"{{"timed_out":true}}"#);
                         } else {
@@ -889,12 +984,18 @@ pub fn cmd_wait(
                 }
                 Ok(SseItem::Timeout) => {
                     if !received.is_empty() {
+                        tracing::debug!(
+                            project_id = %resolved.project_id,
+                            items = received.len(),
+                            "wait woke up with inbox items"
+                        );
                         emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
                         return Ok(());
                     }
                     if let Some(dl) = deadline
                         && Instant::now() >= dl
                     {
+                        tracing::debug!(project_id = %resolved.project_id, "wait timed out");
                         if json_out {
                             println!(r#"{{"timed_out":true}}"#);
                         } else {
@@ -903,20 +1004,40 @@ pub fn cmd_wait(
                         return Ok(());
                     }
                     if last_activity.elapsed() >= DEFAULT_SSE_READ_TIMEOUT {
+                        tracing::warn!(
+                            project_id = %resolved.project_id,
+                            backoff_idx,
+                            "wait SSE missed keep-alive pings; reconnecting"
+                        );
                         // Missed server keep-alive pings — reconnect.
                         break;
                     }
                 }
                 Ok(SseItem::Eof) => {
                     if !received.is_empty() {
+                        tracing::debug!(
+                            project_id = %resolved.project_id,
+                            items = received.len(),
+                            "wait woke up with inbox items before EOF"
+                        );
                         emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
                         return Ok(());
                     }
+                    tracing::debug!(
+                        project_id = %resolved.project_id,
+                        backoff_idx,
+                        "wait SSE stream closed by server; reconnecting"
+                    );
                     break;
                 }
                 Err(V2ClientError::AuthRejected {
                     status, message, ..
                 }) => {
+                    tracing::warn!(
+                        project_id = %resolved.project_id,
+                        status,
+                        "wait SSE stream auth rejected; cleared local session"
+                    );
                     if !received.is_empty() {
                         emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
                     }
@@ -930,14 +1051,32 @@ pub fn cmd_wait(
                         ),
                     ));
                 }
-                Err(V2ClientError::Transport(_)) => {
+                Err(V2ClientError::Transport(err)) => {
                     if !received.is_empty() {
+                        tracing::debug!(
+                            project_id = %resolved.project_id,
+                            items = received.len(),
+                            "wait woke up with inbox items before transport disconnect"
+                        );
                         emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
                         return Ok(());
                     }
+                    tracing::warn!(
+                        project_id = %resolved.project_id,
+                        backoff_idx,
+                        error = %err,
+                        "wait SSE read transport error; backing off"
+                    );
                     break;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    tracing::warn!(
+                        project_id = %resolved.project_id,
+                        error = %e,
+                        "wait SSE stream fatal error"
+                    );
+                    return Err(e.into());
+                }
             }
         }
 

@@ -43,21 +43,52 @@ pub fn compute_hmac_sha256_hex(secret: &str, raw_body: &[u8]) -> String {
 /// Verify a GitHub `X-Hub-Signature-256` header (`sha256=<64-hex-chars>`) in constant time.
 pub fn verify_github_signature(secret: &str, raw_body: &[u8], signature_header: &str) -> bool {
     if secret.is_empty() {
+        tracing::warn!(
+            provider = "github",
+            reason = "empty_secret",
+            "webhook HMAC signature verification failed"
+        );
         return false;
     }
     let trimmed = signature_header.trim();
     let Some(hex_sig) = trimmed.strip_prefix("sha256=") else {
+        tracing::warn!(
+            provider = "github",
+            reason = "missing_sha256_prefix",
+            "webhook HMAC signature verification failed"
+        );
         return false;
     };
-    verify_hmac_hex(secret, raw_body, hex_sig)
+    let ok = verify_hmac_hex(secret, raw_body, hex_sig);
+    if !ok {
+        tracing::warn!(
+            provider = "github",
+            reason = "digest_mismatch",
+            "webhook HMAC signature verification failed"
+        );
+    }
+    ok
 }
 
 /// Verify a Linear `Linear-Signature` header (`<64-hex-chars>`) in constant time.
 pub fn verify_linear_signature(secret: &str, raw_body: &[u8], signature_header: &str) -> bool {
     if secret.is_empty() {
+        tracing::warn!(
+            provider = "linear",
+            reason = "empty_secret",
+            "webhook HMAC signature verification failed"
+        );
         return false;
     }
-    verify_hmac_hex(secret, raw_body, signature_header.trim())
+    let ok = verify_hmac_hex(secret, raw_body, signature_header.trim());
+    if !ok {
+        tracing::warn!(
+            provider = "linear",
+            reason = "digest_mismatch",
+            "webhook HMAC signature verification failed"
+        );
+    }
+    ok
 }
 
 fn verify_hmac_hex(secret: &str, raw_body: &[u8], hex_sig: &str) -> bool {
@@ -119,7 +150,19 @@ pub fn parse_github_webhook(
     event_name: &str,
     body: &[u8],
 ) -> SyncResult<ParsedWebhookEvent> {
-    let payload: Value = serde_json::from_slice(body)?;
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                provider = "github",
+                delivery_id,
+                event = event_name,
+                error = %err,
+                "failed to parse github webhook JSON payload"
+            );
+            return Err(err.into());
+        }
+    };
     let event = event_name.trim().to_ascii_lowercase();
     let action = payload
         .get("action")
@@ -324,6 +367,14 @@ pub fn parse_github_webhook(
         _ => {}
     }
 
+    tracing::debug!(
+        provider = "github",
+        delivery_id,
+        event_kind = %event_kind,
+        issues = issues.len(),
+        comments = comments.len(),
+        "parsed github webhook"
+    );
     Ok(ParsedWebhookEvent {
         delivery_id: delivery_id.to_string(),
         event_kind,
@@ -335,7 +386,18 @@ pub fn parse_github_webhook(
 /// Parse a verified Linear webhook payload (`Issue` and `Comment`),
 /// extracting immutable Linear `actor.id` / `userId` / `creatorId`.
 pub fn parse_linear_webhook(delivery_id: &str, body: &[u8]) -> SyncResult<ParsedWebhookEvent> {
-    let payload: Value = serde_json::from_slice(body)?;
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                provider = "linear",
+                delivery_id,
+                error = %err,
+                "failed to parse linear webhook JSON payload"
+            );
+            return Err(err.into());
+        }
+    };
     let entity_type = payload
         .get("type")
         .and_then(Value::as_str)
@@ -490,6 +552,14 @@ pub fn parse_linear_webhook(delivery_id: &str, body: &[u8]) -> SyncResult<Parsed
         }
     }
 
+    tracing::debug!(
+        provider = "linear",
+        delivery_id,
+        event_kind = %event_kind,
+        issues = issues.len(),
+        comments = comments.len(),
+        "parsed linear webhook"
+    );
     Ok(ParsedWebhookEvent {
         delivery_id: delivery_id.to_string(),
         event_kind,
@@ -604,6 +674,13 @@ where
     let newly_recorded =
         sync_store.record_webhook_delivery(connector_id, delivery_id, &parsed_event.event_kind)?;
     if !newly_recorded {
+        tracing::debug!(
+            connector_id,
+            project_id = %project_id.0,
+            delivery_id,
+            event_kind = %parsed_event.event_kind,
+            "duplicate webhook delivery ignored"
+        );
         return Ok(WebhookOutcome::Duplicate {
             delivery_id: delivery_id.to_string(),
         });
@@ -626,6 +703,15 @@ where
                 continue;
             }
             TrustDecision::Quarantine { reason } => {
+                tracing::warn!(
+                    connector_id,
+                    project_id = %project_id.0,
+                    delivery_id,
+                    external_id = %issue.external_id,
+                    payload_kind = "issue",
+                    reason = %reason,
+                    "webhook issue quarantined"
+                );
                 sync_store.insert_quarantine(InsertQuarantineInput {
                     connector_id: connector_id.to_string(),
                     project_id: project_id.clone(),
@@ -748,6 +834,13 @@ where
                     let (final_status, was_clamped) =
                         clamp_remote_status(resolved_status, has_unsatisfied_gates(&task.id));
                     if was_clamped {
+                        tracing::warn!(
+                            connector_id,
+                            project_id = %project_id.0,
+                            delivery_id,
+                            task_id = %task.id.0,
+                            "webhook harness safety clamp held remote Done at InReview"
+                        );
                         clamped_to_in_review += 1;
                     }
 
@@ -776,6 +869,17 @@ where
                     }
 
                     if !task_conflicts.is_empty() {
+                        let conflict_fields: Vec<&str> =
+                            task_conflicts.iter().map(|c| c.field.as_str()).collect();
+                        tracing::warn!(
+                            connector_id,
+                            project_id = %project_id.0,
+                            delivery_id,
+                            task_id = %cur_task.id.0,
+                            conflict_count = task_conflicts.len(),
+                            fields = ?conflict_fields,
+                            "webhook 3-way conflict detected"
+                        );
                         let thread = storage.ensure_entity_thread(
                             &effective_actor,
                             project_id,
@@ -889,6 +993,15 @@ where
                 continue;
             }
             TrustDecision::Quarantine { reason } => {
+                tracing::warn!(
+                    connector_id,
+                    project_id = %project_id.0,
+                    delivery_id,
+                    external_id = %comment.external_id,
+                    payload_kind = "comment",
+                    reason = %reason,
+                    "webhook comment quarantined"
+                );
                 let linked_task_id = sync_store
                     .get_link_by_external(connector_id, &comment.issue_external_id)?
                     .map(|l| l.entity_id);
@@ -961,6 +1074,22 @@ where
             }
         }
     }
+
+    tracing::info!(
+        connector_id,
+        project_id = %project_id.0,
+        delivery_id,
+        event_kind = %parsed_event.event_kind,
+        tasks_created,
+        tasks_updated,
+        comments_ingested,
+        quarantined,
+        conflicts = conflicts.len(),
+        clamped = clamped_to_in_review,
+        echo_suppressed,
+        dropped_outbound_only,
+        "processed verified webhook"
+    );
 
     Ok(WebhookOutcome::Processed {
         delivery_id: delivery_id.to_string(),

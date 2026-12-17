@@ -51,6 +51,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(sync_identities::router())
         .merge(webhooks_push::router())
         .fallback(crate::static_web::serve_web_fallback)
+        .layer(axum::middleware::from_fn(
+            crate::logging::http_trace_middleware,
+        ))
         .with_state(state)
 }
 
@@ -104,6 +107,12 @@ async fn auth_logout(
     for child_id in &revoked_children {
         state.revocations.revoke_credential(child_id);
     }
+    tracing::info!(
+        actor = %format!("@{}", auth.principal.handle),
+        credential_id = %auth.credential.id,
+        revoked_children = revoked_children.len(),
+        "principal logged out"
+    );
 
     let mut headers = HeaderMap::new();
     let clear = build_clear_session_cookie(state.config.secure_cookies);
@@ -181,6 +190,7 @@ async fn mint_agent_pat(
         .unwrap_or(if req.subagent_ro { 3_600 } else { 30 * 86_400 })
         .clamp(60, 180 * 86_400);
     let owner_id = auth.principal.id.clone();
+    let actor_handle = auth.principal.handle.clone();
 
     let credential = state
         .blocking(move |store| {
@@ -210,6 +220,15 @@ async fn mint_agent_pat(
         })
         .await?;
 
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        cred_id = %credential.id,
+        kind = ?credential.kind,
+        project_id = ?credential.project_id.as_ref().map(|p| p.0.as_str()),
+        ttl_secs,
+        "agent token minted"
+    );
+
     Ok((
         StatusCode::CREATED,
         Json(MintAgentTokenResp {
@@ -227,6 +246,7 @@ async fn revoke_credential(
     let now_ms = clock::now_ms();
     let cid = cred_id.clone();
     let actor_pid = auth.principal.id.clone();
+    let actor_handle = auth.principal.handle.clone();
     let is_admin = auth.is_human() && auth.server_role == ServerRole::Admin;
 
     let (revoked, revoked_children) = state
@@ -252,6 +272,13 @@ async fn revoke_credential(
     for child_id in &revoked_children {
         closed_streams += state.revocations.revoke_credential(child_id);
     }
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        credential_id = %cred_id,
+        revoked_children = revoked_children.len(),
+        closed_streams,
+        "credential revoked"
+    );
     Ok(Json(json!({
         "revoked": revoked.is_some(),
         "closed_streams": closed_streams,
@@ -288,6 +315,7 @@ async fn upsert_member(
     let pid = ProjectId(project_id);
     let target = PrincipalId(principal_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let pid_c = pid.clone();
     let target_c = target.clone();
     let new_role = req.role;
@@ -305,6 +333,14 @@ async fn upsert_member(
     if demoted {
         state.revocations.revoke_project_principal(&pid, &target);
     }
+    tracing::info!(
+        project_id = %pid.0,
+        actor = %format!("@{actor_handle}"),
+        target_principal_id = %target.0,
+        role = ?membership.role,
+        demoted,
+        "project member upserted"
+    );
     Ok(Json(membership))
 }
 
@@ -316,6 +352,7 @@ async fn remove_member(
     let pid = ProjectId(project_id);
     let target = PrincipalId(principal_id);
     let actor = auth.actor_context();
+    let actor_handle = auth.principal.handle.clone();
     let pid_c = pid.clone();
     let target_c = target.clone();
 
@@ -328,5 +365,12 @@ async fn remove_member(
         .await?;
 
     let closed = state.revocations.revoke_project_principal(&pid, &target);
+    tracing::info!(
+        project_id = %pid.0,
+        actor = %format!("@{actor_handle}"),
+        target_principal_id = %target.0,
+        closed_streams = closed,
+        "project member removed"
+    );
     Ok(Json(json!({ "removed": true, "closed_streams": closed })))
 }

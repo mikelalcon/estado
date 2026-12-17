@@ -64,9 +64,15 @@ impl ServerCertVerifier for Pinned {
         _ocsp: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if same(&fingerprint(end_entity), &self.fingerprint) {
+        let actual = fingerprint(end_entity);
+        if same(&actual, &self.fingerprint) {
             Ok(ServerCertVerified::assertion())
         } else {
+            tracing::warn!(
+                expected_fp_prefix = %discover::fp_prefix(&self.fingerprint),
+                actual_fp_prefix = %discover::fp_prefix(&actual),
+                "pinned TLS certificate fingerprint mismatch"
+            );
             Err(rustls::Error::General(
                 "the server's certificate does not match the pinned fingerprint".into(),
             ))

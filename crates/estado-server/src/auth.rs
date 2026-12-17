@@ -221,10 +221,15 @@ impl FromRequestParts<AppState> for AuthContext {
             .await?;
 
         let Some((credential, principal, server_role)) = found else {
+            tracing::warn!(transport = ?transport, "authentication rejected: invalid or expired credential");
             return Err(ApiError::Unauthorized(
                 "invalid, expired, or revoked credential".into(),
             ));
         };
+
+        if let Some(slot) = parts.extensions.get::<crate::logging::RequestActorSlot>() {
+            slot.set(format!("@{}", principal.handle));
+        }
 
         if credential.kind == CredentialKind::LocalAuto
             && state.config.mode != ServerMode::LocalSolo

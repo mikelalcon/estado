@@ -27,6 +27,11 @@ const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 /// Upper bound on SSE response headers (64 KiB).
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
+/// Strip any `?query` (or `#fragment`) suffix from an HTTP request path before logging.
+fn sanitize_log_path(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or(path)
+}
+
 // ---------------------------------------------------------------------------
 // Typed Errors
 // ---------------------------------------------------------------------------
@@ -616,6 +621,14 @@ impl V2Client {
         match self.request_json_once(method, path, token, body, idempotency_key) {
             Ok(res) => Ok(res),
             Err(err) if can_retry && err.is_transport() => {
+                let full_path = self.url.full_path(path);
+                tracing::warn!(
+                    method,
+                    path = sanitize_log_path(&full_path),
+                    host = %self.url.host,
+                    error = %err,
+                    "retrying HTTP request after transient transport failure"
+                );
                 std::thread::sleep(Duration::from_millis(120));
                 self.request_json_once(method, path, token, body, idempotency_key)
             }
@@ -631,8 +644,48 @@ impl V2Client {
         body: Option<&Value>,
         idempotency_key: Option<&str>,
     ) -> Result<(u16, Value), V2ClientError> {
+        let started = Instant::now();
         let full_path = self.url.full_path(path);
-        validate_v2_request(method, &full_path, token, idempotency_key)?;
+        let safe_path = sanitize_log_path(&full_path);
+        let result = self.request_json_once_inner(method, &full_path, token, body, idempotency_key);
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match &result {
+            Ok((status, _)) => {
+                tracing::debug!(
+                    method,
+                    path = safe_path,
+                    host = %self.url.host,
+                    scheme = %self.url.scheme,
+                    status = *status,
+                    latency_ms,
+                    "http request"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    method,
+                    path = safe_path,
+                    host = %self.url.host,
+                    scheme = %self.url.scheme,
+                    status = err.status(),
+                    latency_ms,
+                    error = %err,
+                    "http request failed"
+                );
+            }
+        }
+        result
+    }
+
+    fn request_json_once_inner(
+        &self,
+        method: &str,
+        full_path: &str,
+        token: Option<&str>,
+        body: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<(u16, Value), V2ClientError> {
+        validate_v2_request(method, full_path, token, idempotency_key)?;
 
         let mut stream = self.connect(self.read_timeout)?;
         let payload = body.map(|b| b.to_string());
@@ -712,8 +765,52 @@ impl V2Client {
         last_event_id: Option<&str>,
         read_timeout: Duration,
     ) -> Result<SseStream, V2ClientError> {
+        let started = Instant::now();
         let full_path = self.url.full_path(path);
-        validate_v2_request("GET", &full_path, token, None)?;
+        let safe_path = sanitize_log_path(&full_path);
+        let result = self.stream_sse_with_timeout_inner(
+            &full_path,
+            safe_path,
+            token,
+            last_event_id,
+            read_timeout,
+        );
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match &result {
+            Ok(_) => {
+                tracing::debug!(
+                    path = safe_path,
+                    host = %self.url.host,
+                    scheme = %self.url.scheme,
+                    has_last_event_id = last_event_id.is_some(),
+                    latency_ms,
+                    "sse stream connected"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = safe_path,
+                    host = %self.url.host,
+                    scheme = %self.url.scheme,
+                    status = err.status(),
+                    latency_ms,
+                    error = %err,
+                    "sse stream open failed"
+                );
+            }
+        }
+        result
+    }
+
+    fn stream_sse_with_timeout_inner(
+        &self,
+        full_path: &str,
+        safe_path: &str,
+        token: Option<&str>,
+        last_event_id: Option<&str>,
+        read_timeout: Duration,
+    ) -> Result<SseStream, V2ClientError> {
+        validate_v2_request("GET", full_path, token, None)?;
         if let Some(id) = last_event_id
             && id.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
         {
@@ -816,6 +913,7 @@ impl V2Client {
 
         Ok(SseStream {
             reader: body_reader,
+            path: safe_path.to_string(),
             last_event_id: last_event_id.map(String::from),
             pending_event: None,
             pending_id: None,
@@ -1169,6 +1267,7 @@ impl SseBodyReader {
 /// Live streaming SSE reader returned by [`V2Client::stream_sse`].
 pub struct SseStream {
     reader: SseBodyReader,
+    path: String,
     last_event_id: Option<String>,
     pending_event: Option<String>,
     pending_id: Option<String>,
@@ -1187,14 +1286,29 @@ impl SseStream {
             match self.reader.read_line(&mut line) {
                 Ok(0) => {
                     if let Some(frame) = self.flush_pending() {
+                        tracing::debug!(
+                            path = %self.path,
+                            event = %frame.event,
+                            id = frame.id.as_deref(),
+                            data_bytes = frame.data.len(),
+                            "sse frame"
+                        );
                         return Ok(SseItem::Frame(frame));
                     }
+                    tracing::debug!(path = %self.path, "sse stream closed");
                     return Ok(SseItem::Eof);
                 }
                 Ok(_) => {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if trimmed.is_empty() {
                         if let Some(frame) = self.flush_pending() {
+                            tracing::debug!(
+                                path = %self.path,
+                                event = %frame.event,
+                                id = frame.id.as_deref(),
+                                data_bytes = frame.data.len(),
+                                "sse frame"
+                            );
                             return Ok(SseItem::Frame(frame));
                         }
                         continue;
@@ -1230,9 +1344,11 @@ impl SseStream {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
+                    tracing::debug!(path = %self.path, "sse stream read timed out");
                     return Ok(SseItem::Timeout);
                 }
                 Err(e) => {
+                    tracing::warn!(path = %self.path, error = %e, "sse stream read error");
                     return Err(V2ClientError::Transport(format!("SSE read error: {e}")));
                 }
             }
@@ -1501,13 +1617,40 @@ impl ServerConfigStore {
         match fs::read_to_string(&self.path) {
             Ok(raw) => {
                 if raw.trim().is_empty() {
+                    tracing::debug!(path = %self.path.display(), count = 0, "loaded empty v2 servers config");
                     return Ok(ServersConfig::default());
                 }
-                serde_json::from_str(&raw)
-                    .map_err(|e| format!("parse {}: {e}", self.path.display()))
+                match serde_json::from_str::<ServersConfig>(&raw) {
+                    Ok(cfg) => {
+                        tracing::debug!(
+                            path = %self.path.display(),
+                            count = cfg.servers.len(),
+                            "loaded v2 servers config"
+                        );
+                        Ok(cfg)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %self.path.display(),
+                            error = %e,
+                            "corrupted v2 servers config"
+                        );
+                        Err(format!("parse {}: {e}", self.path.display()))
+                    }
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ServersConfig::default()),
-            Err(e) => Err(format!("read {}: {e}", self.path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                tracing::debug!(path = %self.path.display(), "v2 servers config not found");
+                Ok(ServersConfig::default())
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %e,
+                    "failed to read v2 servers config"
+                );
+                Err(format!("read {}: {e}", self.path.display()))
+            }
         }
     }
 
@@ -1589,6 +1732,11 @@ impl ServerConfigStore {
                 self.path.display()
             ));
         }
+        tracing::debug!(
+            path = %self.path.display(),
+            count = cfg.servers.len(),
+            "saved v2 servers config"
+        );
         Ok(())
     }
 }

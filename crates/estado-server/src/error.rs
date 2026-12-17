@@ -60,6 +60,32 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status_code();
+        match &self {
+            Self::Internal(detail) => {
+                tracing::error!(
+                    error_code = self.code(),
+                    status = status.as_u16(),
+                    error = %detail,
+                    "internal server error"
+                );
+            }
+            Self::Unauthorized(detail) => {
+                tracing::debug!(
+                    error_code = self.code(),
+                    status = status.as_u16(),
+                    error = %detail,
+                    "unauthorized api error"
+                );
+            }
+            _ => {
+                tracing::warn!(
+                    error_code = self.code(),
+                    status = status.as_u16(),
+                    error = %self,
+                    "api error"
+                );
+            }
+        }
         let body = json!({
             "error": {
                 "code": self.code(),

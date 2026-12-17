@@ -485,6 +485,12 @@ enum Cmd {
         /// Optional server display name included in `estado://pair` URLs.
         #[arg(long)]
         server_name: Option<String>,
+        /// Structured server log output format (`compact` or `json`).
+        #[arg(long, default_value = "compact")]
+        log_format: String,
+        /// Optional append-only log file path (tees structured logs to both stderr and this file).
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
     /// Launch interactive read-only Terminal TUI viewer (HTTP/SSE).
     Tui {
@@ -2788,7 +2794,10 @@ fn run(cli: Cli) -> CliResult<()> {
             lan,
             qr,
             server_name,
+            log_format,
+            log_file,
         } => {
+            init_server_tracing(&log_format, log_file.as_deref())?;
             let normalized_public_url = match public_url {
                 Some(raw) => {
                     let trimmed = raw.trim().trim_end_matches('/').to_string();
@@ -2966,13 +2975,23 @@ fn run(cli: Cli) -> CliResult<()> {
                         println!("First-time Admin setup URL (5m single-use): {url}");
                     }
 
+                    tracing::info!(
+                        mode = %mode,
+                        local_http_url = %http_url,
+                        lan_https_url = %primary_lan_url,
+                        public_url = ?normalized_public_url.as_ref().map(|(u, _)| u.as_str()),
+                        db = %db_path.display(),
+                        web_ui = %web_status,
+                        "estado server started (dual LAN)"
+                    );
                     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
                     tokio::spawn(async move {
                         wait_for_shutdown_signal().await;
                         let closed = revocations.shutdown_all();
                         workers.abort();
-                        eprintln!(
-                            "Shutting down Estado v2 server (closed {closed} live SSE stream(s))..."
+                        tracing::info!(
+                            closed_streams = closed,
+                            "shutting down estado server"
                         );
                         let _ = shutdown_tx.send(true);
                     });
@@ -3056,13 +3075,22 @@ fn run(cli: Cli) -> CliResult<()> {
                         println!("First-time Admin setup URL (5m single-use): {url}");
                     }
 
+                    tracing::info!(
+                        mode = %mode,
+                        bind_addr = %setup.bind_addr,
+                        primary_url = %primary_url,
+                        db = %db_path.display(),
+                        web_ui = %web_status,
+                        "estado server started (TLS)"
+                    );
                     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
                     tokio::spawn(async move {
                         wait_for_shutdown_signal().await;
                         let closed = revocations.shutdown_all();
                         workers.abort();
-                        eprintln!(
-                            "Shutting down Estado v2 server (closed {closed} live SSE stream(s))..."
+                        tracing::info!(
+                            closed_streams = closed,
+                            "shutting down estado server"
                         );
                         let _ = shutdown_tx.send(true);
                     });
@@ -3129,13 +3157,22 @@ fn run(cli: Cli) -> CliResult<()> {
                         println!("First-time Admin setup URL (5m single-use): {url}");
                     }
 
+                    tracing::info!(
+                        mode = %mode,
+                        local_http_url = %local_http_url,
+                        public_url = ?normalized_public_url.as_ref().map(|(u, _)| u.as_str()),
+                        db = %db_path.display(),
+                        web_ui = %web_status,
+                        "estado server started"
+                    );
                     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
                     tokio::spawn(async move {
                         wait_for_shutdown_signal().await;
                         let closed = revocations.shutdown_all();
                         workers.abort();
-                        eprintln!(
-                            "Shutting down Estado v2 server (closed {closed} live SSE stream(s))..."
+                        tracing::info!(
+                            closed_streams = closed,
+                            "shutting down estado server"
                         );
                         let _ = shutdown_tx.send(true);
                     });
@@ -3175,6 +3212,144 @@ fn run(cli: Cli) -> CliResult<()> {
             let auth = acquire_read_auth(&resolved, &opts)?;
             tui::run_tui(resolved, auth, refresh_secs, all)
         }
+    }
+}
+
+#[derive(Clone)]
+struct TeeLogWriter {
+    file: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+impl std::io::Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeLogWriter {
+    type Writer = TeeLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Enable client-side structured tracing to `stderr` for non-`serve` commands ONLY when
+/// `ESTADO_LOG` or `RUST_LOG` is explicitly set (keeps normal CLI / `--json` output clean).
+fn init_cli_tracing_if_requested() {
+    use tracing_subscriber::EnvFilter;
+
+    let Some(spec) = std::env::var("ESTADO_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("RUST_LOG")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+    else {
+        return;
+    };
+    let Ok(env_filter) = EnvFilter::try_new(&spec) else {
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .with_target(true)
+        .compact()
+        .try_init();
+}
+
+fn init_server_tracing(log_format: &str, log_file: Option<&Path>) -> CliResult<()> {
+    use tracing_subscriber::EnvFilter;
+
+    let default_directive = "estado_server=info,estado_cli=info,estado_storage_sqlite=info,estado_sync=info,estado_runner=info,warn";
+    let env_filter = std::env::var("ESTADO_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("RUST_LOG")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(|spec| EnvFilter::try_new(&spec).unwrap_or_else(|_| EnvFilter::new(default_directive)))
+        .unwrap_or_else(|| EnvFilter::new(default_directive));
+
+    let tee = if let Some(path) = log_file {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                CliError::msg(format!("create log dir '{}': {e}", parent.display()))
+            })?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| CliError::msg(format!("open --log-file '{}': {e}", path.display())))?;
+        Some(TeeLogWriter {
+            file: std::sync::Arc::new(std::sync::Mutex::new(file)),
+        })
+    } else {
+        None
+    };
+
+    match (log_format.trim().to_ascii_lowercase().as_str(), tee) {
+        ("compact", None) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(std::io::stderr)
+                .with_target(true)
+                .compact()
+                .try_init();
+            Ok(())
+        }
+        ("compact", Some(writer)) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(writer)
+                .with_ansi(false)
+                .with_target(true)
+                .compact()
+                .try_init();
+            Ok(())
+        }
+        ("json", None) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(std::io::stderr)
+                .with_target(true)
+                .json()
+                .try_init();
+            Ok(())
+        }
+        ("json", Some(writer)) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_writer(writer)
+                .with_ansi(false)
+                .with_target(true)
+                .json()
+                .try_init();
+            Ok(())
+        }
+        (other, _) => Err(CliError::msg(format!(
+            "invalid --log-format '{other}' (expected 'compact' or 'json')"
+        ))),
     }
 }
 
@@ -3351,9 +3526,13 @@ fn render_export_markdown(
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if !matches!(cli.cmd, Cmd::Serve { .. }) {
+        init_cli_tracing_if_requested();
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            tracing::error!(exit_code = err.code, error = %err.message, "command failed");
             eprintln!("estado: {}", err.message);
             ExitCode::from(err.code)
         }
@@ -3389,6 +3568,10 @@ mod cli_tests {
             "team",
             "--server-name",
             "studio-mac",
+            "--log-format",
+            "json",
+            "--log-file",
+            "/tmp/estado.log",
         ])
         .expect("serve flags should parse cleanly");
 
@@ -3401,6 +3584,8 @@ mod cli_tests {
                 lan,
                 tls,
                 server_name,
+                log_format,
+                log_file,
                 ..
             } => {
                 assert_eq!(bind.as_deref(), Some("127.0.0.1:7421"));
@@ -3410,6 +3595,8 @@ mod cli_tests {
                 assert!(lan);
                 assert!(!tls);
                 assert_eq!(server_name.as_deref(), Some("studio-mac"));
+                assert_eq!(log_format, "json");
+                assert_eq!(log_file, Some(PathBuf::from("/tmp/estado.log")));
             }
             _ => panic!("expected Cmd::Serve"),
         }

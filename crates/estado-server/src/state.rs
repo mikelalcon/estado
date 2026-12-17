@@ -175,7 +175,18 @@ impl AppState {
     pub fn new(storage: Arc<dyn Storage>, config: ServerConfig) -> Self {
         // Clear any pre-restart `listening`/`active` presence rows persisted in SQLite so
         // unreachable agents never appear connected after a server restart.
-        let _ = storage.reset_all_presence_offline();
+        match storage.reset_all_presence_offline() {
+            Ok(reset_count) if reset_count > 0 => {
+                tracing::info!(
+                    reset_count,
+                    "reset stale agent presence to offline on startup"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to reset stale agent presence on startup");
+            }
+        }
         Self {
             storage,
             revocations: Arc::new(RevocationRegistry::new()),

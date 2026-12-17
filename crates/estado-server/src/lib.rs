@@ -5,6 +5,7 @@ pub mod auth;
 pub mod creds;
 pub mod error;
 pub mod harness_store;
+pub mod logging;
 pub mod mdns;
 pub mod net;
 pub mod patrol_worker;

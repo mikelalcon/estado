@@ -151,6 +151,7 @@ pub fn open_pty_pair() -> RunnerResult<PtyPair> {
 
     if rc != 0 {
         let err = std::io::Error::last_os_error();
+        tracing::warn!(error = %err, "failed to allocate PTY pair");
         return Err(RunnerError::Pty(format!("openpty failed: {err}")));
     }
 
@@ -163,6 +164,7 @@ pub fn open_pty_pair() -> RunnerResult<PtyPair> {
         let _ = libc::fcntl(slave_raw, libc::F_SETFD, libc::FD_CLOEXEC);
     }
 
+    tracing::debug!("allocated PTY pair");
     Ok(PtyPair { master, slave })
 }
 
@@ -258,14 +260,28 @@ impl PtyWakeController {
                             let detected = self.detector.observe_output(&chunk, now);
                             match (prior, detected) {
                                 (None, Some(sig)) => {
+                                    tracing::debug!(
+                                        tool = %self.config.tool,
+                                        source = sig.source.as_str(),
+                                        "PTY approval prompt detected"
+                                    );
                                     self.awaiting_approval = Some(sig.clone());
                                     let _ = event_tx.send(PtyWakeEvent::ApprovalDetected(sig)).await;
                                 }
                                 (Some(prev), Some(sig)) if prev.summary != sig.summary => {
+                                    tracing::debug!(
+                                        tool = %self.config.tool,
+                                        source = sig.source.as_str(),
+                                        "PTY approval prompt updated"
+                                    );
                                     self.awaiting_approval = Some(sig.clone());
                                     let _ = event_tx.send(PtyWakeEvent::ApprovalDetected(sig)).await;
                                 }
                                 (Some(_), None) => {
+                                    tracing::debug!(
+                                        tool = %self.config.tool,
+                                        "PTY approval prompt cleared"
+                                    );
                                     self.awaiting_approval = None;
                                     let _ = event_tx.send(PtyWakeEvent::ApprovalCleared).await;
                                 }
@@ -308,10 +324,23 @@ impl PtyWakeController {
                         if msg.append_newline {
                             formatted.push('\n');
                         }
-                        pty_input_tx
+                        if pty_input_tx
                             .send(formatted.as_bytes().to_vec())
                             .await
-                            .map_err(|_| RunnerError::Pty("PTY input channel closed".into()))?;
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                tool = %self.config.tool,
+                                "PTY input channel closed while injecting wake message"
+                            );
+                            return Err(RunnerError::Pty("PTY input channel closed".into()));
+                        }
+                        tracing::debug!(
+                            tool = %self.config.tool,
+                            bytes = formatted.len(),
+                            pending_wakes = self.pending_wakes.len(),
+                            "injected PTY wake message"
+                        );
                         self.detector.last_output_at_ms = now;
                         let _ = event_tx.send(PtyWakeEvent::Injected(formatted)).await;
                     }

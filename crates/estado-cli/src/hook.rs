@@ -275,11 +275,22 @@ fn fetch_latest_event_seq(resolved: &ResolvedProject, sess: &AgentSessionFile) -
         "/v1/projects/{}/events?limit=1&order=desc",
         resolved.project_id
     );
-    let (_, val) = resolved
-        .server
-        .client
-        .request_json("GET", &path, Some(&sess.agent_token), None, None)
-        .ok()?;
+    let (_, val) =
+        match resolved
+            .server
+            .client
+            .request_json("GET", &path, Some(&sess.agent_token), None, None)
+        {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::warn!(
+                    project_id = %resolved.project_id,
+                    error = %err,
+                    "hook failed to fetch latest event seq"
+                );
+                return None;
+            }
+        };
     let arr = val.as_array()?;
     match arr.first() {
         Some(ev) => ev.get("seq").and_then(Value::as_i64),
@@ -441,13 +452,32 @@ fn send_telemetry(
         payload["approval_source"] = json!(source);
     }
     let path = format!("/v1/projects/{}/agents/me/telemetry", resolved.project_id);
-    let _ = resolved.server.client.request_json(
+    match resolved.server.client.request_json(
         "PUT",
         &path,
         Some(&sess.agent_token),
         Some(&payload),
         None,
-    );
+    ) {
+        Ok(_) => {
+            tracing::debug!(
+                project_id = %resolved.project_id,
+                handle = %sess.handle,
+                presence_state,
+                approval_source,
+                "hook updated agent telemetry"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                project_id = %resolved.project_id,
+                handle = %sess.handle,
+                presence_state,
+                error = %err,
+                "hook telemetry update failed"
+            );
+        }
+    }
 }
 
 fn mark_awaiting_approval(
@@ -529,6 +559,13 @@ fn handle_antigravity_pre_tool_use(input: &HookInput, opts: &GlobalOpts) {
     };
 
     if is_ask {
+        tracing::debug!(
+            agent = "agy",
+            event = "pre-tool-use",
+            project_id = %resolved.project_id,
+            decision = "approval_sent",
+            "hook handled"
+        );
         mark_awaiting_approval(
             &resolved,
             &session_path,
@@ -585,6 +622,14 @@ fn handle_antigravity_pre_tool_use(input: &HookInput, opts: &GlobalOpts) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let _ = cmd.spawn();
+    tracing::debug!(
+        agent = "agy",
+        event = "pre-tool-use",
+        project_id = %resolved.project_id,
+        decision = "watchdog_spawned",
+        watchdog_delay_ms,
+        "hook handled"
+    );
 }
 
 fn handle_approval_watchdog(extra: &[String]) {
@@ -693,6 +738,13 @@ pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
     let fallback_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let input = parse_input(&stdin_buf, &fallback_cwd);
     if input.is_subagent {
+        tracing::debug!(
+            agent = agent.tool_slug(),
+            event = event_raw,
+            decision = "skip",
+            reason = "subagent",
+            "hook invocation"
+        );
         return;
     }
 
@@ -709,12 +761,35 @@ pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
     match event {
         HookEvent::PermissionRequest => {
             let Ok(resolved) = resolve_project(&opts) else {
+                tracing::debug!(
+                    agent = agent.tool_slug(),
+                    event = event_raw,
+                    decision = "skip",
+                    reason = "no_project",
+                    "hook invocation"
+                );
                 return;
             };
             let Ok(Some((session_path, sess))) = find_agent_session(&resolved, &opts, None) else {
+                tracing::debug!(
+                    agent = agent.tool_slug(),
+                    event = event_raw,
+                    project_id = %resolved.project_id,
+                    decision = "skip",
+                    reason = "no_session",
+                    "hook invocation"
+                );
                 return;
             };
             let summary = extract_approval_summary(&input.raw_json);
+            tracing::debug!(
+                agent = agent.tool_slug(),
+                event = event_raw,
+                project_id = %resolved.project_id,
+                handle = %sess.handle,
+                decision = "approval_sent",
+                "hook invocation"
+            );
             mark_awaiting_approval(
                 &resolved,
                 &session_path,
@@ -738,6 +813,13 @@ pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
                 return;
             };
             clear_awaiting_if_needed(&resolved, &session_path, &sess, "active");
+            tracing::debug!(
+                agent = agent.tool_slug(),
+                event = event_raw,
+                project_id = %resolved.project_id,
+                decision = "skip",
+                "hook post-tool-use processed"
+            );
             return;
         }
         HookEvent::Prompt => {
@@ -751,6 +833,13 @@ pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
             record_turn_baseline(&session_path, &input.cwd, || {
                 fetch_latest_event_seq(&resolved, &sess)
             });
+            tracing::debug!(
+                agent = agent.tool_slug(),
+                event = event_raw,
+                project_id = %resolved.project_id,
+                decision = "baseline_recorded",
+                "hook invocation"
+            );
             return;
         }
         HookEvent::Stop => {
@@ -773,7 +862,24 @@ pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
                 is_stop_continuing(&input.raw_json),
                 || fetch_latest_event_seq(&resolved, &sess),
             ) {
+                tracing::debug!(
+                    agent = agent.tool_slug(),
+                    event = event_raw,
+                    project_id = %resolved.project_id,
+                    handle = %sess.handle,
+                    decision = "nudge",
+                    "hook invocation"
+                );
                 println!("{out}");
+            } else {
+                tracing::debug!(
+                    agent = agent.tool_slug(),
+                    event = event_raw,
+                    project_id = %resolved.project_id,
+                    handle = %sess.handle,
+                    decision = "skip",
+                    "hook invocation"
+                );
             }
             return;
         }
@@ -857,9 +963,23 @@ pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
                     .collect();
                 (done, total, active)
             }
-            Err(_) => (0, 0, Vec::new()),
+            Err(err) => {
+                tracing::warn!(
+                    project_id = %resolved.project_id,
+                    error = %err,
+                    "hook session-start failed to parse overview response"
+                );
+                (0, 0, Vec::new())
+            }
         },
-        Err(_) => (0, 0, Vec::new()),
+        Err(err) => {
+            tracing::warn!(
+                project_id = %resolved.project_id,
+                error = %err,
+                "hook session-start overview request failed"
+            );
+            (0, 0, Vec::new())
+        }
     };
 
     let open_q_count = match resolved.server.client.request_json(
@@ -876,8 +996,27 @@ pub fn run_hook(agent_raw: &str, event_raw: &str, extra: &[String]) {
                     .count()
             })
             .unwrap_or(0),
-        Err(_) => 0,
+        Err(err) => {
+            tracing::warn!(
+                project_id = %resolved.project_id,
+                error = %err,
+                "hook session-start open questions request failed"
+            );
+            0
+        }
     };
+
+    tracing::debug!(
+        agent = agent.tool_slug(),
+        event = event_raw,
+        project_id = %resolved.project_id,
+        handle = %session.handle,
+        decision = "context_injected",
+        done_count,
+        total_count,
+        open_q_count,
+        "hook invocation"
+    );
 
     let mut lines = vec![format!(
         "Estado project '{}' ({done_count}/{total_count} tasks done, {open_q_count} open questions). Connected as @{}.",

@@ -103,7 +103,13 @@ pub enum HookAction {
 /// - `PostToolUse`, `PostToolUseFailure`, and `Stop` emit `HookAction::ClearAwaitingApproval`.
 /// - Other events or malformed JSON return `None`.
 pub fn parse_claude_hook_event(stdin_json: &str) -> Option<HookAction> {
-    let v: Value = serde_json::from_str(stdin_json.trim()).ok()?;
+    let v: Value = match serde_json::from_str(stdin_json.trim()) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to parse claude hook JSON payload");
+            return None;
+        }
+    };
     let event = v
         .get("hook_event_name")
         .or_else(|| v.get("event"))
@@ -114,6 +120,11 @@ pub fn parse_claude_hook_event(stdin_json: &str) -> Option<HookAction> {
         "PermissionRequest" => {
             let summary = extract_permission_summary(&v)
                 .unwrap_or_else(|| "Claude Code requested tool permission".to_string());
+            tracing::debug!(
+                event,
+                action = "enter_awaiting_approval",
+                "parsed claude hook event"
+            );
             Some(HookAction::EnterAwaitingApproval(ApprovalPromptSignal {
                 summary: truncate_chars(&summary, 200),
                 source: ApprovalSource::HookExact,
@@ -135,14 +146,27 @@ pub fn parse_claude_hook_event(stdin_json: &str) -> Option<HookAction> {
                 .map(normalize_single_line)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Permission prompt awaiting owner approval".to_string());
+            tracing::debug!(
+                event,
+                notification_type = notif_type,
+                action = "enter_awaiting_approval",
+                "parsed claude hook event"
+            );
             Some(HookAction::EnterAwaitingApproval(ApprovalPromptSignal {
                 summary: truncate_chars(&summary, 200),
                 source: ApprovalSource::HookExact,
             }))
         }
-        "PostToolUse" | "PostToolUseFailure" | "Stop" => Some(HookAction::ClearAwaitingApproval {
-            reason: event.to_string(),
-        }),
+        "PostToolUse" | "PostToolUseFailure" | "Stop" => {
+            tracing::debug!(
+                event,
+                action = "clear_awaiting_approval",
+                "parsed claude hook event"
+            );
+            Some(HookAction::ClearAwaitingApproval {
+                reason: event.to_string(),
+            })
+        }
         _ => None,
     }
 }
@@ -241,6 +265,14 @@ pub fn format_compact_inbox_poll(items: &[InboxItem], max_chars: usize) -> Strin
         }
     }
 
+    tracing::debug!(
+        items = total,
+        blocking,
+        ready_fyi,
+        background,
+        output_chars = out.chars().count(),
+        "formatted compact inbox poll digest"
+    );
     out
 }
 

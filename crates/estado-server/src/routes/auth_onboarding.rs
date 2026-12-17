@@ -291,6 +291,11 @@ fn apply_invite_to_new_principal(
 ) -> ApiResult<ServerRole> {
     if let Err(_e) = store.consume_invite(&invite.id, &principal.id, now_ms) {
         let _ = store.set_principal_active(&principal.id, false);
+        tracing::warn!(
+            invite_id = %invite.id,
+            reason = "already_consumed_or_expired",
+            "invite consumption failed"
+        );
         return Err(ApiError::Unauthorized(
             "invite already consumed or expired".into(),
         ));
@@ -397,6 +402,7 @@ async fn local_bootstrap(
         .blocking(|store| count_human_principals(store.as_ref()))
         .await?;
     if existing_humans > 0 {
+        tracing::warn!(reason = "already_bootstrapped", "local bootstrap rejected");
         return Err(ApiError::Forbidden(
             "local bootstrap is disabled after initial setup".into(),
         ));
@@ -414,21 +420,25 @@ async fn local_bootstrap(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let Some((expected, expires_at_ms)) = guard.as_ref() else {
+            tracing::warn!(reason = "no_staged_secret", "local bootstrap rejected");
             return Err(ApiError::Forbidden(
                 "local bootstrap requires a staged bootstrap secret".into(),
             ));
         };
         if now_ms > *expires_at_ms {
             *guard = None;
+            tracing::warn!(reason = "expired_secret", "local bootstrap rejected");
             return Err(ApiError::Forbidden("bootstrap secret expired".into()));
         }
         let Some(provided) = req.secret.as_deref() else {
+            tracing::warn!(reason = "missing_secret", "local bootstrap rejected");
             return Err(ApiError::Forbidden("bootstrap secret required".into()));
         };
         let hashed = hash_token(provided);
         let matches_raw = constant_time_eq(provided.as_bytes(), expected);
         let matches_hash = constant_time_eq(&hashed, expected);
         if !matches_raw && !matches_hash {
+            tracing::warn!(reason = "invalid_secret", "local bootstrap rejected");
             return Err(ApiError::Forbidden("invalid bootstrap secret".into()));
         }
         provided.to_string()
@@ -460,18 +470,21 @@ async fn local_bootstrap(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let Some((expected, expires_at_ms)) = guard.as_ref() else {
+            tracing::warn!(reason = "no_staged_secret", "local bootstrap rejected");
             return Err(ApiError::Forbidden(
                 "local bootstrap requires a staged bootstrap secret".into(),
             ));
         };
         if now_ms > *expires_at_ms {
             *guard = None;
+            tracing::warn!(reason = "expired_secret", "local bootstrap rejected");
             return Err(ApiError::Forbidden("bootstrap secret expired".into()));
         }
         let hashed = hash_token(&provided_secret);
         let matches_raw = constant_time_eq(provided_secret.as_bytes(), expected);
         let matches_hash = constant_time_eq(&hashed, expected);
         if !matches_raw && !matches_hash {
+            tracing::warn!(reason = "invalid_secret", "local bootstrap rejected");
             return Err(ApiError::Forbidden("invalid bootstrap secret".into()));
         }
         *guard = None;
@@ -499,6 +512,7 @@ async fn local_bootstrap(
         .blocking(move |store| {
             let existing_humans = count_human_principals(store.as_ref())?;
             if existing_humans > 0 {
+                tracing::warn!(reason = "already_bootstrapped", "local bootstrap rejected");
                 return Err(ApiError::Forbidden(
                     "local bootstrap is disabled after initial setup".into(),
                 ));
@@ -537,6 +551,15 @@ async fn local_bootstrap(
             Ok((principal, server_role, credential, raw_token))
         })
         .await?;
+
+    tracing::info!(
+        actor = %format!("@{}", principal.handle),
+        principal_id = %principal.id.0,
+        server_role = ?server_role,
+        credential_id = %credential.id,
+        mode = ?state.config.mode,
+        "bootstrap admin created"
+    );
 
     let headers = session_cookie_headers(&raw_token, cookie_max_age, state.config.secure_cookies);
     Ok((
@@ -606,6 +629,8 @@ async fn create_pairing_code(
         )
     };
     let qr_svg = render_qr_svg(&pair_url)?;
+    let actor_handle = auth.principal.handle.clone();
+    let principal_id_log = auth.principal.id.0.clone();
 
     state
         .blocking(move |store| {
@@ -620,6 +645,14 @@ async fn create_pairing_code(
             Ok(())
         })
         .await?;
+
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        principal_id = %principal_id_log,
+        lan_tls_enabled,
+        public_https_enabled,
+        "mobile pairing code minted"
+    );
 
     Ok((
         StatusCode::CREATED,
@@ -667,12 +700,22 @@ async fn exchange_pairing_code(
             let Some((principal_id, saved_device_name)) =
                 store.consume_pairing_code(&code_hash, now_ms)?
             else {
+                tracing::warn!(
+                    reason = "invalid_or_expired",
+                    "mobile pairing code exchange rejected"
+                );
                 return Err(ApiError::Unauthorized(
                     "invalid, expired, or already-used pairing code".into(),
                 ));
             };
             let principal = store.get_principal(&principal_id)?;
             if !principal.active {
+                tracing::warn!(
+                    actor = %format!("@{}", principal.handle),
+                    principal_id = %principal.id.0,
+                    reason = "principal_inactive",
+                    "mobile pairing code exchange rejected"
+                );
                 return Err(ApiError::Forbidden("principal is inactive".into()));
             }
             let name = override_name
@@ -690,6 +733,13 @@ async fn exchange_pairing_code(
             Ok((principal, credential, token))
         })
         .await?;
+
+    tracing::info!(
+        actor = %format!("@{}", principal.handle),
+        principal_id = %principal.id.0,
+        credential_id = %credential.id,
+        "mobile pairing code redeemed"
+    );
 
     Ok(Json(CredentialTokenResponse {
         principal,
@@ -762,6 +812,7 @@ async fn create_invite(
         url_encode(&invite_token)
     );
     let created_by = auth.principal.id.clone();
+    let actor_handle = auth.principal.handle.clone();
     let server_role = req.server_role;
     let email_hint = req.email_hint;
 
@@ -782,6 +833,15 @@ async fn create_invite(
             })?)
         })
         .await?;
+
+    tracing::info!(
+        invite_id = %invite.id,
+        server_role = ?invite.server_role,
+        project_id = ?invite.project_id.as_ref().map(|p| p.0.as_str()),
+        project_role = ?invite.project_role,
+        actor = %format!("@{actor_handle}"),
+        "invite created"
+    );
 
     Ok((
         StatusCode::CREATED,
@@ -853,9 +913,10 @@ async fn accept_invite(
     let req_handle = req.handle;
     let req_display_name = req.display_name;
 
-    let (principal, server_role, credential, token) = state
+    let (invite_id, invite_project_id, principal, server_role, credential, token) = state
         .blocking(move |store| {
             let Some(invite) = store.get_invite_by_hash(&token_hash, now_ms)? else {
+                tracing::warn!(reason = "invalid_or_expired", "invite redemption rejected");
                 return Err(ApiError::Unauthorized(
                     "invalid, expired, or already-used invite".into(),
                 ));
@@ -868,6 +929,11 @@ async fn accept_invite(
                 })?;
             let handle = validate_human_handle(&raw_handle)?;
             if store.get_principal_by_handle(&handle)?.is_some() {
+                tracing::warn!(
+                    invite_id = %invite.id,
+                    reason = "handle_taken",
+                    "invite redemption rejected"
+                );
                 return Err(ApiError::Conflict(format!(
                     "handle @{handle} is already taken"
                 )));
@@ -895,9 +961,25 @@ async fn accept_invite(
                 WEB_SESSION_TTL,
                 now_ms,
             )?;
-            Ok((principal, server_role, credential, token))
+            Ok((
+                invite.id,
+                invite.project_id,
+                principal,
+                server_role,
+                credential,
+                token,
+            ))
         })
         .await?;
+
+    tracing::info!(
+        invite_id = %invite_id,
+        actor = %format!("@{}", principal.handle),
+        principal_id = %principal.id.0,
+        server_role = ?server_role,
+        project_id = ?invite_project_id.as_ref().map(|p| p.0.as_str()),
+        "invite redeemed"
+    );
 
     let headers =
         session_cookie_headers(&token, WEB_SESSION_IDLE_SECS, state.config.secure_cookies);
@@ -963,6 +1045,11 @@ async fn device_start(
         Some("agent_spawner") => "agent_spawner".to_string(),
         Some("human_step_up") => "human_step_up".to_string(),
         Some(other) => {
+            tracing::warn!(
+                grant_kind = %other,
+                reason = "invalid_grant_kind",
+                "device authorization start rejected"
+            );
             return Err(ApiError::BadRequest(format!(
                 "invalid grant_kind {other:?}; expected agent_spawner, human_step_up, or user_device"
             )));
@@ -992,6 +1079,7 @@ async fn device_start(
     let expires_at_ms = now_ms.saturating_add(DEVICE_CODE_TTL_SECS * 1000);
     let user_code_c = user_code.clone();
     let grant_kind_c = grant_kind.clone();
+    let client_name_log = client_name.clone();
 
     state
         .blocking(move |store| {
@@ -1009,6 +1097,12 @@ async fn device_start(
             Ok(())
         })
         .await?;
+
+    tracing::info!(
+        grant_kind = %grant_kind,
+        client_name = %client_name_log,
+        "device authorization started"
+    );
 
     let verification_uri = format!(
         "{}/device",
@@ -1121,6 +1215,8 @@ async fn device_approve(
         })
         .transpose()?;
     let now_ms = clock::now_ms();
+    let actor_handle = auth.principal.handle.clone();
+    let actor_handle_c = actor_handle.clone();
 
     let rec = state
         .blocking(move |store| {
@@ -1131,10 +1227,34 @@ async fn device_approve(
             store
                 .decide_device_code(&user_code, &auth.principal.id, approve, now_ms)?
                 .ok_or_else(|| {
+                    tracing::warn!(
+                        actor = %format!("@{actor_handle_c}"),
+                        approve,
+                        reason = "not_found_or_decided",
+                        "device authorization decision rejected"
+                    );
                     ApiError::NotFound("device code not found, expired, or already decided".into())
                 })
         })
         .await?;
+
+    if approve {
+        tracing::info!(
+            actor = %format!("@{actor_handle}"),
+            grant_kind = %rec.grant_kind,
+            client_name = %rec.client_name,
+            status = ?rec.status,
+            "device authorization approved"
+        );
+    } else {
+        tracing::info!(
+            actor = %format!("@{actor_handle}"),
+            grant_kind = %rec.grant_kind,
+            client_name = %rec.client_name,
+            status = ?rec.status,
+            "device authorization denied"
+        );
+    }
 
     Ok(Json(DeviceApproveResponse {
         status: rec.status,
@@ -1161,6 +1281,10 @@ async fn device_poll(
     let outcome = state
         .blocking(move |store| {
             let Some((rec, status)) = store.poll_device_code(&device_code_hash, now_ms)? else {
+                tracing::warn!(
+                    reason = "unknown_device_code",
+                    "device authorization poll rejected"
+                );
                 return Err(ApiError::NotFound("unknown device_code".into()));
             };
             match status {
@@ -1171,43 +1295,84 @@ async fn device_poll(
                         "interval": rec.interval_secs,
                     }),
                 )),
-                DeviceCodeStatus::Denied => Ok((
-                    StatusCode::FORBIDDEN,
-                    json!({
-                        "status": "access_denied",
-                    }),
-                )),
-                DeviceCodeStatus::Expired => Ok((
-                    StatusCode::GONE,
-                    json!({
-                        "status": "expired_token",
-                    }),
-                )),
-                DeviceCodeStatus::Consumed => Ok((
-                    StatusCode::BAD_REQUEST,
-                    json!({
-                        "status": "already_consumed",
-                    }),
-                )),
+                DeviceCodeStatus::Denied => {
+                    tracing::warn!(
+                        grant_kind = %rec.grant_kind,
+                        client_name = %rec.client_name,
+                        status = "denied",
+                        "device authorization poll rejected"
+                    );
+                    Ok((
+                        StatusCode::FORBIDDEN,
+                        json!({
+                            "status": "access_denied",
+                        }),
+                    ))
+                }
+                DeviceCodeStatus::Expired => {
+                    tracing::warn!(
+                        grant_kind = %rec.grant_kind,
+                        client_name = %rec.client_name,
+                        status = "expired",
+                        "device authorization poll rejected"
+                    );
+                    Ok((
+                        StatusCode::GONE,
+                        json!({
+                            "status": "expired_token",
+                        }),
+                    ))
+                }
+                DeviceCodeStatus::Consumed => {
+                    tracing::warn!(
+                        grant_kind = %rec.grant_kind,
+                        client_name = %rec.client_name,
+                        status = "consumed",
+                        "device authorization poll rejected"
+                    );
+                    Ok((
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "status": "already_consumed",
+                        }),
+                    ))
+                }
                 DeviceCodeStatus::Approved => {
                     let Some(consumed) =
                         store.consume_approved_device_code(&device_code_hash, now_ms)?
                     else {
+                        tracing::warn!(
+                            grant_kind = %rec.grant_kind,
+                            reason = "already_consumed",
+                            "device authorization exchange rejected"
+                        );
                         return Ok((
                             StatusCode::BAD_REQUEST,
                             json!({ "status": "already_consumed" }),
                         ));
                     };
                     let Some(pid) = consumed.principal_id else {
+                        tracing::error!(
+                            grant_kind = %consumed.grant_kind,
+                            "approved device code missing principal_id"
+                        );
                         return Err(ApiError::Internal(
                             "approved device code missing principal_id".into(),
                         ));
                     };
                     let principal = store.get_principal(&pid)?;
                     if !principal.active {
+                        tracing::warn!(
+                            actor = %format!("@{}", principal.handle),
+                            principal_id = %principal.id.0,
+                            grant_kind = %consumed.grant_kind,
+                            reason = "principal_inactive",
+                            "device authorization exchange rejected"
+                        );
                         return Err(ApiError::Forbidden("principal is inactive".into()));
                     }
                     let grant_kind = consumed.grant_kind.clone();
+                    let client_name_log = consumed.client_name.clone();
                     let (credential, token) = match grant_kind.as_str() {
                         "agent_spawner" => {
                             let minted = mint_spawner_token();
@@ -1268,6 +1433,15 @@ async fn device_poll(
                             )?
                         }
                     };
+                    tracing::info!(
+                        actor = %format!("@{}", principal.handle),
+                        principal_id = %principal.id.0,
+                        grant_kind = %grant_kind,
+                        credential_id = %credential.id,
+                        credential_kind = ?credential.kind,
+                        client_name = %client_name_log,
+                        "device authorization exchanged for credential"
+                    );
                     Ok((
                         StatusCode::OK,
                         json!({
@@ -1327,7 +1501,9 @@ async fn oauth_start(
 
     let now_ms = clock::now_ms();
     let invite_token = query.invite_token.filter(|s| !s.trim().is_empty());
+    let has_invite = invite_token.is_some();
     let link_principal_id = opt_auth.map(|a| a.principal.id);
+    let is_link = link_principal_id.is_some();
     let redirect_to = query.redirect_to;
 
     let (oauth_state, state_hash) = mint_opaque_secret(24);
@@ -1346,6 +1522,11 @@ async fn oauth_start(
             let invite_id = if let Some(raw_inv) = invite_token {
                 let h = hash_token(raw_inv.trim());
                 let Some(inv) = store.get_invite_by_hash(&h, now_ms)? else {
+                    tracing::warn!(
+                        provider = %provider_c,
+                        reason = "invalid_invite_token",
+                        "oauth start rejected"
+                    );
                     return Err(ApiError::Unauthorized(
                         "invalid, expired, or already-used invite_token".into(),
                     ));
@@ -1369,6 +1550,13 @@ async fn oauth_start(
             Ok(())
         })
         .await?;
+
+    tracing::debug!(
+        provider = %provider,
+        has_invite,
+        is_link,
+        "oauth authorization started"
+    );
 
     let redirect_uri = format!(
         "{}/v1/auth/oauth/{provider}/callback",
@@ -1448,17 +1636,29 @@ async fn handle_oauth_callback(
 
     let now_ms = clock::now_ms();
     let state_hash = hash_token(params.state.trim());
+    let provider_state_log = provider.clone();
     let rec = state
         .blocking(move |store| {
             store
                 .consume_oauth_state(&state_hash, now_ms)?
                 .ok_or_else(|| {
+                    tracing::warn!(
+                        provider = %provider_state_log,
+                        reason = "invalid_or_expired_state",
+                        "oauth callback rejected"
+                    );
                     ApiError::Unauthorized("invalid, expired, or replayed oauth state".into())
                 })
         })
         .await?;
 
     if rec.provider != provider {
+        tracing::warn!(
+            provider = %provider,
+            expected_provider = %rec.provider,
+            reason = "provider_mismatch",
+            "oauth callback rejected"
+        );
         return Err(ApiError::Unauthorized(
             "oauth state provider mismatch".into(),
         ));
@@ -1468,7 +1668,7 @@ async fn handle_oauth_callback(
         "{}/v1/auth/oauth/{provider}/callback",
         state.config.public_base_url.trim_end_matches('/')
     );
-    let profile = state
+    let profile = match state
         .oauth_client
         .exchange_code(
             &provider,
@@ -1478,11 +1678,24 @@ async fn handle_oauth_callback(
             &redirect_uri,
             rec.nonce.as_deref(),
         )
-        .await?;
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!(
+                provider = %provider,
+                error = %err,
+                "oauth code exchange failed"
+            );
+            return Err(err);
+        }
+    };
 
     let redirect_to = rec.redirect_to.clone();
     let link_pid = rec.link_principal_id;
+    let is_link = link_pid.is_some();
     let invite_id = rec.invite_id;
+    let provider_log = provider.clone();
 
     let (principal, server_role, credential, token) = state
         .blocking(move |store| {
@@ -1491,6 +1704,12 @@ async fn handle_oauth_callback(
                     store.find_principal_by_external(&provider, &profile.external_user_id)?
                 {
                     if existing_owner.id != pid {
+                        tracing::warn!(
+                            provider = %provider,
+                            principal_id = %pid.0,
+                            reason = "already_linked",
+                            "oauth callback rejected"
+                        );
                         return Err(ApiError::Conflict(
                             "external identity is already linked to another principal".into(),
                         ));
@@ -1507,6 +1726,12 @@ async fn handle_oauth_callback(
                 }
                 let p = store.get_principal(&pid)?;
                 if !p.active {
+                    tracing::warn!(
+                        provider = %provider,
+                        principal_id = %p.id.0,
+                        reason = "principal_inactive",
+                        "oauth callback rejected"
+                    );
                     return Err(ApiError::Forbidden("principal is inactive".into()));
                 }
                 p
@@ -1514,6 +1739,12 @@ async fn handle_oauth_callback(
                 store.find_principal_by_external(&provider, &profile.external_user_id)?
             {
                 if !existing.active {
+                    tracing::warn!(
+                        provider = %provider,
+                        principal_id = %existing.id.0,
+                        reason = "principal_inactive",
+                        "oauth callback rejected"
+                    );
                     return Err(ApiError::Forbidden("principal is inactive".into()));
                 }
                 existing
@@ -1521,14 +1752,31 @@ async fn handle_oauth_callback(
                 let existing_humans = count_human_principals(store.as_ref())?;
                 let is_first_human = existing_humans == 0;
                 if !is_first_human && invite_id.is_none() {
+                    tracing::warn!(
+                        provider = %provider,
+                        reason = "invite_required",
+                        "oauth callback rejected"
+                    );
                     return Err(ApiError::Forbidden("invite required".into()));
                 }
 
                 let invite = if let Some(ref inv_id) = invite_id {
                     let Some(inv) = store.get_invite_by_id(inv_id)? else {
+                        tracing::warn!(
+                            provider = %provider,
+                            invite_id = %inv_id,
+                            reason = "invite_not_found",
+                            "oauth callback rejected"
+                        );
                         return Err(ApiError::Unauthorized("invite not found".into()));
                     };
                     if inv.consumed_at_ms.is_some() || inv.expires_at_ms <= now_ms {
+                        tracing::warn!(
+                            provider = %provider,
+                            invite_id = %inv.id,
+                            reason = "invite_expired_or_consumed",
+                            "oauth callback rejected"
+                        );
                         return Err(ApiError::Unauthorized(
                             "invite already consumed or expired".into(),
                         ));
@@ -1601,6 +1849,16 @@ async fn handle_oauth_callback(
             Ok((principal, server_role, credential, token))
         })
         .await?;
+
+    tracing::info!(
+        provider = %provider_log,
+        actor = %format!("@{}", principal.handle),
+        principal_id = %principal.id.0,
+        credential_id = %credential.id,
+        server_role = ?server_role,
+        is_link,
+        "oauth callback succeeded"
+    );
 
     let headers =
         session_cookie_headers(&token, WEB_SESSION_IDLE_SECS, state.config.secure_cookies);
@@ -1716,6 +1974,10 @@ async fn passkey_register_start(
         let invite = state
             .blocking(move |store| {
                 store.get_invite_by_hash(&h, now_ms)?.ok_or_else(|| {
+                    tracing::warn!(
+                        reason = "invalid_invite_token",
+                        "passkey registration start rejected"
+                    );
                     ApiError::Unauthorized("invalid, expired, or already-used invite_token".into())
                 })
             })
@@ -1813,16 +2075,25 @@ async fn passkey_register_finish(
         map.remove(&req.challenge)
     };
     let Some(entry) = entry else {
+        tracing::warn!(
+            reason = "invalid_or_expired_challenge",
+            "passkey registration rejected"
+        );
         return Err(ApiError::Unauthorized(
             "invalid, expired, or already-used passkey challenge".into(),
         ));
     };
     if !entry.is_registration {
+        tracing::warn!(
+            reason = "wrong_challenge_type",
+            "passkey registration rejected"
+        );
         return Err(ApiError::Unauthorized(
             "challenge was not issued for registration".into(),
         ));
     }
     if req.origin != state.config.webauthn_rp_origin {
+        tracing::warn!(reason = "origin_mismatch", "passkey registration rejected");
         return Err(ApiError::Unauthorized(format!(
             "origin mismatch: expected {}",
             state.config.webauthn_rp_origin
@@ -1831,6 +2102,7 @@ async fn passkey_register_finish(
     if let Some(ref rp) = req.rp_id
         && rp != &state.config.webauthn_rp_id
     {
+        tracing::warn!(reason = "rp_id_mismatch", "passkey registration rejected");
         return Err(ApiError::Unauthorized(format!(
             "rp_id mismatch: expected {}",
             state.config.webauthn_rp_id
@@ -1871,15 +2143,25 @@ async fn passkey_register_finish(
     let req_handle = req.handle;
     let req_display = req.display_name;
 
-    state
+    let principal_id = state
         .blocking(move |store| {
             let principal_id = if let Some(pid) = entry.principal_id {
                 pid
             } else if let Some(inv_id) = entry.invite_id {
                 let Some(invite) = store.get_invite_by_id(&inv_id)? else {
+                    tracing::warn!(
+                        invite_id = %inv_id,
+                        reason = "invite_not_found",
+                        "passkey registration rejected"
+                    );
                     return Err(ApiError::Unauthorized("invite not found".into()));
                 };
                 if invite.consumed_at_ms.is_some() || invite.expires_at_ms <= now_ms {
+                    tracing::warn!(
+                        invite_id = %invite.id,
+                        reason = "invite_expired_or_consumed",
+                        "passkey registration rejected"
+                    );
                     return Err(ApiError::Unauthorized(
                         "invite already consumed or expired".into(),
                     ));
@@ -1893,6 +2175,11 @@ async fn passkey_register_finish(
                     })?;
                 let handle = validate_human_handle(&raw_handle)?;
                 if store.get_principal_by_handle(&handle)?.is_some() {
+                    tracing::warn!(
+                        invite_id = %invite.id,
+                        reason = "handle_taken",
+                        "passkey registration rejected"
+                    );
                     return Err(ApiError::Conflict(format!(
                         "handle @{handle} is already taken"
                     )));
@@ -1917,16 +2204,22 @@ async fn passkey_register_finish(
 
             store.insert_passkey(PasskeyCredential {
                 credential_id,
-                principal_id,
+                principal_id: principal_id.clone(),
                 name: name_c,
                 passkey_json,
                 sign_count,
                 created_at_ms: now_ms,
                 last_used_at_ms: None,
             })?;
-            Ok(())
+            Ok(principal_id)
         })
         .await?;
+
+    tracing::info!(
+        principal_id = %principal_id.0,
+        passkey_name = %name,
+        "passkey registered"
+    );
 
     Ok((
         StatusCode::CREATED,
@@ -2036,16 +2329,28 @@ async fn passkey_login_finish(
         map.remove(&req.challenge)
     };
     let Some(entry) = entry else {
+        tracing::warn!(
+            reason = "invalid_or_expired_challenge",
+            "passkey authentication rejected"
+        );
         return Err(ApiError::Unauthorized(
             "invalid, expired, or already-used passkey challenge".into(),
         ));
     };
     if entry.is_registration {
+        tracing::warn!(
+            reason = "wrong_challenge_type",
+            "passkey authentication rejected"
+        );
         return Err(ApiError::Unauthorized(
             "challenge was not issued for login".into(),
         ));
     }
     if req.origin != state.config.webauthn_rp_origin {
+        tracing::warn!(
+            reason = "origin_mismatch",
+            "passkey authentication rejected"
+        );
         return Err(ApiError::Unauthorized(format!(
             "origin mismatch: expected {}",
             state.config.webauthn_rp_origin
@@ -2054,6 +2359,7 @@ async fn passkey_login_finish(
     if let Some(ref rp) = req.rp_id
         && rp != &state.config.webauthn_rp_id
     {
+        tracing::warn!(reason = "rp_id_mismatch", "passkey authentication rejected");
         return Err(ApiError::Unauthorized(format!(
             "rp_id mismatch: expected {}",
             state.config.webauthn_rp_id
@@ -2074,29 +2380,69 @@ async fn passkey_login_finish(
     let (principal, credential, token) = state
         .blocking(move |store| {
             let Some(passkey) = store.get_passkey(&credential_id)? else {
+                tracing::warn!(
+                    reason = "unknown_credential",
+                    "passkey authentication rejected"
+                );
                 return Err(ApiError::Unauthorized("unknown passkey credential".into()));
             };
             if let Some(expected_pid) = entry.principal_id
                 && passkey.principal_id != expected_pid
             {
+                tracing::warn!(
+                    principal_id = %passkey.principal_id.0,
+                    reason = "principal_mismatch",
+                    "passkey authentication rejected"
+                );
                 return Err(ApiError::Unauthorized(
                     "passkey does not belong to requested principal".into(),
                 ));
             }
-            let stored: StoredPasskeyData = serde_json::from_str(&passkey.passkey_json)
-                .map_err(|e| ApiError::Internal(format!("corrupt passkey metadata: {e}")))?;
+            let stored: StoredPasskeyData =
+                serde_json::from_str(&passkey.passkey_json).map_err(|e| {
+                    tracing::error!(
+                        principal_id = %passkey.principal_id.0,
+                        error = %e,
+                        "corrupt passkey metadata"
+                    );
+                    ApiError::Internal(format!("corrupt passkey metadata: {e}"))
+                })?;
             if stored.rp_id != expected_rp_id {
+                tracing::warn!(
+                    principal_id = %passkey.principal_id.0,
+                    reason = "stored_rp_id_mismatch",
+                    "passkey authentication rejected"
+                );
                 return Err(ApiError::Unauthorized("passkey rp_id mismatch".into()));
             }
             let pk_bytes = URL_SAFE_NO_PAD
                 .decode(&stored.public_key_b64)
-                .map_err(|e| ApiError::Internal(format!("corrupt passkey public key: {e}")))?;
+                .map_err(|e| {
+                    tracing::error!(
+                        principal_id = %passkey.principal_id.0,
+                        error = %e,
+                        "corrupt passkey public key"
+                    );
+                    ApiError::Internal(format!("corrupt passkey public key: {e}"))
+                })?;
             let verifier = UnparsedPublicKey::new(&ED25519, &pk_bytes);
-            verifier
-                .verify(&signed_payload, &signature)
-                .map_err(|_| ApiError::Unauthorized("invalid passkey signature".into()))?;
+            if verifier.verify(&signed_payload, &signature).is_err() {
+                tracing::warn!(
+                    principal_id = %passkey.principal_id.0,
+                    reason = "invalid_signature",
+                    "passkey authentication rejected"
+                );
+                return Err(ApiError::Unauthorized("invalid passkey signature".into()));
+            }
 
             if new_sign_count <= passkey.sign_count {
+                tracing::warn!(
+                    principal_id = %passkey.principal_id.0,
+                    stored_sign_count = passkey.sign_count,
+                    provided_sign_count = new_sign_count,
+                    reason = "sign_count_rollback",
+                    "passkey authentication rejected"
+                );
                 return Err(ApiError::Unauthorized(
                     "passkey sign_count must strictly increase (cloned authenticator rejected)"
                         .into(),
@@ -2106,6 +2452,12 @@ async fn passkey_login_finish(
 
             let principal = store.get_principal(&passkey.principal_id)?;
             if !principal.active {
+                tracing::warn!(
+                    actor = %format!("@{}", principal.handle),
+                    principal_id = %principal.id.0,
+                    reason = "principal_inactive",
+                    "passkey authentication rejected"
+                );
                 return Err(ApiError::Forbidden("principal is inactive".into()));
             }
             let (credential, token) = mint_human_credential(
@@ -2120,6 +2472,14 @@ async fn passkey_login_finish(
             Ok((principal, credential, token))
         })
         .await?;
+
+    tracing::info!(
+        actor = %format!("@{}", principal.handle),
+        principal_id = %principal.id.0,
+        credential_id = %credential.id,
+        sign_count = new_sign_count,
+        "passkey authentication succeeded"
+    );
 
     let headers =
         session_cookie_headers(&token, WEB_SESSION_IDLE_SECS, state.config.secure_cookies);
@@ -2175,6 +2535,9 @@ async fn delete_passkey(
     let cred_id = URL_SAFE_NO_PAD
         .decode(credential_id_b64.trim())
         .map_err(|_| ApiError::BadRequest("invalid base64url credential_id_b64".into()))?;
+    let actor_handle = auth.principal.handle.clone();
+    let actor_handle_c = actor_handle.clone();
+    let principal_id_log = auth.principal.id.0.clone();
 
     let deleted = state
         .blocking(move |store| {
@@ -2183,6 +2546,11 @@ async fn delete_passkey(
                 return Err(ApiError::NotFound("passkey not found".into()));
             };
             if existing.principal_id != auth.principal.id {
+                tracing::warn!(
+                    actor = %format!("@{actor_handle_c}"),
+                    reason = "not_owner",
+                    "passkey deletion rejected"
+                );
                 return Err(ApiError::Forbidden(
                     "cannot delete another principal's passkey".into(),
                 ));
@@ -2190,6 +2558,13 @@ async fn delete_passkey(
             Ok(store.delete_passkey(&cred_id)?)
         })
         .await?;
+
+    tracing::info!(
+        actor = %format!("@{actor_handle}"),
+        principal_id = %principal_id_log,
+        deleted,
+        "passkey deleted"
+    );
 
     Ok(Json(json!({
         "deleted": deleted,

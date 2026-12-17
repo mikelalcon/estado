@@ -355,6 +355,11 @@ pub fn resolve_server(
             c.tls_fingerprint.as_deref(),
             c.allow_insecure_http,
         )?;
+        tracing::debug!(
+            source = "container_env",
+            server_url = %client.canonical_url(),
+            "resolved server"
+        );
         return Ok(ResolvedServer {
             server_url: client.canonical_url(),
             enroll_token: None,
@@ -379,18 +384,32 @@ pub fn resolve_server(
 
     if let Some(wanted) = spec {
         if let Some(entry) = cfg.get_by_alias_or_url(wanted) {
+            tracing::debug!(
+                source = "explicit_or_binding",
+                alias = %entry.name,
+                server_url = %entry.server_url,
+                "resolved server"
+            );
             return entry_to_resolved_server(entry);
         }
+        tracing::warn!(spec = wanted, "requested server not found in servers.json");
         return Err(CliError::msg(format!(
             "server {wanted:?} is not configured in ~/.estado/v2/servers.json — run `estado login {wanted}` first"
         )));
     }
 
     let entry = cfg.default_entry().ok_or_else(|| {
+        tracing::warn!("no default server configured in servers.json");
         CliError::msg(
             "not logged in to any Estado v2 server — run `estado login` (local) or `estado login https://...` (remote)",
         )
     })?;
+    tracing::debug!(
+        source = "default",
+        alias = %entry.name,
+        server_url = %entry.server_url,
+        "resolved server"
+    );
     entry_to_resolved_server(entry)
 }
 
@@ -493,6 +512,12 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
             }
             Err(_) => (c.project_id.clone(), c.project_id.clone()),
         };
+        tracing::debug!(
+            source = "container_env",
+            project_id = %c.project_id,
+            slug = %slug,
+            "resolved project"
+        );
         return Ok(ResolvedProject {
             server,
             project_id: c.project_id,
@@ -525,6 +550,12 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
                 .into_iter()
                 .find(|p| p.id.0 == explicit || p.slug.eq_ignore_ascii_case(explicit))
         {
+            tracing::debug!(
+                source = "explicit",
+                project_id = %p.id.0,
+                slug = %p.slug,
+                "resolved project"
+            );
             return Ok(ResolvedProject {
                 server,
                 project_id: p.id.0,
@@ -532,6 +563,11 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
                 name: p.name,
             });
         }
+        tracing::debug!(
+            source = "explicit_raw",
+            project_id = explicit,
+            "resolved project"
+        );
         return Ok(ResolvedProject {
             server,
             project_id: explicit.to_string(),
@@ -542,8 +578,11 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
 
     // Step 2: `.estado/local.json` override, then Step 3: `.estado/project.json`.
     let binding = find_binding_upwards(&cwd, "local.json")
-        .or_else(|| find_binding_upwards(&cwd, "project.json"));
-    if let Some((_, b)) = binding {
+        .map(|(p, b)| ("local.json", p, b))
+        .or_else(|| {
+            find_binding_upwards(&cwd, "project.json").map(|(p, b)| ("project.json", p, b))
+        });
+    if let Some((source, _, b)) = binding {
         let server = resolve_server(opts, b.server_url.as_deref())?;
         let (slug, name) = if let Some(tok) = server
             .enroll_token
@@ -580,6 +619,12 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
                 b.slug.clone().unwrap_or_else(|| b.project_id.clone()),
             )
         };
+        tracing::debug!(
+            source,
+            project_id = %b.project_id,
+            slug = %slug,
+            "resolved project"
+        );
         return Ok(ResolvedProject {
             server,
             project_id: b.project_id,
@@ -595,12 +640,19 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
         .as_deref()
         .or(server.container_agent_token.as_deref())
         .ok_or_else(|| {
+            tracing::warn!("project auto-discovery unavailable: no enrollment token");
             CliError::msg(
                 "no project binding found and no enrollment token available for auto-discovery",
             )
         })?;
     let projects = fetch_projects(&server, tok)?;
     if let Some(proj) = match_project_by_git_or_path(&cwd, &projects) {
+        tracing::debug!(
+            source = "auto_discovery",
+            project_id = %proj.id.0,
+            slug = %proj.slug,
+            "resolved project"
+        );
         return Ok(ResolvedProject {
             server,
             project_id: proj.id.0,
@@ -609,6 +661,11 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
         });
     }
 
+    tracing::warn!(
+        cwd = %cwd.display(),
+        server_url = %server.server_url,
+        "failed to resolve project"
+    );
     Err(CliError::msg(format!(
         "no Estado v2 project matched '{}' on {} — run `estado attach` or pass `--project <id|slug>`",
         cwd.display(),
@@ -1010,6 +1067,13 @@ pub fn find_agent_session(
         &resolved.project_id,
         &choice.key,
     ) {
+        tracing::debug!(
+            project_id = %resolved.project_id,
+            session_key = %choice.key,
+            handle = %found.1.handle,
+            layer = "exact_key",
+            "resolved agent session"
+        );
         return Ok(Some(found));
     }
 
@@ -1022,6 +1086,12 @@ pub fn find_agent_session(
             let h = s.handle.to_ascii_lowercase();
             h == *needle || h.ends_with(&format!("/{needle}"))
         }) {
+            tracing::debug!(
+                project_id = %resolved.project_id,
+                handle = %found.1.handle,
+                layer = "explicit_handle",
+                "resolved agent session"
+            );
             return Ok(Some(found));
         }
         return Ok(None);
@@ -1034,8 +1104,25 @@ pub fn find_agent_session(
     // Layer 6: Single-session fallback (never silently clobber when >1 exist!).
     match all.len() {
         0 => Ok(None),
-        1 => Ok(all.into_iter().next()),
+        1 => {
+            let found = all.into_iter().next();
+            if let Some((_, ref s)) = found {
+                tracing::debug!(
+                    project_id = %resolved.project_id,
+                    handle = %s.handle,
+                    session_key = %s.session_key,
+                    layer = "single_session_fallback",
+                    "resolved agent session"
+                );
+            }
+            Ok(found)
+        }
         n => {
+            tracing::warn!(
+                project_id = %resolved.project_id,
+                session_count = n,
+                "ambiguous agent sessions without deterministic session key"
+            );
             let handles: Vec<String> = all
                 .iter()
                 .map(|(_, s)| format!("@{} (session={})", s.handle, s.session_key))
@@ -1206,6 +1293,12 @@ pub fn normalize_pool_mode_str(raw: &str) -> CliResult<&'static str> {
 /// (`ReadProject`) without spawning a ghost agent!
 pub fn acquire_read_auth(resolved: &ResolvedProject, opts: &GlobalOpts) -> CliResult<ActiveAuth> {
     if let Some(ref tok) = resolved.server.container_agent_token {
+        tracing::debug!(
+            project_id = %resolved.project_id,
+            auth_tier = "agent_session",
+            source = "container_env",
+            "selected read auth"
+        );
         return Ok(ActiveAuth {
             token: tok.clone(),
             session: None,
@@ -1213,6 +1306,12 @@ pub fn acquire_read_auth(resolved: &ResolvedProject, opts: &GlobalOpts) -> CliRe
         });
     }
     if let Ok(Some((path, sess))) = find_agent_session(resolved, opts, None) {
+        tracing::debug!(
+            project_id = %resolved.project_id,
+            auth_tier = "agent_session",
+            handle = %sess.handle,
+            "selected read auth"
+        );
         return Ok(ActiveAuth {
             token: sess.agent_token.clone(),
             session: Some(sess),
@@ -1220,12 +1319,21 @@ pub fn acquire_read_auth(resolved: &ResolvedProject, opts: &GlobalOpts) -> CliRe
         });
     }
     if let Some(ref tok) = resolved.server.enroll_token {
+        tracing::debug!(
+            project_id = %resolved.project_id,
+            auth_tier = "spawner",
+            "selected read auth (fallback to spawner)"
+        );
         return Ok(ActiveAuth {
             token: tok.clone(),
             session: None,
             session_path: None,
         });
     }
+    tracing::warn!(
+        project_id = %resolved.project_id,
+        "failed to acquire read auth: no credentials available"
+    );
     Err(CliError::msg(
         "no credentials available — run `estado login` first",
     ))
@@ -1243,6 +1351,12 @@ pub fn acquire_work_auth(
     action_hint: &str,
 ) -> CliResult<ActiveAuth> {
     if opts.as_human {
+        tracing::debug!(
+            project_id = %resolved.project_id,
+            auth_tier = "human_step_up",
+            action = action_hint,
+            "selected work auth"
+        );
         let token = run_human_step_up(&resolved.server.client, action_hint, false)?;
         return Ok(ActiveAuth {
             token,
@@ -1251,6 +1365,13 @@ pub fn acquire_work_auth(
         });
     }
     if let Some(ref tok) = resolved.server.container_agent_token {
+        tracing::debug!(
+            project_id = %resolved.project_id,
+            auth_tier = "agent_session",
+            source = "container_env",
+            action = action_hint,
+            "selected work auth"
+        );
         return Ok(ActiveAuth {
             token: tok.clone(),
             session: None,
@@ -1258,6 +1379,13 @@ pub fn acquire_work_auth(
         });
     }
     if let Some((path, sess)) = find_agent_session(resolved, opts, None)? {
+        tracing::debug!(
+            project_id = %resolved.project_id,
+            auth_tier = "agent_session",
+            handle = %sess.handle,
+            action = action_hint,
+            "selected work auth"
+        );
         return Ok(ActiveAuth {
             token: sess.agent_token.clone(),
             session: Some(sess),
@@ -1265,6 +1393,12 @@ pub fn acquire_work_auth(
         });
     }
     if is_agent_env() || opts.auto_join {
+        tracing::warn!(
+            project_id = %resolved.project_id,
+            auth_tier = "spawner",
+            action = action_hint,
+            "no active agent session; falling back to auto-join via spawner"
+        );
         let (path, sess, _) = enroll_agent_session(
             resolved,
             opts,
@@ -1287,6 +1421,11 @@ pub fn acquire_work_auth(
             session_path: Some(path),
         });
     }
+    tracing::warn!(
+        project_id = %resolved.project_id,
+        action = action_hint,
+        "failed to acquire work auth: no active agent session"
+    );
     Err(CliError::msg(format!(
         "no active agent session for '{}' — run `estado join` first (or pass `--auto-join` / `--as-human`)",
         resolved.name
@@ -1301,6 +1440,10 @@ pub fn run_human_step_up(
     no_browser: bool,
 ) -> CliResult<String> {
     if !std::io::stdin().is_terminal() {
+        tracing::warn!(
+            action = action_hint,
+            "human step-up auth rejected: stdin is not a TTY"
+        );
         return Err(CliError::msg(format!(
             "human step-up for `{action_hint}` requires an interactive terminal (TTY); non-interactive agent subshells cannot escalate to human privileges"
         )));
@@ -1365,6 +1508,7 @@ pub fn poll_device_code(
 
     loop {
         if Instant::now() >= deadline {
+            tracing::warn!("device code authorization timed out");
             return Err(CliError::msg(
                 "device authorization timed out; please retry",
             ));
@@ -1381,17 +1525,21 @@ pub fn poll_device_code(
                 std::thread::sleep(poll_sleep);
             }
             Ok((status, val)) => {
+                tracing::warn!(status, "unexpected status from device auth poll");
                 return Err(CliError::msg(format!(
                     "unexpected HTTP {status} from /v1/auth/device/poll: {val}"
                 )));
             }
             Err(V2ClientError::AuthRejected { status: 403, .. }) => {
+                tracing::warn!("device authorization request denied");
                 return Err(CliError::msg("authorization request was denied"));
             }
             Err(V2ClientError::HttpStatus { status: 410, .. }) => {
+                tracing::warn!("device authorization request expired");
                 return Err(CliError::msg("authorization request expired; please retry"));
             }
-            Err(V2ClientError::Transport(_)) => {
+            Err(V2ClientError::Transport(err)) => {
+                tracing::warn!(error = %err, "transient transport error polling device auth");
                 std::thread::sleep(poll_sleep);
             }
             Err(e) => return Err(e.into()),

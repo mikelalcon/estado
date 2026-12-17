@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 /// Ephemeral telemetry payload published by the runner daemon.
@@ -271,10 +271,24 @@ impl RunnerDaemon {
         F: Fn(&str) -> Option<String>,
     {
         // 1. Strict ToS guardrails on startup.
-        validate_tos_compliance(&self.config.tos, env_lookup)?;
+        if let Err(err) = validate_tos_compliance(&self.config.tos, env_lookup) {
+            tracing::warn!(
+                project_id = %self.config.project_id.0,
+                agent_handle = %self.config.agent_handle,
+                adapter = self.adapter.name(),
+                error = %err,
+                "runner daemon startup blocked by ToS guardrails"
+            );
+            return Err(err);
+        }
 
         // 2. Check revocation before subscribing.
         if self.transport.is_revoked().await? {
+            tracing::warn!(
+                project_id = %self.config.project_id.0,
+                agent_handle = %self.config.agent_handle,
+                "runner credential revoked before startup"
+            );
             return Ok(RunnerStopReason::Revoked(
                 "credential revoked before startup".into(),
             ));
@@ -284,12 +298,27 @@ impl RunnerDaemon {
         let mut signal_rx = self.transport.subscribe_signals().await?;
         let mut deferred_inbox: VecDeque<InboxItem> = VecDeque::new();
 
+        tracing::info!(
+            project_id = %self.config.project_id.0,
+            agent_handle = %self.config.agent_handle,
+            adapter = self.adapter.name(),
+            delivery_mode = ?self.config.delivery_mode,
+            paused,
+            "runner daemon started"
+        );
+
         // 3. Advertise initial listening presence.
         if let Err(RunnerError::Revoked(reason)) = self
             .transport
             .publish_telemetry(TelemetryUpdate::listening(self.config.delivery_mode))
             .await
         {
+            tracing::warn!(
+                project_id = %self.config.project_id.0,
+                agent_handle = %self.config.agent_handle,
+                reason = %reason,
+                "runner daemon revoked during initial telemetry"
+            );
             return Ok(RunnerStopReason::Revoked(reason));
         }
 
@@ -305,6 +334,7 @@ impl RunnerDaemon {
                     .transport
                     .publish_telemetry(TelemetryUpdate::offline(self.config.delivery_mode))
                     .await;
+                self.log_stop(&RunnerStopReason::Shutdown);
                 return Ok(RunnerStopReason::Shutdown);
             }
 
@@ -321,7 +351,10 @@ impl RunnerDaemon {
                     .await?
                 {
                     LoopDirective::Continue => continue,
-                    LoopDirective::Stop(reason) => return Ok(reason),
+                    LoopDirective::Stop(reason) => {
+                        self.log_stop(&reason);
+                        return Ok(reason);
+                    }
                 }
             }
 
@@ -334,6 +367,7 @@ impl RunnerDaemon {
                             .transport
                             .publish_telemetry(TelemetryUpdate::offline(self.config.delivery_mode))
                             .await;
+                        self.log_stop(&RunnerStopReason::Shutdown);
                         return Ok(RunnerStopReason::Shutdown);
                     }
                 }
@@ -345,19 +379,32 @@ impl RunnerDaemon {
                                 .transport
                                 .publish_telemetry(TelemetryUpdate::offline(self.config.delivery_mode))
                                 .await;
-                            return Ok(RunnerStopReason::Revoked(reason));
+                            let stop = RunnerStopReason::Revoked(reason);
+                            self.log_stop(&stop);
+                            return Ok(stop);
                         }
                         Some(ControlSignal::Shutdown) => {
                             let _ = self
                                 .transport
                                 .publish_telemetry(TelemetryUpdate::offline(self.config.delivery_mode))
                                 .await;
+                            self.log_stop(&RunnerStopReason::Shutdown);
                             return Ok(RunnerStopReason::Shutdown);
                         }
                         Some(ControlSignal::Paused { .. }) => {
+                            tracing::info!(
+                                project_id = %self.config.project_id.0,
+                                agent_handle = %self.config.agent_handle,
+                                "runner daemon paused by control signal"
+                            );
                             paused = true;
                         }
                         Some(ControlSignal::Resumed) => {
+                            tracing::info!(
+                                project_id = %self.config.project_id.0,
+                                agent_handle = %self.config.agent_handle,
+                                "runner daemon resumed by control signal"
+                            );
                             paused = false;
                         }
                         Some(ControlSignal::Inbox(item)) => {
@@ -377,7 +424,10 @@ impl RunnerDaemon {
                                     .await?
                                 {
                                     LoopDirective::Continue => {}
-                                    LoopDirective::Stop(reason) => return Ok(reason),
+                                    LoopDirective::Stop(reason) => {
+                                        self.log_stop(&reason);
+                                        return Ok(reason);
+                                    }
                                 }
                             }
                         }
@@ -386,6 +436,7 @@ impl RunnerDaemon {
                                 .transport
                                 .publish_telemetry(TelemetryUpdate::offline(self.config.delivery_mode))
                                 .await;
+                            self.log_stop(&RunnerStopReason::StreamClosed);
                             return Ok(RunnerStopReason::StreamClosed);
                         }
                     }
@@ -393,7 +444,9 @@ impl RunnerDaemon {
 
                 _ = pull_tick.tick() => {
                     if self.transport.is_revoked().await? {
-                        return Ok(RunnerStopReason::Revoked("credential revoked".into()));
+                        let stop = RunnerStopReason::Revoked("credential revoked".into());
+                        self.log_stop(&stop);
+                        return Ok(stop);
                     }
                     let remote_paused = self.transport.is_paused().await?;
                     if remote_paused {
@@ -404,6 +457,14 @@ impl RunnerDaemon {
 
                     match self.transport.claim_next_work().await {
                         Ok(Some(work)) => {
+                            tracing::info!(
+                                project_id = %self.config.project_id.0,
+                                agent_handle = %self.config.agent_handle,
+                                task_id = %work.task.id.0,
+                                task_code = %work.task.code,
+                                adapter = self.adapter.name(),
+                                "runner claimed task"
+                            );
                             match self
                                 .execute_work(
                                     work,
@@ -415,7 +476,10 @@ impl RunnerDaemon {
                                 .await?
                             {
                                 LoopDirective::Continue => {}
-                                LoopDirective::Stop(reason) => return Ok(reason),
+                                LoopDirective::Stop(reason) => {
+                                    self.log_stop(&reason);
+                                    return Ok(reason);
+                                }
                             }
                         }
                         Ok(None) => {}
@@ -423,26 +487,53 @@ impl RunnerDaemon {
                             paused = true;
                         }
                         Err(RunnerError::Revoked(reason)) => {
-                            return Ok(RunnerStopReason::Revoked(reason));
+                            let stop = RunnerStopReason::Revoked(reason);
+                            self.log_stop(&stop);
+                            return Ok(stop);
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            tracing::warn!(
+                                project_id = %self.config.project_id.0,
+                                agent_handle = %self.config.agent_handle,
+                                error = %e,
+                                "runner failed to claim next task"
+                            );
+                            return Err(e);
+                        }
                     }
                 }
 
                 _ = hb_tick.tick() => {
                     if self.transport.is_revoked().await? {
-                        return Ok(RunnerStopReason::Revoked("credential revoked".into()));
+                        let stop = RunnerStopReason::Revoked("credential revoked".into());
+                        self.log_stop(&stop);
+                        return Ok(stop);
                     }
                     if let Err(RunnerError::Revoked(reason)) = self
                         .transport
                         .publish_telemetry(TelemetryUpdate::listening(self.config.delivery_mode))
                         .await
                     {
-                        return Ok(RunnerStopReason::Revoked(reason));
+                        let stop = RunnerStopReason::Revoked(reason);
+                        self.log_stop(&stop);
+                        return Ok(stop);
                     }
                 }
             }
         }
+    }
+
+    fn log_stop(&self, reason: &RunnerStopReason) {
+        tracing::info!(
+            project_id = %self.config.project_id.0,
+            agent_handle = %self.config.agent_handle,
+            adapter = self.adapter.name(),
+            reason = ?reason,
+            turns_completed = self.stats.turns_completed,
+            turns_failed = self.stats.turns_failed,
+            leases_renewed = self.stats.leases_renewed,
+            "runner daemon stopped"
+        );
     }
 
     async fn handle_inbox_item(
@@ -517,12 +608,25 @@ impl RunnerDaemon {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.config.workdir.clone());
 
+        let started = Instant::now();
+        let resumed = resume_session_id.is_some();
         let req = AdapterTurnRequest {
             workdir,
             prompt,
             resume_session_id,
             env_overrides: Vec::new(),
         };
+
+        tracing::info!(
+            project_id = %self.config.project_id.0,
+            agent_handle = %self.config.agent_handle,
+            task_id = %work.task.id.0,
+            task_code = %work.task.code,
+            adapter = self.adapter.name(),
+            role = ?work.role_kind,
+            resumed,
+            "runner starting task turn"
+        );
 
         // Mark active before launching adapter turn.
         if let Err(RunnerError::Revoked(reason)) = self
@@ -571,14 +675,33 @@ impl RunnerDaemon {
                         match self.transport.renew_lease(&work.task.id, &lease.lease_token).await {
                             Ok(_) => {
                                 self.stats.leases_renewed += 1;
+                                tracing::debug!(
+                                    project_id = %self.config.project_id.0,
+                                    task_id = %work.task.id.0,
+                                    renewals = self.stats.leases_renewed,
+                                    "renewed task lease"
+                                );
                             }
                             Err(RunnerError::Revoked(reason)) => {
+                                tracing::warn!(
+                                    project_id = %self.config.project_id.0,
+                                    task_id = %work.task.id.0,
+                                    reason = %reason,
+                                    "task lease renewal rejected: credential revoked"
+                                );
                                 stop_directive = Some(LoopDirective::Stop(
                                     RunnerStopReason::Revoked(reason),
                                 ));
                                 break None;
                             }
-                            Err(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    project_id = %self.config.project_id.0,
+                                    task_id = %work.task.id.0,
+                                    error = %err,
+                                    "task lease renewal failed"
+                                );
+                            }
                         }
                     }
                 }
@@ -643,9 +766,19 @@ impl RunnerDaemon {
             return Ok(dir);
         }
 
+        let duration_secs = started.elapsed().as_secs_f64();
         match turn_result {
             Some(Ok(res)) => {
                 self.stats.turns_completed += 1;
+                tracing::info!(
+                    project_id = %self.config.project_id.0,
+                    agent_handle = %self.config.agent_handle,
+                    task_id = %work.task.id.0,
+                    adapter = self.adapter.name(),
+                    exit_code = res.exit_code,
+                    duration_secs,
+                    "runner task turn completed"
+                );
                 if work.role_kind == SessionRoleKind::ReviewGate {
                     // Always reset after a review gate so subsequent gates start fresh.
                     self.sessions.invalidate_key(&key);
@@ -653,8 +786,17 @@ impl RunnerDaemon {
                     self.sessions.record_session(key, sid);
                 }
             }
-            Some(Err(_)) => {
+            Some(Err(err)) => {
                 self.stats.turns_failed += 1;
+                tracing::warn!(
+                    project_id = %self.config.project_id.0,
+                    agent_handle = %self.config.agent_handle,
+                    task_id = %work.task.id.0,
+                    adapter = self.adapter.name(),
+                    duration_secs,
+                    error = %err,
+                    "runner task turn failed"
+                );
             }
             None => {}
         }
@@ -685,6 +827,12 @@ impl RunnerDaemon {
             AdapterEvent::ApprovalRequested { summary } => {
                 *in_approval = true;
                 self.stats.approvals_reported += 1;
+                tracing::info!(
+                    project_id = %self.config.project_id.0,
+                    task_id = %task_id.0,
+                    source = self.adapter.approval_source().as_str(),
+                    "runner task awaiting owner approval"
+                );
                 let update = TelemetryUpdate::awaiting_approval(
                     self.config.delivery_mode,
                     task_id.clone(),
@@ -701,6 +849,11 @@ impl RunnerDaemon {
             AdapterEvent::OutputDelta(_) => {
                 if *in_approval {
                     *in_approval = false;
+                    tracing::debug!(
+                        project_id = %self.config.project_id.0,
+                        task_id = %task_id.0,
+                        "runner task approval cleared"
+                    );
                     let update =
                         TelemetryUpdate::active(self.config.delivery_mode, task_id.clone());
                     if let Err(RunnerError::Revoked(reason)) =
@@ -1213,11 +1366,20 @@ impl RunnerTransport for HttpRunnerTransport {
 
     fn subscribe_signals(&self) -> BoxFuture<'_, RunnerResult<mpsc::Receiver<ControlSignal>>> {
         let client = self.client.clone();
+        let pid = self.project_id.0.clone();
         Box::pin(async move {
             let (tx, rx) = mpsc::channel(64);
             tokio::task::spawn_blocking(move || {
-                let Ok(events) = client.events() else {
-                    return;
+                let events = match client.events() {
+                    Ok(events) => events,
+                    Err(err) => {
+                        tracing::warn!(
+                            project_id = %pid,
+                            error = %err,
+                            "runner SSE signal stream failed to connect"
+                        );
+                        return;
+                    }
                 };
                 for (event_name, data) in events {
                     let sig = match event_name.as_str() {
