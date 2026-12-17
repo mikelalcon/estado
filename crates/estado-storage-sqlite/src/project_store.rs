@@ -15,9 +15,15 @@ use serde_json::json;
 
 impl ProjectStore for SqliteStorage {
     fn ensure_principal(&self, input: EnsurePrincipalInput) -> StorageResult<Principal> {
-        let handle = input.handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        let handle = input
+            .handle
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
         if handle.is_empty() {
-            return Err(StorageError::Validation("principal handle cannot be empty".into()));
+            return Err(StorageError::Validation(
+                "principal handle cannot be empty".into(),
+            ));
         }
         let now_ms = clock::now_ms();
         self.inner.pool.write_tx(|tx| {
@@ -149,16 +155,24 @@ impl ProjectStore for SqliteStorage {
 
     fn get_project(&self, id: &ProjectId) -> StorageResult<Project> {
         self.inner.pool.read(|conn| {
-            conn.query_row("SELECT * FROM projects WHERE id = ?1", [&id.0], row_to_project)
-                .map_err(map_sql_err)
+            conn.query_row(
+                "SELECT * FROM projects WHERE id = ?1",
+                [&id.0],
+                row_to_project,
+            )
+            .map_err(map_sql_err)
         })
     }
 
     fn get_project_by_slug(&self, slug: &str) -> StorageResult<Option<Project>> {
         self.inner.pool.read(|conn| {
-            conn.query_row("SELECT * FROM projects WHERE slug = ?1", [slug], row_to_project)
-                .optional()
-                .map_err(map_sql_err)
+            conn.query_row(
+                "SELECT * FROM projects WHERE slug = ?1",
+                [slug],
+                row_to_project,
+            )
+            .optional()
+            .map_err(map_sql_err)
         })
     }
 
@@ -186,7 +200,11 @@ impl ProjectStore for SqliteStorage {
         let now_ms = clock::now_ms();
         let (project, seq) = self.inner.pool.write_tx(|tx| {
             let current = tx
-                .query_row("SELECT * FROM projects WHERE id = ?1", [&id.0], row_to_project)
+                .query_row(
+                    "SELECT * FROM projects WHERE id = ?1",
+                    [&id.0],
+                    row_to_project,
+                )
                 .map_err(map_sql_err)?;
             if current.version != expected_version {
                 return Err(StorageError::VersionConflict {
@@ -198,8 +216,12 @@ impl ProjectStore for SqliteStorage {
             let description = patch.description.unwrap_or(current.description);
             let git_remote = patch.git_remote.or(current.git_remote);
             let code_mode = patch.code_mode.unwrap_or(current.code_mode);
-            let patrol = patch.patrol_interval_secs.unwrap_or(current.patrol_interval_secs);
-            let trust = patch.inbound_trust_policy.unwrap_or(current.inbound_trust_policy);
+            let patrol = patch
+                .patrol_interval_secs
+                .unwrap_or(current.patrol_interval_secs);
+            let trust = patch
+                .inbound_trust_policy
+                .unwrap_or(current.inbound_trust_policy);
             let retries = patch.max_gate_retries.unwrap_or(current.max_gate_retries);
 
             tx.execute(
@@ -235,7 +257,11 @@ impl ProjectStore for SqliteStorage {
             )?;
 
             let updated = tx
-                .query_row("SELECT * FROM projects WHERE id = ?1", [&id.0], row_to_project)
+                .query_row(
+                    "SELECT * FROM projects WHERE id = ?1",
+                    [&id.0],
+                    row_to_project,
+                )
                 .map_err(map_sql_err)?;
             Ok((updated, seq))
         })?;
@@ -259,7 +285,13 @@ impl ProjectStore for SqliteStorage {
                 .execute(
                     "UPDATE projects SET paused = ?2, paused_reason = ?3, paused_at_ms = ?4,
                      version = version + 1, updated_at_ms = ?5 WHERE id = ?1",
-                    params![id.0, paused_int, paused_reason.as_deref(), paused_at, now_ms],
+                    params![
+                        id.0,
+                        paused_int,
+                        paused_reason.as_deref(),
+                        paused_at,
+                        now_ms
+                    ],
                 )
                 .map_err(map_sql_err)?;
             if rows == 0 {
@@ -281,7 +313,11 @@ impl ProjectStore for SqliteStorage {
                 now_ms,
             )?;
             let updated = tx
-                .query_row("SELECT * FROM projects WHERE id = ?1", [&id.0], row_to_project)
+                .query_row(
+                    "SELECT * FROM projects WHERE id = ?1",
+                    [&id.0],
+                    row_to_project,
+                )
                 .map_err(map_sql_err)?;
             Ok((updated, seq))
         })?;

@@ -103,9 +103,8 @@ impl InboxStore for SqliteStorage {
         limit: usize,
     ) -> StorageResult<Vec<InboxItem>> {
         self.inner.pool.read(|conn| {
-            let mut sql = String::from(
-                "SELECT * FROM inbox_items WHERE recipient_principal_id = ?1",
-            );
+            let mut sql =
+                String::from("SELECT * FROM inbox_items WHERE recipient_principal_id = ?1");
             if project_id.is_some() {
                 sql.push_str(" AND project_id = ?2");
             }
@@ -125,7 +124,12 @@ impl InboxStore for SqliteStorage {
             let tier_s = tier.map(|t| t.as_str()).unwrap_or("");
             let out = st
                 .query_map(
-                    params![recipient_principal_id.0, proj_s, tier_s, limit.max(1) as i64],
+                    params![
+                        recipient_principal_id.0,
+                        proj_s,
+                        tier_s,
+                        limit.max(1) as i64
+                    ],
                     row_to_inbox_item,
                 )
                 .map_err(map_sql_err)?

@@ -414,9 +414,17 @@ rules:
 async fn submit_review_in_review_human_approval_auto_complete_and_emergency_brake() {
     let env = setup_env().await;
     let pid = &env.project_id;
-    let (worker_tok, _) = join_agent(&env, &env.admin_tok, "worker-1", "worker", "codex", "s-w1").await;
-    let (reviewer_tok, _) =
-        join_agent(&env, &env.admin_tok, "reviewer-1", "reviewer", "claude", "s-r1").await;
+    let (worker_tok, _) =
+        join_agent(&env, &env.admin_tok, "worker-1", "worker", "codex", "s-w1").await;
+    let (reviewer_tok, _) = join_agent(
+        &env,
+        &env.admin_tok,
+        "reviewer-1",
+        "reviewer",
+        "claude",
+        "s-r1",
+    )
+    .await;
 
     let policy = r#"
 version: 1
@@ -501,16 +509,10 @@ rules:
 
     let runs = sr["gate_runs"].as_array().unwrap();
     assert_eq!(runs.len(), 3);
-    let ci_id = runs
-        .iter()
-        .find(|r| r["rule_id"] == "ci-tests")
-        .unwrap()["id"]
+    let ci_id = runs.iter().find(|r| r["rule_id"] == "ci-tests").unwrap()["id"]
         .as_str()
         .unwrap();
-    let rev_id = runs
-        .iter()
-        .find(|r| r["rule_id"] == "peer-review")
-        .unwrap()["id"]
+    let rev_id = runs.iter().find(|r| r["rule_id"] == "peer-review").unwrap()["id"]
         .as_str()
         .unwrap();
     let human_id = runs
@@ -534,7 +536,8 @@ rules:
     assert!(
         admin_inbox
             .iter()
-            .any(|i| i.kind == "harness.human_approval" && i.entity_id.as_deref() == Some(tid.as_str())),
+            .any(|i| i.kind == "harness.human_approval"
+                && i.entity_id.as_deref() == Some(tid.as_str())),
         "expected Blocking human_approval inbox alert for admin, got: {admin_inbox:?}"
     );
     let member_inbox = env
@@ -550,7 +553,8 @@ rules:
     assert!(
         member_inbox
             .iter()
-            .any(|i| i.kind == "harness.human_approval" && i.entity_id.as_deref() == Some(tid.as_str())),
+            .any(|i| i.kind == "harness.human_approval"
+                && i.entity_id.as_deref() == Some(tid.as_str())),
         "expected Blocking human_approval inbox alert for member, got: {member_inbox:?}"
     );
 
@@ -611,7 +615,8 @@ rules:
 async fn commit_sha_staleness_invalidation_rejects_late_verdict_with_409() {
     let env = setup_env().await;
     let pid = &env.project_id;
-    let (worker_tok, _) = join_agent(&env, &env.admin_tok, "w-stale", "worker", "codex", "s-st1").await;
+    let (worker_tok, _) =
+        join_agent(&env, &env.admin_tok, "w-stale", "worker", "codex", "s-st1").await;
 
     let (st, _) = send_json(
         &env.app,
@@ -701,12 +706,33 @@ async fn commit_sha_staleness_invalidation_rejects_late_verdict_with_409() {
 async fn independent_review_rejects_self_review_and_enforces_distinct_owner() {
     let env = setup_env().await;
     let pid = &env.project_id;
-    let (author_tok, _) =
-        join_agent(&env, &env.admin_tok, "author-codex", "worker", "codex", "s-a1").await;
-    let (same_owner_rev_tok, _) =
-        join_agent(&env, &env.admin_tok, "rev-claude", "reviewer", "claude", "s-r2").await;
-    let (other_owner_rev_tok, _) =
-        join_agent(&env, &env.member_tok, "john-rev", "reviewer", "claude", "s-jr1").await;
+    let (author_tok, _) = join_agent(
+        &env,
+        &env.admin_tok,
+        "author-codex",
+        "worker",
+        "codex",
+        "s-a1",
+    )
+    .await;
+    let (same_owner_rev_tok, _) = join_agent(
+        &env,
+        &env.admin_tok,
+        "rev-claude",
+        "reviewer",
+        "claude",
+        "s-r2",
+    )
+    .await;
+    let (other_owner_rev_tok, _) = join_agent(
+        &env,
+        &env.member_tok,
+        "john-rev",
+        "reviewer",
+        "claude",
+        "s-jr1",
+    )
+    .await;
 
     let policy = r#"
 version: 1
@@ -785,8 +811,15 @@ async fn specialist_pipeline_fanout_and_idempotent_fix_subtask_spawn() {
     let pid = &env.project_id;
     let (worker_tok, _) =
         join_agent(&env, &env.admin_tok, "w-spec", "worker", "codex", "s-spw").await;
-    let (sec_rev_tok, _) =
-        join_agent(&env, &env.admin_tok, "rev-sec", "reviewer", "claude", "s-spr").await;
+    let (sec_rev_tok, _) = join_agent(
+        &env,
+        &env.admin_tok,
+        "rev-sec",
+        "reviewer",
+        "claude",
+        "s-spr",
+    )
+    .await;
 
     let policy = r#"
 version: 1

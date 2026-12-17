@@ -112,7 +112,13 @@ fn sample_capsule(entity_id: &str) -> ContextCapsule {
     }
 }
 
-fn sample_inbox_item(id: &str, tier: InboxTier, kind: &str, entity_id: Option<&str>, text: &str) -> InboxItem {
+fn sample_inbox_item(
+    id: &str,
+    tier: InboxTier,
+    kind: &str,
+    entity_id: Option<&str>,
+    text: &str,
+) -> InboxItem {
     InboxItem {
         id: id.into(),
         project_id: ProjectId("prj_test".into()),
@@ -226,7 +232,8 @@ fn tos_guardrails_block_shared_pool_bot_and_ci_without_api_billing() {
     assert!(err.to_string().contains("shared_pool"));
 
     // @bot/* handle blocked without API key or ack
-    let bot_cfg = TosGuardrailConfig::from_handle("@bot/ci-worker", PoolMode::OwnerPool, false, false);
+    let bot_cfg =
+        TosGuardrailConfig::from_handle("@bot/ci-worker", PoolMode::OwnerPool, false, false);
     assert!(bot_cfg.is_shared_bot);
     let err = validate_tos_compliance(&bot_cfg, &no_env).unwrap_err();
     assert!(matches!(err, RunnerError::TosBlocked(_)));
@@ -266,23 +273,53 @@ fn tos_guardrails_block_shared_pool_bot_and_ci_without_api_billing() {
 
 #[test]
 fn native_wake_modes_and_honest_codex_pull_only() {
-    assert_eq!(NativeWakeMode::AgyPushSse.delivery_mode(), DeliveryMode::Push);
-    assert_eq!(NativeWakeMode::AgyPushSse.presence_state(), PresenceState::Listening);
+    assert_eq!(
+        NativeWakeMode::AgyPushSse.delivery_mode(),
+        DeliveryMode::Push
+    );
+    assert_eq!(
+        NativeWakeMode::AgyPushSse.presence_state(),
+        PresenceState::Listening
+    );
     assert!(NativeWakeMode::AgyPushSse.supports_push_wake());
 
-    assert_eq!(NativeWakeMode::ClaudeCron.delivery_mode(), DeliveryMode::Cron);
-    assert_eq!(NativeWakeMode::ClaudeCron.presence_state(), PresenceState::Listening);
+    assert_eq!(
+        NativeWakeMode::ClaudeCron.delivery_mode(),
+        DeliveryMode::Cron
+    );
+    assert_eq!(
+        NativeWakeMode::ClaudeCron.presence_state(),
+        PresenceState::Listening
+    );
     assert!(!NativeWakeMode::ClaudeCron.supports_push_wake());
 
     // Honest pull_only for unwrapped Codex TUI
-    assert_eq!(NativeWakeMode::for_tool("codex", false), NativeWakeMode::CodexPullOnly);
-    assert_eq!(NativeWakeMode::CodexPullOnly.delivery_mode(), DeliveryMode::PullOnly);
-    assert_eq!(NativeWakeMode::CodexPullOnly.presence_state(), PresenceState::PullOnly);
+    assert_eq!(
+        NativeWakeMode::for_tool("codex", false),
+        NativeWakeMode::CodexPullOnly
+    );
+    assert_eq!(
+        NativeWakeMode::CodexPullOnly.delivery_mode(),
+        DeliveryMode::PullOnly
+    );
+    assert_eq!(
+        NativeWakeMode::CodexPullOnly.presence_state(),
+        PresenceState::PullOnly
+    );
 
     // Managed by runner switches to RunnerSse
-    assert_eq!(NativeWakeMode::for_tool("codex", true), NativeWakeMode::RunnerSse);
-    assert_eq!(NativeWakeMode::RunnerSse.delivery_mode(), DeliveryMode::Runner);
-    assert_eq!(NativeWakeMode::RunnerSse.presence_state(), PresenceState::Listening);
+    assert_eq!(
+        NativeWakeMode::for_tool("codex", true),
+        NativeWakeMode::RunnerSse
+    );
+    assert_eq!(
+        NativeWakeMode::RunnerSse.delivery_mode(),
+        DeliveryMode::Runner
+    );
+    assert_eq!(
+        NativeWakeMode::RunnerSse.presence_state(),
+        PresenceState::Listening
+    );
 }
 
 #[test]
@@ -333,9 +370,27 @@ fn claude_hook_parsing_and_compact_inbox_poll_and_snippets() {
     assert_eq!(format_compact_inbox_poll(&[], 500), "");
 
     let items = vec![
-        sample_inbox_item("inb_bg", InboxTier::Background, "task.updated", Some("tsk_1"), "minor progress"),
-        sample_inbox_item("inb_blk", InboxTier::Blocking, "question.asked", Some("tsk_2"), "Need approval on DB schema"),
-        sample_inbox_item("inb_fyi", InboxTier::ReadyFyi, "task.ready", Some("tsk_3"), "PR ready for review"),
+        sample_inbox_item(
+            "inb_bg",
+            InboxTier::Background,
+            "task.updated",
+            Some("tsk_1"),
+            "minor progress",
+        ),
+        sample_inbox_item(
+            "inb_blk",
+            InboxTier::Blocking,
+            "question.asked",
+            Some("tsk_2"),
+            "Need approval on DB schema",
+        ),
+        sample_inbox_item(
+            "inb_fyi",
+            InboxTier::ReadyFyi,
+            "task.ready",
+            Some("tsk_3"),
+            "PR ready for review",
+        ),
     ];
     let digest = format_compact_inbox_poll(&items, 1000);
     assert!(digest.starts_with("INBOX 3 item(s) [blocking=1 fyi=1 bg=1]:"));
@@ -602,7 +657,13 @@ fn git_worktree_lifecycle_worker_reviewer_and_dirty_preservation() {
 
     // 1. Worker worktree created on estado/t-... branch
     let worker = mgr
-        .ensure_worker_worktree(repo_dir.path(), "prj_demo", "77.5", "Worktree Manager", "HEAD")
+        .ensure_worker_worktree(
+            repo_dir.path(),
+            "prj_demo",
+            "77.5",
+            "Worktree Manager",
+            "HEAD",
+        )
         .unwrap();
     assert!(!worker.detached);
     assert!(!worker.reused);
@@ -615,7 +676,13 @@ fn git_worktree_lifecycle_worker_reviewer_and_dirty_preservation() {
 
     // Re-calling reuses existing worktree cleanly
     let worker_reused = mgr
-        .ensure_worker_worktree(repo_dir.path(), "prj_demo", "77.5", "Worktree Manager", "HEAD")
+        .ensure_worker_worktree(
+            repo_dir.path(),
+            "prj_demo",
+            "77.5",
+            "Worktree Manager",
+            "HEAD",
+        )
         .unwrap();
     assert!(worker_reused.reused);
     assert_eq!(worker_reused.path, worker.path);
@@ -648,14 +715,18 @@ fn git_worktree_lifecycle_worker_reviewer_and_dirty_preservation() {
     assert_eq!(listed.iter().filter(|w| !w.dirty).count(), 1);
 
     // 3. prune(force_dirty=false) removes clean reviewer worktree but PRESERVES dirty worker!
-    let report_safe = mgr.prune_worktrees(repo_dir.path(), "prj_demo", false).unwrap();
+    let report_safe = mgr
+        .prune_worktrees(repo_dir.path(), "prj_demo", false)
+        .unwrap();
     assert_eq!(report_safe.removed, vec![reviewer.path.clone()]);
     assert_eq!(report_safe.preserved_dirty, vec![worker.path.clone()]);
     assert!(worker.path.exists());
     assert!(!reviewer.path.exists());
 
     // 4. prune(force_dirty=true) removes dirty worker worktree too!
-    let report_force = mgr.prune_worktrees(repo_dir.path(), "prj_demo", true).unwrap();
+    let report_force = mgr
+        .prune_worktrees(repo_dir.path(), "prj_demo", true)
+        .unwrap();
     assert_eq!(report_force.removed, vec![worker.path.clone()]);
     assert!(report_force.preserved_dirty.is_empty());
     assert!(!worker.path.exists());
@@ -685,7 +756,10 @@ async fn pty_quiescence_and_approval_prompt_detection_and_wake_controller() {
     assert!(!det.is_quiescent(1_800));
 
     let sig = det
-        .observe_output("\x1b[1;33mDo you want to proceed with BypassSandbox? [y/N]\x1b[0m\n", 1_900)
+        .observe_output(
+            "\x1b[1;33mDo you want to proceed with BypassSandbox? [y/N]\x1b[0m\n",
+            1_900,
+        )
         .expect("should detect interactive approval prompt");
     assert_eq!(sig.source, ApprovalSource::PtyExact);
     assert!(sig.summary.contains("Do you want to proceed"));
@@ -705,9 +779,8 @@ async fn pty_quiescence_and_approval_prompt_detection_and_wake_controller() {
     let (pty_in_tx, mut pty_in_rx) = mpsc::channel(16);
     let (ev_tx, mut ev_rx) = mpsc::channel(16);
 
-    let handle = tokio::spawn(async move {
-        controller.run(out_rx, wake_rx, pty_in_tx, ev_tx).await
-    });
+    let handle =
+        tokio::spawn(async move { controller.run(out_rx, wake_rx, pty_in_tx, ev_tx).await });
 
     // Emit an approval prompt and enqueue a wake message
     out_tx
@@ -970,7 +1043,11 @@ async fn runner_daemon_end_to_end_capsule_approval_resume_reset_pause_and_revoke
     // Turn 1: fresh session seeded with Context Capsule for task 1
     assert_eq!(reqs[0].resume_session_id, None);
     assert!(reqs[0].prompt.contains("# Task 77.2: Runner Core Loop"));
-    assert!(reqs[0].prompt.contains("Ship headless BYOA runner with zero context rot"));
+    assert!(
+        reqs[0]
+            .prompt
+            .contains("Ship headless BYOA runner with zero context rot")
+    );
 
     // Turn 2: same-task follow-up RESUMED prov_sess_1!
     assert_eq!(reqs[1].resume_session_id.as_deref(), Some("prov_sess_1"));

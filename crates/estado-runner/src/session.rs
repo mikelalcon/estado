@@ -98,8 +98,8 @@ impl SessionManager {
     ) -> SessionAction {
         // Switching into a ReviewGate always starts a clean unbiased session if the
         // previous active key was different (or if no ReviewGate session exists).
-        let switching_to_review = key.role_kind == SessionRoleKind::ReviewGate
-            && self.last_key.as_ref() != Some(key);
+        let switching_to_review =
+            key.role_kind == SessionRoleKind::ReviewGate && self.last_key.as_ref() != Some(key);
         if switching_to_review {
             self.sessions.remove(key);
         }

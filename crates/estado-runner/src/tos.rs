@@ -10,11 +10,7 @@ use estado_core::identity::PoolMode;
 use serde::{Deserialize, Serialize};
 
 /// Direct LLM API key environment variables that indicate API-billed usage.
-pub const API_KEY_ENV_VARS: &[&str] = &[
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-];
+pub const API_KEY_ENV_VARS: &[&str] = &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"];
 
 /// Cloud-billing provider flags for official Claude Code cloud backends.
 pub const CLOUD_BILLING_FLAG_VARS: &[&str] = &[

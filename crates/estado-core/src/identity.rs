@@ -82,10 +82,7 @@ pub fn format_bot_handle(slug: &str) -> StorageResult<String> {
 }
 
 /// Smart shorthand resolution across a set of candidate canonical handles (e.g. `@agy-owl` -> `maya/agy-owl`).
-pub fn resolve_handle_shorthand(
-    query: &str,
-    candidates: &[String],
-) -> Result<String, String> {
+pub fn resolve_handle_shorthand(query: &str, candidates: &[String]) -> Result<String, String> {
     let q = query.trim().trim_start_matches('@').to_ascii_lowercase();
     if q.is_empty() {
         return Err("empty handle query".into());

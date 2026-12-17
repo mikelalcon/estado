@@ -553,11 +553,7 @@ impl IdentityStore for SqliteStorage {
         let now_ms = clock::now_ms();
         let id = format!("crd_{}", ulid::Ulid::new());
         let scopes_json = to_json_str(&input.scopes)?;
-        let policy_json = input
-            .policy_json
-            .as_ref()
-            .map(to_json_str)
-            .transpose()?;
+        let policy_json = input.policy_json.as_ref().map(to_json_str).transpose()?;
         self.inner.pool.write_tx(|tx| {
             tx.execute(
                 "INSERT INTO credentials (
@@ -672,10 +668,7 @@ impl IdentityStore for SqliteStorage {
         })
     }
 
-    fn list_credentials(
-        &self,
-        principal_id: &PrincipalId,
-    ) -> StorageResult<Vec<CredentialRecord>> {
+    fn list_credentials(&self, principal_id: &PrincipalId) -> StorageResult<Vec<CredentialRecord>> {
         self.inner.pool.read(|conn| {
             let mut st = conn
                 .prepare(
@@ -945,20 +938,14 @@ impl IdentityStore for SqliteStorage {
                 )
                 .optional()
                 .map_err(map_sql_err)?;
-            inv.ok_or_else(|| {
-                StorageError::Validation("invite already consumed or expired".into())
-            })
+            inv.ok_or_else(|| StorageError::Validation("invite already consumed or expired".into()))
         })
     }
 
     fn create_device_code(&self, input: CreateDeviceCodeInput) -> StorageResult<DeviceCodeRecord> {
         let now_ms = clock::now_ms();
         let scopes_json = to_json_str(&input.scopes)?;
-        let policy_json = input
-            .policy_json
-            .as_ref()
-            .map(to_json_str)
-            .transpose()?;
+        let policy_json = input.policy_json.as_ref().map(to_json_str).transpose()?;
         let grant_kind = if input.grant_kind.trim().is_empty() {
             "user_device".to_string()
         } else {
@@ -1105,11 +1092,7 @@ impl IdentityStore for SqliteStorage {
         })
     }
 
-    fn create_oauth_state(
-        &self,
-        state_hash: &[u8],
-        record: OAuthStateRecord,
-    ) -> StorageResult<()> {
+    fn create_oauth_state(&self, state_hash: &[u8], record: OAuthStateRecord) -> StorageResult<()> {
         self.inner.pool.write_tx(|tx| {
             tx.execute(
                 "INSERT INTO oauth_states (

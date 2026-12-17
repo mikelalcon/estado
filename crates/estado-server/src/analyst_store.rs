@@ -455,12 +455,12 @@ impl AnalystStore {
                     }
                     Ok(("task_cancelled".to_string(), target_tid))
                 } else {
-                    let title = if rec.title.starts_with("[Prune]") || rec.title.starts_with("Prune")
-                    {
-                        rec.title.clone()
-                    } else {
-                        format!("[Prune] {}", rec.title)
-                    };
+                    let title =
+                        if rec.title.starts_with("[Prune]") || rec.title.starts_with("Prune") {
+                            rec.title.clone()
+                        } else {
+                            format!("[Prune] {}", rec.title)
+                        };
                     storage
                         .create_task(
                             actor,
@@ -685,10 +685,18 @@ fn row_to_recommendation(r: &Row<'_>) -> rusqlite::Result<InsightRecommendation>
     let kind_s: String = r.get("kind")?;
     let status_s: String = r.get("status")?;
     let kind = RecommendationKind::from_str(&kind_s).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(std::io::Error::other(e)))
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other(e)),
+        )
     })?;
     let status = RecommendationStatus::from_str(&status_s).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(std::io::Error::other(e)))
+        rusqlite::Error::FromSqlConversionFailure(
+            7,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other(e)),
+        )
     })?;
     Ok(InsightRecommendation {
         id: r.get("id")?,
@@ -962,7 +970,8 @@ fn query_blocked_priority(
         .map_err(map_sql)?;
 
     for row in rows {
-        let (id, priority, blocked_accum, updated_at_ms, open_stall_start) = row.map_err(map_sql)?;
+        let (id, priority, blocked_accum, updated_at_ms, open_stall_start) =
+            row.map_err(map_sql)?;
         if priority == 0 {
             blocked_p0_count += 1;
         } else if priority == 1 {
@@ -1101,9 +1110,10 @@ fn query_harness_rejections(
 
     for row in rows {
         let (ek, eid, verdict, note, review_cycle, harness_retry) = row.map_err(map_sql)?;
-        let entry = entity_status
-            .entry((ek, eid))
-            .or_insert((false, false, review_cycle, harness_retry));
+        let entry =
+            entity_status
+                .entry((ek, eid))
+                .or_insert((false, false, review_cycle, harness_retry));
         entry.2 = entry.2.max(review_cycle);
         entry.3 = entry.3.max(harness_retry);
 
@@ -1476,11 +1486,7 @@ fn query_agent_effectiveness(
                 acc.changes_requested += *rej_count;
                 if *has_approved || *rej_count > 0 {
                     acc.reviewed_tasks += 1;
-                    if *has_approved
-                        && *rej_count == 0
-                        && review_cycle <= 1
-                        && harness_retry == 0
-                    {
+                    if *has_approved && *rej_count == 0 && review_cycle <= 1 && harness_retry == 0 {
                         acc.approved_first_pass += 1;
                     }
                 }
@@ -1704,8 +1710,8 @@ fn query_subtraction_pruning(
             .filter(|s| !s.is_empty())
             .collect();
         let is_stale = prune_candidate_ids.contains(&t.id);
-        let rework = (t.review_cycle.max(0) as u32)
-            .saturating_add(t.harness_retry_count.max(0) as u32);
+        let rework =
+            (t.review_cycle.max(0) as u32).saturating_add(t.harness_retry_count.max(0) as u32);
         for tag in unique_tags {
             let acc = area_stats.entry(tag).or_default();
             acc.open_task_count += 1;

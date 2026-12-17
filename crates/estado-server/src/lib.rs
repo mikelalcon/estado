@@ -17,4 +17,6 @@ pub mod tls_serve;
 pub mod tokens;
 
 pub use routes::build_router;
-pub use state::{AppState, OAuthProviderClient, OAuthProviderConfig, OAuthUserProfile, ServerConfig, ServerMode};
+pub use state::{
+    AppState, OAuthProviderClient, OAuthProviderConfig, OAuthUserProfile, ServerConfig, ServerMode,
+};

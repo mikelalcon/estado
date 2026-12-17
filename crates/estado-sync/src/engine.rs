@@ -12,9 +12,7 @@ use crate::managed_block::{
 use crate::redactor::{RedactingConnector, RedactionReport, redact_secrets};
 use crate::store::{InsertQuarantineInput, SyncStore, UpsertExternalLinkInput};
 use crate::trust::{TrustDecision, evaluate_inbound_trust};
-use estado_core::domain::{
-    ActorContext, ContextCapsule, EntityKind, Task, TaskSize, TaskStatus,
-};
+use estado_core::domain::{ActorContext, ContextCapsule, EntityKind, Task, TaskSize, TaskStatus};
 use estado_core::ids::{ProjectId, TaskId};
 use estado_core::storage::{
     CreateTaskInput, PostMessageInput, Storage, TaskTransition, UpdateTaskPatch,
@@ -594,7 +592,9 @@ impl SyncEngine {
                                 PostMessageInput {
                                     project_id: project_id.clone(),
                                     thread_id: thread.id,
-                                    body: format!("[SyncConflict] Detected 3-way conflict:\n{summary}"),
+                                    body: format!(
+                                        "[SyncConflict] Detected 3-way conflict:\n{summary}"
+                                    ),
                                     mentions: vec![],
                                     reply_to_message_id: None,
                                     on_behalf_of_principal_id: None,
@@ -682,8 +682,12 @@ impl SyncEngine {
 
         // 2. Process comments
         for comment in batch.comments {
-            match evaluate_inbound_trust(policy, project_id, &comment.author, self.storage.as_ref())?
-            {
+            match evaluate_inbound_trust(
+                policy,
+                project_id,
+                &comment.author,
+                self.storage.as_ref(),
+            )? {
                 TrustDecision::DropOutboundOnly => {
                     report.dropped_outbound_only += 1;
                     continue;
@@ -980,8 +984,14 @@ mod tests {
 
     #[test]
     fn harness_safety_clamp_clamps_done_to_in_review() {
-        assert_eq!(clamp_remote_status(TaskStatus::Done, true), (TaskStatus::InReview, true));
-        assert_eq!(clamp_remote_status(TaskStatus::Done, false), (TaskStatus::Done, false));
+        assert_eq!(
+            clamp_remote_status(TaskStatus::Done, true),
+            (TaskStatus::InReview, true)
+        );
+        assert_eq!(
+            clamp_remote_status(TaskStatus::Done, false),
+            (TaskStatus::Done, false)
+        );
         assert_eq!(
             clamp_remote_status(TaskStatus::InProgress, true),
             (TaskStatus::InProgress, false)

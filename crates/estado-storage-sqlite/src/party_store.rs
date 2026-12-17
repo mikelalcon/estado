@@ -306,7 +306,9 @@ impl PartyStore for SqliteStorage {
         let (agent, seq) = self.inner.pool.write_tx(|tx| {
             let cur = tx
                 .query_row(
-                    &format!("{SELECT_AGENT_JOIN} WHERE pa.project_id = ?1 AND pa.principal_id = ?2"),
+                    &format!(
+                        "{SELECT_AGENT_JOIN} WHERE pa.project_id = ?1 AND pa.principal_id = ?2"
+                    ),
                     params![project_id.0, principal_id.0],
                     row_to_project_agent,
                 )
@@ -348,7 +350,9 @@ impl PartyStore for SqliteStorage {
             )?;
             let updated = tx
                 .query_row(
-                    &format!("{SELECT_AGENT_JOIN} WHERE pa.project_id = ?1 AND pa.principal_id = ?2"),
+                    &format!(
+                        "{SELECT_AGENT_JOIN} WHERE pa.project_id = ?1 AND pa.principal_id = ?2"
+                    ),
                     params![project_id.0, principal_id.0],
                     row_to_project_agent,
                 )
@@ -456,7 +460,9 @@ impl PartyStore for SqliteStorage {
                 )
                 .map_err(map_sql_err)?;
             if changed == 0 {
-                return Err(StorageError::NotFound("active project agent not found".into()));
+                return Err(StorageError::NotFound(
+                    "active project agent not found".into(),
+                ));
             }
             tx.execute(
                 "DELETE FROM task_leases WHERE project_id = ?1 AND holder_principal_id = ?2",
@@ -604,21 +610,24 @@ impl PartyStore for SqliteStorage {
             ));
         }
         let now_ms = clock::now_ms();
-        let approval_summary = if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
-            input.approval_summary
-        } else {
-            None
-        };
-        let approval_since_ms = if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
-            Some(input.approval_since_ms.unwrap_or(now_ms))
-        } else {
-            None
-        };
-        let approval_source = if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
-            input.approval_source
-        } else {
-            None
-        };
+        let approval_summary =
+            if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
+                input.approval_summary
+            } else {
+                None
+            };
+        let approval_since_ms =
+            if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
+                Some(input.approval_since_ms.unwrap_or(now_ms))
+            } else {
+                None
+            };
+        let approval_source =
+            if input.presence_state == estado_core::identity::PresenceState::AwaitingApproval {
+                input.approval_source
+            } else {
+                None
+            };
         // Strictly ephemeral: writes ONLY to `agent_telemetry`, NEVER to `events`.
         self.inner.pool.write_tx(|tx| {
             tx.execute(
@@ -794,7 +803,10 @@ impl PartyStore for SqliteStorage {
         })
     }
 
-    fn get_project_patrol_state(&self, project_id: &ProjectId) -> StorageResult<(i64, Option<i64>)> {
+    fn get_project_patrol_state(
+        &self,
+        project_id: &ProjectId,
+    ) -> StorageResult<(i64, Option<i64>)> {
         self.inner.pool.read(|conn| {
             conn.query_row(
                 "SELECT last_patrol_seq, last_patrol_at_ms FROM projects WHERE id = ?1",

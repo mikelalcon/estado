@@ -52,7 +52,11 @@ pub fn format_managed_block(managed_markdown: &str, max_bytes: usize) -> String 
 /// - If markers do not exist, appends a blank line + fenced managed block without altering
 ///   a single byte of `existing_body`.
 /// - The fenced managed block never exceeds `max_bytes` (default [`DEFAULT_MANAGED_MAX_BYTES`] = 8 KiB).
-pub fn splice_managed_block(existing_body: &str, managed_markdown: &str, max_bytes: usize) -> String {
+pub fn splice_managed_block(
+    existing_body: &str,
+    managed_markdown: &str,
+    max_bytes: usize,
+) -> String {
     let fenced = format_managed_block(managed_markdown, max_bytes);
 
     if let Some(start_idx) = existing_body.find(MANAGED_START) {

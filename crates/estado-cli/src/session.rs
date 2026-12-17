@@ -434,8 +434,8 @@ fn match_project_by_git_or_path(cwd: &Path, projects: &[Project]) -> Option<Proj
     let main_wt = project::main_worktree_path(&canon);
 
     // 1. Canonical git origin remote match (works seamlessly across laptops & clones!).
-    if let Some(local_remote) = estado_core::git::origin_url(&main_wt)
-        .or_else(|| estado_core::git::origin_url(&canon))
+    if let Some(local_remote) =
+        estado_core::git::origin_url(&main_wt).or_else(|| estado_core::git::origin_url(&canon))
     {
         let norm_local = normalize_git_remote(&local_remote);
         if !norm_local.is_empty()
@@ -487,14 +487,8 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
             None,
         ) {
             Ok((_, val)) => {
-                let slug = val["slug"]
-                    .as_str()
-                    .unwrap_or(&c.project_id)
-                    .to_string();
-                let name = val["name"]
-                    .as_str()
-                    .unwrap_or(&c.project_id)
-                    .to_string();
+                let slug = val["slug"].as_str().unwrap_or(&c.project_id).to_string();
+                let name = val["name"].as_str().unwrap_or(&c.project_id).to_string();
                 (slug, name)
             }
             Err(_) => (c.project_id.clone(), c.project_id.clone()),
@@ -522,7 +516,10 @@ pub fn resolve_project(opts: &GlobalOpts) -> CliResult<ResolvedProject> {
         .or(env_proj.as_deref())
     {
         let server = resolve_server(opts, None)?;
-        if let Some(tok) = server.enroll_token.as_deref().or(server.container_agent_token.as_deref())
+        if let Some(tok) = server
+            .enroll_token
+            .as_deref()
+            .or(server.container_agent_token.as_deref())
             && let Ok(projects) = fetch_projects(&server, tok)
             && let Some(p) = projects
                 .into_iter()
@@ -1088,9 +1085,7 @@ pub fn enroll_agent_session(
     params: EnrollParams,
 ) -> CliResult<(PathBuf, AgentSessionFile, Value)> {
     let enroll_token = resolved.server.enroll_token.as_deref().ok_or_else(|| {
-        CliError::msg(
-            "no machine enrollment token (`est_e_`) available — run `estado login` first",
-        )
+        CliError::msg("no machine enrollment token (`est_e_`) available — run `estado login` first")
     })?;
 
     let tool = params
@@ -1394,9 +1389,7 @@ pub fn poll_device_code(
                 return Err(CliError::msg("authorization request was denied"));
             }
             Err(V2ClientError::HttpStatus { status: 410, .. }) => {
-                return Err(CliError::msg(
-                    "authorization request expired; please retry",
-                ));
+                return Err(CliError::msg("authorization request expired; please retry"));
             }
             Err(V2ClientError::Transport(_)) => {
                 std::thread::sleep(poll_sleep);

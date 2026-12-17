@@ -488,11 +488,7 @@ impl SyncStore {
         self.get_connector(connector_id)
     }
 
-    pub fn delete_connector(
-        &self,
-        project_id: &ProjectId,
-        connector_id: &str,
-    ) -> SyncResult<bool> {
+    pub fn delete_connector(&self, project_id: &ProjectId, connector_id: &str) -> SyncResult<bool> {
         let conn = self.lock_conn();
         let changed = conn.execute(
             "DELETE FROM project_connectors WHERE id = ?1 AND project_id = ?2",
@@ -724,7 +720,8 @@ impl SyncStore {
                  WHERE project_id = ?1 AND status = ?2
                  ORDER BY created_at_ms ASC",
             )?;
-            let rows = stmt.query_map(params![project_id.as_str(), st.as_str()], row_to_quarantine)?;
+            let rows =
+                stmt.query_map(params![project_id.as_str(), st.as_str()], row_to_quarantine)?;
             for r in rows {
                 out.push(r?);
             }

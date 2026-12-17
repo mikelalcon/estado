@@ -476,9 +476,9 @@ impl RunnerDaemon {
                 deferred_inbox.push_front(item);
                 Ok(LoopDirective::Continue)
             }
-            Err(RunnerError::Revoked(reason)) => Ok(LoopDirective::Stop(RunnerStopReason::Revoked(
-                reason,
-            ))),
+            Err(RunnerError::Revoked(reason)) => {
+                Ok(LoopDirective::Stop(RunnerStopReason::Revoked(reason)))
+            }
             Err(e) => Err(e),
         }
     }
@@ -701,7 +701,8 @@ impl RunnerDaemon {
             AdapterEvent::OutputDelta(_) => {
                 if *in_approval {
                     *in_approval = false;
-                    let update = TelemetryUpdate::active(self.config.delivery_mode, task_id.clone());
+                    let update =
+                        TelemetryUpdate::active(self.config.delivery_mode, task_id.clone());
                     if let Err(RunnerError::Revoked(reason)) =
                         self.transport.publish_telemetry(update).await
                     {
@@ -745,7 +746,10 @@ fn build_followup_prompt(work: &WorkAssignment) -> String {
             work.task.code, item.kind, item.id
         );
     }
-    format!("Continue work on task {}: {}", work.task.code, work.task.title)
+    format!(
+        "Continue work on task {}: {}",
+        work.task.code, work.task.title
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,9 +1023,7 @@ impl RunnerTransport for HttpRunnerTransport {
         let client = self.client.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let (code, _) = client
-                    .get("/v1/auth/me")
-                    .map_err(RunnerError::Transport)?;
+                let (code, _) = client.get("/v1/auth/me").map_err(RunnerError::Transport)?;
                 Ok(matches!(code, 401 | 403))
             })
             .await

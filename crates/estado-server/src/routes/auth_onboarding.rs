@@ -266,16 +266,16 @@ fn oauth_provider_config<'a>(
     provider: &str,
 ) -> ApiResult<&'a OAuthProviderConfig> {
     match provider {
-        "github" => state
-            .config
-            .github_oauth
-            .as_ref()
-            .ok_or_else(|| ApiError::BadRequest("github OAuth provider is not configured".into())),
-        "google" => state
-            .config
-            .google_oauth
-            .as_ref()
-            .ok_or_else(|| ApiError::BadRequest("google OIDC provider is not configured".into())),
+        "github" => {
+            state.config.github_oauth.as_ref().ok_or_else(|| {
+                ApiError::BadRequest("github OAuth provider is not configured".into())
+            })
+        }
+        "google" => {
+            state.config.google_oauth.as_ref().ok_or_else(|| {
+                ApiError::BadRequest("google OIDC provider is not configured".into())
+            })
+        }
         _ => Err(ApiError::BadRequest(format!(
             "unsupported OAuth provider: {provider}"
         ))),
@@ -331,7 +331,9 @@ struct AuthProvidersResponse {
 }
 
 async fn get_providers(State(state): State<AppState>) -> ApiResult<Json<AuthProvidersResponse>> {
-    let human_count = state.blocking(|store| count_human_principals(store.as_ref())).await?;
+    let human_count = state
+        .blocking(|store| count_human_principals(store.as_ref()))
+        .await?;
     let local_auto = state.config.mode == ServerMode::LocalSolo;
     let github = state.config.github_oauth.is_some();
     let google = state.config.google_oauth.is_some();
@@ -735,7 +737,10 @@ async fn create_invite(
         _ => None,
     };
     let (project_id, project_role) = match (req.project_id, req.project_role) {
-        (Some(pid), pr) => (Some(ProjectId(pid)), Some(pr.unwrap_or(ProjectRole::Member))),
+        (Some(pid), pr) => (
+            Some(ProjectId(pid)),
+            Some(pr.unwrap_or(ProjectRole::Member)),
+        ),
         (None, Some(_)) => {
             return Err(ApiError::BadRequest(
                 "project_role requires project_id".into(),
@@ -858,7 +863,9 @@ async fn accept_invite(
             let raw_handle = req_handle
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| invite.suggested_handle.clone())
-                .ok_or_else(|| ApiError::BadRequest("handle is required to accept invite".into()))?;
+                .ok_or_else(|| {
+                    ApiError::BadRequest("handle is required to accept invite".into())
+                })?;
             let handle = validate_human_handle(&raw_handle)?;
             if store.get_principal_by_handle(&handle)?.is_some() {
                 return Err(ApiError::Conflict(format!(
@@ -1205,9 +1212,9 @@ async fn device_poll(
                         "agent_spawner" => {
                             let minted = mint_spawner_token();
                             let scopes = sanitize_spawner_scopes(&consumed.scopes);
-                            let policy_json = consumed.policy_json.or_else(|| {
-                                serde_json::to_value(SpawnerPolicy::default()).ok()
-                            });
+                            let policy_json = consumed
+                                .policy_json
+                                .or_else(|| serde_json::to_value(SpawnerPolicy::default()).ok());
                             let ttl_ms = AGENT_SPAWNER_TTL_SECS.saturating_mul(1000);
                             let cred = store.create_credential(CreateCredentialInput {
                                 principal_id: principal.id.clone(),
@@ -1436,9 +1443,7 @@ async fn handle_oauth_callback(
     let provider = provider.to_ascii_lowercase();
     let cfg = oauth_provider_config(&state, &provider)?.clone();
     if params.code.trim().is_empty() || params.state.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "code and state are required".into(),
-        ));
+        return Err(ApiError::BadRequest("code and state are required".into()));
     }
 
     let now_ms = clock::now_ms();
@@ -1710,13 +1715,9 @@ async fn passkey_register_start(
         let h = hash_token(raw_inv.trim());
         let invite = state
             .blocking(move |store| {
-                store
-                    .get_invite_by_hash(&h, now_ms)?
-                    .ok_or_else(|| {
-                        ApiError::Unauthorized(
-                            "invalid, expired, or already-used invite_token".into(),
-                        )
-                    })
+                store.get_invite_by_hash(&h, now_ms)?.ok_or_else(|| {
+                    ApiError::Unauthorized("invalid, expired, or already-used invite_token".into())
+                })
             })
             .await?;
         let suggested = match req
@@ -1840,7 +1841,9 @@ async fn passkey_register_finish(
         .decode(req.credential_id_b64.trim())
         .map_err(|_| ApiError::BadRequest("invalid base64url credential_id_b64".into()))?;
     if credential_id.is_empty() {
-        return Err(ApiError::BadRequest("credential_id_b64 cannot be empty".into()));
+        return Err(ApiError::BadRequest(
+            "credential_id_b64 cannot be empty".into(),
+        ));
     }
     let public_key = URL_SAFE_NO_PAD
         .decode(req.public_key_b64.trim())

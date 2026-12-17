@@ -20,7 +20,9 @@ use estado_core::identity::{
     CredentialKind, DeliveryMode, InboxItem, InboxTier, PresenceState, QuotaState,
     resolve_handle_shorthand,
 };
-use estado_core::ids::{EpicId, MessageId, PrincipalId, ProjectId, QuestionId, RoomId, TaskId, ThreadId};
+use estado_core::ids::{
+    EpicId, MessageId, PrincipalId, ProjectId, QuestionId, RoomId, TaskId, ThreadId,
+};
 use estado_core::rbac::Action;
 use estado_core::storage::{
     AskQuestionInput, CreateRoomInput, EnqueueInboxInput, PostMessageInput, PromoteMessageResult,
@@ -1372,9 +1374,21 @@ async fn refresh_agent_listening_telemetry(
                     long_term_resets_at_ms: prev.long_term_resets_at_ms,
                     quota_state: prev.quota_state,
                     current_task_id: prev.current_task_id,
-                    approval_summary: if is_awaiting { prev.approval_summary } else { None },
-                    approval_since_ms: if is_awaiting { prev.approval_since_ms } else { None },
-                    approval_source: if is_awaiting { prev.approval_source } else { None },
+                    approval_summary: if is_awaiting {
+                        prev.approval_summary
+                    } else {
+                        None
+                    },
+                    approval_since_ms: if is_awaiting {
+                        prev.approval_since_ms
+                    } else {
+                        None
+                    },
+                    approval_source: if is_awaiting {
+                        prev.approval_source
+                    } else {
+                        None
+                    },
                 }
             }
             None => UpsertTelemetryInput {
@@ -1645,7 +1659,11 @@ async fn flush_pending_inbox(
     if !newly_delivered.is_empty() {
         // Signal the end of this backfill/burst so one-shot CLI listeners (`estado wait`)
         // drain every queued item in the burst instead of exiting after only the first frame.
-        if tx.send(Ok(Event::default().comment("batch_end"))).await.is_err() {
+        if tx
+            .send(Ok(Event::default().comment("batch_end")))
+            .await
+            .is_err()
+        {
             return false;
         }
         if mark_delivered {

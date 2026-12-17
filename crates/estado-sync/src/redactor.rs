@@ -76,7 +76,12 @@ pub fn shannon_entropy(s: &str) -> f64 {
 
 /// Allowlist preventing false positives on git hashes, SHA-256 digests, UUIDs, ULIDs, and TLS fingerprints.
 pub fn is_allowlisted_token(raw: &str) -> bool {
-    let tok = raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '.' | ')' | '(' | '[' | ']'));
+    let tok = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '`' | ',' | ';' | '.' | ')' | '(' | '[' | ']'
+        )
+    });
     if tok.is_empty() || tok.starts_with("[REDACTED") {
         return true;
     }
@@ -406,8 +411,8 @@ fn redact_known_tokens(input: &str, report: &mut RedactionReport) -> String {
                             end += 1;
                         }
                         let body_len = end - body_start;
-                        let trailing_ok =
-                            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                        let trailing_ok = end == bytes.len()
+                            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
                         if body_len == exact && trailing_ok {
                             out.push_str(&format!("[REDACTED:{}]", rule.rule_name));
                             report.record(rule.rule_name);
@@ -461,7 +466,15 @@ fn is_safe_placeholder(val: &str) -> bool {
     let lower = val.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "true" | "false" | "null" | "none" | "empty" | "redacted" | "changeme" | "example" | "placeholder"
+        "true"
+            | "false"
+            | "null"
+            | "none"
+            | "empty"
+            | "redacted"
+            | "changeme"
+            | "example"
+            | "placeholder"
     ) || lower.starts_with("[redacted")
         || lower.starts_with("${")
         || lower.starts_with("<")
@@ -476,7 +489,8 @@ fn redact_secret_assignments(input: &str, report: &mut RedactionReport) -> Strin
         if is_word_boundary_before(bytes, i) {
             for &key in ASSIGNMENT_KEYS {
                 let klen = key.len();
-                if bytes[i..].len() > klen && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes())
+                if bytes[i..].len() > klen
+                    && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes())
                 {
                     let mut j = i + klen;
                     // Optional closing quote on JSON key
@@ -513,16 +527,16 @@ fn redact_secret_assignments(input: &str, report: &mut RedactionReport) -> Strin
                     } else {
                         while val_end < bytes.len()
                             && !bytes[val_end].is_ascii_whitespace()
-                            && !matches!(bytes[val_end], b',' | b';' | b')' | b']' | b'}' | b'"' | b'\'')
+                            && !matches!(
+                                bytes[val_end],
+                                b',' | b';' | b')' | b']' | b'}' | b'"' | b'\''
+                            )
                         {
                             val_end += 1;
                         }
                     }
                     let val = &input[val_start..val_end];
-                    if val.len() >= 8
-                        && !is_safe_placeholder(val)
-                        && !is_allowlisted_token(val)
-                    {
+                    if val.len() >= 8 && !is_safe_placeholder(val) && !is_allowlisted_token(val) {
                         out.push_str(&input[i..val_start]);
                         out.push_str("[REDACTED:secret_assignment]");
                         report.record("secret_assignment");
@@ -586,7 +600,9 @@ fn has_mixed_classes(tok: &str) -> bool {
     let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
     let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
     let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
-    let has_sym = tok.bytes().any(|b| matches!(b, b'_' | b'-' | b'+' | b'/' | b'='));
+    let has_sym = tok
+        .bytes()
+        .any(|b| matches!(b, b'_' | b'-' | b'+' | b'/' | b'='));
     (has_lower as u8 + has_upper as u8 + has_digit as u8 + has_sym as u8) >= 2
 }
 
@@ -752,6 +768,11 @@ mod tests {
         let (clean, report) = redact_secrets(&text);
         assert!(!clean.contains(secret_val));
         assert!(clean.contains("[REDACTED:high_entropy]"));
-        assert!(report.rules_triggered.iter().any(|r| r == "high_entropy_secret"));
+        assert!(
+            report
+                .rules_triggered
+                .iter()
+                .any(|r| r == "high_entropy_secret")
+        );
     }
 }

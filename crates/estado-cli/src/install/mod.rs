@@ -62,15 +62,33 @@ pub enum JsonEdit {
 
 #[derive(Clone, Debug)]
 pub enum Op {
-    WriteFile { path: PathBuf, content: String },
-    UpsertBlock { path: PathBuf, block: String },
-    RemoveBlock { path: PathBuf },
-    EditJson { path: PathBuf, edit: JsonEdit },
-    RemovePath { path: PathBuf },
+    WriteFile {
+        path: PathBuf,
+        content: String,
+    },
+    UpsertBlock {
+        path: PathBuf,
+        block: String,
+    },
+    RemoveBlock {
+        path: PathBuf,
+    },
+    EditJson {
+        path: PathBuf,
+        edit: JsonEdit,
+    },
+    RemovePath {
+        path: PathBuf,
+    },
     /// A file estado owns: written only if absent or carrying the `MANAGED` header.
-    WriteOwned { path: PathBuf, content: String },
+    WriteOwned {
+        path: PathBuf,
+        content: String,
+    },
     /// Removes an owned file, only if it carries the header.
-    RemoveOwned { path: PathBuf },
+    RemoveOwned {
+        path: PathBuf,
+    },
 }
 
 /// Header text that marks a file as estado's own.
@@ -521,7 +539,9 @@ pub fn run_install(
 
     if installing && !dry_run {
         println!();
-        println!("Next: run `estado login [server-url]` once to pair this machine, then open an agent in any tracked repo.");
+        println!(
+            "Next: run `estado login [server-url]` once to pair this machine, then open an agent in any tracked repo."
+        );
     }
     Ok(())
 }
@@ -565,7 +585,11 @@ mod tests {
             // Uninstall cleanly.
             let uops = uninstall_ops(target, home);
             let urep = apply(&uops, home, "t3", false).unwrap();
-            assert!(!urep.failed, "uninstall {:?} failed: {:?}", target, urep.errors);
+            assert!(
+                !urep.failed,
+                "uninstall {:?} failed: {:?}",
+                target, urep.errors
+            );
         }
 
         assert!(!home.join(".claude/skills/estado").exists());

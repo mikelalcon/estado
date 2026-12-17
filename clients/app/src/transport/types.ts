@@ -244,7 +244,10 @@ export interface EstadoTransport {
     projectId: string,
     taskId: string,
     patch: Partial<
-      Pick<Task, "title" | "description" | "epic_id" | "priority" | "size" | "pct">
+      Pick<
+        Task,
+        "title" | "description" | "epic_id" | "priority" | "size" | "pct" | "status_msg"
+      >
     >,
   ): Promise<Task>;
   createSubtask(

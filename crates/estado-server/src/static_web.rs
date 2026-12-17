@@ -32,11 +32,7 @@ pub fn resolve_web_root(state: &AppState) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    state
-        .config
-        .web_dist_dir
-        .clone()
-        .filter(|p| p.is_dir())
+    state.config.web_dist_dir.clone().filter(|p| p.is_dir())
 }
 
 fn content_type_for(path: &Path) -> &'static str {
@@ -187,9 +183,7 @@ pub async fn serve_web_fallback(State(state): State<AppState>, req: Request<Body
         if let Some(bytes) = find_embedded_asset(&rel_str) {
             return build_file_response(bytes.to_vec(), Path::new(&rel_str), &rel_str);
         }
-        if !has_file_ext
-            && let Some(bytes) = find_embedded_asset("index.html")
-        {
+        if !has_file_ext && let Some(bytes) = find_embedded_asset("index.html") {
             return build_file_response(bytes.to_vec(), Path::new("index.html"), "index.html");
         }
         return StatusCode::NOT_FOUND.into_response();

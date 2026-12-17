@@ -264,7 +264,8 @@ async fn linear_connector_push_redaction_subtasks_comments_pull_and_complexity_t
                 epic_id: None,
                 milestone_id: None,
                 title: "Ship Linear Sync".into(),
-                description: "Human spec prose.\nDo not leak lin_api_ABCDEF1234567890SECRETKEY!".into(),
+                description: "Human spec prose.\nDo not leak lin_api_ABCDEF1234567890SECRETKEY!"
+                    .into(),
                 priority: 1,
                 size: TaskSize::M,
                 area_tags: vec!["sync".into(), "priority:p1".into()],
@@ -274,7 +275,13 @@ async fn linear_connector_push_redaction_subtasks_comments_pull_and_complexity_t
         .unwrap();
 
     let push_parent = engine
-        .push_task(&connector_rec.id, &connector, &env.project_id, &parent.id, None)
+        .push_task(
+            &connector_rec.id,
+            &connector,
+            &env.project_id,
+            &parent.id,
+            None,
+        )
         .await
         .unwrap();
     assert!(!push_parent.skipped_unchanged);
@@ -308,7 +315,13 @@ async fn linear_connector_push_redaction_subtasks_comments_pull_and_complexity_t
         .unwrap();
 
     let push_sub = engine
-        .push_task(&connector_rec.id, &connector, &env.project_id, &subtask.id, None)
+        .push_task(
+            &connector_rec.id,
+            &connector,
+            &env.project_id,
+            &subtask.id,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(push_sub.external_number, Some(2));
@@ -387,10 +400,18 @@ async fn linear_connector_push_redaction_subtasks_comments_pull_and_complexity_t
         .storage
         .list_tasks(&env.project_id, &TaskFilter::default())
         .unwrap();
-    assert!(!canonical_tasks.iter().any(|t| t.title.contains("Prompt injection")));
+    assert!(
+        !canonical_tasks
+            .iter()
+            .any(|t| t.title.contains("Prompt injection"))
+    );
     let human_caller = CallerAuth::human(env.owner_id.clone(), Some(CredentialKind::UserDevice));
     let quarantined = sync_store
-        .list_quarantine(&human_caller, &env.project_id, Some(QuarantineStatus::Pending))
+        .list_quarantine(
+            &human_caller,
+            &env.project_id,
+            Some(QuarantineStatus::Pending),
+        )
         .unwrap();
     assert_eq!(quarantined.len(), 1);
     assert_eq!(quarantined[0].external_author_id, "lin_usr_stranger_999");
@@ -494,7 +515,10 @@ async fn hosted_webhooks_enforce_hmac_quarantine_untrusted_dedupe_and_clamp() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/v1/webhooks/github/{}", gh_conn.id))
-                .header("x-hub-signature-256", "sha256=0000000000000000000000000000000000000000000000000000000000000000")
+                .header(
+                    "x-hub-signature-256",
+                    "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+                )
                 .header("x-github-delivery", "gh-del-bad-1")
                 .header("x-github-event", "issues")
                 .body(Body::from(gh_payload_untrusted.clone()))
@@ -537,7 +561,10 @@ async fn hosted_webhooks_enforce_hmac_quarantine_untrusted_dedupe_and_clamp() {
     assert_eq!(bad_lin_resp.status(), StatusCode::UNAUTHORIZED);
 
     // 2. Valid HMAC from UNTRUSTED users on GitHub & Linear -> quarantined ONLY (0 canonical writes)!
-    let gh_sig_untrusted = format!("sha256={}", compute_hmac_sha256_hex(gh_secret, &gh_payload_untrusted));
+    let gh_sig_untrusted = format!(
+        "sha256={}",
+        compute_hmac_sha256_hex(gh_secret, &gh_payload_untrusted)
+    );
     let gh_q_resp = app
         .clone()
         .oneshot(
@@ -588,10 +615,18 @@ async fn hosted_webhooks_enforce_hmac_quarantine_untrusted_dedupe_and_clamp() {
     // Quarantine contains both untrusted items and strictly rejects agents!
     let human_caller = CallerAuth::human(env.owner_id.clone(), Some(CredentialKind::UserDevice));
     let agent_caller = CallerAuth::agent(env.owner_id.clone(), Some(CredentialKind::AgentPat));
-    assert!(sync_store.list_quarantine(&agent_caller, &env.project_id, None).is_err());
+    assert!(
+        sync_store
+            .list_quarantine(&agent_caller, &env.project_id, None)
+            .is_err()
+    );
     assert_eq!(
         sync_store
-            .list_quarantine(&human_caller, &env.project_id, Some(QuarantineStatus::Pending))
+            .list_quarantine(
+                &human_caller,
+                &env.project_id,
+                Some(QuarantineStatus::Pending)
+            )
             .unwrap()
             .len(),
         2
@@ -615,7 +650,10 @@ async fn hosted_webhooks_enforce_hmac_quarantine_untrusted_dedupe_and_clamp() {
         }
     }))
     .unwrap();
-    let gh_sig_trusted = format!("sha256={}", compute_hmac_sha256_hex(gh_secret, &gh_payload_trusted));
+    let gh_sig_trusted = format!(
+        "sha256={}",
+        compute_hmac_sha256_hex(gh_secret, &gh_payload_trusted)
+    );
 
     let ok_resp = app
         .clone()
@@ -917,7 +955,10 @@ async fn mobile_push_rbac_calm_tiers_sse_suppression_quiet_hours_and_private_wak
     assert_eq!(sse_resp.status(), StatusCode::OK);
     let sse_json = read_json(sse_resp).await;
     assert_eq!(sse_json["has_active_sse"], true);
-    assert_eq!(sse_json["dispatched_envelopes"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        sse_json["dispatched_envelopes"].as_array().unwrap().len(),
+        0
+    );
     for d in sse_json["deliveries"].as_array().unwrap() {
         assert_eq!(d["status"], "suppressed_sse");
     }

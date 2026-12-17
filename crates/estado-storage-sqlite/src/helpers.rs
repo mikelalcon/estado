@@ -171,9 +171,11 @@ pub fn resolve_task_milestone_id(
     }
     if let Some(e) = epic_id {
         let m: Option<String> = tx
-            .query_row("SELECT milestone_id FROM epics WHERE id = ?1", [&e.0], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT milestone_id FROM epics WHERE id = ?1",
+                [&e.0],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(map_sql_err)?
             .flatten();
@@ -340,7 +342,9 @@ pub fn row_to_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         pct: pct as u8,
         status_msg: r.get("status_msg")?,
         stall_reason: r.get("stall_reason")?,
-        stall_question_id: r.get::<_, Option<String>>("stall_question_id")?.map(QuestionId),
+        stall_question_id: r
+            .get::<_, Option<String>>("stall_question_id")?
+            .map(QuestionId),
         assignee_principal_id: r
             .get::<_, Option<String>>("assignee_principal_id")?
             .map(PrincipalId),
@@ -397,7 +401,9 @@ pub fn row_to_span(r: &Row<'_>) -> rusqlite::Result<TaskStateSpan> {
         task_id: TaskId(r.get("task_id")?),
         status: parse_enum(&status_s)?,
         stall_kind: r.get("stall_kind")?,
-        stall_question_id: r.get::<_, Option<String>>("stall_question_id")?.map(QuestionId),
+        stall_question_id: r
+            .get::<_, Option<String>>("stall_question_id")?
+            .map(QuestionId),
         actor_principal_id: r
             .get::<_, Option<String>>("actor_principal_id")?
             .map(PrincipalId),
@@ -576,7 +582,9 @@ pub fn row_to_thread(r: &Row<'_>) -> rusqlite::Result<Thread> {
         },
         entity_id: r.get("entity_id")?,
         title: r.get("title")?,
-        root_message_id: r.get::<_, Option<String>>("root_message_id")?.map(MessageId),
+        root_message_id: r
+            .get::<_, Option<String>>("root_message_id")?
+            .map(MessageId),
         promoted_entity_kind: match pk {
             Some(s) => Some(parse_enum(&s)?),
             None => None,

@@ -294,7 +294,10 @@ async fn byoa_join_namespace_default_pool_and_subagent_ro_isolation() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // 4. Non-owner member (John) cannot mutate Maya's agent pool or force it to leave (403)
-    let owl_id = joined["agent"]["principal_id"].as_str().unwrap().to_string();
+    let owl_id = joined["agent"]["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (status, _) = send_json(
         &app,
         Method::PATCH,
@@ -574,7 +577,10 @@ async fn pull_next_atomic_lease_contention_renew_handoff_and_sweeper() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(next_resp["claimed"], true);
     assert_eq!(next_resp["task"]["id"], p0.id.0);
-    let lease_token = next_resp["lease"]["lease_token"].as_str().unwrap().to_string();
+    let lease_token = next_resp["lease"]["lease_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let initial_exp = next_resp["lease"]["expires_at_ms"].as_i64().unwrap();
 
     // 2. Worker 2 tries to claim the same P0 task -> 409 Conflict (AlreadyClaimed)
@@ -731,7 +737,12 @@ async fn coordinator_assignment_is_human_only_and_enqueues_handoff_inboxes() {
     assert_eq!(s, StatusCode::FORBIDDEN);
 
     // Initially no coordinator -> null
-    let (s, current) = send_get(&app, &format!("/v1/projects/{pid}/coordinator"), &fx.maya_tok).await;
+    let (s, current) = send_get(
+        &app,
+        &format!("/v1/projects/{pid}/coordinator"),
+        &fx.maya_tok,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert!(current.is_null());
 
@@ -858,7 +869,10 @@ async fn coordinator_patrol_quiet_skips_when_clean_and_delivers_compact_digest_o
         .storage
         .list_inbox_items(&coord_id, Some(&fx.project_id), None, false, 20)
         .unwrap();
-    assert!(inbox_empty.is_empty(), "quiet-skip must write zero inbox items");
+    assert!(
+        inbox_empty.is_empty(),
+        "quiet-skip must write zero inbox items"
+    );
 
     // Introduce anomalies: an unanswered blocking question + a stalled task
     let actor = ActorContext::human(fx.maya_id.clone());
@@ -931,7 +945,10 @@ async fn coordinator_patrol_quiet_skips_when_clean_and_delivers_compact_digest_o
         "patrol digest exceeded 2 KiB cap ({serialized_len} bytes)"
     );
     assert!(
-        digest.findings.iter().any(|f| f.kind == "blocking_question"),
+        digest
+            .findings
+            .iter()
+            .any(|f| f.kind == "blocking_question"),
         "expected blocking_question finding"
     );
     assert!(

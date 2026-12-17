@@ -141,7 +141,9 @@ fn sanitize_token_for_curl(token: &str) -> ApiResult<&str> {
         return Err(ApiError::BadRequest("token cannot be empty".into()));
     }
     if t.contains('\r') || t.contains('\n') || t.contains('"') {
-        return Err(ApiError::BadRequest("token contains invalid characters".into()));
+        return Err(ApiError::BadRequest(
+            "token contains invalid characters".into(),
+        ));
     }
     Ok(t)
 }
@@ -201,7 +203,9 @@ fn parse_github_user_json(bytes: &[u8]) -> ApiResult<VerifiedRemoteIdentity> {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("missing GitHub user id — check token permissions");
-            return Err(ApiError::BadRequest(format!("GitHub verification failed: {msg}")));
+            return Err(ApiError::BadRequest(format!(
+                "GitHub verification failed: {msg}"
+            )));
         }
     };
     let login = v
@@ -272,7 +276,9 @@ async fn verify_linear_token(token: &str) -> ApiResult<VerifiedRemoteIdentity> {
             .pointer("/errors/0/message")
             .and_then(Value::as_str)
             .unwrap_or("Linear token rejected or missing viewer payload");
-        return Err(ApiError::BadRequest(format!("Linear verification failed: {msg}")));
+        return Err(ApiError::BadRequest(format!(
+            "Linear verification failed: {msg}"
+        )));
     };
     let Some(id) = viewer
         .get("id")
@@ -487,7 +493,10 @@ async fn admin_link_member_identity(
     Path((project_id, target_principal_id)): Path<(String, String)>,
     Json(req): Json<AdminLinkMemberIdentityReq>,
 ) -> ApiResult<(StatusCode, Json<ExternalIdentity>)> {
-    ensure_human(&auth, "only human project admins may link member identities")?;
+    ensure_human(
+        &auth,
+        "only human project admins may link member identities",
+    )?;
     let provider = normalize_tracker_provider(&req.provider)?;
     let uid = req.external_user_id.trim().to_string();
     if uid.is_empty() {
@@ -569,7 +578,10 @@ async fn create_connector(
     Path(project_id): Path<String>,
     Json(req): Json<CreateConnectorReq>,
 ) -> ApiResult<(StatusCode, Json<ProjectConnector>)> {
-    ensure_human(&auth, "only human project admins may configure sync connectors")?;
+    ensure_human(
+        &auth,
+        "only human project admins may configure sync connectors",
+    )?;
     let provider = SyncProvider::from_str(req.provider.trim()).map_err(map_sync_err)?;
     let name = req.name.trim().to_string();
     if name.is_empty() {
@@ -650,14 +662,19 @@ async fn update_connector_policy(
     Path((project_id, connector_id)): Path<(String, String)>,
     Json(req): Json<UpdateConnectorPolicyReq>,
 ) -> ApiResult<Json<ProjectConnector>> {
-    ensure_human(&auth, "only human project admins may update sync connectors")?;
+    ensure_human(
+        &auth,
+        "only human project admins may update sync connectors",
+    )?;
     let pid = ProjectId(project_id);
     let db_path = require_db_path(&state)?;
     let updated = state
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::ManageProjectMembers)?;
             let sync_store = SyncStore::open(&db_path).map_err(map_sync_err)?;
-            let existing = sync_store.get_connector(&connector_id).map_err(map_sync_err)?;
+            let existing = sync_store
+                .get_connector(&connector_id)
+                .map_err(map_sync_err)?;
             if existing.project_id != pid {
                 return Err(ApiError::NotFound(format!("connector {connector_id}")));
             }
@@ -674,7 +691,10 @@ async fn delete_connector(
     auth: AuthContext,
     Path((project_id, connector_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    ensure_human(&auth, "only human project admins may delete sync connectors")?;
+    ensure_human(
+        &auth,
+        "only human project admins may delete sync connectors",
+    )?;
     let pid = ProjectId(project_id);
     let db_path = require_db_path(&state)?;
     let deleted = state
@@ -705,7 +725,12 @@ async fn list_quarantine(
         &auth,
         "quarantine is strictly human-only; agents may never read untrusted external content",
     )?;
-    let status = match query.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let status = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(QuarantineStatus::from_str(raw).map_err(map_sync_err)?),
         None => None,
     };
@@ -735,10 +760,7 @@ async fn decide_quarantine(
     Path((project_id, item_id)): Path<(String, String)>,
     Json(req): Json<DecideQuarantineReq>,
 ) -> ApiResult<Json<QuarantineItem>> {
-    ensure_human(
-        &auth,
-        "quarantine decisions are strictly human-only",
-    )?;
+    ensure_human(&auth, "quarantine decisions are strictly human-only")?;
     let decision = QuarantineStatus::from_str(req.decision.trim()).map_err(map_sync_err)?;
     let pid = ProjectId(project_id);
     let db_path = require_db_path(&state)?;
@@ -747,7 +769,9 @@ async fn decide_quarantine(
         .blocking(move |store| {
             auth.authorize(store.as_ref(), Some(&pid), Action::WriteWorkItems)?;
             let sync_store = SyncStore::open(&db_path).map_err(map_sync_err)?;
-            let existing = sync_store.get_quarantine(&caller, &item_id).map_err(map_sync_err)?;
+            let existing = sync_store
+                .get_quarantine(&caller, &item_id)
+                .map_err(map_sync_err)?;
             if existing.project_id != pid {
                 return Err(ApiError::NotFound(format!("quarantine item {item_id}")));
             }

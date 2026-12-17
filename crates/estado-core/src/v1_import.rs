@@ -1,8 +1,6 @@
 //! Read-only parser & idempotent importer for legacy Estado v1 `.estado/log` files.
 
-use crate::domain::{
-    ActorContext, DecisionStatus, QuestionState, TaskSize, TaskStatus,
-};
+use crate::domain::{ActorContext, DecisionStatus, QuestionState, TaskSize, TaskStatus};
 use crate::error::{StorageError, StorageResult};
 use crate::ids::{ProjectId, QuestionId, TaskId};
 use crate::storage::{
@@ -896,12 +894,7 @@ fn apply_task_final_state(
             )?;
         }
         TaskStatus::Done => {
-            store.complete_task(
-                actor,
-                task_id,
-                tr.status_msg.map(String::from),
-                true,
-            )?;
+            store.complete_task(actor, task_id, tr.status_msg.map(String::from), true)?;
         }
         TaskStatus::Cancelled => {
             store.transition_task(
@@ -942,9 +935,8 @@ pub fn import_v1_log_into_project(
     log_path: &Path,
     opts: &V1ImportOptions,
 ) -> StorageResult<V1ImportSummary> {
-    let contents = std::fs::read_to_string(log_path).map_err(|e| {
-        StorageError::NotFound(format!("v1 log at {}: {e}", log_path.display()))
-    })?;
+    let contents = std::fs::read_to_string(log_path)
+        .map_err(|e| StorageError::NotFound(format!("v1 log at {}: {e}", log_path.display())))?;
     let snapshot = parse_v1_log(&contents);
 
     let mut summary = V1ImportSummary {
@@ -1059,9 +1051,7 @@ pub fn import_v1_log_into_project(
             }
             if let Some(existing_sub) = v1_code_to_task_id
                 .get(&v1st.code)
-                .or_else(|| {
-                    existing_sub_titles.get(&(parent_id.clone(), norm_key(&v1st.title)))
-                })
+                .or_else(|| existing_sub_titles.get(&(parent_id.clone(), norm_key(&v1st.title))))
                 .cloned()
             {
                 summary.skipped_existing += 1;
@@ -1082,8 +1072,10 @@ pub fn import_v1_log_into_project(
                 )?;
                 summary.subtasks_imported += 1;
                 v1_code_to_task_id.insert(v1st.code.clone(), created_sub.id.clone());
-                existing_sub_titles
-                    .insert((parent_id.clone(), norm_key(&v1st.title)), created_sub.id.clone());
+                existing_sub_titles.insert(
+                    (parent_id.clone(), norm_key(&v1st.title)),
+                    created_sub.id.clone(),
+                );
                 pending_subtask_transitions.push(PendingTransition {
                     task_id: created_sub.id,
                     status: v1st.status,
@@ -1249,7 +1241,10 @@ mod tests {
     fn parses_tasks_subtasks_questions_decisions_and_skips_deleted() {
         let snap = parse_v1_log(SAMPLE_V1_LOG);
         assert_eq!(snap.project_name.as_deref(), Some("voxel engine"));
-        assert_eq!(snap.project_about.as_deref(), Some("Fast Rust voxel sandbox"));
+        assert_eq!(
+            snap.project_about.as_deref(),
+            Some("Fast Rust voxel sandbox")
+        );
 
         // Task 3 was deleted so only 1 & 2 remain.
         assert_eq!(snap.tasks.len(), 2);
@@ -1286,7 +1281,10 @@ mod tests {
         assert_eq!(q2.answer_summary.as_deref(), Some("Yes in debug builds"));
 
         assert_eq!(snap.decisions.len(), 1);
-        assert_eq!(snap.decisions[0].title, "Use wgpu for cross-platform rendering");
+        assert_eq!(
+            snap.decisions[0].title,
+            "Use wgpu for cross-platform rendering"
+        );
         assert_eq!(snap.decisions[0].alternatives, vec!["Raw Metal + Vulkan"]);
 
         let preview = snap.preview();

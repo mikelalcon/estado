@@ -8,7 +8,9 @@
 //!    holding back any queued wake prompt until the approval clears.
 
 use crate::error::{RunnerError, RunnerResult};
-use crate::native_wake::{ApprovalPromptSignal, ApprovalSource, normalize_single_line, truncate_chars};
+use crate::native_wake::{
+    ApprovalPromptSignal, ApprovalSource, normalize_single_line, truncate_chars,
+};
 use estado_core::clock;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;

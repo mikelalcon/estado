@@ -1,5 +1,6 @@
 //! SQLite WAL + FTS5 implementation of `estado_core::storage::Storage`.
 
+mod collab_store;
 pub mod event_hub;
 mod helpers;
 mod identity_store;
@@ -7,7 +8,6 @@ mod inbox_store;
 mod party_store;
 pub mod pool;
 mod project_store;
-mod collab_store;
 pub mod search_admin;
 mod work_store;
 
@@ -52,7 +52,9 @@ impl SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use estado_core::domain::{ActorContext, CodeMode, InboundTrustPolicy, PrincipalKind, TaskSize};
+    use estado_core::domain::{
+        ActorContext, CodeMode, InboundTrustPolicy, PrincipalKind, TaskSize,
+    };
     use estado_core::storage::{
         CreateProjectInput, CreateTaskInput, EnsurePrincipalInput, EventStore, ProjectStore,
         Storage, WorkStore, conformance,
@@ -123,7 +125,10 @@ mod tests {
             .map_err(pool::map_sql_err)?;
             Ok(())
         });
-        assert!(err.is_err(), "SQLite CHECK constraint must reject open task with pct=100");
+        assert!(
+            err.is_err(),
+            "SQLite CHECK constraint must reject open task with pct=100"
+        );
     }
 
     #[test]
@@ -181,7 +186,10 @@ mod tests {
             .unwrap();
         });
 
-        let ev = stream.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let ev = stream
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
         h.join().unwrap();
         assert_eq!(ev.seq, 2);
         assert_eq!(ev.kind, "task.created");
@@ -321,7 +329,12 @@ mod tests {
                 absolute_expires_at_ms: now + 86_400_000,
             })
             .unwrap();
-        assert!(store.authenticate_token(&[1, 2, 3, 4], now).unwrap().is_some());
+        assert!(
+            store
+                .authenticate_token(&[1, 2, 3, 4], now)
+                .unwrap()
+                .is_some()
+        );
 
         store
             .create_pairing_code(
@@ -335,7 +348,12 @@ mod tests {
         let consumed = store.consume_pairing_code(b"pairhash", now).unwrap();
         assert_eq!(consumed, Some((maya.id.clone(), Some("Pixel".into()))));
         // Second consume must return None (single-use)
-        assert!(store.consume_pairing_code(b"pairhash", now).unwrap().is_none());
+        assert!(
+            store
+                .consume_pairing_code(b"pairhash", now)
+                .unwrap()
+                .is_none()
+        );
 
         let inv = store
             .create_invite(CreateInviteInput {
@@ -388,7 +406,12 @@ mod tests {
 
         // Revoking credential immediately invalidates auth
         store.revoke_credential(&cred.id, &maya.id, now).unwrap();
-        assert!(store.authenticate_token(&[1, 2, 3, 4], now).unwrap().is_none());
+        assert!(
+            store
+                .authenticate_token(&[1, 2, 3, 4], now)
+                .unwrap()
+                .is_none()
+        );
 
         // 3. BYOA party & single active coordinator transfer
         let owl = store
@@ -442,7 +465,11 @@ mod tests {
             .unwrap();
         assert_eq!(t2.previous_coordinator, Some(owl.id.clone()));
         assert_eq!(
-            store.get_project_coordinator(&proj.id).unwrap().unwrap().principal_id,
+            store
+                .get_project_coordinator(&proj.id)
+                .unwrap()
+                .unwrap()
+                .principal_id,
             fox.id
         );
 
@@ -502,7 +529,10 @@ mod tests {
                 dedupe_key: Some("q:Q1".into()),
             })
             .unwrap();
-        assert!(dup.is_none(), "active dedupe_key must suppress duplicate inbox item");
+        assert!(
+            dup.is_none(),
+            "active dedupe_key must suppress duplicate inbox item"
+        );
 
         let items = store
             .list_inbox_items(&maya.id, Some(&proj.id), None, false, 50)
@@ -589,7 +619,9 @@ mod tests {
         assert_eq!(existing.parent_credential_id, None);
         assert_eq!(existing.policy_json, None);
 
-        let human = store.get_principal(&estado_core::ids::PrincipalId("pri_human".into())).unwrap();
+        let human = store
+            .get_principal(&estado_core::ids::PrincipalId("pri_human".into()))
+            .unwrap();
         let actor = ActorContext::human(human.id.clone());
 
         // Project.git_remote create & patch
@@ -723,7 +755,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            store.count_active_child_credentials(&spawner.id, now).unwrap(),
+            store
+                .count_active_child_credentials(&spawner.id, now)
+                .unwrap(),
             2
         );
 
@@ -734,10 +768,22 @@ mod tests {
         assert!(revoked_ids.contains(&c1.id));
         assert!(revoked_ids.contains(&c2.id));
         assert_eq!(
-            store.count_active_child_credentials(&spawner.id, now).unwrap(),
+            store
+                .count_active_child_credentials(&spawner.id, now)
+                .unwrap(),
             0
         );
-        assert!(store.authenticate_token(b"child1_hash", now).unwrap().is_none());
-        assert!(store.authenticate_token(b"child2_hash", now).unwrap().is_none());
+        assert!(
+            store
+                .authenticate_token(b"child1_hash", now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .authenticate_token(b"child2_hash", now)
+                .unwrap()
+                .is_none()
+        );
     }
 }

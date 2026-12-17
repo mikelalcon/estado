@@ -88,7 +88,9 @@ impl FromStr for CodeMode {
         match s {
             "local_git" => Ok(Self::LocalGit),
             "github" => Ok(Self::Github),
-            _ => Err(format!("invalid code mode: {s:?} (expected local_git or github)")),
+            _ => Err(format!(
+                "invalid code mode: {s:?} (expected local_git or github)"
+            )),
         }
     }
 }
@@ -332,7 +334,9 @@ pub enum WorkflowBucket {
 }
 
 /// Anchored relative T-shirt effort size (weights: XS=1, S=2, M=4, L=8, XL=16).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub enum TaskSize {
     XS,
     S,
@@ -379,7 +383,9 @@ impl FromStr for TaskSize {
             "M" => Ok(Self::M),
             "L" => Ok(Self::L),
             "XL" => Ok(Self::XL),
-            _ => Err(format!("invalid task size: {s:?} (expected XS, S, M, L, XL)")),
+            _ => Err(format!(
+                "invalid task size: {s:?} (expected XS, S, M, L, XL)"
+            )),
         }
     }
 }

@@ -24,12 +24,10 @@ use estado_core::rbac::Action;
 use estado_core::storage::{
     CheckpointInput, CreateDecisionInput, CreateEpicInput, CreateMilestoneInput,
     CreateProjectInput, CreateSubtaskInput, CreateTaskInput, TaskFilter, TaskTransition,
-    UpdateEpicPatch, UpdateMilestonePatch, UpdateProjectPatch, UpdateTaskPatch,
-    UpsertCapsuleInput,
+    UpdateEpicPatch, UpdateMilestonePatch, UpdateProjectPatch, UpdateTaskPatch, UpsertCapsuleInput,
 };
 use estado_core::v1_import::{
-    V1ImportOptions, V1ImportSummary, V1LogPreview, import_v1_log_into_project,
-    inspect_v1_log_file,
+    V1ImportOptions, V1ImportSummary, V1LogPreview, import_v1_log_into_project, inspect_v1_log_file,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,7 +38,9 @@ pub fn router() -> Router<AppState> {
         .route("/v1/projects/inspect-folder", post(inspect_folder))
         .route(
             "/v1/projects/{project_id}",
-            get(get_project).patch(update_project).delete(delete_project),
+            get(get_project)
+                .patch(update_project)
+                .delete(delete_project),
         )
         .route("/v1/projects/{project_id}/pause", post(set_project_paused))
         .route("/v1/projects/{project_id}/import-v1", post(import_v1_log))
@@ -134,10 +134,7 @@ struct ProjectWithSummary {
     open_questions: usize,
 }
 
-fn summarize_project_counts(
-    tasks: &[Task],
-    open_questions: usize,
-) -> (usize, usize, usize) {
+fn summarize_project_counts(tasks: &[Task], open_questions: usize) -> (usize, usize, usize) {
     let active: Vec<&Task> = tasks
         .iter()
         .filter(|t| t.deleted_at_ms.is_none() && t.status != TaskStatus::Cancelled)
@@ -181,8 +178,10 @@ async fn list_projects(
                         .unwrap_or_else(|| auth.principal.id.clone()),
                 };
                 let memberships = store.list_principal_memberships(&effective_pid)?;
-                let allowed: std::collections::HashSet<&str> =
-                    memberships.iter().map(|m| m.project_id.0.as_str()).collect();
+                let allowed: std::collections::HashSet<&str> = memberships
+                    .iter()
+                    .map(|m| m.project_id.0.as_str())
+                    .collect();
                 all.into_iter()
                     .filter(|p| allowed.contains(p.id.0.as_str()))
                     .collect()
@@ -404,9 +403,7 @@ async fn create_project(
                 },
             )?;
             store.upsert_membership(&actor, &p.id, &creator_id, ProjectRole::ProjectAdmin)?;
-            if should_import_v1
-                && let Some(ref root) = root_path_for_import
-            {
+            if should_import_v1 && let Some(ref root) = root_path_for_import {
                 let v1_log = root.join(".estado").join("log");
                 if v1_log.is_file() {
                     import_v1_log_into_project(

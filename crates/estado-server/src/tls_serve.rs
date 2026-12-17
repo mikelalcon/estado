@@ -366,7 +366,10 @@ pub async fn serve_dual(
 
 /// Load an existing self-signed cert+key from `<data_dir>/tls/` or generate and persist a new
 /// one with SANs covering loopback, RFC 1918 LAN, Tailscale/CGNAT IPs, `bind_addr`, and hostname.
-pub fn ensure_tls_cert(data_dir: &Path, bind_addr: SocketAddr) -> Result<TlsMaterial, TlsServeError> {
+pub fn ensure_tls_cert(
+    data_dir: &Path,
+    bind_addr: SocketAddr,
+) -> Result<TlsMaterial, TlsServeError> {
     let tls_dir = data_dir.join("tls");
     fs::create_dir_all(&tls_dir)
         .map_err(|e| TlsServeError::Io(format!("{}: {e}", tls_dir.display())))?;
@@ -426,11 +429,7 @@ pub fn build_server_config(material: &TlsMaterial) -> Result<Arc<ServerConfig>, 
 }
 
 fn collect_cert_sans(bind_addr: SocketAddr) -> Vec<String> {
-    let mut sans: Vec<String> = vec![
-        "localhost".into(),
-        "127.0.0.1".into(),
-        "::1".into(),
-    ];
+    let mut sans: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
     for ip in net::local_addrs() {
         let s = ip.to_string();
         if !sans.contains(&s) {
@@ -567,7 +566,10 @@ fn lock_tls_dir(tls_dir: &Path) -> Result<fs::File, TlsServeError> {
             Ok(()) => return Ok(file),
             Err(fs::TryLockError::WouldBlock) => {
                 if start.elapsed() >= CERT_LOCK_TIMEOUT {
-                    return Err(TlsServeError::Io(format!("{}: lock busy", lock_path.display())));
+                    return Err(TlsServeError::Io(format!(
+                        "{}: lock busy",
+                        lock_path.display()
+                    )));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -1077,7 +1079,11 @@ mod tests {
 
         let (all_urls, all_pair) = discover_endpoints("0.0.0.0:8443".parse().unwrap());
         assert!(!all_urls.is_empty());
-        assert!(all_urls.iter().all(|u| u.starts_with("https://") && u.ends_with(":8443")));
+        assert!(
+            all_urls
+                .iter()
+                .all(|u| u.starts_with("https://") && u.ends_with(":8443"))
+        );
         assert!(!all_pair.is_empty());
         assert!(all_pair.iter().all(|a| a.ends_with(":8443")));
     }

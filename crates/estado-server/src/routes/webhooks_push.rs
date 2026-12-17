@@ -461,7 +461,9 @@ async fn send_test_push(
         last_sse_activity_ms: None,
     };
     let payload = PushPayload {
-        title: req.title.or_else(|| Some("Estado Test Notification".into())),
+        title: req
+            .title
+            .or_else(|| Some("Estado Test Notification".into())),
         body: req
             .body
             .or_else(|| Some("Calm mobile push policy verification".into())),

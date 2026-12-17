@@ -123,9 +123,16 @@ export function BoardView({
 
   // Task detail drawer state
   const [subtaskDraft, setSubtaskDraft] = useState("");
+  const [editingStatusMsg, setEditingStatusMsg] = useState(false);
+  const [statusMsgDraft, setStatusMsgDraft] = useState("");
   const [drawerBusy, setDrawerBusy] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [forceClosePrompt, setForceClosePrompt] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditingStatusMsg(false);
+    setStatusMsgDraft("");
+  }, [selectedTaskId]);
 
   useEffect(() => {
     const onResize = () => setIsWideDesktop(window.innerWidth >= 1280);
@@ -430,6 +437,20 @@ export function BoardView({
               >
                 {task.title}
               </span>
+              {effectiveLayout === "list" &&
+                task.status_msg &&
+                task.status !== "done" &&
+                !(
+                  task.status === "stalled" &&
+                  task.stall_reason === task.status_msg
+                ) && (
+                  <span
+                    title={task.status_msg}
+                    className="min-w-0 max-w-[460px] truncate rounded border border-sky-500/20 bg-sky-500/10 px-1.5 py-0.2 text-[11px] font-normal text-sky-200/90"
+                  >
+                    {task.status_msg}
+                  </span>
+                )}
               {activeAgent && renderActiveAgentPill(activeAgent)}
               {isBlocker && (
                 <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.2 text-[10px] font-medium text-rose-300">
@@ -456,6 +477,20 @@ export function BoardView({
                 </span>
               )}
             </div>
+            {effectiveLayout === "columns" &&
+              task.status_msg &&
+              task.status !== "done" &&
+              !(
+                task.status === "stalled" &&
+                task.stall_reason === task.status_msg
+              ) && (
+                <div
+                  title={task.status_msg}
+                  className="mt-0.5 truncate text-[11px] text-sky-300/85"
+                >
+                  {task.status_msg}
+                </div>
+              )}
             {task.stall_reason && task.status === "stalled" && (
               <div className="mt-0.5 truncate text-[11px] text-rose-300/80">
                 {task.stall_reason}
@@ -532,6 +567,14 @@ export function BoardView({
                     >
                       {sub.title}
                     </span>
+                    {sub.status_msg && sub.status !== "done" && (
+                      <span
+                        title={sub.status_msg}
+                        className="min-w-0 max-w-[320px] truncate rounded border border-sky-500/20 bg-sky-500/10 px-1.5 py-0.2 text-[10px] text-sky-200/85"
+                      >
+                        {sub.status_msg}
+                      </span>
+                    )}
                     {subAgent && renderActiveAgentPill(subAgent)}
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
@@ -779,27 +822,97 @@ export function BoardView({
               )}
             </div>
 
-            {(activeDetailTask.status_msg || activeDetailTask.stall_reason) && (
-              <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-3">
+            <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-3">
+              <div className="flex items-center justify-between gap-2">
                 <div className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                  Capsule / Latest Note
+                  Live Status / Latest Note
                 </div>
-                {activeDetailTask.status_msg && (
-                  <MarkdownText
-                    text={activeDetailTask.status_msg}
-                    compact
-                    className="text-zinc-200"
-                  />
-                )}
-                {activeDetailTask.stall_reason && (
-                  <MarkdownText
-                    text={activeDetailTask.stall_reason}
-                    compact
-                    className="text-rose-300"
-                  />
+                {!editingStatusMsg && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStatusMsgDraft(activeDetailTask.status_msg ?? "");
+                      setEditingStatusMsg(true);
+                    }}
+                    className="text-[10px] text-sky-400 transition hover:text-sky-300"
+                  >
+                    {activeDetailTask.status_msg ? "Edit" : "+ Set status"}
+                  </button>
                 )}
               </div>
-            )}
+              {editingStatusMsg ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setDrawerBusy(true);
+                    setDrawerError(null);
+                    try {
+                      const trimmed = statusMsgDraft.trim();
+                      await transport.updateTask(
+                        projectId,
+                        activeDetailTask.id,
+                        { status_msg: trimmed.length > 0 ? trimmed : null },
+                      );
+                      setEditingStatusMsg(false);
+                      await onRefresh();
+                    } catch (err) {
+                      setDrawerError(
+                        err instanceof Error
+                          ? err.message
+                          : "Failed to update live status",
+                      );
+                    } finally {
+                      setDrawerBusy(false);
+                    }
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={statusMsgDraft}
+                    onChange={(e) => setStatusMsgDraft(e.target.value)}
+                    placeholder="e.g. 808 of 1,466 passing overall (55.1%) on main"
+                    className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 placeholder-zinc-600 focus:border-sky-500/60 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={drawerBusy}
+                    className="rounded bg-sky-500 px-2 py-1 text-[11px] font-medium text-zinc-950 hover:bg-sky-400 disabled:opacity-50"
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingStatusMsg(false)}
+                    className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-200"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              ) : activeDetailTask.status_msg ? (
+                <MarkdownText
+                  text={activeDetailTask.status_msg}
+                  compact
+                  className="text-zinc-200"
+                />
+              ) : (
+                <div className="text-[11px] text-zinc-500">
+                  No live status note yet. Use{" "}
+                  <span className="font-mono text-zinc-400">
+                    estado progress {activeDetailTask.code} &quot;...&quot;
+                  </span>{" "}
+                  or click Set status.
+                </div>
+              )}
+              {activeDetailTask.stall_reason && (
+                <MarkdownText
+                  text={activeDetailTask.stall_reason}
+                  compact
+                  className="text-rose-300"
+                />
+              )}
+            </div>
 
             {drawerError && (
               <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">

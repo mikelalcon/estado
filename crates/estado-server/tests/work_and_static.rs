@@ -30,7 +30,9 @@ fn json_req(method: Method, uri: &str, token: &str, body: Value) -> Request<Body
         .unwrap()
 }
 
-fn setup_human_state(web_dist_dir: Option<std::path::PathBuf>) -> (tempfile::TempDir, AppState, String, String) {
+fn setup_human_state(
+    web_dist_dir: Option<std::path::PathBuf>,
+) -> (tempfile::TempDir, AppState, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("work_test.db");
     let store: Arc<dyn Storage> = Arc::new(SqliteStorage::open(&db).unwrap());
@@ -254,10 +256,7 @@ async fn work_crud_overview_metrics_search_and_emergency_brake() {
     assert_eq!(ov["metrics"]["task_rollups"][0]["pct"], 99);
     assert_eq!(ov["metrics"]["task_rollups"][0]["ready_to_close"], true);
     assert_eq!(ov["insights_count"], 0);
-    assert_eq!(
-        ov["metrics"]["next_deliverable"]["title"],
-        "Auth & Sync"
-    );
+    assert_eq!(ov["metrics"]["next_deliverable"]["title"], "Auth & Sync");
 
     // 4. FTS5 search finds the task by description word
     let hits = read_json(
@@ -397,10 +396,7 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
     )
     .await;
     assert_eq!(maya_inbox["counts"]["blocking"], 1);
-    assert_eq!(
-        maya_inbox["blocking"][0]["kind"],
-        "agent.awaiting_approval"
-    );
+    assert_eq!(maya_inbox["blocking"][0]["kind"], "agent.awaiting_approval");
 
     let john_inbox = read_json(
         app.clone()
@@ -429,7 +425,9 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
                 .uri(format!("/v1/projects/{}/agents/me/telemetry", proj.id.0))
                 .header(header::AUTHORIZATION, format!("Bearer {agent_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "presence_state": "active" }).to_string()))
+                .body(Body::from(
+                    json!({ "presence_state": "active" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -462,10 +460,26 @@ async fn awaiting_approval_telemetry_enqueues_and_autoclears_owner_blocking_aler
 async fn static_pwa_serving_csp_spa_fallback_and_traversal_defense() {
     let web_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(web_dir.path().join("assets")).unwrap();
-    std::fs::write(web_dir.path().join("index.html"), "<!doctype html><div id=root></div>").unwrap();
-    std::fs::write(web_dir.path().join("manifest.webmanifest"), r#"{"name":"Estado"}"#).unwrap();
-    std::fs::write(web_dir.path().join("sw.js"), "self.addEventListener('fetch',()=>{});").unwrap();
-    std::fs::write(web_dir.path().join("assets/app-123.js"), "console.log('ok');").unwrap();
+    std::fs::write(
+        web_dir.path().join("index.html"),
+        "<!doctype html><div id=root></div>",
+    )
+    .unwrap();
+    std::fs::write(
+        web_dir.path().join("manifest.webmanifest"),
+        r#"{"name":"Estado"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        web_dir.path().join("sw.js"),
+        "self.addEventListener('fetch',()=>{});",
+    )
+    .unwrap();
+    std::fs::write(
+        web_dir.path().join("assets/app-123.js"),
+        "console.log('ok');",
+    )
+    .unwrap();
 
     let (_dir, state, _maya_tok, _john_tok) = setup_human_state(Some(web_dir.path().to_path_buf()));
     let app = build_router(state);
@@ -478,10 +492,7 @@ async fn static_pwa_serving_csp_spa_fallback_and_traversal_defense() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
-    assert_eq!(
-        resp.headers().get(header::X_FRAME_OPTIONS).unwrap(),
-        "DENY"
-    );
+    assert_eq!(resp.headers().get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
 
     // 2. SPA deep link falls back to index.html
     let resp = app
@@ -495,7 +506,12 @@ async fn static_pwa_serving_csp_spa_fallback_and_traversal_defense() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = String::from_utf8(
-        resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(body.contains("<div id=root></div>"));
@@ -628,12 +644,14 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
     .await;
     let tasks = overview["tasks"].as_array().unwrap();
     assert_eq!(tasks.len(), 3, "2 top-level tasks + 1 subtask");
+    assert!(tasks.iter().any(|t| t["title"] == "Lighting BFS"
+        && t["status"] == "stalled"
+        && t["stall_question_id"].is_string()));
     assert!(
         tasks
             .iter()
-            .any(|t| t["title"] == "Lighting BFS" && t["status"] == "stalled" && t["stall_question_id"].is_string())
+            .any(|t| t["title"] == "Chunk mesher" && t["status"] == "done")
     );
-    assert!(tasks.iter().any(|t| t["title"] == "Chunk mesher" && t["status"] == "done"));
 
     let qs = read_json(
         app.clone()
@@ -687,7 +705,10 @@ async fn v1_log_inspect_preview_and_idempotent_import_end_to_end() {
     assert_eq!(summary["skipped_existing"], 5);
 
     // 4. Legacy v1 log file is byte-for-byte untouched
-    assert_eq!(std::fs::read_to_string(&v1_log_path).unwrap(), v1_log_contents);
+    assert_eq!(
+        std::fs::read_to_string(&v1_log_path).unwrap(),
+        v1_log_contents
+    );
 }
 
 #[tokio::test]

@@ -48,7 +48,7 @@ estado milestone add <slug> "<title>" [--target YYYY-MM-DD]  create a Milestone 
 estado epic add "<title>" [--milestone MS#] [--outcome "<text>"]  create an Epic (E#)
 estado move <code> [--epic E#|none] [--milestone MS#|none]   link or unlink a task's Epic / Milestone
 estado start <code>                                        mark task IN_PROGRESS before editing files
-estado progress <code> <pct> "<msg>"                       log progress (0..99%) at meaningful milestones
+estado progress <code> [<pct>] "<msg>"                     update live task status shown on the board row (optional 0..99%)
 estado checkpoint <code> "<note>"                          record durable Context Capsule (branch/SHA/tests/remaining/pitfalls)
 estado done <code> "<msg>"                                 mark task DONE (100%; refuses unfinished subtasks without --force)
 estado fail <code> ["<reason>"]                            mark task FAILED (releases lease)
@@ -115,6 +115,7 @@ question:        OPEN -> ANSWERED | RETIRED
 - **Checkpoint before handoff or compaction:** run `estado checkpoint <code> "<note>"` (with `--branch`, `--sha`, `--tests pass|fail`, `--remaining`, `--pitfall`) after major steps so another agent or a fresh session can resume cleanly via `estado resume <code>`.
 - **Log transitions as they happen:** never batch `start`, `progress`, and `done` at the end.
 - **Questions first, plain language in chat:** log every decision point with `estado ask` (including `--pick` and honest `--sure` %) before asking the user in chat; label it with its `Q#` ID in plain prose (e.g., `Q4: ...? I'd pick X — 80% sure`). If a question blocks the task, also run `estado stall <code> Q4`.
+- **Keep task titles stable — put live status in `estado progress`:** keep a task's title focused on its goal/scope (only rename if scope actually changes). Put live progress metrics and status updates (e.g. `"808 of 1,466 passing overall (55.1%) on main"`) in `estado progress <code> [<pct>] "<msg>"` so it renders cleanly right on the task row in the UI.
 - **Keep titles short (<80 chars) and bodies self-contained:** pass `--body` on tasks, questions, and decisions so someone reading the UI understands full context without opening your terminal.
 - **No secrets:** never put tokens, credentials, or private keys in task bodies, checkpoints, questions, or room messages.
 - **Sign off cleanly:** run `estado leave` when ending your session.

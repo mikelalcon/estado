@@ -149,7 +149,9 @@ fn main() {
     }
 
     if !skip_web && (is_release || force_web) && app_dir.is_dir() {
-        let dist_mtime = fs::metadata(&dist_index).ok().and_then(|m| m.modified().ok());
+        let dist_mtime = fs::metadata(&dist_index)
+            .ok()
+            .and_then(|m| m.modified().ok());
         let needs_build = match (dist_mtime, newest_src) {
             (None, _) => true,
             (Some(dm), Some(sm)) => sm > dm,
@@ -167,7 +169,12 @@ fn main() {
             if !app_dir.join("node_modules").is_dir() {
                 run_npm(&app_dir, &npm_bin, bin_dir.as_deref(), &["ci"]);
             }
-            run_npm(&app_dir, &npm_bin, bin_dir.as_deref(), &["run", "build:web"]);
+            run_npm(
+                &app_dir,
+                &npm_bin,
+                bin_dir.as_deref(),
+                &["run", "build:web"],
+            );
         }
         assert!(
             dist_index.is_file(),

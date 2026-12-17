@@ -595,7 +595,11 @@ pub fn snapshot_to_jsonl(snap: &ProjectSnapshot) -> StorageResult<String> {
             "exported_at_ms": snap.exported_at_ms,
         }),
     )?;
-    push_line(&mut out, "project", serde_json::to_value(&snap.project).unwrap())?;
+    push_line(
+        &mut out,
+        "project",
+        serde_json::to_value(&snap.project).unwrap(),
+    )?;
     for p in &snap.principals {
         push_line(&mut out, "principal", serde_json::to_value(p).unwrap())?;
     }
@@ -632,7 +636,10 @@ pub fn snapshot_to_jsonl(snap: &ProjectSnapshot) -> StorageResult<String> {
 /// Render a `ProjectSnapshot` as a self-contained human-readable Markdown dossier.
 pub fn snapshot_to_markdown(snap: &ProjectSnapshot) -> String {
     let mut md = String::new();
-    md.push_str(&format!("# {} (`{}`)\n\n", snap.project.name, snap.project.slug));
+    md.push_str(&format!(
+        "# {} (`{}`)\n\n",
+        snap.project.name, snap.project.slug
+    ));
     if !snap.project.description.is_empty() {
         md.push_str(&format!("{}\n\n", snap.project.description));
     }

@@ -76,7 +76,13 @@ impl TestServer {
 
         // Verify unauthenticated bootstrap without secret is rejected (403).
         let unauth = client
-            .request_json("POST", "/v1/auth/local-bootstrap", None, Some(&json!({})), None)
+            .request_json(
+                "POST",
+                "/v1/auth/local-bootstrap",
+                None,
+                Some(&json!({})),
+                None,
+            )
             .unwrap_err();
         assert!(unauth.is_auth_rejected(), "expected 403, got {unauth}");
 
@@ -296,14 +302,18 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .args(["join", "--tool", "agy", "--slug", "agy-alpha"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Joined 'Voxel Game' as @maya/agy-alpha"));
+        .stdout(predicate::str::contains(
+            "Joined 'Voxel Game' as @maya/agy-alpha",
+        ));
 
     estado_cmd(repo.path(), v2_home.path())
         .env("ESTADO_SESSION", "pane-beta")
         .args(["join", "--tool", "claude", "--slug", "claude-beta"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Joined 'Voxel Game' as @maya/claude-beta"));
+        .stdout(predicate::str::contains(
+            "Joined 'Voxel Game' as @maya/claude-beta",
+        ));
 
     // Verify each session resolves its own distinct handle.
     estado_cmd(repo.path(), v2_home.path())
@@ -326,7 +336,9 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .args(["heartbeat"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("multiple (2) active agent sessions"));
+        .stderr(predicate::str::contains(
+            "multiple (2) active agent sessions",
+        ));
 
     // 3. Full HTTP work lifecycle as Agent A (`pane-alpha`):
     estado_cmd(repo.path(), v2_home.path())
@@ -534,7 +546,9 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .args(["leave"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Left 'Voxel Game' (@maya/agy-alpha offline)"));
+        .stdout(predicate::str::contains(
+            "Left 'Voxel Game' (@maya/agy-alpha offline)",
+        ));
 
     // 6. Live SSE `wait` for Agent B (`pane-beta`): revoking its credential causes exit code `41` & clears session file!
     let sess_files: Vec<_> = walk_json_files(&v2_home.path().join("sessions"));
@@ -546,7 +560,13 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
 
     let bin = assert_cmd::cargo::cargo_bin("estado");
     let wait_child = std::process::Command::new(&bin)
-        .args(["-C", repo.path().to_str().unwrap(), "wait", "--timeout", "10"])
+        .args([
+            "-C",
+            repo.path().to_str().unwrap(),
+            "wait",
+            "--timeout",
+            "10",
+        ])
         .env("ESTADO_V2_HOME", v2_home.path())
         .env("ESTADO_SESSION_DIR", v2_home.path().join("sessions"))
         .env("ESTADO_SESSION", "pane-beta")
@@ -589,7 +609,9 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         .args(["add", "Auto-joined task"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("[estado] auto-joined 'Voxel Game'"))
+        .stderr(predicate::str::contains(
+            "[estado] auto-joined 'Voxel Game'",
+        ))
         .stdout("3\n");
 
     let gamma_files = walk_json_files(&v2_home.path().join("sessions"));
@@ -599,7 +621,13 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
     let gamma_handle = gamma_sess["handle"].as_str().unwrap().to_string();
 
     let wait_gamma = std::process::Command::new(&bin)
-        .args(["-C", repo.path().to_str().unwrap(), "wait", "--timeout", "10"])
+        .args([
+            "-C",
+            repo.path().to_str().unwrap(),
+            "wait",
+            "--timeout",
+            "10",
+        ])
         .env("ESTADO_V2_HOME", v2_home.path())
         .env("ESTADO_SESSION_DIR", v2_home.path().join("sessions"))
         .env("ESTADO_SESSION", "pane-gamma")
@@ -620,7 +648,10 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
             None,
         )
         .unwrap();
-    let room_id = rooms.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let room_id = rooms.as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (_, thread) = srv
         .client()
         .request_json(
@@ -784,8 +815,14 @@ fn v1_parity_cli_verbs_work_end_to_end_over_http() {
     run(&["add", "Task three"]).assert().success().stdout("3\n");
 
     // Claim task 1 with `next`, then `release` it
-    run(&["next"]).assert().success().stdout(predicate::str::contains("Claimed #1"));
-    run(&["release", "1"]).assert().success().stdout(predicate::str::contains("1 RELEASED (defined)"));
+    run(&["next"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Claimed #1"));
+    run(&["release", "1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 RELEASED (defined)"));
 
     // `rename`, `committed`, `no-commit`, `pushed`, `pr`
     run(&["rename", "1", "Task one renamed"])
@@ -807,7 +844,9 @@ fn v1_parity_cli_verbs_work_end_to_end_over_http() {
     run(&["pr", "1", "https://github.com/org/repo/pull/99"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("1 PR https://github.com/org/repo/pull/99"));
+        .stdout(predicate::str::contains(
+            "1 PR https://github.com/org/repo/pull/99",
+        ));
 
     // Verify task 1 fields on server
     let (_, tasks_val) = srv
@@ -851,10 +890,18 @@ fn v1_parity_cli_verbs_work_end_to_end_over_http() {
         .assert()
         .success()
         .stdout("Q1\n");
-    run(&["pick", "Q1", "YAML", "--sure", "90", "--rationale", "matches existing configs"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Q1 PICK \"YAML\" (90%)"));
+    run(&[
+        "pick",
+        "Q1",
+        "YAML",
+        "--sure",
+        "90",
+        "--rationale",
+        "matches existing configs",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("Q1 PICK \"YAML\" (90%)"));
     run(&["retire", "Q1", "config format locked elsewhere"])
         .assert()
         .success()

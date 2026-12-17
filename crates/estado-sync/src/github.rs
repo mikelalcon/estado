@@ -448,9 +448,7 @@ impl<T: GitHubTransport> SyncConnector for GitHubConnector<T> {
                     body,
                     state,
                     labels,
-                    parent_external_number: item
-                        .get("parent_issue_number")
-                        .and_then(Value::as_u64),
+                    parent_external_number: item.get("parent_issue_number").and_then(Value::as_u64),
                     author: InboundAuthor {
                         provider: "github".into(),
                         external_user_id: author_uid,
@@ -552,10 +550,7 @@ fn extract_id_string(v: &Value, key: &str) -> Option<String> {
 }
 
 fn is_collaborator_association(assoc: Option<&str>) -> bool {
-    matches!(
-        assoc,
-        Some("OWNER" | "MEMBER" | "COLLABORATOR")
-    )
+    matches!(assoc, Some("OWNER" | "MEMBER" | "COLLABORATOR"))
 }
 
 // ---------------------------------------------------------------------------

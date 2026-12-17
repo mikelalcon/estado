@@ -33,12 +33,8 @@ async fn read_json(resp: axum::response::Response) -> Value {
     if bytes.is_empty() {
         return Value::Null;
     }
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-        panic!(
-            "invalid JSON ({e}): {}",
-            String::from_utf8_lossy(&bytes)
-        )
-    })
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("invalid JSON ({e}): {}", String::from_utf8_lossy(&bytes)))
 }
 
 async fn send_json(
@@ -850,7 +846,10 @@ async fn sse_server_shutdown_event_and_undelivered_only_prevents_duplicates() {
     .await
     .expect("SSE stream must close cleanly on shutdown_all");
     assert!(saw_shutdown, "expected event: server_shutdown");
-    assert!(!saw_revoked, "must NOT emit event: revoked on server shutdown");
+    assert!(
+        !saw_revoked,
+        "must NOT emit event: revoked on server shutdown"
+    );
 
     // Reconnect with ?undelivered_only=true -> first item (unacked, but delivered!) MUST NOT replay!
     let resp2 = app

@@ -162,6 +162,8 @@ pub struct UpdateTaskPatch {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub pr_url: Option<Option<String>>,
     pub no_commit: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub status_msg: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,10 +206,21 @@ pub struct ClaimRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClaimOutcome {
-    Claimed { task: Box<Task>, lease: TaskLease },
-    AlreadyClaimed { holder: PrincipalId, expires_at_ms: i64 },
-    DependenciesUnmet { blocking_ids: Vec<TaskId> },
-    ConcurrencyLimit { active: u32, max: u32 },
+    Claimed {
+        task: Box<Task>,
+        lease: TaskLease,
+    },
+    AlreadyClaimed {
+        holder: PrincipalId,
+        expires_at_ms: i64,
+    },
+    DependenciesUnmet {
+        blocking_ids: Vec<TaskId>,
+    },
+    ConcurrencyLimit {
+        active: u32,
+        max: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,8 +381,11 @@ pub trait ProjectStore: Send + Sync {
     fn ensure_principal(&self, input: EnsurePrincipalInput) -> StorageResult<Principal>;
     fn get_principal(&self, id: &PrincipalId) -> StorageResult<Principal>;
     fn get_principal_by_handle(&self, handle: &str) -> StorageResult<Option<Principal>>;
-    fn create_project(&self, actor: &ActorContext, input: CreateProjectInput)
-    -> StorageResult<Project>;
+    fn create_project(
+        &self,
+        actor: &ActorContext,
+        input: CreateProjectInput,
+    ) -> StorageResult<Project>;
     fn get_project(&self, id: &ProjectId) -> StorageResult<Project>;
     fn get_project_by_slug(&self, slug: &str) -> StorageResult<Option<Project>>;
     fn list_projects(&self) -> StorageResult<Vec<Project>>;
@@ -426,12 +442,7 @@ pub trait WorkStore: Send + Sync {
         id: &EpicId,
         milestone_id: Option<MilestoneId>,
     ) -> StorageResult<Epic>;
-    fn complete_epic(
-        &self,
-        actor: &ActorContext,
-        id: &EpicId,
-        force: bool,
-    ) -> StorageResult<Epic>;
+    fn complete_epic(&self, actor: &ActorContext, id: &EpicId, force: bool) -> StorageResult<Epic>;
 
     fn create_task(&self, actor: &ActorContext, input: CreateTaskInput) -> StorageResult<Task>;
     fn create_subtask(
@@ -576,10 +587,7 @@ pub trait CollabStore: Send + Sync {
         state: Option<QuestionState>,
     ) -> StorageResult<Vec<Question>>;
     fn get_question(&self, question_id: &QuestionId) -> StorageResult<Question>;
-    fn list_pick_history(
-        &self,
-        question_id: &QuestionId,
-    ) -> StorageResult<Vec<PickHistoryEntry>>;
+    fn list_pick_history(&self, question_id: &QuestionId) -> StorageResult<Vec<PickHistoryEntry>>;
 
     fn create_decision(
         &self,

@@ -173,9 +173,8 @@ pub fn parse_github_webhook(
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or(sender_login);
-                let is_collab = is_github_collaborator(
-                    issue.get("author_association").and_then(Value::as_str),
-                );
+                let is_collab =
+                    is_github_collaborator(issue.get("author_association").and_then(Value::as_str));
                 issues.push(ExternalIssue {
                     external_id,
                     external_number,
@@ -300,9 +299,8 @@ pub fn parse_github_webhook(
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or(sender_login);
-                let is_collab = is_github_collaborator(
-                    pr.get("author_association").and_then(Value::as_str),
-                );
+                let is_collab =
+                    is_github_collaborator(pr.get("author_association").and_then(Value::as_str));
                 issues.push(ExternalIssue {
                     external_id,
                     external_number,
@@ -319,10 +317,7 @@ pub fn parse_github_webhook(
                         editor_external_user_id: sender_id,
                         is_repo_collaborator: is_collab,
                     },
-                    updated_at_ms: pr
-                        .get("updated_at_ms")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
+                    updated_at_ms: pr.get("updated_at_ms").and_then(Value::as_i64).unwrap_or(0),
                 });
             }
         }
@@ -600,15 +595,14 @@ where
     F: Fn(&TaskId) -> bool,
 {
     if delivery_id.trim().is_empty() {
-        return Err(SyncError::Validation("webhook delivery_id is required".into()));
+        return Err(SyncError::Validation(
+            "webhook delivery_id is required".into(),
+        ));
     }
 
     // 1. Idempotent deduplication check BEFORE any state mutation.
-    let newly_recorded = sync_store.record_webhook_delivery(
-        connector_id,
-        delivery_id,
-        &parsed_event.event_kind,
-    )?;
+    let newly_recorded =
+        sync_store.record_webhook_delivery(connector_id, delivery_id, &parsed_event.event_kind)?;
     if !newly_recorded {
         return Ok(WebhookOutcome::Duplicate {
             delivery_id: delivery_id.to_string(),
@@ -654,8 +648,7 @@ where
             }
             TrustDecision::Allow { principal_id } => {
                 let effective_actor = resolve_actor(storage, project_id, principal_id)?;
-                let remote_hash =
-                    content_hash(&[&issue.title, &issue.body, issue.state.as_str()]);
+                let remote_hash = content_hash(&[&issue.title, &issue.body, issue.state.as_str()]);
 
                 if let Some(link) =
                     sync_store.get_link_by_external(connector_id, &issue.external_id)?
@@ -667,8 +660,7 @@ where
                     let task_id = TaskId::from(link.entity_id.clone());
                     let task = storage.get_task(&task_id)?;
                     let base: BaseSnapshot =
-                        serde_json::from_value(link.base_snapshot_json.clone())
-                            .unwrap_or_default();
+                        serde_json::from_value(link.base_snapshot_json.clone()).unwrap_or_default();
                     let base_status =
                         TaskStatus::from_str(&base.status).unwrap_or(TaskStatus::Defined);
                     let remote_desc = strip_managed_block(&issue.body);
@@ -753,10 +745,8 @@ where
                     let new_desc = desc_res.into_value();
                     let resolved_status = status_res.into_value();
 
-                    let (final_status, was_clamped) = clamp_remote_status(
-                        resolved_status,
-                        has_unsatisfied_gates(&task.id),
-                    );
+                    let (final_status, was_clamped) =
+                        clamp_remote_status(resolved_status, has_unsatisfied_gates(&task.id));
                     if was_clamped {
                         clamped_to_in_review += 1;
                     }
@@ -854,10 +844,8 @@ where
                     )?;
 
                     if issue.state == ExternalIssueState::Closed {
-                        let (final_status, was_clamped) = clamp_remote_status(
-                            TaskStatus::Done,
-                            has_unsatisfied_gates(&task.id),
-                        );
+                        let (final_status, was_clamped) =
+                            clamp_remote_status(TaskStatus::Done, has_unsatisfied_gates(&task.id));
                         if was_clamped {
                             clamped_to_in_review += 1;
                         }

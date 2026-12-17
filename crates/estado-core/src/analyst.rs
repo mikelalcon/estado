@@ -357,13 +357,12 @@ pub fn generate_deterministic_recommendations(
         || hs.open_blocking_questions >= 2
         || hs.p90_question_latency_ms >= 60 * 60_000
     {
-        let severity = if hs.party_idle_starvation_ms >= 2 * 3_600_000
-            || hs.open_blocking_questions >= 3
-        {
-            "high"
-        } else {
-            "medium"
-        };
+        let severity =
+            if hs.party_idle_starvation_ms >= 2 * 3_600_000 || hs.open_blocking_questions >= 3 {
+                "high"
+            } else {
+                "medium"
+            };
         let idle_mins = hs.party_idle_starvation_ms / 60_000;
         let p90_mins = hs.p90_question_latency_ms / 60_000;
         out.push(DraftRecommendation {
@@ -507,10 +506,7 @@ pub fn generate_deterministic_recommendations(
         .agent_effectiveness
         .rows
         .iter()
-        .filter(|r| {
-            r.completed_tasks >= 2
-                && r.first_pass_approval_pct.is_some_and(|pct| pct < 50)
-        })
+        .filter(|r| r.completed_tasks >= 2 && r.first_pass_approval_pct.is_some_and(|pct| pct < 50))
         .collect();
     if !struggling.is_empty() {
         let handles = struggling
@@ -762,7 +758,10 @@ mod tests {
         let recs = generate_deterministic_recommendations(&snapshot);
         assert!(recs.iter().any(|r| r.kind == RecommendationKind::Task));
         assert!(recs.iter().any(|r| r.kind == RecommendationKind::Decision));
-        assert!(recs.iter().any(|r| r.kind == RecommendationKind::HarnessTweak));
+        assert!(
+            recs.iter()
+                .any(|r| r.kind == RecommendationKind::HarnessTweak)
+        );
         assert_eq!(recs.len(), 7, "all 7 suites breached thresholds");
         assert!(recs.iter().all(|r| r.target_entity_id.is_none()));
 
@@ -821,12 +820,19 @@ mod tests {
         };
 
         let recs = generate_deterministic_recommendations(&snapshot);
-        assert_eq!(recs.len(), 6, "up to 5 per-task prune recs + 1 area bloat rec");
+        assert_eq!(
+            recs.len(),
+            6,
+            "up to 5 per-task prune recs + 1 area bloat rec"
+        );
         assert!(recs.iter().all(|r| r.kind == RecommendationKind::Prune));
 
         // First 5 are per-task with target_entity_id
         for (idx, rec) in recs[..5].iter().enumerate() {
-            assert_eq!(rec.target_entity_id.as_deref(), Some(format!("tsk_{}", idx + 1).as_str()));
+            assert_eq!(
+                rec.target_entity_id.as_deref(),
+                Some(format!("tsk_{}", idx + 1).as_str())
+            );
             assert!(rec.title.starts_with("Prune/cancel "));
         }
         assert_eq!(recs[0].severity, "medium", "superseded_duplicate -> medium");
@@ -859,9 +865,13 @@ mod tests {
             "agent_effectiveness": {"rows": []}
         }"#;
         let parsed: AnalystMetricsSnapshot = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(parsed.subtraction_pruning, SubtractionPruningMetrics::default());
+        assert_eq!(
+            parsed.subtraction_pruning,
+            SubtractionPruningMetrics::default()
+        );
 
-        let legacy_draft = r#"{"kind": "task", "title": "Do X", "rationale": "Why", "severity": "low"}"#;
+        let legacy_draft =
+            r#"{"kind": "task", "title": "Do X", "rationale": "Why", "severity": "low"}"#;
         let draft: DraftRecommendation = serde_json::from_str(legacy_draft).unwrap();
         assert_eq!(draft.target_entity_id, None);
     }

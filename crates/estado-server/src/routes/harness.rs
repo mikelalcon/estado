@@ -39,7 +39,10 @@ use std::str::FromStr;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/v1/harness/presets", get(list_presets))
-        .route("/v1/projects/{project_id}/harness", get(get_project_harness))
+        .route(
+            "/v1/projects/{project_id}/harness",
+            get(get_project_harness),
+        )
         .route(
             "/v1/projects/{project_id}/harness/{layer}",
             put(put_project_harness_layer),
@@ -116,8 +119,9 @@ async fn list_presets(
     for &preset in HarnessPreset::ALL {
         let policy = preset_policy_for_root(preset, root_path.as_deref());
         let yaml = to_harness_yaml(&policy).map_err(ApiError::Internal)?;
-        let compiled = compile_layered_policy(&[(PolicyLayer::ServerPreset, false, policy.clone())])
-            .map_err(ApiError::Internal)?;
+        let compiled =
+            compile_layered_policy(&[(PolicyLayer::ServerPreset, false, policy.clone())])
+                .map_err(ApiError::Internal)?;
         out.push(PresetEntry {
             id: preset.as_str(),
             preset: preset.as_str(),
@@ -198,7 +202,9 @@ async fn put_project_harness_layer(
 
     let yaml_text = match (req.yaml, req.preset) {
         (Some(y), _) => y,
-        (None, Some(preset)) => to_harness_yaml(&preset_policy(preset)).map_err(ApiError::BadRequest)?,
+        (None, Some(preset)) => {
+            to_harness_yaml(&preset_policy(preset)).map_err(ApiError::BadRequest)?
+        }
         (None, None) => {
             return Err(ApiError::BadRequest(
                 "request must specify either `yaml` or `preset`".into(),

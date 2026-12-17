@@ -45,7 +45,12 @@ pub struct SqliteEventStream<S> {
 }
 
 impl<S: EventStore + 'static> SqliteEventStream<S> {
-    pub fn new(store: Arc<S>, project_id: ProjectId, since_seq: i64, rx: mpsc::Receiver<i64>) -> Self {
+    pub fn new(
+        store: Arc<S>,
+        project_id: ProjectId,
+        since_seq: i64,
+        rx: mpsc::Receiver<i64>,
+    ) -> Self {
         Self {
             store,
             project_id,
@@ -56,7 +61,9 @@ impl<S: EventStore + 'static> SqliteEventStream<S> {
     }
 
     fn refill(&mut self) -> StorageResult<()> {
-        let batch = self.store.list_events(&self.project_id, self.cursor_seq, 128)?;
+        let batch = self
+            .store
+            .list_events(&self.project_id, self.cursor_seq, 128)?;
         if let Some(last) = batch.last() {
             self.cursor_seq = last.seq;
         }

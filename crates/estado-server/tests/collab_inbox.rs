@@ -194,29 +194,30 @@ fn setup_fixture() -> TestFixture {
         (tok.raw, cred.id)
     };
 
-    let mint_agent_cred = |pid: &PrincipalId, owner: &PrincipalId, name: &str| -> (String, String) {
-        let tok = mint_agent_token();
-        let cred = store
-            .create_credential(CreateCredentialInput {
-                principal_id: pid.clone(),
-                owner_principal_id: Some(owner.clone()),
-                kind: CredentialKind::AgentSession,
-                token_prefix: tok.prefix,
-                token_hash: tok.hash,
-                name: name.into(),
-                scopes: vec!["project:read".into(), "agent:work".into()],
-                project_id: Some(proj.id.clone()),
-                session_id: Some(name.into()),
-                parent_session_id: None,
-                parent_credential_id: None,
-                policy_json: None,
-                sliding_ttl_secs: 3600,
-                idle_expires_at_ms: now + 3_600_000,
-                absolute_expires_at_ms: now + 86_400_000,
-            })
-            .unwrap();
-        (tok.raw, cred.id)
-    };
+    let mint_agent_cred =
+        |pid: &PrincipalId, owner: &PrincipalId, name: &str| -> (String, String) {
+            let tok = mint_agent_token();
+            let cred = store
+                .create_credential(CreateCredentialInput {
+                    principal_id: pid.clone(),
+                    owner_principal_id: Some(owner.clone()),
+                    kind: CredentialKind::AgentSession,
+                    token_prefix: tok.prefix,
+                    token_hash: tok.hash,
+                    name: name.into(),
+                    scopes: vec!["project:read".into(), "agent:work".into()],
+                    project_id: Some(proj.id.clone()),
+                    session_id: Some(name.into()),
+                    parent_session_id: None,
+                    parent_credential_id: None,
+                    policy_json: None,
+                    sliding_ttl_secs: 3600,
+                    idle_expires_at_ms: now + 3_600_000,
+                    absolute_expires_at_ms: now + 86_400_000,
+                })
+                .unwrap();
+            (tok.raw, cred.id)
+        };
 
     let (admin_tok, _) = mint_human_cred(&admin.id, "admin-cli");
     let (member_tok, member_cred_id) = mint_human_cred(&member.id, "member-cli");
@@ -290,7 +291,13 @@ async fn zero_agent_room_firehose_and_thread_subscription_lifecycle() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(rooms.as_array().unwrap().iter().any(|r| r["slug"] == "general"));
+    assert!(
+        rooms
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["slug"] == "general")
+    );
 
     let (st, room) = send_json(
         &app,

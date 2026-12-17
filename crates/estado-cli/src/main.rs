@@ -180,11 +180,11 @@ enum Cmd {
     },
     /// Start a task or subtask.
     Start { code: String },
-    /// Record progress (0..=99%) on an active task.
+    /// Record progress (`estado progress <code> <pct> "<msg>"` or `estado progress <code> "<msg>"`).
     Progress {
         code: String,
-        pct: u8,
-        msg: String,
+        pct_or_msg: String,
+        msg: Option<String>,
     },
     /// Mark a task stalled on a reason or question (`Q#`).
     Stall { code: String, reason: String },
@@ -212,10 +212,7 @@ enum Cmd {
     /// Release your active lease on a task (returning it to DEFINED).
     Release { code: String },
     /// Record a commit SHA on a task (defaults to current git HEAD).
-    Committed {
-        code: String,
-        sha: Option<String>,
-    },
+    Committed { code: String, sha: Option<String> },
     /// Mark a task as requiring no git commit.
     NoCommit { code: String },
     /// Record the pushed git branch on a task (defaults to current git branch).
@@ -316,10 +313,7 @@ enum Cmd {
         thread_title: String,
     },
     /// Reply inline to an existing room or entity thread (`thr_...`).
-    Reply {
-        thread_id: String,
-        text: String,
-    },
+    Reply { thread_id: String, text: String },
     /// Full-text FTS5 search across Epics, Tasks, Questions, Decisions, Capsules & Messages.
     Search {
         query: String,
@@ -656,10 +650,7 @@ fn format_duration_ms(ms: i64) -> String {
     }
 }
 
-fn handle_auth_err(
-    err: V2ClientError,
-    session_path: Option<&Path>,
-) -> CliError {
+fn handle_auth_err(err: V2ClientError, session_path: Option<&Path>) -> CliError {
     if let V2ClientError::AuthRejected { status: 401, .. } = err
         && let Some(sp) = session_path
     {
@@ -833,9 +824,10 @@ fn attach_or_init_http(
         .or(server.container_agent_token.as_deref())
         .ok_or_else(|| CliError::msg("not logged in — run `estado login` first"))?;
 
-    let (_, val) = server
-        .client
-        .request_json("GET", "/v1/projects", Some(read_token), None, None)?;
+    let (_, val) =
+        server
+            .client
+            .request_json("GET", "/v1/projects", Some(read_token), None, None)?;
     let existing_list: Vec<ProjectListItemWire> =
         serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
 
@@ -889,7 +881,11 @@ fn attach_or_init_http(
     let binding_path = write_project_binding(&root, &server.server_url, &proj.id.0, &proj.slug)?;
     println!(
         "{} '{}' ({}) -> {} ({}){}",
-        if created_now { "Created & attached" } else { "Attached" },
+        if created_now {
+            "Created & attached"
+        } else {
+            "Attached"
+        },
         proj.name,
         proj.slug,
         server.server_url,
@@ -928,7 +924,10 @@ fn attach_or_init_http(
                 val["skipped_existing"].as_u64().unwrap_or(0),
             );
         } else {
-            println!("No v1 .estado/log found at {}; skipped import.", v1_log.display());
+            println!(
+                "No v1 .estado/log found at {}; skipped import.",
+                v1_log.display()
+            );
         }
     }
     Ok(())
@@ -1180,7 +1179,10 @@ fn run(cli: Cli) -> CliResult<()> {
                 }
             }
 
-            for q in open_questions.iter().filter(|q| q.state == QuestionState::Open) {
+            for q in open_questions
+                .iter()
+                .filter(|q| q.state == QuestionState::Open)
+            {
                 let pick = match (&q.current_pick, q.current_pick_sure) {
                     (Some(p), Some(s)) => format!(" · PICK {p:?} ({s}%)"),
                     _ => String::new(),
@@ -1218,13 +1220,15 @@ fn run(cli: Cli) -> CliResult<()> {
                     println!("{}", m.code());
                 }
                 MilestoneCmd::Done { code, force } => {
-                    let parsed: MilestoneCode = code
-                        .parse()
-                        .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
-                    let ms = fetch_milestones(&resolved, &auth.token, auth.session_path.as_deref())?
-                        .into_iter()
-                        .find(|m| m.num == parsed.0)
-                        .ok_or_else(|| CliError::msg(format!("milestone {code} not found")))?;
+                    let parsed: MilestoneCode =
+                        code.parse().map_err(|e: estado_core::ids::ParseIdError| {
+                            CliError::msg(e.to_string())
+                        })?;
+                    let ms =
+                        fetch_milestones(&resolved, &auth.token, auth.session_path.as_deref())?
+                            .into_iter()
+                            .find(|m| m.num == parsed.0)
+                            .ok_or_else(|| CliError::msg(format!("milestone {code} not found")))?;
                     let _ = api_request(
                         &resolved,
                         "POST",
@@ -1256,9 +1260,10 @@ fn run(cli: Cli) -> CliResult<()> {
                     let p = parse_priority(&priority)?;
                     let ms_id = match milestone {
                         Some(code) => {
-                            let parsed: MilestoneCode = code.parse().map_err(
-                                |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
-                            )?;
+                            let parsed: MilestoneCode =
+                                code.parse().map_err(|e: estado_core::ids::ParseIdError| {
+                                    CliError::msg(e.to_string())
+                                })?;
                             let ms = fetch_milestones(
                                 &resolved,
                                 &auth.token,
@@ -1286,14 +1291,15 @@ fn run(cli: Cli) -> CliResult<()> {
                         Some(&new_idempotency_key()),
                         auth.session_path.as_deref(),
                     )?;
-                    let e: Epic =
-                        serde_json::from_value(val).map_err(|err| CliError::msg(err.to_string()))?;
+                    let e: Epic = serde_json::from_value(val)
+                        .map_err(|err| CliError::msg(err.to_string()))?;
                     println!("{}", e.code());
                 }
                 EpicCmd::Done { code, force } => {
-                    let parsed: EpicCode = code
-                        .parse()
-                        .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
+                    let parsed: EpicCode =
+                        code.parse().map_err(|e: estado_core::ids::ParseIdError| {
+                            CliError::msg(e.to_string())
+                        })?;
                     let ep = fetch_epics(&resolved, &auth.token, auth.session_path.as_deref())?
                         .into_iter()
                         .find(|e| e.num == parsed.0)
@@ -1334,8 +1340,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 let _: TaskCode = first
                     .parse()
                     .map_err(|e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()))?;
-                let parent =
-                    find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &first)?;
+                let parent = find_task_by_code(
+                    &resolved,
+                    &auth.token,
+                    auth.session_path.as_deref(),
+                    &first,
+                )?;
                 let val = api_request(
                     &resolved,
                     "POST",
@@ -1359,9 +1369,10 @@ fn run(cli: Cli) -> CliResult<()> {
             } else {
                 let epic_id = match epic {
                     Some(code) => {
-                        let parsed: EpicCode = code.parse().map_err(
-                            |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
-                        )?;
+                        let parsed: EpicCode =
+                            code.parse().map_err(|e: estado_core::ids::ParseIdError| {
+                                CliError::msg(e.to_string())
+                            })?;
                         let ep = fetch_epics(&resolved, &auth.token, auth.session_path.as_deref())?
                             .into_iter()
                             .find(|e| e.num == parsed.0)
@@ -1372,17 +1383,17 @@ fn run(cli: Cli) -> CliResult<()> {
                 };
                 let ms_id = match milestone {
                     Some(code) => {
-                        let parsed: MilestoneCode = code.parse().map_err(
-                            |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
-                        )?;
-                        let ms = fetch_milestones(
-                            &resolved,
-                            &auth.token,
-                            auth.session_path.as_deref(),
-                        )?
-                        .into_iter()
-                        .find(|m| m.num == parsed.0)
-                        .ok_or_else(|| CliError::msg(format!("milestone {code} not found")))?;
+                        let parsed: MilestoneCode =
+                            code.parse().map_err(|e: estado_core::ids::ParseIdError| {
+                                CliError::msg(e.to_string())
+                            })?;
+                        let ms =
+                            fetch_milestones(&resolved, &auth.token, auth.session_path.as_deref())?
+                                .into_iter()
+                                .find(|m| m.num == parsed.0)
+                                .ok_or_else(|| {
+                                    CliError::msg(format!("milestone {code} not found"))
+                                })?;
                         Some(ms.id.0)
                     }
                     None => None,
@@ -1430,27 +1441,66 @@ fn run(cli: Cli) -> CliResult<()> {
             Ok(())
         }
 
-        Cmd::Progress { code, pct, msg } => {
+        Cmd::Progress {
+            code,
+            pct_or_msg,
+            msg,
+        } => {
             let resolved = resolve_project(&opts)?;
             let auth = acquire_work_auth(&resolved, &opts, "progress task")?;
             let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
-            let val = api_request(
-                &resolved,
-                "POST",
-                &format!(
-                    "/v1/projects/{}/tasks/{}/transition",
-                    resolved.project_id, t.id.0
-                ),
-                &auth.token,
-                Some(&json!({
-                    "transition": TaskTransition::Progress { pct, msg },
-                })),
-                Some(&new_idempotency_key()),
-                auth.session_path.as_deref(),
-            )?;
-            let updated: Task =
-                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
-            println!("{} {}%", updated.code, updated.pct);
+            if let Some(msg) = msg {
+                let pct: u8 = pct_or_msg.parse().map_err(|_| {
+                    CliError::msg(format!(
+                        "invalid percentage {pct_or_msg:?}; expected 0..=99 or omit pct and pass only a status message"
+                    ))
+                })?;
+                let val = api_request(
+                    &resolved,
+                    "POST",
+                    &format!(
+                        "/v1/projects/{}/tasks/{}/transition",
+                        resolved.project_id, t.id.0
+                    ),
+                    &auth.token,
+                    Some(&json!({
+                        "transition": TaskTransition::Progress { pct, msg },
+                    })),
+                    Some(&new_idempotency_key()),
+                    auth.session_path.as_deref(),
+                )?;
+                let updated: Task =
+                    serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
+                println!("{} {}%", updated.code, updated.pct);
+            } else {
+                let trimmed = pct_or_msg.trim();
+                let status_val = if trimmed.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    json!(trimmed)
+                };
+                let val = api_request(
+                    &resolved,
+                    "PATCH",
+                    &format!("/v1/projects/{}/tasks/{}", resolved.project_id, t.id.0),
+                    &auth.token,
+                    Some(&json!({ "status_msg": status_val })),
+                    Some(&new_idempotency_key()),
+                    auth.session_path.as_deref(),
+                )?;
+                let updated: Task =
+                    serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
+                println!(
+                    "{} {}%{}",
+                    updated.code,
+                    updated.pct,
+                    updated
+                        .status_msg
+                        .as_deref()
+                        .map(|m| format!(" — {m}"))
+                        .unwrap_or_default()
+                );
+            }
             Ok(())
         }
 
@@ -1630,9 +1680,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 None => {
                     let dir = cwd_or_dir(opts.dir.as_deref())?;
                     estado_core::git::head_short(&dir).ok_or_else(|| {
-                        CliError::msg(
-                            "could not detect git HEAD SHA; pass <sha> explicitly",
-                        )
+                        CliError::msg("could not detect git HEAD SHA; pass <sha> explicitly")
                     })?
                 }
             };
@@ -1677,18 +1725,17 @@ fn run(cli: Cli) -> CliResult<()> {
             let resolved = resolve_project(&opts)?;
             let auth = acquire_work_auth(&resolved, &opts, "record pushed branch")?;
             let t = find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &code)?;
-            let resolved_branch =
-                match branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(b) => b.to_string(),
-                    None => {
-                        let dir = cwd_or_dir(opts.dir.as_deref())?;
-                        estado_core::git::current_branch(&dir).ok_or_else(|| {
-                            CliError::msg(
-                                "could not detect current git branch; pass <branch> explicitly",
-                            )
-                        })?
-                    }
-                };
+            let resolved_branch = match branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(b) => b.to_string(),
+                None => {
+                    let dir = cwd_or_dir(opts.dir.as_deref())?;
+                    estado_core::git::current_branch(&dir).ok_or_else(|| {
+                        CliError::msg(
+                            "could not detect current git branch; pass <branch> explicitly",
+                        )
+                    })?
+                }
+            };
             let _ = api_request(
                 &resolved,
                 "PATCH",
@@ -1752,9 +1799,12 @@ fn run(cli: Cli) -> CliResult<()> {
                     body.insert("epic_id".to_string(), serde_json::Value::Null);
                     summary_parts.push("epic=none".to_string());
                 } else {
-                    let parsed: EpicCode = trimmed.parse().map_err(
-                        |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
-                    )?;
+                    let parsed: EpicCode =
+                        trimmed
+                            .parse()
+                            .map_err(|e: estado_core::ids::ParseIdError| {
+                                CliError::msg(e.to_string())
+                            })?;
                     let found = fetch_epics(&resolved, &auth.token, auth.session_path.as_deref())?
                         .into_iter()
                         .find(|e| e.num == parsed.0)
@@ -1769,9 +1819,12 @@ fn run(cli: Cli) -> CliResult<()> {
                     body.insert("milestone_id".to_string(), serde_json::Value::Null);
                     summary_parts.push("milestone=none".to_string());
                 } else {
-                    let parsed: MilestoneCode = trimmed.parse().map_err(
-                        |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
-                    )?;
+                    let parsed: MilestoneCode =
+                        trimmed
+                            .parse()
+                            .map_err(|e: estado_core::ids::ParseIdError| {
+                                CliError::msg(e.to_string())
+                            })?;
                     let found =
                         fetch_milestones(&resolved, &auth.token, auth.session_path.as_deref())?
                             .into_iter()
@@ -2073,16 +2126,22 @@ fn run(cli: Cli) -> CliResult<()> {
             let auth = acquire_work_auth(&resolved, &opts, "decide")?;
             let q_id = match question {
                 Some(code) => {
-                    let parsed: QuestionCode = code.parse().map_err(
-                        |e: estado_core::ids::ParseIdError| CliError::msg(e.to_string()),
-                    )?;
+                    let parsed: QuestionCode =
+                        code.parse().map_err(|e: estado_core::ids::ParseIdError| {
+                            CliError::msg(e.to_string())
+                        })?;
                     Some(
-                        fetch_questions(&resolved, &auth.token, None, auth.session_path.as_deref())?
-                            .into_iter()
-                            .find(|q| q.num == parsed.0)
-                            .ok_or_else(|| CliError::msg(format!("question {code} not found")))?
-                            .id
-                            .0,
+                        fetch_questions(
+                            &resolved,
+                            &auth.token,
+                            None,
+                            auth.session_path.as_deref(),
+                        )?
+                        .into_iter()
+                        .find(|q| q.num == parsed.0)
+                        .ok_or_else(|| CliError::msg(format!("question {code} not found")))?
+                        .id
+                        .0,
                     )
                 }
                 None => None,
@@ -2172,72 +2231,73 @@ fn run(cli: Cli) -> CliResult<()> {
             let auth = acquire_work_auth(&resolved, &opts, "post message")?;
             let slug = room.trim().trim_start_matches('#');
 
-            let thread_id = if let Some(tid) = thread.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                tid.to_string()
-            } else {
-                let rooms_val = api_request(
-                    &resolved,
-                    "GET",
-                    &format!("/v1/projects/{}/rooms", resolved.project_id),
-                    &auth.token,
-                    None,
-                    None,
-                    auth.session_path.as_deref(),
-                )?;
-                let rooms: Vec<Room> =
-                    serde_json::from_value(rooms_val).map_err(|e| CliError::msg(e.to_string()))?;
-                let rm = rooms
-                    .into_iter()
-                    .find(|r| r.slug == slug)
-                    .ok_or_else(|| CliError::msg(format!("room #{slug} not found")))?;
-
-                // Reuse an existing open thread with the same title instead of duplicating it.
-                let existing_threads = api_request(
-                    &resolved,
-                    "GET",
-                    &format!(
-                        "/v1/projects/{}/rooms/{}/threads",
-                        resolved.project_id, rm.id.0
-                    ),
-                    &auth.token,
-                    None,
-                    None,
-                    auth.session_path.as_deref(),
-                )
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
-
-                let want_title = thread_title.trim();
-                if let Some(found_id) = existing_threads.iter().find_map(|t| {
-                    let is_open = t["status"].as_str().unwrap_or("open") == "open";
-                    let title = t["title"].as_str().unwrap_or("").trim();
-                    if is_open && title.eq_ignore_ascii_case(want_title) {
-                        t["id"].as_str().map(String::from)
-                    } else {
-                        None
-                    }
-                }) {
-                    found_id
+            let thread_id =
+                if let Some(tid) = thread.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    tid.to_string()
                 } else {
-                    let thread_val = api_request(
+                    let rooms_val = api_request(
                         &resolved,
-                        "POST",
+                        "GET",
+                        &format!("/v1/projects/{}/rooms", resolved.project_id),
+                        &auth.token,
+                        None,
+                        None,
+                        auth.session_path.as_deref(),
+                    )?;
+                    let rooms: Vec<Room> = serde_json::from_value(rooms_val)
+                        .map_err(|e| CliError::msg(e.to_string()))?;
+                    let rm = rooms
+                        .into_iter()
+                        .find(|r| r.slug == slug)
+                        .ok_or_else(|| CliError::msg(format!("room #{slug} not found")))?;
+
+                    // Reuse an existing open thread with the same title instead of duplicating it.
+                    let existing_threads = api_request(
+                        &resolved,
+                        "GET",
                         &format!(
                             "/v1/projects/{}/rooms/{}/threads",
                             resolved.project_id, rm.id.0
                         ),
                         &auth.token,
-                        Some(&json!({ "title": thread_title })),
-                        Some(&new_idempotency_key()),
+                        None,
+                        None,
                         auth.session_path.as_deref(),
-                    )?;
-                    thread_val["id"]
-                        .as_str()
-                        .ok_or_else(|| CliError::msg("server /threads response missing id"))?
-                        .to_string()
-                }
-            };
+                    )
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+
+                    let want_title = thread_title.trim();
+                    if let Some(found_id) = existing_threads.iter().find_map(|t| {
+                        let is_open = t["status"].as_str().unwrap_or("open") == "open";
+                        let title = t["title"].as_str().unwrap_or("").trim();
+                        if is_open && title.eq_ignore_ascii_case(want_title) {
+                            t["id"].as_str().map(String::from)
+                        } else {
+                            None
+                        }
+                    }) {
+                        found_id
+                    } else {
+                        let thread_val = api_request(
+                            &resolved,
+                            "POST",
+                            &format!(
+                                "/v1/projects/{}/rooms/{}/threads",
+                                resolved.project_id, rm.id.0
+                            ),
+                            &auth.token,
+                            Some(&json!({ "title": thread_title })),
+                            Some(&new_idempotency_key()),
+                            auth.session_path.as_deref(),
+                        )?;
+                        thread_val["id"]
+                            .as_str()
+                            .ok_or_else(|| CliError::msg("server /threads response missing id"))?
+                            .to_string()
+                    }
+                };
 
             let msg_val = api_request(
                 &resolved,
@@ -2418,7 +2478,10 @@ fn run(cli: Cli) -> CliResult<()> {
                 )?;
                 let arr = val.as_array().cloned().unwrap_or_default();
                 if arr.is_empty() {
-                    println!("No external sync connectors configured for {}.", resolved.slug);
+                    println!(
+                        "No external sync connectors configured for {}.",
+                        resolved.slug
+                    );
                 } else {
                     for c in arr {
                         println!(
@@ -2742,8 +2805,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 .parent()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
-            let store =
-                SqliteStorage::open(&db_path).map_err(|e| CliError::msg(e.to_string()))?;
+            let store = SqliteStorage::open(&db_path).map_err(|e| CliError::msg(e.to_string()))?;
             let existing_humans = store
                 .list_principals(false)
                 .map_err(|e| CliError::msg(e.to_string()))?
@@ -3212,14 +3274,26 @@ fn render_export_markdown(
     if !ov.milestones.is_empty() {
         let _ = writeln!(&mut out, "## Milestones");
         for m in &ov.milestones {
-            let _ = writeln!(&mut out, "- **{}** {} ({})", m.code(), m.title, m.status.as_str());
+            let _ = writeln!(
+                &mut out,
+                "- **{}** {} ({})",
+                m.code(),
+                m.title,
+                m.status.as_str()
+            );
         }
         out.push('\n');
     }
     if !ov.epics.is_empty() {
         let _ = writeln!(&mut out, "## Epics");
         for e in &ov.epics {
-            let _ = writeln!(&mut out, "- **{}** {} ({})", e.code(), e.title, e.status.as_str());
+            let _ = writeln!(
+                &mut out,
+                "- **{}** {} ({})",
+                e.code(),
+                e.title,
+                e.status.as_str()
+            );
         }
         out.push('\n');
     }
@@ -3242,7 +3316,13 @@ fn render_export_markdown(
     if !questions.is_empty() {
         let _ = writeln!(&mut out, "## Questions");
         for q in questions {
-            let _ = writeln!(&mut out, "- **{}** ({}) {}", q.code(), q.state.as_str(), q.title);
+            let _ = writeln!(
+                &mut out,
+                "- **{}** ({}) {}",
+                q.code(),
+                q.state.as_str(),
+                q.title
+            );
         }
         out.push('\n');
     }

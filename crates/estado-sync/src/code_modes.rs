@@ -202,12 +202,17 @@ where
     }
 
     // Checkout or create the task branch
-    let current_branch = git_stdout(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .unwrap_or_default();
+    let current_branch =
+        git_stdout(repo_root, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
     if current_branch != branch {
         let branch_exists = run_git_cmd(
             repo_root,
-            &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
         )?
         .status
         .success();
@@ -361,7 +366,9 @@ pub fn build_resume_brief(storage: &dyn Storage, task_id: &TaskId) -> SyncResult
         .into_iter()
         .filter(|d| {
             d.task_id.as_ref() == Some(&task.id)
-                || linked_dec_codes.iter().any(|code| code == &d.code() || code == d.id.as_str())
+                || linked_dec_codes
+                    .iter()
+                    .any(|code| code == &d.code() || code == d.id.as_str())
         })
         .collect();
 
@@ -374,7 +381,9 @@ pub fn build_resume_brief(storage: &dyn Storage, task_id: &TaskId) -> SyncResult
         .into_iter()
         .filter(|q| {
             q.task_id.as_ref() == Some(&task.id)
-                || linked_q_codes.iter().any(|code| code == &q.code() || code == q.id.as_str())
+                || linked_q_codes
+                    .iter()
+                    .any(|code| code == &q.code() || code == q.id.as_str())
         })
         .collect();
 
@@ -392,7 +401,10 @@ pub fn build_resume_brief(storage: &dyn Storage, task_id: &TaskId) -> SyncResult
         .or_else(|| capsule.as_ref().and_then(|c| c.pr_url.clone()));
 
     let mut md = Vec::new();
-    md.push(format!("# Resume Brief — Task T{}: {}", task.code, task.title));
+    md.push(format!(
+        "# Resume Brief — Task T{}: {}",
+        task.code, task.title
+    ));
     md.push(String::new());
     md.push(format!(
         "- **Status:** `{}` ({}%) · **Priority:** `P{}` · **Size:** `{}`",

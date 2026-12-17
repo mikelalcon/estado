@@ -50,6 +50,17 @@ interface RoomsViewProps {
   onRefreshProject: () => Promise<void>;
 }
 
+function threadDisplayTitle(th: Thread): string {
+  const trimmed = th.title?.trim();
+  if (trimmed) return trimmed;
+  if (th.entity_kind) {
+    const label =
+      th.entity_kind.charAt(0).toUpperCase() + th.entity_kind.slice(1);
+    return `${label} discussion`;
+  }
+  return "Untitled thread";
+}
+
 export function RoomsView({
   transport,
   projectId,
@@ -236,7 +247,8 @@ export function RoomsView({
   };
 
   const handleDeleteThread = async (th: Thread) => {
-    if (!window.confirm(`Delete thread "${th.title}" and its messages?`)) return;
+    const label = threadDisplayTitle(th);
+    if (!window.confirm(`Delete thread "${label}" and its messages?`)) return;
     setError(null);
     try {
       await transport.deleteThread(projectId, th.id);
@@ -580,7 +592,7 @@ export function RoomsView({
                   <div className="flex items-center justify-between gap-1.5 text-xs font-medium">
                     <span className="flex min-w-0 items-center gap-1.5">
                       <MessageSquare className="h-3 w-3 shrink-0 text-zinc-500" />
-                      <span className="truncate">{th.title}</span>
+                      <span className="truncate">{threadDisplayTitle(th)}</span>
                     </span>
                     {(unreadByThreadId[th.id] ?? 0) > 0 && (
                       <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] text-amber-300 tabular-nums">
@@ -600,7 +612,7 @@ export function RoomsView({
                     e.stopPropagation();
                     void handleDeleteThread(th);
                   }}
-                  title={`Delete thread "${th.title}"`}
+                  title={`Delete thread "${threadDisplayTitle(th)}"`}
                   className="mt-0.5 shrink-0 rounded p-0.5 text-zinc-500 opacity-0 transition hover:bg-rose-500/15 hover:text-rose-300 group-hover:opacity-100"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -647,7 +659,7 @@ export function RoomsView({
                     <ArrowLeft className="h-4 w-4" />
                   </button>
                   <h2 className="truncate text-xs font-semibold text-zinc-100">
-                    {activeThread.title}
+                    {threadDisplayTitle(activeThread)}
                   </h2>
                 </div>
                 <button

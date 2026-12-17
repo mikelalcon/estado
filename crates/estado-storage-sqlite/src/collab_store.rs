@@ -28,6 +28,77 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use std::sync::Arc;
 
+fn resolve_entity_thread_title(
+    conn: &rusqlite::Connection,
+    entity_kind: EntityKind,
+    entity_id: &str,
+) -> String {
+    let format_pair = |prefix: String, title: String| -> String {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}: {trimmed}")
+        }
+    };
+    match entity_kind {
+        EntityKind::Task => conn
+            .query_row(
+                "SELECT code, title FROM tasks WHERE id = ?1",
+                [entity_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(code, title)| format_pair(format!("Task #{code}"), title))
+            .unwrap_or_else(|| format!("Task {entity_id}")),
+        EntityKind::Question => conn
+            .query_row(
+                "SELECT num, title FROM questions WHERE id = ?1",
+                [entity_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(num, title)| format_pair(format!("Q{num}"), title))
+            .unwrap_or_else(|| format!("Question {entity_id}")),
+        EntityKind::Epic => conn
+            .query_row(
+                "SELECT num, title FROM epics WHERE id = ?1",
+                [entity_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(num, title)| format_pair(format!("E{num}"), title))
+            .unwrap_or_else(|| format!("Epic {entity_id}")),
+        EntityKind::Decision => conn
+            .query_row(
+                "SELECT num, title FROM decisions WHERE id = ?1",
+                [entity_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(num, title)| format_pair(format!("D{num}"), title))
+            .unwrap_or_else(|| format!("Decision {entity_id}")),
+        EntityKind::Milestone => conn
+            .query_row(
+                "SELECT num, title FROM milestones WHERE id = ?1",
+                [entity_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(num, title)| format_pair(format!("MS{num}"), title))
+            .unwrap_or_else(|| format!("Milestone {entity_id}")),
+    }
+}
+
+fn hydrate_thread_title(conn: &rusqlite::Connection, mut thread: Thread) -> Thread {
+    if thread.title.trim().is_empty()
+        && let (Some(kind), Some(eid)) = (thread.entity_kind, thread.entity_id.as_deref())
+    {
+        thread.title = resolve_entity_thread_title(conn, kind, eid);
+    }
+    thread
+}
+
 impl CapsuleStore for SqliteStorage {
     fn upsert_capsule(
         &self,
@@ -303,7 +374,9 @@ impl CollabStore for SqliteStorage {
         if let Some((_, sure)) = &input.pick
             && *sure > 100
         {
-            return Err(StorageError::Validation("pick sure_pct must be 0..=100".into()));
+            return Err(StorageError::Validation(
+                "pick sure_pct must be 0..=100".into(),
+            ));
         }
         let now_ms = clock::now_ms();
         let (q, seq) = self.inner.pool.write_tx(|tx| {
@@ -579,13 +652,12 @@ impl CollabStore for SqliteStorage {
         })
     }
 
-    fn list_pick_history(
-        &self,
-        question_id: &QuestionId,
-    ) -> StorageResult<Vec<PickHistoryEntry>> {
+    fn list_pick_history(&self, question_id: &QuestionId) -> StorageResult<Vec<PickHistoryEntry>> {
         self.inner.pool.read(|conn| {
             let mut st = conn
-                .prepare("SELECT * FROM pick_history WHERE question_id = ?1 ORDER BY created_at_ms ASC")
+                .prepare(
+                    "SELECT * FROM pick_history WHERE question_id = ?1 ORDER BY created_at_ms ASC",
+                )
                 .map_err(map_sql_err)?;
             let out = st
                 .query_map([&question_id.0], row_to_pick_history)
@@ -662,7 +734,11 @@ impl CollabStore for SqliteStorage {
         let now_ms = clock::now_ms();
         let (dec, seq) = self.inner.pool.write_tx(|tx| {
             let cur = tx
-                .query_row("SELECT * FROM decisions WHERE id = ?1", [&old_id.0], row_to_decision)
+                .query_row(
+                    "SELECT * FROM decisions WHERE id = ?1",
+                    [&old_id.0],
+                    row_to_decision,
+                )
                 .map_err(map_sql_err)?;
             tx.execute(
                 "UPDATE decisions SET status = 'superseded', superseded_by_decision_id = ?2,
@@ -681,7 +757,11 @@ impl CollabStore for SqliteStorage {
                 now_ms,
             )?;
             let updated = tx
-                .query_row("SELECT * FROM decisions WHERE id = ?1", [&old_id.0], row_to_decision)
+                .query_row(
+                    "SELECT * FROM decisions WHERE id = ?1",
+                    [&old_id.0],
+                    row_to_decision,
+                )
                 .map_err(map_sql_err)?;
             Ok((updated, seq))
         })?;
@@ -941,7 +1021,8 @@ impl CollabStore for SqliteStorage {
     ) -> StorageResult<Thread> {
         let now_ms = clock::now_ms();
         self.inner.pool.write_tx(|tx| {
-            if let Some(existing) = tx
+            let resolved_title = resolve_entity_thread_title(tx, entity_kind, entity_id);
+            if let Some(mut existing) = tx
                 .query_row(
                     "SELECT * FROM threads WHERE project_id = ?1 AND scope_kind = 'entity' AND entity_kind = ?2 AND entity_id = ?3",
                     params![project_id.0, entity_kind.as_str(), entity_id],
@@ -950,6 +1031,13 @@ impl CollabStore for SqliteStorage {
                 .optional()
                 .map_err(map_sql_err)?
             {
+                if existing.title.trim().is_empty() && !resolved_title.is_empty() {
+                    let _ = tx.execute(
+                        "UPDATE threads SET title = ?2 WHERE id = ?1",
+                        params![existing.id.0, resolved_title],
+                    );
+                    existing.title = resolved_title;
+                }
                 return Ok(existing);
             }
             let id = ThreadId::new();
@@ -957,12 +1045,13 @@ impl CollabStore for SqliteStorage {
                 "INSERT INTO threads (
                     id, project_id, scope_kind, room_id, entity_kind, entity_id,
                     title, status, next_msg_seq, created_by, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, 'entity', NULL, ?3, ?4, '', 'open', 0, ?5, ?6, ?6)",
+                 ) VALUES (?1, ?2, 'entity', NULL, ?3, ?4, ?5, 'open', 0, ?6, ?7, ?7)",
                 params![
                     id.0,
                     project_id.0,
                     entity_kind.as_str(),
                     entity_id,
+                    resolved_title,
                     actor.actor_principal_id.0,
                     now_ms,
                 ],
@@ -1045,7 +1134,10 @@ impl CollabStore for SqliteStorage {
                 )
                 .map_err(map_sql_err)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sql_err)?;
+                .map_err(map_sql_err)?
+                .into_iter()
+                .map(|t| hydrate_thread_title(conn, t))
+                .collect();
             Ok(out)
         })
     }
@@ -1231,8 +1323,8 @@ impl CollabStore for SqliteStorage {
         })?;
 
         let entity_id = match target_kind {
-            EntityKind::Task => self
-                .create_task(
+            EntityKind::Task => {
+                self.create_task(
                     actor,
                     CreateTaskInput {
                         project_id: msg.project_id.clone(),
@@ -1247,9 +1339,10 @@ impl CollabStore for SqliteStorage {
                     },
                 )?
                 .id
-                .0,
-            EntityKind::Epic => self
-                .create_epic(
+                .0
+            }
+            EntityKind::Epic => {
+                self.create_epic(
                     actor,
                     CreateEpicInput {
                         project_id: msg.project_id.clone(),
@@ -1261,9 +1354,10 @@ impl CollabStore for SqliteStorage {
                     },
                 )?
                 .id
-                .0,
-            EntityKind::Question => self
-                .ask_question(
+                .0
+            }
+            EntityKind::Question => {
+                self.ask_question(
                     actor,
                     AskQuestionInput {
                         project_id: msg.project_id.clone(),
@@ -1279,9 +1373,10 @@ impl CollabStore for SqliteStorage {
                     },
                 )?
                 .id
-                .0,
-            EntityKind::Decision => self
-                .create_decision(
+                .0
+            }
+            EntityKind::Decision => {
+                self.create_decision(
                     actor,
                     CreateDecisionInput {
                         project_id: msg.project_id.clone(),
@@ -1295,7 +1390,8 @@ impl CollabStore for SqliteStorage {
                     },
                 )?
                 .id
-                .0,
+                .0
+            }
             EntityKind::Milestone => {
                 return Err(StorageError::Validation(
                     "promoting a message directly to Milestone is not supported".into(),
@@ -1352,12 +1448,14 @@ impl CollabStore for SqliteStorage {
 
     fn get_thread(&self, thread_id: &ThreadId) -> StorageResult<Thread> {
         self.inner.pool.read(|conn| {
-            conn.query_row(
-                "SELECT * FROM threads WHERE id = ?1",
-                [&thread_id.0],
-                row_to_thread,
-            )
-            .map_err(map_sql_err)
+            let th = conn
+                .query_row(
+                    "SELECT * FROM threads WHERE id = ?1",
+                    [&thread_id.0],
+                    row_to_thread,
+                )
+                .map_err(map_sql_err)?;
+            Ok(hydrate_thread_title(conn, th))
         })
     }
 

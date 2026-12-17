@@ -100,10 +100,9 @@ async fn join_analyst(
                 }
                 existing
             } else {
-                let slug = req
-                    .slug
-                    .as_deref()
-                    .ok_or_else(|| ApiError::BadRequest("slug or principal_id is required".into()))?;
+                let slug = req.slug.as_deref().ok_or_else(|| {
+                    ApiError::BadRequest("slug or principal_id is required".into())
+                })?;
                 let canonical_handle = format_byoa_handle(&auth.principal.handle, slug)?;
 
                 // Check coordinator mutual-exclusion BEFORE mutating anything.

@@ -163,14 +163,14 @@ pub fn is_loopback_host(host: &str) -> bool {
     if trimmed.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    trimmed
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Parse a `estado://pair?addr=...&fp=...[&name=...]` LAN self-signed URL into
 /// `(https_url, fingerprint, optional_name)`.
-pub fn parse_pair_login_url(raw: &str) -> Result<Option<(String, String, Option<String>)>, V2ClientError> {
+pub fn parse_pair_login_url(
+    raw: &str,
+) -> Result<Option<(String, String, Option<String>)>, V2ClientError> {
     let trimmed = raw.trim();
     let Some(rest) = trimmed.strip_prefix("estado://pair?") else {
         return Ok(None);
@@ -448,9 +448,7 @@ fn load_system_root_store() -> Result<RootCertStore, V2ClientError> {
 
     Err(V2ClientError::Config(format!(
         "could not load system TLS root certificates (checked $SSL_CERT_FILE and standard OS CA bundles){}",
-        last_err
-            .map(|e| format!(": {e}"))
-            .unwrap_or_default()
+        last_err.map(|e| format!(": {e}")).unwrap_or_default()
     )))
 }
 
@@ -487,8 +485,7 @@ impl V2Client {
         tls_fingerprint: Option<&str>,
         allow_insecure_http: bool,
     ) -> Result<Self, V2ClientError> {
-        let (url, transport) =
-            parse_server_url(server_url, tls_fingerprint, allow_insecure_http)?;
+        let (url, transport) = parse_server_url(server_url, tls_fingerprint, allow_insecure_http)?;
         Ok(Self {
             url,
             transport,
@@ -751,9 +748,9 @@ impl V2Client {
         let mut header_bytes = Vec::with_capacity(512);
         loop {
             let mut line = Vec::new();
-            let n = reader.read_until(b'\n', &mut line).map_err(|e| {
-                V2ClientError::Transport(format!("read SSE response headers: {e}"))
-            })?;
+            let n = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| V2ClientError::Transport(format!("read SSE response headers: {e}")))?;
             if n == 0 {
                 return Err(V2ClientError::Transport(
                     "server closed connection before SSE headers completed".into(),
@@ -931,8 +928,8 @@ pub fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
         let size_line = std::str::from_utf8(&input[..crlf])
             .map_err(|_| "non-UTF-8 chunk size line".to_string())?;
         let hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid chunk size {hex:?}"))?;
+        let chunk_len =
+            usize::from_str_radix(hex, 16).map_err(|_| format!("invalid chunk size {hex:?}"))?;
         input = &input[crlf + 2..];
         if chunk_len == 0 {
             return Ok(out);
@@ -1451,9 +1448,7 @@ impl ServerConfigStore {
     }
 
     fn lock(&self) -> Result<StoreLock, String> {
-        let guard = v2_servers_mutex()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = v2_servers_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let dir = self
             .path
             .parent()
@@ -1548,10 +1543,7 @@ impl ServerConfigStore {
 
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".servers.{}.{seq}.tmp",
-            std::process::id()
-        );
+        let tmp_name = format!(".servers.{}.{seq}.tmp", std::process::id());
         let tmp_path = dir.join(tmp_name);
         let json = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("serialize servers.json: {e}"))?;
@@ -1840,10 +1832,7 @@ mod tests {
             "maya"
         );
 
-        let removed = store
-            .update(|c| c.remove("local"))
-            .unwrap()
-            .unwrap();
+        let removed = store.update(|c| c.remove("local")).unwrap().unwrap();
         assert_eq!(removed.credential_id, "cred_1");
         assert!(store.load().unwrap().default_server.is_none());
     }

@@ -60,7 +60,9 @@ impl WorktreeManager {
     pub fn default_home() -> RunnerResult<Self> {
         let home = std::env::var_os("HOME")
             .ok_or_else(|| RunnerError::Worktree("HOME environment variable is not set".into()))?;
-        Ok(Self::new(PathBuf::from(home).join(".estado").join("worktrees")))
+        Ok(Self::new(
+            PathBuf::from(home).join(".estado").join("worktrees"),
+        ))
     }
 
     /// Ensure an isolated worker worktree exists at `<base_dir>/<project_id>/<slug>`

@@ -280,7 +280,10 @@ async fn linked_identities_connectors_and_human_only_quarantine() {
         .await
         .unwrap();
     assert_eq!(patch_resp.status(), StatusCode::OK);
-    assert_eq!(read_json(patch_resp).await["inbound_trust_policy"], "outbound_only");
+    assert_eq!(
+        read_json(patch_resp).await["inbound_trust_policy"],
+        "outbound_only"
+    );
 
     // 6. Seed a quarantined untrusted item and verify human-only air-gap
     let sync_store = SyncStore::open(&db).unwrap();
@@ -315,10 +318,13 @@ async fn linked_identities_connectors_and_human_only_quarantine() {
     let human_q = app
         .clone()
         .oneshot(
-            Request::get(format!("/v1/projects/{}/sync/quarantine?status=pending", proj.id.0))
-                .header(header::AUTHORIZATION, format!("Bearer {}", alice_tok.raw))
-                .body(Body::empty())
-                .unwrap(),
+            Request::get(format!(
+                "/v1/projects/{}/sync/quarantine?status=pending",
+                proj.id.0
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {}", alice_tok.raw))
+            .body(Body::empty())
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -329,7 +335,10 @@ async fn linked_identities_connectors_and_human_only_quarantine() {
         .clone()
         .oneshot(json_req(
             Method::POST,
-            &format!("/v1/projects/{}/sync/quarantine/{}/decide", proj.id.0, q_item.id),
+            &format!(
+                "/v1/projects/{}/sync/quarantine/{}/decide",
+                proj.id.0, q_item.id
+            ),
             &alice_tok.raw,
             json!({ "decision": "dismissed" }),
         ))

@@ -67,7 +67,10 @@ impl GateRunStatus {
     }
 
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Passed | Self::Failed | Self::Stale | Self::Waived)
+        matches!(
+            self,
+            Self::Passed | Self::Failed | Self::Stale | Self::Waived
+        )
     }
 
     pub const fn is_satisfied(self) -> bool {
@@ -515,7 +518,9 @@ impl HarnessStore {
             .list_policy_layers(project_id)?
             .into_iter()
             .find(|l| l.layer == layer)
-            .ok_or_else(|| ApiError::Internal("failed to read back stored harness policy".into()))?;
+            .ok_or_else(|| {
+                ApiError::Internal("failed to read back stored harness policy".into())
+            })?;
         Ok((stored, compiled))
     }
 
@@ -585,7 +590,10 @@ impl HarnessStore {
             )
             .map_err(sql_err)?;
         let runs = stmt
-            .query_map(params![project_id.0, task_id.0, commit_sha], row_to_gate_run)
+            .query_map(
+                params![project_id.0, task_id.0, commit_sha],
+                row_to_gate_run,
+            )
             .map_err(sql_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql_err)?;
@@ -1250,7 +1258,14 @@ impl HarnessStore {
                 }
             }
             Some(GateKind::IndependentReview { independence, .. }) => {
-                verify_reviewer_independence(storage, project_id, &task, &run, caller, *independence)?;
+                verify_reviewer_independence(
+                    storage,
+                    project_id,
+                    &task,
+                    &run,
+                    caller,
+                    *independence,
+                )?;
             }
             Some(GateKind::SpecialistPipeline { .. }) => {
                 verify_reviewer_independence(
@@ -1271,9 +1286,11 @@ impl HarnessStore {
                             "deterministic_check cannot pass when ci_passed=false".into(),
                         ));
                     }
-                    let has_ci_evidence =
-                        input.ci_url.as_deref().is_some_and(|u| !u.trim().is_empty())
-                            || input.ci_passed == Some(true);
+                    let has_ci_evidence = input
+                        .ci_url
+                        .as_deref()
+                        .is_some_and(|u| !u.trim().is_empty())
+                        || input.ci_passed == Some(true);
                     if !has_ci_evidence {
                         return Err(ApiError::BadRequest(
                             "deterministic_check requires GitHub CI evidence (ci_url or ci_passed=true)".into(),
@@ -1296,7 +1313,8 @@ impl HarnessStore {
             }
             None => {
                 // Fallback if rule was removed after run creation; still enforce human-only on human_approval.
-                if run.gate_kind == "human_approval" && caller.principal_kind != PrincipalKind::Human
+                if run.gate_kind == "human_approval"
+                    && caller.principal_kind != PrincipalKind::Human
                 {
                     return Err(ApiError::Forbidden(
                         "human_approval gate strictly requires a human principal".into(),
@@ -1307,7 +1325,15 @@ impl HarnessStore {
 
         // Record findings (idempotently spawning fix subtasks for critical/high findings).
         let (findings, spawned_subtask_ids) = if !input.findings.is_empty() {
-            self.record_findings(storage, actor, project_id, &run, rule, &task, &input.findings)?
+            self.record_findings(
+                storage,
+                actor,
+                project_id,
+                &run,
+                rule,
+                &task,
+                &input.findings,
+            )?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -1388,10 +1414,7 @@ impl HarnessStore {
             task = next_task;
         } else if target_status == GateRunStatus::Failed {
             // 81.8: Track settled failed review cycles and enforce Max-Retry Loop Cap.
-            let note_str = input
-                .note
-                .as_deref()
-                .unwrap_or("gate verdict failed");
+            let note_str = input.note.as_deref().unwrap_or("gate verdict failed");
             let failure_line = format!(
                 "cycle {} ({}/{} @ {}): {}",
                 updated_run.review_cycle,
@@ -1493,7 +1516,9 @@ impl HarnessStore {
     ) -> ApiResult<WaiveOutcome> {
         let reason = reason.trim();
         if reason.is_empty() {
-            return Err(ApiError::BadRequest("waiver reason must not be empty".into()));
+            return Err(ApiError::BadRequest(
+                "waiver reason must not be empty".into(),
+            ));
         }
 
         let run = self
@@ -1767,10 +1792,8 @@ impl HarnessStore {
         }
 
         // Also ensure every matching required rule actually has satisfied run(s).
-        let required_matching: Vec<&HarnessRule> = matching
-            .into_iter()
-            .filter(|r| r.required)
-            .collect();
+        let required_matching: Vec<&HarnessRule> =
+            matching.into_iter().filter(|r| r.required).collect();
         if !are_required_rules_satisfied(&required_matching, &runs_for_sha) {
             return Ok((false, None, task.clone()));
         }
@@ -2053,8 +2076,8 @@ fn verify_pr_merge_trigger(
 
     match trigger {
         MergeTrigger::Manual => {
-            let confirmed_merge = merged == Some(true)
-                && pr_url.is_some_and(|u| !u.trim().is_empty());
+            let confirmed_merge =
+                merged == Some(true) && pr_url.is_some_and(|u| !u.trim().is_empty());
             if caller.principal_kind != PrincipalKind::Human && !confirmed_merge {
                 return Err(ApiError::Forbidden(
                     "pr_merge (trigger=manual) requires a human confirmation or merged=true with pr_url"

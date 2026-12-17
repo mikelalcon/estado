@@ -144,18 +144,60 @@ fn test_1_aead_roundtrip_and_aad_tampering_rejection() {
     assert_eq!(key, key_copy);
 
     let secret = "ghp_1234567890abcdefghijklmnopqrstuvwx";
-    let sealed = encrypt_secret(&key, "con_A", project.id.as_str(), "github", "token", secret)
-        .unwrap();
-    let plain =
-        decrypt_secret(&key, "con_A", project.id.as_str(), "github", "token", &sealed).unwrap();
+    let sealed = encrypt_secret(
+        &key,
+        "con_A",
+        project.id.as_str(),
+        "github",
+        "token",
+        secret,
+    )
+    .unwrap();
+    let plain = decrypt_secret(
+        &key,
+        "con_A",
+        project.id.as_str(),
+        "github",
+        "token",
+        &sealed,
+    )
+    .unwrap();
     assert_eq!(plain, secret);
 
     // Changing connector_id, project_id, provider, or field MUST fail decryption
-    assert!(decrypt_secret(&key, "con_B", project.id.as_str(), "github", "token", &sealed).is_err());
-    assert!(decrypt_secret(&key, "con_A", "prj_OTHER", "github", "token", &sealed).is_err());
-    assert!(decrypt_secret(&key, "con_A", project.id.as_str(), "linear", "token", &sealed).is_err());
     assert!(
-        decrypt_secret(&key, "con_A", project.id.as_str(), "github", "webhook", &sealed).is_err()
+        decrypt_secret(
+            &key,
+            "con_B",
+            project.id.as_str(),
+            "github",
+            "token",
+            &sealed
+        )
+        .is_err()
+    );
+    assert!(decrypt_secret(&key, "con_A", "prj_OTHER", "github", "token", &sealed).is_err());
+    assert!(
+        decrypt_secret(
+            &key,
+            "con_A",
+            project.id.as_str(),
+            "linear",
+            "token",
+            &sealed
+        )
+        .is_err()
+    );
+    assert!(
+        decrypt_secret(
+            &key,
+            "con_A",
+            project.id.as_str(),
+            "github",
+            "webhook",
+            &sealed
+        )
+        .is_err()
     );
 
     // Also verify SyncStore encrypts & decrypts transparently and deduplicates webhooks
@@ -179,11 +221,23 @@ fn test_1_aead_roundtrip_and_aad_tampering_rejection() {
         Some(secret.to_string())
     );
     let wrong_key = SecretKey::generate().unwrap();
-    assert!(sync_store.decrypt_connector_secret(&wrong_key, &conn.id).is_err());
+    assert!(
+        sync_store
+            .decrypt_connector_secret(&wrong_key, &conn.id)
+            .is_err()
+    );
 
     // Idempotent webhook delivery deduplication
-    assert!(sync_store.record_webhook_delivery(&conn.id, "deliv-1", "issues").unwrap());
-    assert!(!sync_store.record_webhook_delivery(&conn.id, "deliv-1", "issues").unwrap());
+    assert!(
+        sync_store
+            .record_webhook_delivery(&conn.id, "deliv-1", "issues")
+            .unwrap()
+    );
+    assert!(
+        !sync_store
+            .record_webhook_delivery(&conn.id, "deliv-1", "issues")
+            .unwrap()
+    );
 }
 
 #[test]
@@ -231,14 +285,22 @@ fn test_3_managed_block_splicer_and_comment_dedupe() {
     let suffix = "\n\nHuman footer — DO NOT TOUCH!\t";
     let existing = format!("{prefix}{MANAGED_START}\nold status\n{MANAGED_END}{suffix}");
 
-    let updated = splice_managed_block(&existing, "Status: in_review (95%)", DEFAULT_MANAGED_MAX_BYTES);
+    let updated = splice_managed_block(
+        &existing,
+        "Status: in_review (95%)",
+        DEFAULT_MANAGED_MAX_BYTES,
+    );
     assert!(updated.starts_with(prefix), "prefix was altered!");
     assert!(updated.ends_with(suffix), "suffix was altered!");
     assert!(updated.contains("Status: in_review (95%)"));
     assert!(!updated.contains("old status"));
 
     // Idempotent re-splice
-    let again = splice_managed_block(&updated, "Status: in_review (95%)", DEFAULT_MANAGED_MAX_BYTES);
+    let again = splice_managed_block(
+        &updated,
+        "Status: in_review (95%)",
+        DEFAULT_MANAGED_MAX_BYTES,
+    );
     assert_eq!(updated, again);
 
     // 8 KiB cap enforcement
@@ -368,7 +430,10 @@ async fn test_4_strict_inbound_trust_and_human_only_quarantine_air_gap() {
     let tasks = storage
         .list_tasks(&project.id, &TaskFilter::default())
         .unwrap();
-    assert!(tasks.is_empty(), "quarantined issue leaked into canonical tasks!");
+    assert!(
+        tasks.is_empty(),
+        "quarantined issue leaked into canonical tasks!"
+    );
     let hits_issue = storage
         .search(&project.id, "evil_payload_token_xyz", None, 10, 0)
         .unwrap();
@@ -376,10 +441,16 @@ async fn test_4_strict_inbound_trust_and_human_only_quarantine_air_gap() {
     let hits_comment = storage
         .search(&project.id, "public_injection_xyz", None, 10, 0)
         .unwrap();
-    assert!(hits_comment.is_empty(), "quarantined comment leaked into FTS5!");
+    assert!(
+        hits_comment.is_empty(),
+        "quarantined comment leaked into FTS5!"
+    );
 
     // AGENT AIR-GAP: Agent principal AND agent token are strictly Forbidden from reading or promoting quarantine!
-    let agent_caller = CallerAuth::agent(agent_principal.id.clone(), Some(CredentialKind::AgentSession));
+    let agent_caller = CallerAuth::agent(
+        agent_principal.id.clone(),
+        Some(CredentialKind::AgentSession),
+    );
     assert!(matches!(
         list_quarantine_for_human(&sync_store, &agent_caller, &project.id, None),
         Err(SyncError::Forbidden(_))
@@ -404,7 +475,13 @@ async fn test_4_strict_inbound_trust_and_human_only_quarantine_air_gap() {
 
     // Agent cannot promote either
     assert!(matches!(
-        promote_quarantine_item(&sync_store, storage.as_ref(), &agent_caller, &pending[0].id, &actor),
+        promote_quarantine_item(
+            &sync_store,
+            storage.as_ref(),
+            &agent_caller,
+            &pending[0].id,
+            &actor
+        ),
         Err(SyncError::Forbidden(_))
     ));
 
@@ -526,7 +603,9 @@ async fn test_5_github_push_poll_redaction_304_echo_conflict_and_harness_clamp()
     let remote_issues = mock.issues_snapshot();
     assert_eq!(remote_issues.len(), 1);
     assert!(
-        !remote_issues[0].body.contains("ghp_leakedSecretTokenValue1234567890"),
+        !remote_issues[0]
+            .body
+            .contains("ghp_leakedSecretTokenValue1234567890"),
         "secret leaked to mock GitHub!"
     );
     assert!(remote_issues[0].body.contains("[REDACTED:github_token]"));
@@ -623,7 +702,12 @@ async fn test_5_github_push_poll_redaction_304_echo_conflict_and_harness_clamp()
     assert_eq!(final_task.title, "Sync Engine Core (Remote Edit)");
 
     let thread = storage
-        .ensure_entity_thread(&actor, &project.id, EntityKind::Task, final_task.id.as_str())
+        .ensure_entity_thread(
+            &actor,
+            &project.id,
+            EntityKind::Task,
+            final_task.id.as_str(),
+        )
         .unwrap();
     let msgs = storage.list_messages(&thread.id).unwrap();
     assert!(
@@ -651,7 +735,10 @@ async fn test_6_code_modes_checkpoint_and_zero_history_resume_brief() {
     assert!(run_git_helper(&repo_dir, &["init", "-q"]));
     std::fs::write(repo_dir.join("README.md"), "# Demo\n").unwrap();
     assert!(run_git_helper(&repo_dir, &["add", "README.md"]));
-    assert!(run_git_helper(&repo_dir, &["commit", "-q", "-m", "initial"]));
+    assert!(run_git_helper(
+        &repo_dir,
+        &["commit", "-q", "-m", "initial"]
+    ));
     assert!(run_git_helper(
         &repo_dir,
         &["remote", "add", "origin", bare_dir.to_str().unwrap()]
@@ -727,7 +814,11 @@ async fn test_6_code_modes_checkpoint_and_zero_history_resume_brief() {
         .unwrap();
 
     // Modify a file in the temp repo and run LocalGit checkpoint (no auto-push, no PR)
-    std::fs::write(repo_dir.join("feature.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    std::fs::write(
+        repo_dir.join("feature.rs"),
+        "pub fn ok() -> bool { true }\n",
+    )
+    .unwrap();
 
     let local_out = run_checkpoint(
         storage.as_ref(),
@@ -754,13 +845,22 @@ async fn test_6_code_modes_checkpoint_and_zero_history_resume_brief() {
     assert!(local_out.pr_url.is_none());
     assert!(local_out.managed_block.len() <= DEFAULT_MANAGED_MAX_BYTES);
     assert!(local_out.managed_block.contains(MANAGED_START));
-    assert!(local_out.files_touched.iter().any(|f| f.contains("feature.rs")));
+    assert!(
+        local_out
+            .files_touched
+            .iter()
+            .any(|f| f.contains("feature.rs"))
+    );
 
     // Now test CodeMode::Github checkpoint pushing to bare remote + creating Draft PR via GitHubConnector!
     let mut gh_project = project.clone();
     gh_project.code_mode = CodeMode::Github;
     let refreshed_task = storage.get_task(&task.id).unwrap();
-    std::fs::write(repo_dir.join("feature.rs"), "pub fn ok() -> bool { true }\n// v2\n").unwrap();
+    std::fs::write(
+        repo_dir.join("feature.rs"),
+        "pub fn ok() -> bool { true }\n// v2\n",
+    )
+    .unwrap();
 
     let mock_gh = MockGitHubTransport::new("acme", "estado");
     let gh_conn = GitHubConnector::new(GitHubConfig::new("acme", "estado"), mock_gh.clone());
@@ -794,14 +894,33 @@ async fn test_6_code_modes_checkpoint_and_zero_history_resume_brief() {
 
     // Build zero-history ResumeBrief and verify all context is present!
     let brief = build_resume_brief(storage.as_ref(), &task.id).unwrap();
-    assert_eq!(brief.branch.as_deref(), Some("estado/t-1-implement-checkpoint-flow"));
+    assert_eq!(
+        brief.branch.as_deref(),
+        Some("estado/t-1-implement-checkpoint-flow")
+    );
     assert!(brief.commit_sha.is_some());
     assert!(brief.pr_url.is_some());
     assert_eq!(brief.linked_decisions.len(), 1);
     assert_eq!(brief.linked_questions.len(), 1);
-    assert!(brief.prompt_markdown.contains("Enable clean zero-history task resume"));
+    assert!(
+        brief
+            .prompt_markdown
+            .contains("Enable clean zero-history task resume")
+    );
     assert!(brief.prompt_markdown.contains("Request final human review"));
-    assert!(brief.prompt_markdown.contains("Use deterministic estado/t-* branches"));
-    assert!(brief.prompt_markdown.contains("Should local_git auto-push?"));
-    assert!(brief.prompt_markdown.contains("Push branch & open draft PR"));
+    assert!(
+        brief
+            .prompt_markdown
+            .contains("Use deterministic estado/t-* branches")
+    );
+    assert!(
+        brief
+            .prompt_markdown
+            .contains("Should local_git auto-push?")
+    );
+    assert!(
+        brief
+            .prompt_markdown
+            .contains("Push branch & open draft PR")
+    );
 }

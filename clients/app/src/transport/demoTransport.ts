@@ -1157,7 +1157,10 @@ export class DemoTransport implements EstadoTransport {
     _projectId: string,
     taskId: string,
     patch: Partial<
-      Pick<Task, "title" | "description" | "epic_id" | "priority" | "size" | "pct">
+      Pick<
+        Task,
+        "title" | "description" | "epic_id" | "priority" | "size" | "pct" | "status_msg"
+      >
     >,
   ): Promise<Task> {
     const t = this.state.tasks.find((x) => x.id === taskId);

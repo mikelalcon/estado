@@ -967,9 +967,7 @@ impl TuiApp {
                     if q.blocking {
                         spans.push(Span::styled(
                             "[BLOCKING] ",
-                            Style::default()
-                                .fg(Color::Red)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                         ));
                     }
                     spans.push(Span::styled(
@@ -1209,10 +1207,9 @@ fn build_question_detail(q: &Question, snap: &TuiSnapshot) -> DetailOverlay {
         let sure = q
             .current_pick_sure
             .map_or_else(String::new, |s| format!(" ({s}% sure)"));
-        let by = q
-            .current_pick_by
-            .as_ref()
-            .map_or_else(String::new, |p| format!(" by {}", snap.resolve_handle(&p.0)));
+        let by = q.current_pick_by.as_ref().map_or_else(String::new, |p| {
+            format!(" by {}", snap.resolve_handle(&p.0))
+        });
         lines.push(kv_line(
             "Current Pick",
             format!("{pick}{sure}{by}"),
@@ -1305,7 +1302,11 @@ fn build_event_detail(ev: &EventEnvelope, snap: &TuiSnapshot, now_ms: i64) -> De
         kv_line("Kind", ev.kind.clone(), Color::Yellow),
         kv_line(
             "When",
-            format!("{} ago (ms={})", format_relative_time(now_ms, ev.created_at_ms), ev.created_at_ms),
+            format!(
+                "{} ago (ms={})",
+                format_relative_time(now_ms, ev.created_at_ms),
+                ev.created_at_ms
+            ),
             Color::White,
         ),
         kv_line(
@@ -1325,8 +1326,8 @@ fn build_event_detail(ev: &EventEnvelope, snap: &TuiSnapshot, now_ms: i64) -> De
     }
     lines.push(Line::from(""));
     lines.push(section_header("Payload"));
-    let pretty = serde_json::to_string_pretty(&ev.payload)
-        .unwrap_or_else(|_| ev.payload.to_string());
+    let pretty =
+        serde_json::to_string_pretty(&ev.payload).unwrap_or_else(|_| ev.payload.to_string());
     push_multiline_text(&mut lines, &pretty);
 
     DetailOverlay {
@@ -1939,12 +1940,20 @@ mod tests {
         app.apply_snapshot(sample_snapshot(false));
 
         assert!(!app.show_all);
-        let open_codes: Vec<&str> = app.visible_tasks().iter().map(|t| t.code.as_str()).collect();
+        let open_codes: Vec<&str> = app
+            .visible_tasks()
+            .iter()
+            .map(|t| t.code.as_str())
+            .collect();
         assert_eq!(open_codes, vec!["119", "120", "121"]);
 
         app.handle_key(press(KeyCode::Char('a')));
         assert!(app.show_all);
-        let all_codes: Vec<&str> = app.visible_tasks().iter().map(|t| t.code.as_str()).collect();
+        let all_codes: Vec<&str> = app
+            .visible_tasks()
+            .iter()
+            .map(|t| t.code.as_str())
+            .collect();
         assert_eq!(all_codes, vec!["119", "120", "121", "100", "101"]);
 
         // Move selection to last item (index 4), then toggle back to open-only -> clamps cleanly
@@ -1964,7 +1973,11 @@ mod tests {
         );
         assert_eq!(format_event_summary(&ev1), "119 75% Added newline support");
 
-        let mut ev2 = sample_event(2, "question.asked", json!({ "num": 7, "title": "Use SSE?" }));
+        let mut ev2 = sample_event(
+            2,
+            "question.asked",
+            json!({ "num": 7, "title": "Use SSE?" }),
+        );
         ev2.entity_kind = Some("question".into());
         assert_eq!(format_event_summary(&ev2), "Q7 Use SSE?");
 

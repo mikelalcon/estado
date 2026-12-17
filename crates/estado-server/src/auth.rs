@@ -77,7 +77,9 @@ impl AuthContext {
         let (project_role, owner_project_role, agent_role) = if let Some(pid) = project_id {
             match self.principal.kind {
                 PrincipalKind::Human => {
-                    let pr = storage.get_membership(pid, &self.principal.id)?.map(|m| m.role);
+                    let pr = storage
+                        .get_membership(pid, &self.principal.id)?
+                        .map(|m| m.role);
                     if self.credential.kind == CredentialKind::AgentPat {
                         (None, pr, Some(AgentRoleProfile::Worker))
                     } else {
@@ -134,7 +136,9 @@ impl AuthContext {
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let tok = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer "))?;
+    let tok = val
+        .strip_prefix("Bearer ")
+        .or_else(|| val.strip_prefix("bearer "))?;
     let trimmed = tok.trim();
     if trimmed.is_empty() {
         None
@@ -222,7 +226,8 @@ impl FromRequestParts<AppState> for AuthContext {
             ));
         };
 
-        if credential.kind == CredentialKind::LocalAuto && state.config.mode != ServerMode::LocalSolo
+        if credential.kind == CredentialKind::LocalAuto
+            && state.config.mode != ServerMode::LocalSolo
         {
             return Err(ApiError::Forbidden(
                 "local_auto credentials are only valid in local solo mode".into(),
@@ -230,7 +235,10 @@ impl FromRequestParts<AppState> for AuthContext {
         }
 
         // Debounced sliding TTL refresh.
-        let debounce_ms = state.config.sliding_touch_debounce_secs.saturating_mul(1000);
+        let debounce_ms = state
+            .config
+            .sliding_touch_debounce_secs
+            .saturating_mul(1000);
         let should_touch = credential
             .last_used_at_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= debounce_ms);

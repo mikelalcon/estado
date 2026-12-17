@@ -189,9 +189,18 @@ pub fn format_compact_inbox_poll(items: &[InboxItem], max_chars: usize) -> Strin
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let blocking = ordered.iter().filter(|i| i.tier == InboxTier::Blocking).count();
-    let ready_fyi = ordered.iter().filter(|i| i.tier == InboxTier::ReadyFyi).count();
-    let background = ordered.iter().filter(|i| i.tier == InboxTier::Background).count();
+    let blocking = ordered
+        .iter()
+        .filter(|i| i.tier == InboxTier::Blocking)
+        .count();
+    let ready_fyi = ordered
+        .iter()
+        .filter(|i| i.tier == InboxTier::ReadyFyi)
+        .count();
+    let background = ordered
+        .iter()
+        .filter(|i| i.tier == InboxTier::Background)
+        .count();
 
     let header = format!(
         "INBOX {} item(s) [blocking={} fyi={} bg={}]:",

@@ -708,8 +708,7 @@ pub fn validate_policy(spec: &HarnessPolicySpec) -> Result<(), String> {
         }
 
         if let Some(ref sz) = rule.scope.min_size {
-            TaskSize::from_str(sz)
-                .map_err(|e| format!("rule {id:?} has invalid min_size: {e}"))?;
+            TaskSize::from_str(sz).map_err(|e| format!("rule {id:?} has invalid min_size: {e}"))?;
         }
 
         // Validate gate-specific configuration.
@@ -951,8 +950,10 @@ fn ensure_not_weakened(locked: &HarnessRule, candidate: &HarnessRule) -> Result<
                 spawn_fix_subtasks: c_spawn,
             },
         ) => {
-            let cand_set: HashSet<String> =
-                c_specs.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+            let cand_set: HashSet<String> = c_specs
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
             for s in l_specs {
                 if !cand_set.contains(&s.trim().to_ascii_lowercase()) {
                     return Err(format!(
@@ -1237,18 +1238,17 @@ mod tests {
     use crate::domain::TaskStatus;
     use crate::ids::{ProjectId, TaskId};
 
-    fn sample_task(
-        is_subtask: bool,
-        priority: u8,
-        size: TaskSize,
-        area_tags: Vec<&str>,
-    ) -> Task {
+    fn sample_task(is_subtask: bool, priority: u8, size: TaskSize, area_tags: Vec<&str>) -> Task {
         Task {
             id: TaskId::new(),
             project_id: ProjectId::new(),
             epic_id: None,
             milestone_id: None,
-            parent_task_id: if is_subtask { Some(TaskId::new()) } else { None },
+            parent_task_id: if is_subtask {
+                Some(TaskId::new())
+            } else {
+                None
+            },
             task_num: 1,
             sub_num: if is_subtask { Some(1) } else { None },
             code: if is_subtask { "1.1".into() } else { "1".into() },
@@ -1462,8 +1462,8 @@ rules:
         );
 
         // 3. Raising max_gate_retries above locked cap (3 -> 5) MUST fail.
-        let raise_retries = parse_harness_yaml("version: 1\nmax_gate_retries: 5\nrules: []\n")
-            .unwrap();
+        let raise_retries =
+            parse_harness_yaml("version: 1\nmax_gate_retries: 5\nrules: []\n").unwrap();
         assert!(
             compile_layered_policy(&[
                 (PolicyLayer::OrgBaseline, true, org_spec.clone()),
@@ -1544,8 +1544,7 @@ rules:
       commands: ["cargo test"]
 "#;
         let spec = parse_harness_yaml(yaml).unwrap();
-        let compiled =
-            compile_layered_policy(&[(PolicyLayer::RepoYaml, false, spec)]).unwrap();
+        let compiled = compile_layered_policy(&[(PolicyLayer::RepoYaml, false, spec)]).unwrap();
 
         // Matching P1 M task with tag `auth` touching rbac.rs.
         let t_match = sample_task(false, 1, TaskSize::M, vec!["auth"]);
@@ -1580,9 +1579,7 @@ rules:
         );
 
         // Non-matching file glob -> does not match.
-        assert!(
-            match_rules_for_task(&compiled, &t_match, &["README.md".into()]).is_empty()
-        );
+        assert!(match_rules_for_task(&compiled, &t_match, &["README.md".into()]).is_empty());
 
         // Subtask matches only `subtask-tests`.
         let sub = sample_task(true, 0, TaskSize::XL, vec!["security"]);

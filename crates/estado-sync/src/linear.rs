@@ -96,7 +96,10 @@ impl ComplexityBudget {
     }
 
     pub fn remaining(&self) -> u32 {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).remaining
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remaining
     }
 
     pub fn min_reserve(&self) -> u32 {
@@ -537,14 +540,18 @@ impl<T: LinearTransport> SyncConnector for LinearConnector<T> {
             };
 
             let state_id = match req.state {
-                ExternalIssueState::Closed => self.config.state_map.status_to_state_id(TaskStatus::Done),
+                ExternalIssueState::Closed => {
+                    self.config.state_map.status_to_state_id(TaskStatus::Done)
+                }
                 ExternalIssueState::Open => {
                     if req.existing_external_id.is_some() {
                         self.config
                             .state_map
                             .status_to_state_id(TaskStatus::InProgress)
                     } else {
-                        self.config.state_map.status_to_state_id(TaskStatus::Defined)
+                        self.config
+                            .state_map
+                            .status_to_state_id(TaskStatus::Defined)
                     }
                 }
             };
@@ -646,12 +653,9 @@ impl<T: LinearTransport> SyncConnector for LinearConnector<T> {
                     ESTIMATED_MUTATION_COST,
                 )
                 .await?;
-            let node = resp
-                .data
-                .pointer("/commentCreate/comment")
-                .ok_or_else(|| {
-                    SyncError::Connector("missing commentCreate.comment in Linear response".into())
-                })?;
+            let node = resp.data.pointer("/commentCreate/comment").ok_or_else(|| {
+                SyncError::Connector("missing commentCreate.comment in Linear response".into())
+            })?;
             let external_id = node
                 .get("id")
                 .and_then(Value::as_str)
@@ -742,7 +746,9 @@ impl<T: LinearTransport> SyncConnector for LinearConnector<T> {
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|l| l.get("name").and_then(Value::as_str).map(str::to_string))
+                            .filter_map(|l| {
+                                l.get("name").and_then(Value::as_str).map(str::to_string)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -765,9 +771,7 @@ impl<T: LinearTransport> SyncConnector for LinearConnector<T> {
                     .map(str::to_string);
 
                 if let Some(updated_str) = item.get("updatedAt").and_then(Value::as_str)
-                    && max_updated
-                        .as_deref()
-                        .is_none_or(|prev| updated_str > prev)
+                    && max_updated.as_deref().is_none_or(|prev| updated_str > prev)
                 {
                     max_updated = Some(updated_str.to_string());
                 }
@@ -840,10 +844,7 @@ impl<T: LinearTransport> SyncConnector for LinearConnector<T> {
                         editor_external_user_id: editor_id,
                         is_repo_collaborator: false,
                     },
-                    updated_at_ms: item
-                        .get("updatedAtMs")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
+                    updated_at_ms: item.get("updatedAtMs").and_then(Value::as_i64).unwrap_or(0),
                 });
             }
 
@@ -1236,11 +1237,8 @@ impl LinearTransport for MockLinearTransport {
 
             if query.contains("query TeamIssuesUpdated") {
                 let updated_after = variables.get("updatedAfter").and_then(Value::as_str);
-                let issue_number_map: HashMap<String, u64> = st
-                    .issues
-                    .iter()
-                    .map(|i| (i.id.clone(), i.number))
-                    .collect();
+                let issue_number_map: HashMap<String, u64> =
+                    st.issues.iter().map(|i| (i.id.clone(), i.number)).collect();
                 let nodes: Vec<Value> = st
                     .issues
                     .iter()

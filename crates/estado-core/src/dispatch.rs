@@ -139,8 +139,7 @@ fn check_eligibility(
         return Err("role_not_coding_worker");
     }
 
-    let is_assigned_to_self =
-        task.assignee_principal_id.as_ref() == Some(&cand.agent.principal_id);
+    let is_assigned_to_self = task.assignee_principal_id.as_ref() == Some(&cand.agent.principal_id);
     let is_assigned_to_owner = cand.agent.owner_principal_id.is_some()
         && task.assignee_principal_id == cand.agent.owner_principal_id;
     let is_unassigned_owner_task = task.assignee_principal_id.is_none()
@@ -155,9 +154,8 @@ fn check_eligibility(
             }
         }
         PoolMode::SharedPool => {
-            let allowed = task.assignee_principal_id.is_none()
-                || is_assigned_to_self
-                || is_assigned_to_owner;
+            let allowed =
+                task.assignee_principal_id.is_none() || is_assigned_to_self || is_assigned_to_owner;
             if !allowed {
                 return Err("assigned_to_other");
             }
@@ -431,13 +429,21 @@ mod tests {
             AgentRoleProfile::Analyst,
         ] {
             let cand = DispatchCandidate {
-                agent: mk_agent("maya/other", Some(owner.clone()), role, PoolMode::SharedPool),
+                agent: mk_agent(
+                    "maya/other",
+                    Some(owner.clone()),
+                    role,
+                    PoolMode::SharedPool,
+                ),
                 telemetry: None,
                 active_lease_count: 0,
                 same_epic_bonus: false,
                 peer_active_area_tags: vec![],
             };
-            assert_eq!(is_eligible(&task, &cand, 1_000), Err("role_not_coding_worker"));
+            assert_eq!(
+                is_eligible(&task, &cand, 1_000),
+                Err("role_not_coding_worker")
+            );
         }
 
         let generalist = DispatchCandidate {

@@ -201,10 +201,7 @@ pub trait IdentityStore: Send + Sync {
         now_ms: i64,
         new_idle_expires_at_ms: i64,
     ) -> StorageResult<()>;
-    fn list_credentials(
-        &self,
-        principal_id: &PrincipalId,
-    ) -> StorageResult<Vec<CredentialRecord>>;
+    fn list_credentials(&self, principal_id: &PrincipalId) -> StorageResult<Vec<CredentialRecord>>;
     fn revoke_credential(
         &self,
         credential_id: &str,
@@ -265,8 +262,10 @@ pub trait IdentityStore: Send + Sync {
     ) -> StorageResult<InviteRecord>;
 
     fn create_device_code(&self, input: CreateDeviceCodeInput) -> StorageResult<DeviceCodeRecord>;
-    fn get_device_code_by_user_code(&self, user_code: &str)
-    -> StorageResult<Option<DeviceCodeRecord>>;
+    fn get_device_code_by_user_code(
+        &self,
+        user_code: &str,
+    ) -> StorageResult<Option<DeviceCodeRecord>>;
     fn update_device_code_policy(
         &self,
         user_code: &str,
@@ -290,11 +289,7 @@ pub trait IdentityStore: Send + Sync {
         now_ms: i64,
     ) -> StorageResult<Option<DeviceCodeRecord>>;
 
-    fn create_oauth_state(
-        &self,
-        state_hash: &[u8],
-        record: OAuthStateRecord,
-    ) -> StorageResult<()>;
+    fn create_oauth_state(&self, state_hash: &[u8], record: OAuthStateRecord) -> StorageResult<()>;
     fn consume_oauth_state(
         &self,
         state_hash: &[u8],
@@ -384,7 +379,8 @@ pub trait PartyStore: Send + Sync {
         entity_id: &str,
     ) -> StorageResult<Vec<EntityParticipant>>;
 
-    fn get_project_patrol_state(&self, project_id: &ProjectId) -> StorageResult<(i64, Option<i64>)>;
+    fn get_project_patrol_state(&self, project_id: &ProjectId)
+    -> StorageResult<(i64, Option<i64>)>;
     fn record_project_patrol(
         &self,
         project_id: &ProjectId,

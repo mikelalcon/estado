@@ -287,11 +287,7 @@ fn fetch_latest_event_seq(resolved: &ResolvedProject, sess: &AgentSessionFile) -
     }
 }
 
-fn record_turn_baseline(
-    session_path: &Path,
-    cwd: &Path,
-    latest_seq: impl FnOnce() -> Option<i64>,
-) {
+fn record_turn_baseline(session_path: &Path, cwd: &Path, latest_seq: impl FnOnce() -> Option<i64>) {
     let turn_path = turn_baseline_path(session_path);
     match estado_core::git::turn_fingerprint(cwd) {
         Some(fingerprint) => {
@@ -339,10 +335,7 @@ fn maybe_stop_nudge(
 }
 
 fn truncate_summary(raw: &str, max_chars: usize) -> String {
-    let clean: String = raw
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.chars().count() <= max_chars {
         clean
     } else {
@@ -448,10 +441,13 @@ fn send_telemetry(
         payload["approval_source"] = json!(source);
     }
     let path = format!("/v1/projects/{}/agents/me/telemetry", resolved.project_id);
-    let _ = resolved
-        .server
-        .client
-        .request_json("PUT", &path, Some(&sess.agent_token), Some(&payload), None);
+    let _ = resolved.server.client.request_json(
+        "PUT",
+        &path,
+        Some(&sess.agent_token),
+        Some(&payload),
+        None,
+    );
 }
 
 fn mark_awaiting_approval(
@@ -502,10 +498,7 @@ fn last_transcript_step_is_planner_response(transcript_path: &Path) -> bool {
     )
 }
 
-fn handle_antigravity_pre_tool_use(
-    input: &HookInput,
-    opts: &GlobalOpts,
-) {
+fn handle_antigravity_pre_tool_use(input: &HookInput, opts: &GlobalOpts) {
     let tool_name = input
         .raw_json
         .pointer("/toolCall/name")
@@ -982,10 +975,7 @@ mod tests {
             nudged: false,
         };
         assert_eq!(TurnBaseline::parse(&b.to_line()), Some(b.clone()));
-        let nudged = TurnBaseline {
-            nudged: true,
-            ..b
-        };
+        let nudged = TurnBaseline { nudged: true, ..b };
         assert_eq!(TurnBaseline::parse(&nudged.to_line()), Some(nudged));
 
         assert!(is_stop_continuing(&json!({ "stop_hook_active": true })));
@@ -1018,7 +1008,12 @@ mod tests {
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(["-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+                .args([
+                    "-c",
+                    "init.defaultBranch=main",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
                 .args(args)
                 .output()
                 .map(|o| o.status.success())
@@ -1035,7 +1030,9 @@ mod tests {
         record_turn_baseline(&session_path, &repo, || Some(10));
 
         // 1. No file edits -> no nudge
-        assert!(maybe_stop_nudge(HookAgent::Claude, &session_path, &repo, false, || Some(10)).is_none());
+        assert!(
+            maybe_stop_nudge(HookAgent::Claude, &session_path, &repo, false, || Some(10)).is_none()
+        );
 
         // 2. Edit repo file without advancing latest_seq -> nudges once!
         fs::write(repo.join("file.txt"), "v2 edited\n").unwrap();
@@ -1045,20 +1042,38 @@ mod tests {
         assert_eq!(parsed["decision"], "block");
 
         // 3. Second Stop in the same turn -> self-limiting, does NOT nudge again
-        assert!(maybe_stop_nudge(HookAgent::Claude, &session_path, &repo, false, || Some(10)).is_none());
+        assert!(
+            maybe_stop_nudge(HookAgent::Claude, &session_path, &repo, false, || Some(10)).is_none()
+        );
 
         // 4. Fresh turn + edit + latest_seq advanced -> no nudge
         record_turn_baseline(&session_path, &repo, || Some(10));
         fs::write(repo.join("file.txt"), "v3 edited again\n").unwrap();
-        assert!(maybe_stop_nudge(HookAgent::Antigravity, &session_path, &repo, false, || Some(11)).is_none());
+        assert!(
+            maybe_stop_nudge(
+                HookAgent::Antigravity,
+                &session_path,
+                &repo,
+                false,
+                || Some(11)
+            )
+            .is_none()
+        );
 
         // 5. Fresh turn + edit + continuing=true -> no nudge
         record_turn_baseline(&session_path, &repo, || Some(11));
         fs::write(repo.join("file.txt"), "v4 edited\n").unwrap();
-        assert!(maybe_stop_nudge(HookAgent::Antigravity, &session_path, &repo, true, || Some(11)).is_none());
+        assert!(
+            maybe_stop_nudge(HookAgent::Antigravity, &session_path, &repo, true, || Some(
+                11
+            ))
+            .is_none()
+        );
 
         // 6. Same turn with continuing=false -> Antigravity emits decision=continue
-        let agy = maybe_stop_nudge(HookAgent::Antigravity, &session_path, &repo, false, || Some(11));
+        let agy = maybe_stop_nudge(HookAgent::Antigravity, &session_path, &repo, false, || {
+            Some(11)
+        });
         let parsed_agy: Value = serde_json::from_str(&agy.unwrap()).unwrap();
         assert_eq!(parsed_agy["decision"], "continue");
     }

@@ -254,12 +254,7 @@ async fn join_agent(
                 (None, None)
             };
 
-            let slug = match req
-                .slug
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            let slug = match req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => s.to_string(),
                 None => pick_auto_agent_slug(
                     store.as_ref(),
@@ -289,7 +284,10 @@ async fn join_agent(
 
             if req.subagent_ro {
                 let max_ttl = spawner_max_ttl.unwrap_or(86_400).min(86_400);
-                let ttl_secs = req.ttl_secs.unwrap_or(3_600.min(max_ttl)).clamp(60, max_ttl);
+                let ttl_secs = req
+                    .ttl_secs
+                    .unwrap_or(3_600.min(max_ttl))
+                    .clamp(60, max_ttl);
                 let cred = store.create_credential(CreateCredentialInput {
                     principal_id: principal.id.clone(),
                     owner_principal_id: Some(owner_id),
@@ -924,17 +922,14 @@ async fn pull_next_task(
                     if task.assignee_principal_id.is_none()
                         || task.assignee_principal_id.as_ref() == Some(&auth.principal.id)
                     {
-                        let bonus = if task.assignee_principal_id.as_ref()
-                            == Some(&auth.principal.id)
-                        {
-                            40
-                        } else {
-                            0
-                        };
-                        let (collision_delta, _) = compute_area_collision_penalty(
-                            &task.area_tags,
-                            &peer_active_area_tags,
-                        );
+                        let bonus =
+                            if task.assignee_principal_id.as_ref() == Some(&auth.principal.id) {
+                                40
+                            } else {
+                                0
+                            };
+                        let (collision_delta, _) =
+                            compute_area_collision_penalty(&task.area_tags, &peer_active_area_tags);
                         eligible.push((task.clone(), bonus + collision_delta));
                     }
                 }
@@ -1408,12 +1403,8 @@ async fn reassign_coordinator(
             // Strictly human-only (`Action::ReassignCoordinator` rejects all agents with 403).
             auth.authorize(store.as_ref(), Some(&pid), Action::ReassignCoordinator)?;
 
-            let transfer = store.set_project_coordinator(
-                &actor,
-                &pid,
-                &new_coord_id,
-                handoff_note.clone(),
-            )?;
+            let transfer =
+                store.set_project_coordinator(&actor, &pid, &new_coord_id, handoff_note.clone())?;
 
             let mut to_notify = Vec::new();
             if let Some(prev_id) = &transfer.previous_coordinator

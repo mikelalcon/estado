@@ -83,7 +83,12 @@ impl fmt::Debug for SecretKey {
     }
 }
 
-fn build_aad(connector_id: &str, project_id: &str, provider: &str, field: &str) -> SyncResult<String> {
+fn build_aad(
+    connector_id: &str,
+    project_id: &str,
+    provider: &str,
+    field: &str,
+) -> SyncResult<String> {
     if connector_id.is_empty() || project_id.is_empty() || provider.is_empty() || field.is_empty() {
         return Err(SyncError::Validation(
             "AEAD AAD components (connector_id, project_id, provider, field) must be non-empty"
@@ -162,7 +167,9 @@ pub fn decrypt_secret(
             &mut ciphertext,
         )
         .map_err(|_| {
-            SyncError::Crypto("AES-256-GCM decryption failed (tampered ciphertext or AAD mismatch)".into())
+            SyncError::Crypto(
+                "AES-256-GCM decryption failed (tampered ciphertext or AAD mismatch)".into(),
+            )
         })?;
 
     String::from_utf8(plain_bytes.to_vec())
@@ -195,7 +202,9 @@ mod tests {
         assert!(decrypt_secret(&key, "con_2", "prj_1", "github", "token", &sealed).is_err());
         assert!(decrypt_secret(&key, "con_1", "prj_2", "github", "token", &sealed).is_err());
         assert!(decrypt_secret(&key, "con_1", "prj_1", "linear", "token", &sealed).is_err());
-        assert!(decrypt_secret(&key, "con_1", "prj_1", "github", "webhook_secret", &sealed).is_err());
+        assert!(
+            decrypt_secret(&key, "con_1", "prj_1", "github", "webhook_secret", &sealed).is_err()
+        );
         let other_key = SecretKey::generate().unwrap();
         assert!(decrypt_secret(&other_key, "con_1", "prj_1", "github", "token", &sealed).is_err());
 

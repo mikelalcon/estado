@@ -40,11 +40,7 @@ fn check_not_paused(tx: &Transaction<'_>, project_id: &ProjectId) -> StorageResu
 }
 
 /// Returns true if `start` can reach `target` via existing `task_dependencies` edges.
-fn has_path(
-    tx: &Transaction<'_>,
-    start: &TaskId,
-    target: &TaskId,
-) -> StorageResult<bool> {
+fn has_path(tx: &Transaction<'_>, start: &TaskId, target: &TaskId) -> StorageResult<bool> {
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
     queue.push_back(start.0.clone());
@@ -148,7 +144,11 @@ impl WorkStore for SqliteStorage {
         let now_ms = clock::now_ms();
         let (ms, seq) = self.inner.pool.write_tx(|tx| {
             let cur = tx
-                .query_row("SELECT * FROM milestones WHERE id = ?1", [&id.0], row_to_milestone)
+                .query_row(
+                    "SELECT * FROM milestones WHERE id = ?1",
+                    [&id.0],
+                    row_to_milestone,
+                )
                 .map_err(map_sql_err)?;
             if cur.version != expected_version {
                 return Err(StorageError::VersionConflict {
@@ -163,7 +163,14 @@ impl WorkStore for SqliteStorage {
             tx.execute(
                 "UPDATE milestones SET title = ?2, description = ?3, target_date = ?4,
                  sort_order = ?5, version = version + 1, updated_at_ms = ?6 WHERE id = ?1",
-                params![id.0, title, description, target_date.as_deref(), sort_order, now_ms],
+                params![
+                    id.0,
+                    title,
+                    description,
+                    target_date.as_deref(),
+                    sort_order,
+                    now_ms
+                ],
             )
             .map_err(map_sql_err)?;
             let seq = append_event(
@@ -177,7 +184,11 @@ impl WorkStore for SqliteStorage {
                 now_ms,
             )?;
             let updated = tx
-                .query_row("SELECT * FROM milestones WHERE id = ?1", [&id.0], row_to_milestone)
+                .query_row(
+                    "SELECT * FROM milestones WHERE id = ?1",
+                    [&id.0],
+                    row_to_milestone,
+                )
                 .map_err(map_sql_err)?;
             Ok((updated, seq))
         })?;
@@ -296,7 +307,9 @@ impl WorkStore for SqliteStorage {
     fn list_epics(&self, project_id: &ProjectId) -> StorageResult<Vec<Epic>> {
         self.inner.pool.read(|conn| {
             let mut stmt = conn
-                .prepare("SELECT * FROM epics WHERE project_id = ?1 ORDER BY sort_order ASC, num ASC")
+                .prepare(
+                    "SELECT * FROM epics WHERE project_id = ?1 ORDER BY sort_order ASC, num ASC",
+                )
                 .map_err(map_sql_err)?;
             let out = stmt
                 .query_map([&project_id.0], row_to_epic)
@@ -410,12 +423,7 @@ impl WorkStore for SqliteStorage {
         Ok(epic)
     }
 
-    fn complete_epic(
-        &self,
-        actor: &ActorContext,
-        id: &EpicId,
-        force: bool,
-    ) -> StorageResult<Epic> {
+    fn complete_epic(&self, actor: &ActorContext, id: &EpicId, force: bool) -> StorageResult<Epic> {
         let now_ms = clock::now_ms();
         let (epic, seq) = self.inner.pool.write_tx(|tx| {
             let cur = tx
@@ -729,11 +737,25 @@ impl WorkStore for SqliteStorage {
             let epic_id = patch.epic_id.unwrap_or(cur.epic_id.clone());
             let milestone_id = patch.milestone_id.unwrap_or(cur.milestone_id.clone());
             let area_tags = patch.area_tags.unwrap_or(cur.area_tags);
-            let assignee = patch.assignee_principal_id.unwrap_or(cur.assignee_principal_id);
+            let assignee = patch
+                .assignee_principal_id
+                .unwrap_or(cur.assignee_principal_id);
             let branch = patch.branch.unwrap_or(cur.branch);
             let commit_sha = patch.commit_sha.unwrap_or(cur.commit_sha);
             let pr_url = patch.pr_url.unwrap_or(cur.pr_url);
             let no_commit = patch.no_commit.unwrap_or(cur.no_commit);
+            let status_msg = match patch.status_msg {
+                Some(Some(s)) => {
+                    let trimmed = s.trim().to_string();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }
+                Some(None) => None,
+                None => cur.status_msg,
+            };
 
             let tags_json = to_json_str(&area_tags)?;
             let old_weight = cur.size.weight() as i32;
@@ -744,7 +766,7 @@ impl WorkStore for SqliteStorage {
                     title = ?2, description = ?3, priority = ?4, size = ?5, size_weight = ?6,
                     epic_id = ?7, milestone_id = ?8, area_tags_json = ?9,
                     assignee_principal_id = ?10, branch = ?11, commit_sha = ?12, pr_url = ?13,
-                    no_commit = ?14, version = version + 1, updated_at_ms = ?15
+                    no_commit = ?14, status_msg = ?15, version = version + 1, updated_at_ms = ?16
                  WHERE id = ?1",
                 params![
                     id.0,
@@ -761,6 +783,7 @@ impl WorkStore for SqliteStorage {
                     commit_sha.as_deref(),
                     pr_url.as_deref(),
                     if no_commit { 1i64 } else { 0i64 },
+                    status_msg.as_deref(),
                     now_ms,
                 ],
             )
@@ -773,7 +796,13 @@ impl WorkStore for SqliteStorage {
                 "task.updated",
                 Some("task"),
                 Some(&id.0),
-                &json!({ "code": cur.code, "title": title, "size": size.as_str(), "priority": priority }),
+                &json!({
+                    "code": cur.code,
+                    "title": title,
+                    "size": size.as_str(),
+                    "priority": priority,
+                    "status_msg": status_msg,
+                }),
                 now_ms,
             )?;
 
@@ -787,8 +816,7 @@ impl WorkStore for SqliteStorage {
                 } else {
                     0
                 };
-                let ms_id =
-                    resolve_task_milestone_id(tx, milestone_id.as_ref(), epic_id.as_ref())?;
+                let ms_id = resolve_task_milestone_id(tx, milestone_id.as_ref(), epic_id.as_ref())?;
                 append_scope_ledger(
                     tx,
                     &cur.project_id,
@@ -931,11 +959,12 @@ impl WorkStore for SqliteStorage {
                     ),
                 };
 
-            let review_cycle = if new_status == TaskStatus::InReview && cur.status != TaskStatus::InReview {
-                cur.review_cycle + 1
-            } else {
-                cur.review_cycle
-            };
+            let review_cycle =
+                if new_status == TaskStatus::InReview && cur.status != TaskStatus::InReview {
+                    cur.review_cycle + 1
+                } else {
+                    cur.review_cycle
+                };
             let completed_at: Option<i64> = if new_status == TaskStatus::Done {
                 Some(now_ms)
             } else {
@@ -993,7 +1022,10 @@ impl WorkStore for SqliteStorage {
 
             if matches!(
                 new_status,
-                TaskStatus::Defined | TaskStatus::Stalled | TaskStatus::Cancelled | TaskStatus::Failed
+                TaskStatus::Defined
+                    | TaskStatus::Stalled
+                    | TaskStatus::Cancelled
+                    | TaskStatus::Failed
             ) {
                 tx.execute("DELETE FROM task_leases WHERE task_id = ?1", [&id.0])
                     .map_err(map_sql_err)?;
@@ -1022,7 +1054,11 @@ impl WorkStore for SqliteStorage {
                 let ms_id =
                     resolve_task_milestone_id(tx, cur.milestone_id.as_ref(), cur.epic_id.as_ref())?;
                 if new_status == TaskStatus::Cancelled && cur.status != TaskStatus::Cancelled {
-                    let delta_done = if cur.status == TaskStatus::Done { -w } else { 0 };
+                    let delta_done = if cur.status == TaskStatus::Done {
+                        -w
+                    } else {
+                        0
+                    };
                     append_scope_ledger(
                         tx,
                         &cur.project_id,
@@ -1278,7 +1314,11 @@ impl WorkStore for SqliteStorage {
         let now_ms = clock::now_ms();
         let (pid, seq) = self.inner.pool.write_tx(|tx| {
             let t1 = tx
-                .query_row("SELECT * FROM tasks WHERE id = ?1", [&task_id.0], row_to_task)
+                .query_row(
+                    "SELECT * FROM tasks WHERE id = ?1",
+                    [&task_id.0],
+                    row_to_task,
+                )
                 .map_err(map_sql_err)?;
             tx.execute(
                 "DELETE FROM task_dependencies WHERE task_id = ?1 AND depends_on_task_id = ?2",
@@ -1618,7 +1658,9 @@ impl WorkStore for SqliteStorage {
         let (reaped, last_seq) = self.inner.pool.write_tx(|tx| {
             let expired: Vec<TaskLease> = {
                 let mut st = tx
-                    .prepare("SELECT * FROM task_leases WHERE project_id = ?1 AND expires_at_ms <= ?2")
+                    .prepare(
+                        "SELECT * FROM task_leases WHERE project_id = ?1 AND expires_at_ms <= ?2",
+                    )
                     .map_err(map_sql_err)?;
                 st.query_map(params![project_id.0, now_ms], row_to_lease)
                     .map_err(map_sql_err)?
@@ -1628,8 +1670,11 @@ impl WorkStore for SqliteStorage {
             let mut ids = Vec::new();
             let mut last_seq = None;
             for lease in expired {
-                tx.execute("DELETE FROM task_leases WHERE task_id = ?1", [&lease.task_id.0])
-                    .map_err(map_sql_err)?;
+                tx.execute(
+                    "DELETE FROM task_leases WHERE task_id = ?1",
+                    [&lease.task_id.0],
+                )
+                .map_err(map_sql_err)?;
                 tx.execute(
                     "UPDATE tasks SET status = 'stalled', stall_reason = 'lease expired',
                      assignee_principal_id = NULL,

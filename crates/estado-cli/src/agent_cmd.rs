@@ -73,13 +73,12 @@ pub fn cmd_login(
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_LOCAL_SERVER_URL);
 
-    let (resolved_url, tls_fp, pair_name) = if let Some((url, fp, pname)) =
-        parse_pair_login_url(raw_target)?
-    {
-        (url, Some(fp), pname)
-    } else {
-        (raw_target.to_string(), None, None)
-    };
+    let (resolved_url, tls_fp, pair_name) =
+        if let Some((url, fp, pname)) = parse_pair_login_url(raw_target)? {
+            (url, Some(fp), pname)
+        } else {
+            (raw_target.to_string(), None, None)
+        };
 
     let client = V2Client::new(&resolved_url, tls_fp.as_deref(), allow_insecure_http)?;
     let canonical_url = client.canonical_url();
@@ -159,8 +158,12 @@ pub fn cmd_login(
     );
     println!();
     println!("Next steps:");
-    println!("  1. Run `estado install` once so Agy, Claude Code, and Codex know the `estado` skill.");
-    println!("  2. Tell any agent (from any folder): \"join estado project <slug> as <worker|coordinator|reviewer|analyst>\"");
+    println!(
+        "  1. Run `estado install` once so Agy, Claude Code, and Codex know the `estado` skill."
+    );
+    println!(
+        "  2. Tell any agent (from any folder): \"join estado project <slug> as <worker|coordinator|reviewer|analyst>\""
+    );
     println!("     (or set ESTADO_AUTO_JOIN=1 to auto-join on session start).");
     Ok(())
 }
@@ -178,7 +181,9 @@ pub fn cmd_logout(alias: Option<String>) -> CliResult<()> {
     let entry = cfg
         .get_by_alias_or_url(&target_name)
         .cloned()
-        .ok_or_else(|| CliError::msg(format!("server {target_name:?} not found in servers.json")))?;
+        .ok_or_else(|| {
+            CliError::msg(format!("server {target_name:?} not found in servers.json"))
+        })?;
 
     // Best-effort server-side revocation (cascade-revokes all child est_a_ sessions).
     if let Ok(client) = V2Client::from_entry(&entry) {
@@ -256,7 +261,10 @@ pub fn cmd_auth_status(opts: &GlobalOpts) -> CliResult<()> {
 
     match resolve_project(opts) {
         Ok(proj) => {
-            println!("Project:  {} ({}) [{}]", proj.name, proj.slug, proj.project_id);
+            println!(
+                "Project:  {} ({}) [{}]",
+                proj.name, proj.slug, proj.project_id
+            );
             match find_agent_session(&proj, opts, None) {
                 Ok(Some((_, sess))) => {
                     println!(
@@ -273,7 +281,10 @@ pub fn cmd_auth_status(opts: &GlobalOpts) -> CliResult<()> {
                     if all.is_empty() {
                         println!("Session:  none (run `estado join` or use auto-join)");
                     } else {
-                        println!("Session:  none matched current key ({} active in project)", all.len());
+                        println!(
+                            "Session:  none matched current key ({} active in project)",
+                            all.len()
+                        );
                     }
                 }
                 Err(e) => {
@@ -427,10 +438,7 @@ pub fn cmd_heartbeat(opts: &GlobalOpts, args: HeartbeatArgs) -> CliResult<()> {
     let resolved = resolve_project(opts)?;
     let auth = acquire_work_auth(&resolved, opts, "heartbeat")?;
     let now_ms = clock::now_ms();
-    let delivery_mode = auth
-        .session
-        .as_ref()
-        .map(|s| s.delivery_mode);
+    let delivery_mode = auth.session.as_ref().map(|s| s.delivery_mode);
 
     let mut payload = json!({
         "presence_state": presence,
@@ -445,10 +453,11 @@ pub fn cmd_heartbeat(opts: &GlobalOpts, args: HeartbeatArgs) -> CliResult<()> {
     }
 
     let path = format!("/v1/projects/{}/agents/me/telemetry", resolved.project_id);
-    if let Err(err) = resolved
-        .server
-        .client
-        .request_json("PUT", &path, Some(&auth.token), Some(&payload), None)
+    if let Err(err) =
+        resolved
+            .server
+            .client
+            .request_json("PUT", &path, Some(&auth.token), Some(&payload), None)
     {
         if err.is_auth_rejected()
             && let Some(ref sp) = auth.session_path
@@ -550,11 +559,7 @@ fn collect_inbox_items(resp: &Value) -> Vec<&Value> {
     items
 }
 
-fn format_inbox_item_line(
-    item: &Value,
-    project_flag: &str,
-    as_flag: &str,
-) -> String {
+fn format_inbox_item_line(item: &Value, project_flag: &str, as_flag: &str) -> String {
     let tier = item["tier"].as_str().unwrap_or("fyi");
     let kind = item["kind"].as_str().unwrap_or("event");
     let id = item["id"].as_str().unwrap_or("");
@@ -566,8 +571,14 @@ fn format_inbox_item_line(
 
     match kind {
         "agent.role_changed" => {
-            let old_role = item.pointer("/payload/old_role").and_then(Value::as_str).unwrap_or("?");
-            let new_role = item.pointer("/payload/new_role").and_then(Value::as_str).unwrap_or("?");
+            let old_role = item
+                .pointer("/payload/old_role")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let new_role = item
+                .pointer("/payload/new_role")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
             let by = item
                 .pointer("/payload/changed_by")
                 .and_then(Value::as_str)
@@ -614,9 +625,7 @@ fn format_inbox_item_line(
                 .filter(|s| !s.trim().is_empty())
                 .map(|n| format!(" Note: {n}"))
                 .unwrap_or_default();
-            return format!(
-                "[{tier}] {kind} ({id}): Coordinator role handed off{new_h}.{note}"
-            );
+            return format!("[{tier}] {kind} ({id}): Coordinator role handed off{new_h}.{note}");
         }
         _ => {}
     }
@@ -658,7 +667,12 @@ fn format_inbox_item_line(
     }
 }
 
-fn emit_wait_items(items: &[Value], project_flag: &str, as_flag: &str, json_out: bool) -> CliResult<()> {
+fn emit_wait_items(
+    items: &[Value],
+    project_flag: &str,
+    as_flag: &str,
+    json_out: bool,
+) -> CliResult<()> {
     if json_out {
         let out = if items.len() == 1 {
             serde_json::to_string_pretty(&items[0])
@@ -710,11 +724,13 @@ pub fn cmd_wait(
             "/v1/inbox?project_id={}",
             url_encode_query(&resolved.project_id)
         );
-        let (_, resp) = match resolved
-            .server
-            .client
-            .request_json("GET", &path, Some(&auth.token), None, None)
-        {
+        let (_, resp) = match resolved.server.client.request_json(
+            "GET",
+            &path,
+            Some(&auth.token),
+            None,
+            None,
+        ) {
             Ok(ok) => ok,
             Err(V2ClientError::AuthRejected {
                 status, message, ..
@@ -724,7 +740,9 @@ pub fn cmd_wait(
                 }
                 return Err(CliError::with_code(
                     EXIT_REVOKED,
-                    format!("agent credential rejected (HTTP {status}: {message}); cleared local session"),
+                    format!(
+                        "agent credential rejected (HTTP {status}: {message}); cleared local session"
+                    ),
                 ));
             }
             Err(e) => return Err(e.into()),
@@ -796,7 +814,9 @@ pub fn cmd_wait(
                 }
                 return Err(CliError::with_code(
                     EXIT_REVOKED,
-                    format!("agent credential rejected (HTTP {status}: {message}); cleared local session"),
+                    format!(
+                        "agent credential rejected (HTTP {status}: {message}); cleared local session"
+                    ),
                 ));
             }
             Err(V2ClientError::Transport(_)) => {
@@ -852,9 +872,7 @@ pub fn cmd_wait(
                 }
                 Ok(SseItem::Comment(comment)) => {
                     last_activity = Instant::now();
-                    if !received.is_empty()
-                        && (comment == "batch_end" || comment == "ping")
-                    {
+                    if !received.is_empty() && (comment == "batch_end" || comment == "ping") {
                         emit_wait_items(&received, &project_flag, &as_flag, json_out)?;
                         return Ok(());
                     }
@@ -907,7 +925,9 @@ pub fn cmd_wait(
                     }
                     return Err(CliError::with_code(
                         EXIT_REVOKED,
-                        format!("agent credential rejected (HTTP {status}: {message}); cleared local session"),
+                        format!(
+                            "agent credential rejected (HTTP {status}: {message}); cleared local session"
+                        ),
                     ));
                 }
                 Err(V2ClientError::Transport(_)) => {

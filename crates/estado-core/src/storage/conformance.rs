@@ -52,7 +52,9 @@ fn test_project_seed_and_optimistic_lock(store: &dyn Storage) {
     let (actor, _, project) = seed_actor_and_project(store);
     let rooms = store.list_rooms(&project.id).unwrap();
     assert!(
-        rooms.iter().any(|r| r.slug == "general" && r.coordinator_watch),
+        rooms
+            .iter()
+            .any(|r| r.slug == "general" && r.coordinator_watch),
         "project creation must seed #general room with coordinator_watch=true"
     );
     assert_eq!(store.latest_seq(&project.id).unwrap(), 1);
@@ -83,7 +85,10 @@ fn test_project_seed_and_optimistic_lock(store: &dyn Storage) {
             project.version,
         )
         .unwrap_err();
-    assert!(matches!(err, StorageError::VersionConflict { .. }), "{err:?}");
+    assert!(
+        matches!(err, StorageError::VersionConflict { .. }),
+        "{err:?}"
+    );
 }
 
 fn test_hierarchy_closing_guard_and_pct_cap(store: &dyn Storage) {
@@ -309,7 +314,10 @@ fn test_atomic_lease_race_renew_release_and_pause(store: Arc<dyn Storage>) {
         let agent = s
             .ensure_principal(EnsurePrincipalInput {
                 kind: PrincipalKind::Agent,
-                handle: format!("maya/worker-{i}-{}", ulid::Ulid::new().to_string().to_lowercase()),
+                handle: format!(
+                    "maya/worker-{i}-{}",
+                    ulid::Ulid::new().to_string().to_lowercase()
+                ),
                 display_name: format!("Worker {i}"),
                 owner_principal_id: Some(owner_id.clone()),
                 color: Some("sky".into()),
@@ -372,7 +380,10 @@ fn test_atomic_lease_race_renew_release_and_pause(store: Arc<dyn Storage>) {
         .reap_expired_leases(&actor, &project.id, renewed.expires_at_ms + 1_000)
         .unwrap();
     assert_eq!(reaped, vec![task.id.clone()]);
-    assert_eq!(store.get_task(&task.id).unwrap().status, TaskStatus::Stalled);
+    assert_eq!(
+        store.get_task(&task.id).unwrap().status,
+        TaskStatus::Stalled
+    );
 
     // Emergency Brake blocks new claims with ProjectPaused
     store
@@ -498,12 +509,20 @@ fn test_collab_questions_decisions_rooms_threads_and_promote(store: &dyn Storage
         .unwrap();
     assert_eq!(q.code(), "Q1");
     let q = store
-        .propose_pick(&actor, &q.id, "axum + sync storage".into(), 95, Some("confirmed".into()))
+        .propose_pick(
+            &actor,
+            &q.id,
+            "axum + sync storage".into(),
+            95,
+            Some("confirmed".into()),
+        )
         .unwrap();
     assert_eq!(q.current_pick_sure, Some(95));
     assert_eq!(store.list_pick_history(&q.id).unwrap().len(), 2);
 
-    let answered = store.answer_question(&actor, &q.id, "Use axum".into()).unwrap();
+    let answered = store
+        .answer_question(&actor, &q.id, "Use axum".into())
+        .unwrap();
     assert_eq!(answered.state, QuestionState::Answered);
 
     // Decision + approval
@@ -575,7 +594,12 @@ fn test_collab_questions_decisions_rooms_threads_and_promote(store: &dyn Storage
     );
 
     let promoted = store
-        .promote_message_to_entity(&actor, &msg.id, EntityKind::Task, "SQLite WAL storage".into())
+        .promote_message_to_entity(
+            &actor,
+            &msg.id,
+            EntityKind::Task,
+            "SQLite WAL storage".into(),
+        )
         .unwrap();
     assert_eq!(promoted.entity_kind, EntityKind::Task);
     assert_eq!(promoted.message.promoted_to_kind, Some(EntityKind::Task));
@@ -586,7 +610,10 @@ fn test_events_subscribe_backfill_and_tail(store: Arc<dyn Storage>) {
     let mut stream = store.subscribe(&project.id, 0).unwrap();
 
     // Backfill must yield seq 1 (project.created)
-    let first = stream.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    let first = stream
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
     assert_eq!(first.seq, 1);
 
     // Live tail write from another thread
@@ -611,7 +638,10 @@ fn test_events_subscribe_backfill_and_tail(store: Arc<dyn Storage>) {
         .unwrap();
     });
 
-    let second = stream.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    let second = stream
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
     handle.join().unwrap();
     assert_eq!(second.seq, 2);
     assert_eq!(second.kind, "task.created");
@@ -637,7 +667,13 @@ fn test_fts_search_and_soft_delete(store: &dyn Storage) {
         .unwrap();
 
     let hits = store
-        .search(&project.id, "quantum voxel", Some(SearchEntityKind::Task), 10, 0)
+        .search(
+            &project.id,
+            "quantum voxel",
+            Some(SearchEntityKind::Task),
+            10,
+            0,
+        )
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].entity_id, task.id.0);

@@ -75,9 +75,7 @@ pub fn is_allowed(subj: &RbacSubject, action: Action) -> bool {
                     Some(ProjectRole::ProjectAdmin | ProjectRole::Member)
                 ) && has_scope(subj, "agent:enroll")
             }
-            Action::ReadProject => {
-                subj.project_role.is_some() && has_scope(subj, "project:read")
-            }
+            Action::ReadProject => subj.project_role.is_some() && has_scope(subj, "project:read"),
             _ => false,
         };
     }
@@ -88,8 +86,7 @@ pub fn is_allowed(subj: &RbacSubject, action: Action) -> bool {
 
     // Subagent read-only tokens can ONLY read.
     if is_subagent_ro {
-        return action == Action::ReadProject
-            && subj.owner_project_role.is_some();
+        return action == Action::ReadProject && subj.owner_project_role.is_some();
     }
 
     match action {
@@ -221,8 +218,7 @@ pub fn is_allowed(subj: &RbacSubject, action: Action) -> bool {
             ) {
                 return false;
             }
-            subj.agent_role == Some(AgentRoleProfile::Analyst)
-                && has_scope(subj, "insight:write")
+            subj.agent_role == Some(AgentRoleProfile::Analyst) && has_scope(subj, "insight:write")
         }
     }
 }
@@ -274,9 +270,15 @@ mod tests {
         };
         assert!(is_allowed(&admin_owned_worker, Action::ClaimCodingTask));
         assert!(!is_allowed(&admin_owned_worker, Action::ServerAdmin));
-        assert!(!is_allowed(&admin_owned_worker, Action::HumanApprovalSignOff));
+        assert!(!is_allowed(
+            &admin_owned_worker,
+            Action::HumanApprovalSignOff
+        ));
         assert!(!is_allowed(&admin_owned_worker, Action::WaiveHarnessGate));
-        assert!(!is_allowed(&admin_owned_worker, Action::ManageConnectorSecrets));
+        assert!(!is_allowed(
+            &admin_owned_worker,
+            Action::ManageConnectorSecrets
+        ));
         assert!(!is_allowed(&admin_owned_worker, Action::JoinOwnByoaAgent));
         assert!(!is_allowed(&admin_owned_worker, Action::PublishInsights));
     }

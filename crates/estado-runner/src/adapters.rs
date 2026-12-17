@@ -346,8 +346,7 @@ impl CodexAppServerAdapter {
                 events.push(AdapterEvent::SessionStarted(id.to_string()));
             }
             if result.get("status").and_then(Value::as_str) == Some("completed") {
-                let summary =
-                    extract_text_field(result).unwrap_or_else(|| "turn completed".into());
+                let summary = extract_text_field(result).unwrap_or_else(|| "turn completed".into());
                 events.push(AdapterEvent::Completed {
                     summary,
                     exit_code: 0,

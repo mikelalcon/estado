@@ -114,11 +114,7 @@ pub fn compute_task_rollup(task: &Task, all_tasks: &[Task]) -> TaskRollup {
     }
 }
 
-pub fn compute_epic_rollup(
-    epic: &Epic,
-    all_tasks: &[Task],
-    questions: &[Question],
-) -> EpicRollup {
+pub fn compute_epic_rollup(epic: &Epic, all_tasks: &[Task], questions: &[Question]) -> EpicRollup {
     let top_tasks: Vec<&Task> = all_tasks
         .iter()
         .filter(|t| {
@@ -429,9 +425,12 @@ pub fn compute_eta(
         .filter(|qid| open_q_ids.contains(qid))
         .cloned()
         .collect();
-    let any_active_unblocked = open_leaves
-        .iter()
-        .any(|t| matches!(t.status, TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Defined));
+    let any_active_unblocked = open_leaves.iter().any(|t| {
+        matches!(
+            t.status,
+            TaskStatus::InProgress | TaskStatus::InReview | TaskStatus::Defined
+        )
+    });
 
     let (p50_opt, p85_opt) = if let Some(ref c) = cal {
         let concurrency = active_workers.max(1) as f64;
@@ -706,7 +705,13 @@ mod tests {
     use super::*;
     use crate::ids::ProjectId;
 
-    fn mk_task(code: &str, parent: Option<TaskId>, status: TaskStatus, size: TaskSize, pct: u8) -> Task {
+    fn mk_task(
+        code: &str,
+        parent: Option<TaskId>,
+        status: TaskStatus,
+        size: TaskSize,
+        pct: u8,
+    ) -> Task {
         Task {
             id: TaskId::new(),
             project_id: ProjectId::from("prj_1"),
@@ -748,8 +753,20 @@ mod tests {
     #[test]
     fn open_parent_with_all_subtasks_done_clamps_to_99_and_flags_ready() {
         let parent = mk_task("1", None, TaskStatus::InProgress, TaskSize::L, 50);
-        let sub1 = mk_task("1.1", Some(parent.id.clone()), TaskStatus::Done, TaskSize::S, 100);
-        let sub2 = mk_task("1.2", Some(parent.id.clone()), TaskStatus::Done, TaskSize::M, 100);
+        let sub1 = mk_task(
+            "1.1",
+            Some(parent.id.clone()),
+            TaskStatus::Done,
+            TaskSize::S,
+            100,
+        );
+        let sub2 = mk_task(
+            "1.2",
+            Some(parent.id.clone()),
+            TaskStatus::Done,
+            TaskSize::M,
+            100,
+        );
         let all = vec![parent.clone(), sub1, sub2];
 
         let r = compute_task_rollup(&parent, &all);
@@ -762,7 +779,13 @@ mod tests {
     #[test]
     fn parent_with_stalled_subtask_lifts_into_in_progress_bucket() {
         let parent = mk_task("1", None, TaskStatus::Defined, TaskSize::M, 0);
-        let sub = mk_task("1.1", Some(parent.id.clone()), TaskStatus::Stalled, TaskSize::S, 30);
+        let sub = mk_task(
+            "1.1",
+            Some(parent.id.clone()),
+            TaskStatus::Stalled,
+            TaskSize::S,
+            30,
+        );
         let all = vec![parent.clone(), sub];
         let r = compute_task_rollup(&parent, &all);
         assert_eq!(r.bucket, WorkflowBucket::InProgress);
@@ -771,9 +794,24 @@ mod tests {
     #[test]
     fn timekeeper_calibrates_respects_dag_lower_bound_and_detects_pace_drift() {
         let samples = vec![
-            CompletedSample { task_id: TaskId::new(), size: TaskSize::M, active_ms: 600_000, completed_at_ms: 1 },
-            CompletedSample { task_id: TaskId::new(), size: TaskSize::M, active_ms: 900_000, completed_at_ms: 2 },
-            CompletedSample { task_id: TaskId::new(), size: TaskSize::M, active_ms: 1_200_000, completed_at_ms: 3 },
+            CompletedSample {
+                task_id: TaskId::new(),
+                size: TaskSize::M,
+                active_ms: 600_000,
+                completed_at_ms: 1,
+            },
+            CompletedSample {
+                task_id: TaskId::new(),
+                size: TaskSize::M,
+                active_ms: 900_000,
+                completed_at_ms: 2,
+            },
+            CompletedSample {
+                task_id: TaskId::new(),
+                size: TaskSize::M,
+                active_ms: 1_200_000,
+                completed_at_ms: 3,
+            },
         ];
         let cal = TimekeeperCalibration::from_samples(&samples).unwrap();
         // p85 of [600k, 900k, 1200k] = 1,110,000 ms

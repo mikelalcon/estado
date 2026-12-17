@@ -266,8 +266,8 @@ async fn analyst_join_scopes_claim_block_and_coordinator_mutual_exclusion() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "resp={analyst_resp}");
     assert_eq!(analyst_resp["agent"]["role_profile"], "analyst");
-    let scopes: Vec<String> = serde_json::from_value(analyst_resp["credential"]["scopes"].clone())
-        .unwrap();
+    let scopes: Vec<String> =
+        serde_json::from_value(analyst_resp["credential"]["scopes"].clone()).unwrap();
     assert_eq!(
         scopes,
         vec![
@@ -390,7 +390,10 @@ async fn quiet_skip_zero_events_milestone_hook_and_conditional_insights_visibili
     .await;
     assert_eq!(status, StatusCode::CREATED, "resp={ms_resp}");
     assert_eq!(ms_resp["skipped"], false);
-    assert_eq!(ms_resp["report"]["trigger_kind"], "milestone_closed:ms_v2_alpha");
+    assert_eq!(
+        ms_resp["report"]["trigger_kind"],
+        "milestone_closed:ms_v2_alpha"
+    );
 
     // 5. GET /insights now returns count: 1, and human received quiet ReadyFyi inbox notification.
     let (status, list_after_run) =
@@ -411,7 +414,13 @@ async fn quiet_skip_zero_events_milestone_hook_and_conditional_insights_visibili
     let inbox = fx
         .state
         .storage
-        .list_inbox_items(&fx.maya_id, Some(&fx.project_id), Some(InboxTier::ReadyFyi), false, 50)
+        .list_inbox_items(
+            &fx.maya_id,
+            Some(&fx.project_id),
+            Some(InboxTier::ReadyFyi),
+            false,
+            50,
+        )
         .unwrap();
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].kind, "insight.published");
@@ -744,7 +753,12 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
         .unwrap();
     fx.state
         .storage
-        .complete_task(&maya_actor, &t_loop.id, Some("eventually done".into()), false)
+        .complete_task(
+            &maya_actor,
+            &t_loop.id,
+            Some("eventually done".into()),
+            false,
+        )
         .unwrap();
 
     // Task 5 (S): cancelled to populate `removed_weight` in Suite 6.
@@ -852,7 +866,11 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     assert!(m.blocked_priority.blocked_task_ids.contains(&t_p1.id.0));
 
     // Suite 3: Loop & commit thrashing
-    assert!(m.loop_thrash.review_oscillation_tasks.contains(&t_loop.id.0));
+    assert!(
+        m.loop_thrash
+            .review_oscillation_tasks
+            .contains(&t_loop.id.0)
+    );
     assert!(m.loop_thrash.commit_thrash_tasks.contains(&t_loop.id.0));
     assert!(m.loop_thrash.total_rework_cycles >= 3);
 
@@ -951,7 +969,10 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     .await;
     assert_eq!(status, StatusCode::OK, "resp={prom_task}");
     assert_eq!(prom_task["promoted_entity_kind"], "task");
-    let promoted_task_id = prom_task["promoted_entity_id"].as_str().unwrap().to_string();
+    let promoted_task_id = prom_task["promoted_entity_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let created_task = fx
         .state
         .storage
@@ -1072,7 +1093,10 @@ async fn all_seven_deterministic_sqlite_suites_and_atomic_promotion_rbac() {
     );
     let ht_dec_id = prom_ht["promoted_entity_id"].as_str().unwrap();
     let decisions_after = fx.state.storage.list_decisions(&fx.project_id).unwrap();
-    let ht_dec = decisions_after.iter().find(|d| d.id.0 == ht_dec_id).unwrap();
+    let ht_dec = decisions_after
+        .iter()
+        .find(|d| d.id.0 == ht_dec_id)
+        .unwrap();
     assert!(ht_dec.title.starts_with("[HarnessTweak]"));
     assert_eq!(ht_dec.status, DecisionStatus::Proposed);
 }
@@ -1406,7 +1430,11 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
         .iter()
         .filter(|r| r.kind == RecommendationKind::Prune)
         .collect();
-    assert_eq!(prune_recs.len(), 5, "4 per-task prune recs + 1 bloat area rec");
+    assert_eq!(
+        prune_recs.len(),
+        5,
+        "4 per-task prune recs + 1 bloat area rec"
+    );
 
     let target_prune_rec = prune_recs
         .iter()
@@ -1467,7 +1495,10 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
     .await;
     assert_eq!(status, StatusCode::OK, "resp={prom_area}");
     assert_eq!(prom_area["promoted_entity_kind"], "task");
-    let spawned_tid = prom_area["promoted_entity_id"].as_str().unwrap().to_string();
+    let spawned_tid = prom_area["promoted_entity_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let spawned_task = fx.state.storage.get_task(&TaskId(spawned_tid)).unwrap();
     assert_eq!(spawned_task.status, TaskStatus::Defined);
     assert!(spawned_task.area_tags.contains(&"prune".to_string()));
@@ -1586,7 +1617,10 @@ fn analyst_store_migrates_legacy_insight_recommendations_table_safely() {
         .expect("inserting prune recommendation after migration must succeed");
 
     assert_eq!(new_report.recommendations.len(), 1);
-    assert_eq!(new_report.recommendations[0].kind, RecommendationKind::Prune);
+    assert_eq!(
+        new_report.recommendations[0].kind,
+        RecommendationKind::Prune
+    );
     assert_eq!(
         new_report.recommendations[0].target_entity_id.as_deref(),
         Some("tsk_stale_9")

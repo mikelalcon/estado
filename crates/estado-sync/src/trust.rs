@@ -265,7 +265,8 @@ pub fn promote_quarantine_item(
         }
     }
 
-    let decided = sync_store.decide_quarantine(caller, quarantine_id, QuarantineStatus::Promoted)?;
+    let decided =
+        sync_store.decide_quarantine(caller, quarantine_id, QuarantineStatus::Promoted)?;
     Ok(PromotedQuarantineResult {
         item: decided,
         created_task_id,

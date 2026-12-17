@@ -62,9 +62,7 @@ pub fn head_short(dir: &Path) -> Option<String> {
 /// Current local branch name (returns `None` on detached HEAD or non-git directories).
 pub fn current_branch(dir: &Path) -> Option<String> {
     run(dir, &["symbolic-ref", "--short", "HEAD"])
-        .or_else(|| {
-            run(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD")
-        })
+        .or_else(|| run(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD"))
         .filter(|s| !s.is_empty())
 }
 

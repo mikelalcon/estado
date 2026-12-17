@@ -77,10 +77,7 @@ pub fn render_capsule_prompt_bounded(
     }
 
     // Plan
-    if let Some(plan) = capsule
-        .map(|c| c.plan_md.trim())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(plan) = capsule.map(|c| c.plan_md.trim()).filter(|s| !s.is_empty()) {
         let _ = writeln!(buf, "\n## Plan\n{plan}");
     }
 

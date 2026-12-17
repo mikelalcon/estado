@@ -577,7 +577,9 @@ async fn rfc8628_device_code_approval_consumption_and_denial() {
                 .method(Method::POST)
                 .uri("/v1/auth/device/poll")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "device_code": device_code }).to_string()))
+                .body(Body::from(
+                    json!({ "device_code": device_code }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -613,7 +615,9 @@ async fn rfc8628_device_code_approval_consumption_and_denial() {
                 .method(Method::POST)
                 .uri("/v1/auth/device/poll")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "device_code": device_code }).to_string()))
+                .body(Body::from(
+                    json!({ "device_code": device_code }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -645,7 +649,9 @@ async fn rfc8628_device_code_approval_consumption_and_denial() {
                 .method(Method::POST)
                 .uri("/v1/auth/device/poll")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "device_code": device_code }).to_string()))
+                .body(Body::from(
+                    json!({ "device_code": device_code }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -757,12 +763,7 @@ impl OAuthProviderClient for MockOAuthClient {
         expected_nonce: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = ApiResult<OAuthUserProfile>> + Send + 'a>> {
         let computed_challenge = pkce_s256_challenge(pkce_verifier);
-        let expected = self
-            .expected_challenges
-            .lock()
-            .unwrap()
-            .get(code)
-            .cloned();
+        let expected = self.expected_challenges.lock().unwrap().get(code).cloned();
         let profile = self.profiles.get(code).cloned();
         let expected_uri_suffix = format!("/v1/auth/oauth/{provider}/callback");
         let uri_ok = redirect_uri.ends_with(&expected_uri_suffix);
@@ -1160,9 +1161,7 @@ async fn passkey_register_ed25519_login_sign_count_replay_and_delete() {
                     .uri("/v1/auth/invites")
                     .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({ "suggested_handle": "bob" }).to_string(),
-                    ))
+                    .body(Body::from(json!({ "suggested_handle": "bob" }).to_string()))
                     .unwrap(),
             )
             .await
@@ -1624,9 +1623,15 @@ async fn pair_endpoint_supports_lan_tls_public_https_and_localhost_hint() {
 
         let pair_url = pair["pair_url"].as_str().unwrap();
         assert!(pair_url.starts_with("estado://pair?"), "got {pair_url}");
-        assert!(pair_url.contains("addr=192.168.1.42:7422"), "got {pair_url}");
+        assert!(
+            pair_url.contains("addr=192.168.1.42:7422"),
+            "got {pair_url}"
+        );
         assert!(pair_url.contains("addr=100.64.0.9:7422"), "got {pair_url}");
-        assert!(!pair_url.contains("127.0.0.1"), "loopback should be omitted when LAN addr exists: {pair_url}");
+        assert!(
+            !pair_url.contains("127.0.0.1"),
+            "loopback should be omitted when LAN addr exists: {pair_url}"
+        );
         assert!(pair_url.contains(&format!("fp={fp}")), "got {pair_url}");
         assert!(pair_url.contains(&format!("code={code}")), "got {pair_url}");
         assert!(pair_url.contains("name=studio-mac"), "got {pair_url}");
@@ -1719,6 +1724,9 @@ async fn pair_endpoint_supports_lan_tls_public_https_and_localhost_hint() {
         let hint = pair["pairing_hint"]
             .as_str()
             .expect("localhost-only server should include pairing_hint");
-        assert!(hint.contains("--lan") && hint.contains("--public-url"), "{hint}");
+        assert!(
+            hint.contains("--lan") && hint.contains("--public-url"),
+            "{hint}"
+        );
     }
 }

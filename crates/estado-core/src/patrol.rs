@@ -83,9 +83,7 @@ fn build_summary_text(findings: &[PatrolFinding], truncated_count: usize) -> Str
     let high = findings.iter().filter(|f| f.severity == "high").count();
     let warn = findings.iter().filter(|f| f.severity == "warn").count();
     if truncated_count > 0 {
-        format!(
-            "Patrol: {total} findings ({high} high, {warn} warn; +{truncated_count} truncated)"
-        )
+        format!("Patrol: {total} findings ({high} high, {warn} warn; +{truncated_count} truncated)")
     } else {
         format!("Patrol: {total} findings ({high} high, {warn} warn)")
     }
@@ -114,15 +112,16 @@ pub fn evaluate_patrol(
     }
 
     let task_by_id: HashMap<&TaskId, &Task> = tasks.iter().map(|t| (&t.id, t)).collect();
-    let tel_by_principal: HashMap<&PrincipalId, &AgentTelemetry> = telemetry
-        .iter()
-        .map(|t| (&t.principal_id, t))
-        .collect();
+    let tel_by_principal: HashMap<&PrincipalId, &AgentTelemetry> =
+        telemetry.iter().map(|t| (&t.principal_id, t)).collect();
 
     let mut findings: Vec<PatrolFinding> = Vec::new();
 
     // 1. Expired or expiring leases
-    let lease_warn_ms = thresholds.stale_lease_warn_secs.max(0).saturating_mul(1_000);
+    let lease_warn_ms = thresholds
+        .stale_lease_warn_secs
+        .max(0)
+        .saturating_mul(1_000);
     for lease in leases {
         let code = task_by_id
             .get(&lease.task_id)
@@ -141,10 +140,7 @@ pub fn evaluate_patrol(
                 kind: "lease_expiring".into(),
                 severity: "warn".into(),
                 entity_id: Some(lease.task_id.0.clone()),
-                summary: truncate_str(
-                    &format!("Lease expiring in {rem_s}s on task {code}"),
-                    120,
-                ),
+                summary: truncate_str(&format!("Lease expiring in {rem_s}s on task {code}"), 120),
             });
         }
     }
@@ -495,7 +491,10 @@ mod tests {
             now,
             &PatrolThresholds::default(),
         );
-        assert!(res.is_none(), "clean project with unchanged seq must quiet-skip");
+        assert!(
+            res.is_none(),
+            "clean project with unchanged seq must quiet-skip"
+        );
 
         // Paused project always quiet-skips even with stalled tasks
         let paused_proj = mk_project(true);
