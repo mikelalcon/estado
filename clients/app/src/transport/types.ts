@@ -32,6 +32,7 @@ import type {
   Message,
   Milestone,
   MintAgentTokenResponse,
+  PasskeySummary,
   PickHistoryEntry,
   PolicyLayer,
   PoolMode,
@@ -434,6 +435,8 @@ export interface EstadoTransport {
     suggested_handle?: string;
   }): Promise<CreateInviteResponse>;
   listCredentials(): Promise<CredentialRecord[]>;
+  listPasskeys?(): Promise<PasskeySummary[]>;
+  deletePasskey?(credentialIdB64: string): Promise<void>;
   mintAgentPat(input: {
     name: string;
     project_id?: string;

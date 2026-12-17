@@ -119,6 +119,14 @@ export interface AuthProvidersResponse {
   enabled_providers: string[];
 }
 
+export interface PasskeySummary {
+  credential_id_b64: string;
+  name: string;
+  sign_count: number;
+  created_at_ms: number;
+  last_used_at_ms: number | null;
+}
+
 export interface CreatePairResponse {
   code: string;
   pair_url: string;

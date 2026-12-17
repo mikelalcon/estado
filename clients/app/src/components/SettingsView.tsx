@@ -13,8 +13,6 @@ import {
   ExternalLink,
   FolderGit2,
   GitBranch,
-  KeyRound,
-  Laptop,
   Link2,
   Loader2,
   Lock,
@@ -28,7 +26,6 @@ import {
   Sparkles,
   Terminal,
   Trash2,
-  Unlink,
   UserCheck,
   UserPlus,
   Users,
@@ -61,8 +58,6 @@ import type { EstadoTransport } from "../transport/types";
 import type {
   AgentRosterEntry,
   CreateInviteResponse,
-  CredentialRecord,
-  ExternalIdentity,
   HarnessPolicySpec,
   HarnessPresetInfo,
   HarnessRule,
@@ -74,16 +69,15 @@ import type {
   ProjectMembership,
   ProjectRole,
   QuarantineItem,
-  ServerRole,
   SyncProvider,
   V1ImportSummary,
 } from "../types/estado";
+import type { InstanceSettingsSection } from "./InstanceSettingsView";
 
 type SettingsSection =
   | "harness"
   | "sync"
   | "members"
-  | "credentials"
   | "analyst"
   | "danger";
 
@@ -95,6 +89,7 @@ interface SettingsViewProps {
   insightsCount: number;
   onRefresh: () => Promise<void>;
   onOpenInsights: () => void;
+  onOpenInstanceSettings?: (section?: InstanceSettingsSection) => void;
   onProjectDeleted?: (projectId: string) => Promise<void> | void;
 }
 
@@ -207,6 +202,7 @@ export function SettingsView({
   insightsCount,
   onRefresh,
   onOpenInsights,
+  onOpenInstanceSettings,
   onProjectDeleted,
 }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>("harness");
@@ -236,30 +232,16 @@ export function SettingsView({
   const [harnessLoading, setHarnessLoading] = useState(false);
   const [harnessBusy, setHarnessBusy] = useState(false);
 
-  // Members & Invites state
+  // Members & quick project invite state
   const [members, setMembers] = useState<ProjectMembership[]>([]);
   const [membersLoading, setMembersLoading] = useState(false);
   const [memberBusyId, setMemberBusyId] = useState<string | null>(null);
-  const [inviteServerRole, setInviteServerRole] = useState<ServerRole>("user");
   const [inviteProjectRole, setInviteProjectRole] =
     useState<ProjectRole>("member");
   const [inviteHandle, setInviteHandle] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
   const [createdInvite, setCreatedInvite] =
     useState<CreateInviteResponse | null>(null);
-
-  // Credentials state
-  const [credentials, setCredentials] = useState<CredentialRecord[]>([]);
-  const [credsLoading, setCredsLoading] = useState(false);
-  const [patName, setPatName] = useState("");
-  const [patSubagentRo, setPatSubagentRo] = useState(false);
-  const [patBindProject, setPatBindProject] = useState(true);
-  const [mintBusy, setMintBusy] = useState(false);
-  const [mintedToken, setMintedToken] = useState<{
-    label: string;
-    token: string;
-  } | null>(null);
-  const [revokeBusyId, setRevokeBusyId] = useState<string | null>(null);
 
   // Analyst state
   const [analystSlug, setAnalystSlug] = useState("analyst");
@@ -276,21 +258,6 @@ export function SettingsView({
   const [importBusy, setImportBusy] = useState(false);
   const [importResult, setImportResult] = useState<V1ImportSummary | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-
-  // Linked External Identities state (per logged-in human)
-  const [identities, setIdentities] = useState<ExternalIdentity[]>([]);
-  const [ghCliAvailable, setGhCliAvailable] = useState(false);
-  const [identitiesLoading, setIdentitiesLoading] = useState(false);
-  const [linkProvider, setLinkProvider] = useState<"github" | "linear">(
-    "github",
-  );
-  const [linkMode, setLinkMode] = useState<"token" | "manual">("token");
-  const [linkToken, setLinkToken] = useState("");
-  const [linkUserId, setLinkUserId] = useState("");
-  const [linkHandle, setLinkHandle] = useState("");
-  const [linkBusy, setLinkBusy] = useState(false);
-  const [ghCliBusy, setGhCliBusy] = useState(false);
-  const [unlinkBusyId, setUnlinkBusyId] = useState<string | null>(null);
 
   // External Sync Connectors & Quarantine state (per project)
   const [connectors, setConnectors] = useState<ProjectConnector[]>([]);
@@ -391,37 +358,6 @@ export function SettingsView({
     }
   }, [transport, project.id]);
 
-  const loadCredentials = useCallback(async () => {
-    setCredsLoading(true);
-    setError(null);
-    try {
-      const list = await transport.listCredentials();
-      setCredentials(list);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load credentials",
-      );
-    } finally {
-      setCredsLoading(false);
-    }
-  }, [transport]);
-
-  const loadIdentities = useCallback(async () => {
-    if (!transport.listMyIdentities) return;
-    setIdentitiesLoading(true);
-    try {
-      const res = await transport.listMyIdentities();
-      setIdentities(res.identities);
-      setGhCliAvailable(Boolean(res.gh_cli_available));
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load linked accounts",
-      );
-    } finally {
-      setIdentitiesLoading(false);
-    }
-  }, [transport]);
-
   const loadSyncAndQuarantine = useCallback(async () => {
     if (transport.listSyncConnectors) setConnectorsLoading(true);
     if (transport.listSyncQuarantine) setQuarantineLoading(true);
@@ -457,20 +393,14 @@ export function SettingsView({
     setError(null);
     setNotice(null);
     if (section === "harness") void loadHarness();
-    if (section === "sync") {
-      void loadIdentities();
-      void loadSyncAndQuarantine();
-    }
+    if (section === "sync") void loadSyncAndQuarantine();
     if (section === "members") void loadMembers();
-    if (section === "credentials") void loadCredentials();
   }, [
     section,
     project.id,
     loadHarness,
-    loadIdentities,
     loadSyncAndQuarantine,
     loadMembers,
-    loadCredentials,
   ]);
 
   const updatePolicyDraft = (
@@ -592,7 +522,7 @@ export function SettingsView({
     setNotice(null);
     try {
       const res = await transport.createInvite({
-        server_role: inviteServerRole,
+        server_role: "user",
         project_id: project.id,
         project_role: inviteProjectRole,
         suggested_handle: inviteHandle.trim() || undefined,
@@ -604,54 +534,6 @@ export function SettingsView({
       setError(err instanceof Error ? err.message : "Failed to create invite");
     } finally {
       setInviteBusy(false);
-    }
-  };
-
-  const handleMintPat = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!patName.trim()) return;
-    setMintBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await transport.mintAgentPat({
-        name: patName.trim(),
-        project_id: patBindProject ? project.id : undefined,
-        subagent_ro: patSubagentRo,
-      });
-      setMintedToken({ label: res.credential.name, token: res.token });
-      setPatName("");
-      await loadCredentials();
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to mint agent token",
-      );
-    } finally {
-      setMintBusy(false);
-    }
-  };
-
-  const handleRevokeCredential = async (cred: CredentialRecord) => {
-    setRevokeBusyId(cred.id);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await transport.revokeCredential(cred.id);
-      await loadCredentials();
-      const revokedChildren = res.revoked_children ?? 0;
-      const cascadeNote =
-        cred.kind === "agent_spawner" || revokedChildren > 0
-          ? `, cascade-revoked ${revokedChildren} child agent session${revokedChildren === 1 ? "" : "s"}`
-          : "";
-      setNotice(
-        `Revoked "${cred.name}" (${cred.token_prefix}…)${cascadeNote} — instant SSE teardown closed ${res.closed_streams} live stream${res.closed_streams === 1 ? "" : "s"}.`,
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to revoke credential",
-      );
-    } finally {
-      setRevokeBusyId(null);
     }
   };
 
@@ -729,82 +611,6 @@ export function SettingsView({
       );
     } finally {
       setImportBusy(false);
-    }
-  };
-
-  const handleLinkGithubViaCli = async () => {
-    if (!transport.linkGithubViaCli) return;
-    setGhCliBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const linked = await transport.linkGithubViaCli();
-      await loadIdentities();
-      setNotice(
-        `Linked GitHub account ${linked.external_handle ? `@${linked.external_handle}` : linked.external_user_id} via gh CLI.`,
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Failed to link GitHub account via gh CLI",
-      );
-    } finally {
-      setGhCliBusy(false);
-    }
-  };
-
-  const handleLinkIdentity = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!transport.linkExternalIdentity) return;
-    if (linkMode === "token" && !linkToken.trim()) return;
-    if (linkMode === "manual" && !linkUserId.trim()) return;
-    setLinkBusy(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const payload =
-        linkMode === "token"
-          ? { provider: linkProvider, token: linkToken.trim() }
-          : {
-              provider: linkProvider,
-              external_user_id: linkUserId.trim(),
-              external_handle: linkHandle.trim() || undefined,
-            };
-      const linked = await transport.linkExternalIdentity(payload);
-      setLinkToken("");
-      setLinkUserId("");
-      setLinkHandle("");
-      await loadIdentities();
-      setNotice(
-        `Linked ${providerDisplayName(linked.provider)} account (${linked.external_handle ? `@${linked.external_handle} · ` : ""}ID ${linked.external_user_id}).`,
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to link external account",
-      );
-    } finally {
-      setLinkBusy(false);
-    }
-  };
-
-  const handleUnlinkIdentity = async (identity: ExternalIdentity) => {
-    if (!transport.unlinkExternalIdentity) return;
-    setUnlinkBusyId(identity.id);
-    setError(null);
-    setNotice(null);
-    try {
-      await transport.unlinkExternalIdentity(identity.id);
-      await loadIdentities();
-      setNotice(
-        `Unlinked ${providerDisplayName(identity.provider)} account (${identity.external_handle ? `@${identity.external_handle}` : identity.external_user_id}).`,
-      );
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to unlink external account",
-      );
-    } finally {
-      setUnlinkBusyId(null);
     }
   };
 
@@ -932,18 +738,6 @@ export function SettingsView({
   const activeAnalystAgents = agents.filter(
     (a) => a.role_profile === "analyst" && a.active,
   );
-  const activeCredentials = credentials.filter((c) => !c.revoked_at_ms);
-  const revokedCredentials = credentials.filter((c) => Boolean(c.revoked_at_ms));
-  const activeChildCountByParent = activeCredentials.reduce((acc, cred) => {
-    if (cred.kind === "agent_session" && cred.parent_credential_id) {
-      acc.set(
-        cred.parent_credential_id,
-        (acc.get(cred.parent_credential_id) ?? 0) + 1,
-      );
-    }
-    return acc;
-  }, new Map<string, number>());
-  const credentialNameById = new Map(credentials.map((c) => [c.id, c.name]));
 
   const subTabs: Array<{
     key: SettingsSection;
@@ -951,9 +745,8 @@ export function SettingsView({
     icon: typeof ShieldCheck;
   }> = [
     { key: "harness", label: "Harness & Gates", icon: ShieldCheck },
-    { key: "sync", label: "Linked Accounts & Sync", icon: Link2 },
-    { key: "members", label: "Members & Invites", icon: Users },
-    { key: "credentials", label: "Credentials & Tokens", icon: KeyRound },
+    { key: "sync", label: "Sync & Quarantine", icon: GitBranch },
+    { key: "members", label: "Project Members", icon: Users },
     { key: "analyst", label: "Analyst & Insights", icon: BarChart3 },
     { key: "danger", label: "Danger Zone", icon: Trash2 },
   ];
@@ -1006,6 +799,18 @@ export function SettingsView({
             </button>
           );
         })}
+        {onOpenInstanceSettings && (
+          <div className="mt-auto hidden border-t border-zinc-800/80 pt-2 md:block">
+            <button
+              type="button"
+              onClick={() => onOpenInstanceSettings("credentials")}
+              className="flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[11px] text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-200"
+            >
+              <span>Instance &amp; Account</span>
+              <ExternalLink className="h-3 w-3 shrink-0 text-zinc-500" />
+            </button>
+          </div>
+        )}
       </aside>
 
       {/* Main Content Pane */}
@@ -1661,250 +1466,43 @@ export function SettingsView({
           </div>
         )}
 
-        {/* 2. LINKED ACCOUNTS & EXTERNAL SYNC */}
+        {/* 2. EXTERNAL SYNC & QUARANTINE */}
         {section === "sync" && (
           <div className="space-y-6">
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-800/80 pb-3">
               <div className="min-w-0">
                 <h1 className="text-sm font-medium text-zinc-100">
-                  Linked Accounts &amp; External Sync
+                  Sync &amp; Quarantine
                 </h1>
                 <p className="mt-0.5 text-xs text-zinc-500">
-                  Map your external GitHub/Linear accounts independently of how
-                  you sign in, and configure project sync connectors &amp;
-                  inbound quarantine rules.
+                  Configure GitHub/Linear sync connectors and inbound quarantine
+                  rules for{" "}
+                  <span className="font-mono text-zinc-300">{project.slug}</span>.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  void loadIdentities();
-                  void loadSyncAndQuarantine();
-                }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
-              >
-                <RefreshCw className="h-3 w-3" />
-                Refresh
-              </button>
-            </div>
-
-            {/* Card 1: Linked Accounts (GitHub / Linear) */}
-            <section className="rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-4 space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Link2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                    <h2 className="text-xs font-semibold text-zinc-100">
-                      Linked Accounts (GitHub / Linear)
-                    </h2>
-                    <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.2 font-mono text-[10px] text-zinc-400">
-                      @{currentPrincipal.handle}
-                    </span>
-                  </div>
-                  <p className="text-[11px] leading-relaxed text-zinc-400">
-                    Independent of how you sign in (Local, Google, Passkey).
-                    Linking your immutable GitHub or Linear user ID lets{" "}
-                    <span className="font-mono text-zinc-200">
-                      Project members only
-                    </span>{" "}
-                    trust your external comments &amp; edits.
-                  </p>
-                </div>
-
-                {ghCliAvailable && transport.linkGithubViaCli && (
+              <div className="flex items-center gap-2">
+                {onOpenInstanceSettings && (
                   <button
                     type="button"
-                    disabled={ghCliBusy}
-                    onClick={() => void handleLinkGithubViaCli()}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                    onClick={() => onOpenInstanceSettings("accounts")}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
                   >
-                    {ghCliBusy ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Terminal className="h-3.5 w-3.5 text-emerald-400" />
-                    )}
-                    {ghCliBusy ? "Linking..." : "Link GitHub via gh CLI"}
+                    <Link2 className="h-3 w-3 text-emerald-400" />
+                    Linked Accounts
                   </button>
                 )}
-              </div>
-
-              {/* Existing linked accounts */}
-              {identitiesLoading && identities.length === 0 ? (
-                <div className="text-xs text-zinc-500">
-                  Loading linked accounts...
-                </div>
-              ) : identities.length === 0 ? (
-                <div className="rounded-md border border-dashed border-zinc-800 bg-zinc-950/50 px-3.5 py-3 text-xs text-zinc-500">
-                  No external accounts linked yet. Link your GitHub or Linear
-                  account below so inbound sync recognizes your edits.
-                </div>
-              ) : (
-                <div className="divide-y divide-zinc-800/80 overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-950/60">
-                  {identities.map((ident) => (
-                    <div
-                      key={ident.id}
-                      className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="rounded border border-zinc-700/80 bg-zinc-900 px-1.5 py-0.2 font-mono text-[10px] font-medium text-zinc-200">
-                            {providerDisplayName(ident.provider)}
-                          </span>
-                          {ident.external_handle && (
-                            <span className="font-mono text-xs font-medium text-zinc-100">
-                              @{ident.external_handle}
-                            </span>
-                          )}
-                          <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.2 font-mono text-[10px] text-zinc-400">
-                            ID: {ident.external_user_id}
-                          </span>
-                          {ident.verified && (
-                            <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.2 text-[10px] font-medium text-emerald-300">
-                              <CheckCircle2 className="h-2.5 w-2.5" />
-                              Verified
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 text-[10px] text-zinc-500">
-                          {ident.email && <span>{ident.email}</span>}
-                          <span>
-                            {ident.email ? "· " : ""}linked{" "}
-                            {formatRelativeTime(ident.linked_at_ms)}
-                          </span>
-                        </div>
-                      </div>
-                      {transport.unlinkExternalIdentity && (
-                        <button
-                          type="button"
-                          disabled={unlinkBusyId === ident.id}
-                          onClick={() => void handleUnlinkIdentity(ident)}
-                          className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-400 transition hover:border-rose-500/40 hover:text-rose-300 disabled:opacity-50"
-                        >
-                          <Unlink className="h-3 w-3" />
-                          {unlinkBusyId === ident.id
-                            ? "Unlinking..."
-                            : "Unlink"}
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Compact inline link form */}
-              {transport.linkExternalIdentity && (
-                <form
-                  onSubmit={handleLinkIdentity}
-                  className="rounded-lg border border-zinc-800/80 bg-zinc-950/50 p-3 space-y-2.5"
+                <button
+                  type="button"
+                  onClick={() => void loadSyncAndQuarantine()}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        aria-label="External provider"
-                        value={linkProvider}
-                        onChange={(e) =>
-                          setLinkProvider(
-                            e.target.value as "github" | "linear",
-                          )
-                        }
-                        className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
-                      >
-                        <option value="github">GitHub</option>
-                        <option value="linear">Linear</option>
-                      </select>
+                  <RefreshCw className="h-3 w-3" />
+                  Refresh
+                </button>
+              </div>
+            </div>
 
-                      <div className="inline-flex rounded-md border border-zinc-800 bg-zinc-900 p-0.5 text-[11px]">
-                        <button
-                          type="button"
-                          onClick={() => setLinkMode("token")}
-                          className={`rounded px-2.5 py-1 font-medium transition ${
-                            linkMode === "token"
-                              ? "bg-zinc-800 text-zinc-100"
-                              : "text-zinc-400 hover:text-zinc-200"
-                          }`}
-                        >
-                          Verify with Token
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setLinkMode("manual")}
-                          className={`rounded px-2.5 py-1 font-medium transition ${
-                            linkMode === "manual"
-                              ? "bg-zinc-800 text-zinc-100"
-                              : "text-zinc-400 hover:text-zinc-200"
-                          }`}
-                        >
-                          Enter User ID
-                        </button>
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={
-                        linkBusy ||
-                        (linkMode === "token"
-                          ? !linkToken.trim()
-                          : !linkUserId.trim())
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-50"
-                    >
-                      {linkBusy ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Link2 className="h-3 w-3" />
-                      )}
-                      {linkBusy ? "Linking..." : "Link Account"}
-                    </button>
-                  </div>
-
-                  {linkMode === "token" ? (
-                    <div className="space-y-1">
-                      <input
-                        type="password"
-                        required
-                        value={linkToken}
-                        onChange={(e) => setLinkToken(e.target.value)}
-                        placeholder={
-                          linkProvider === "github"
-                            ? "GitHub PAT (ghp_...)"
-                            : "Linear API key (lin_api_...)"
-                        }
-                        className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-                      />
-                      <p className="text-[10px] text-zinc-500">
-                        Token is used once to fetch your immutable user ID and
-                        is never stored.
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      <input
-                        type="text"
-                        required
-                        value={linkUserId}
-                        onChange={(e) => setLinkUserId(e.target.value)}
-                        placeholder={
-                          linkProvider === "github"
-                            ? "Immutable GitHub User ID (e.g. 10482910)"
-                            : "Immutable Linear User ID (UUID)"
-                        }
-                        className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={linkHandle}
-                        onChange={(e) => setLinkHandle(e.target.value)}
-                        placeholder="@handle (optional)"
-                        className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-                      />
-                    </div>
-                  )}
-                </form>
-              )}
-            </section>
-
-            {/* Card 2: External Sync & Quarantine */}
+            {/* External Sync & Quarantine */}
             <section className="rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-4 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 space-y-1">
@@ -2401,15 +1999,26 @@ export function SettingsView({
               )}
             </section>
 
-            {/* Create Invite Link */}
+            {/* Quick Invite to This Project */}
             <section className="rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-4 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
-                <UserPlus className="h-3.5 w-3.5 text-emerald-400" />
-                Create Invite Link
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+                  <UserPlus className="h-3.5 w-3.5 text-emerald-400" />
+                  Invite to {project.name}
+                </div>
+                {onOpenInstanceSettings && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenInstanceSettings("invites")}
+                    className="text-[11px] text-zinc-400 hover:text-zinc-200"
+                  >
+                    Instance-wide invites →
+                  </button>
+                )}
               </div>
               <form
                 onSubmit={handleCreateInvite}
-                className="grid gap-3 sm:grid-cols-4"
+                className="grid gap-3 sm:grid-cols-3"
               >
                 <div className="space-y-1">
                   <label className="text-[11px] text-zinc-400">
@@ -2437,21 +2046,6 @@ export function SettingsView({
                     <option value="project_admin">project_admin</option>
                     <option value="member">member</option>
                     <option value="viewer">viewer</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] text-zinc-400">
-                    Server Role
-                  </label>
-                  <select
-                    value={inviteServerRole}
-                    onChange={(e) =>
-                      setInviteServerRole(e.target.value as ServerRole)
-                    }
-                    className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
-                  >
-                    <option value="user">user</option>
-                    <option value="admin">admin</option>
                   </select>
                 </div>
                 <div className="flex items-end">
@@ -2495,226 +2089,6 @@ export function SettingsView({
                   <div className="break-all rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-zinc-200">
                     {createdInvite.invite_url}
                   </div>
-                </div>
-              )}
-            </section>
-          </div>
-        )}
-
-        {/* 3. CREDENTIALS & TOKENS */}
-        {section === "credentials" && (
-          <div className="space-y-5">
-            <div className="border-b border-zinc-800/80 pb-3">
-              <h1 className="text-sm font-medium text-zinc-100">
-                Credentials &amp; Agent Tokens
-              </h1>
-              <p className="mt-0.5 text-xs text-zinc-500">
-                Manage logged-in CLI Machine Spawners (`est_e_`), active agent
-                sessions (`est_a_`), and pre-minted CI/subagent tokens. Revoking
-                a Machine Spawner cascade-kills all its child agent sessions and
-                immediately closes their live SSE streams.
-              </p>
-            </div>
-
-            {/* One-time minted token banner */}
-            {mintedToken && (
-              <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/[0.07] p-3.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-xs font-medium text-emerald-200">
-                    Minted one-time token for{" "}
-                    <span className="font-mono">{mintedToken.label}</span> (save
-                    now — shown once)
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void copyText("pat", mintedToken.token)}
-                      className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-zinc-950 px-2 py-1 text-[11px] text-emerald-200 hover:bg-zinc-900"
-                    >
-                      {copiedKey === "pat" ? (
-                        <>
-                          <Check className="h-3 w-3 text-emerald-400" />
-                          Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          Copy Token
-                        </>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void copyText(
-                          "pat_export",
-                          `export ESTADO_TOKEN=${mintedToken.token}`,
-                        )
-                      }
-                      className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-200 hover:bg-zinc-900"
-                    >
-                      {copiedKey === "pat_export" ? "Copied export" : "Copy export"}
-                    </button>
-                  </div>
-                </div>
-                <div className="break-all rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 font-mono text-[11px] text-emerald-300">
-                  {mintedToken.token}
-                </div>
-              </div>
-            )}
-
-            {/* Mint Agent Token form */}
-            <form
-              onSubmit={handleMintPat}
-              className="rounded-lg border border-zinc-800/90 bg-zinc-900/30 p-4 space-y-3"
-            >
-              <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
-                <Plus className="h-3.5 w-3.5 text-emerald-400" />
-                Mint Agent Token
-              </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <input
-                  type="text"
-                  required
-                  value={patName}
-                  onChange={(e) => setPatName(e.target.value)}
-                  placeholder="Token name (e.g. macbook-runner, review-subagent)"
-                  className="min-w-[220px] flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
-                />
-                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={patBindProject}
-                    onChange={(e) => setPatBindProject(e.target.checked)}
-                  />
-                  Bind to {project.slug}
-                </label>
-                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={patSubagentRo}
-                    onChange={(e) => setPatSubagentRo(e.target.checked)}
-                  />
-                  Read-only (`subagent_ro`)
-                </label>
-                <button
-                  type="submit"
-                  disabled={mintBusy || !patName.trim()}
-                  className="rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-white disabled:opacity-50"
-                >
-                  {mintBusy ? "Minting..." : "Mint Token"}
-                </button>
-              </div>
-            </form>
-
-            {/* Active Credentials List */}
-            <section className="space-y-2.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                Active Credentials ({activeCredentials.length})
-              </div>
-              {credsLoading ? (
-                <div className="text-xs text-zinc-500">
-                  Loading credentials...
-                </div>
-              ) : activeCredentials.length === 0 ? (
-                <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/20 px-4 py-4 text-xs text-zinc-500">
-                  No active credentials found.
-                </div>
-              ) : (
-                <div className="divide-y divide-zinc-800/80 overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/25">
-                  {activeCredentials.map((cred) => {
-                    const isSpawner = cred.kind === "agent_spawner";
-                    const activeChildren = isSpawner
-                      ? (activeChildCountByParent.get(cred.id) ?? 0)
-                      : 0;
-                    const parentName = cred.parent_credential_id
-                      ? credentialNameById.get(cred.parent_credential_id)
-                      : undefined;
-                    return (
-                      <div
-                        key={cred.id}
-                        className={`flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 ${
-                          isSpawner
-                            ? "border-l-2 border-l-emerald-400/80 bg-emerald-500/[0.04]"
-                            : ""
-                        }`}
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            {isSpawner && (
-                              <Laptop className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                            )}
-                            <span className="text-xs font-medium text-zinc-100">
-                              {cred.name}
-                            </span>
-                            <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.2 font-mono text-[10px] text-zinc-300">
-                              {cred.token_prefix}…
-                            </span>
-                            {isSpawner ? (
-                              <>
-                                <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-medium text-emerald-300">
-                                  Machine Spawner
-                                </span>
-                                <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.2 font-mono text-[10px] text-sky-300 tabular-nums">
-                                  {activeChildren} active agent session
-                                  {activeChildren === 1 ? "" : "s"}
-                                </span>
-                              </>
-                            ) : (
-                              <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.2 font-mono text-[10px] text-indigo-300">
-                                {cred.kind}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2 text-[10px] text-zinc-500">
-                            <span className="font-mono">
-                              scopes: {cred.scopes.join(", ") || "none"}
-                            </span>
-                            {isSpawner && cred.policy_json && (
-                              <span className="font-mono text-zinc-400">
-                                · roles:{" "}
-                                {cred.policy_json.allowed_roles.join(", ")} ·
-                                pools:{" "}
-                                {cred.policy_json.allowed_pools.join(", ")}
-                              </span>
-                            )}
-                            {!isSpawner && parentName && (
-                              <span className="font-mono text-sky-300/80">
-                                · spawned by {parentName}
-                              </span>
-                            )}
-                            <span>
-                              · last used:{" "}
-                              {cred.last_used_at_ms
-                                ? formatRelativeTime(cred.last_used_at_ms)
-                                : "never"}
-                            </span>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={revokeBusyId === cred.id}
-                          onClick={() => void handleRevokeCredential(cred)}
-                          className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-50"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          {revokeBusyId === cred.id
-                            ? "Revoking..."
-                            : isSpawner
-                              ? "Revoke Machine & Kill Sessions"
-                              : "Revoke"}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {revokedCredentials.length > 0 && (
-                <div className="pt-2 text-[11px] text-zinc-500">
-                  {revokedCredentials.length} revoked credential
-                  {revokedCredentials.length === 1 ? "" : "s"} hidden from
-                  active list.
                 </div>
               )}
             </section>

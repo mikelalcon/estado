@@ -45,6 +45,7 @@ import type {
   Message,
   Milestone,
   MintAgentTokenResponse,
+  PasskeySummary,
   PickHistoryEntry,
   PolicyLayer,
   PoolMode,
@@ -2094,6 +2095,12 @@ export class DemoTransport implements EstadoTransport {
   async listCredentials(): Promise<CredentialRecord[]> {
     return this.credentials.map((c) => ({ ...c }));
   }
+
+  async listPasskeys(): Promise<PasskeySummary[]> {
+    return [];
+  }
+
+  async deletePasskey(_credentialIdB64: string): Promise<void> {}
 
   async mintAgentPat(input: {
     name: string;

@@ -44,6 +44,7 @@ import type {
   Message,
   Milestone,
   MintAgentTokenResponse,
+  PasskeySummary,
   PickHistoryEntry,
   PolicyLayer,
   PoolMode,
@@ -1082,6 +1083,17 @@ export class WebTransport implements EstadoTransport {
 
   listCredentials(): Promise<CredentialRecord[]> {
     return this.request("GET", "/v1/credentials");
+  }
+
+  listPasskeys(): Promise<PasskeySummary[]> {
+    return this.request("GET", "/v1/auth/passkeys");
+  }
+
+  async deletePasskey(credentialIdB64: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `/v1/auth/passkeys/${encodeURIComponent(credentialIdB64)}`,
+    );
   }
 
   mintAgentPat(input: {

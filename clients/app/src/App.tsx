@@ -26,6 +26,7 @@ import {
   QrCode,
   Scale,
   Search,
+  Server,
   Settings,
   Sparkles,
   Terminal,
@@ -45,6 +46,10 @@ import { DeviceApproveView } from "./components/DeviceApproveView";
 import { ThreadReadContext } from "./components/EntityChatPanel";
 import { InboxView } from "./components/InboxView";
 import { InsightsView } from "./components/InsightsView";
+import {
+  InstanceSettingsView,
+  type InstanceSettingsSection,
+} from "./components/InstanceSettingsView";
 import { QuestionLinkContext } from "./components/MarkdownText";
 import { OverviewView } from "./components/OverviewView";
 import { PairDeviceModal } from "./components/PairDeviceModal";
@@ -149,6 +154,16 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [pairModalOpen, setPairModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [instanceSettingsOpen, setInstanceSettingsOpen] = useState(false);
+  const [instanceSettingsSection, setInstanceSettingsSection] =
+    useState<InstanceSettingsSection>("credentials");
+
+  const openInstanceSettings = (
+    sec: InstanceSettingsSection = "credentials",
+  ) => {
+    setInstanceSettingsSection(sec);
+    setInstanceSettingsOpen(true);
+  };
   const [pauseBusy, setPauseBusy] = useState(false);
 
   // Create Project modal state
@@ -463,6 +478,7 @@ export function App() {
   useBackHandler(mobileProjectSheetOpen, () => setMobileProjectSheetOpen(false));
   useBackHandler(partyOpen, () => setPartyOpen(false));
   useBackHandler(newProjectOpen, () => setNewProjectOpen(false));
+  useBackHandler(instanceSettingsOpen, () => setInstanceSettingsOpen(false));
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -736,6 +752,7 @@ export function App() {
   ).length;
 
   const selectProject = (projectId: string) => {
+    setInstanceSettingsOpen(false);
     setActiveProjectId(projectId);
     setSelectedTaskId(null);
     setFocusRoomSlug(null);
@@ -787,7 +804,7 @@ export function App() {
           },
         ]
       : []),
-    { key: "settings", label: "Settings", icon: Settings },
+    { key: "settings", label: "Project Settings", icon: Settings },
   ];
 
   const getProjectSummaryCounts = (p: Project) => {
@@ -1021,12 +1038,15 @@ export function App() {
             )}
             {navItems.map((item) => {
               const Icon = item.icon;
-              const active = activeTab === item.key;
+              const active = !instanceSettingsOpen && activeTab === item.key;
               return (
                 <button
                   key={item.key}
                   type="button"
-                  onClick={() => setActiveTab(item.key)}
+                  onClick={() => {
+                    setInstanceSettingsOpen(false);
+                    setActiveTab(item.key);
+                  }}
                   title={item.label}
                   className={`relative flex w-full items-center rounded-md py-1.5 text-xs font-medium transition ${
                     sidebarCollapsed
@@ -1222,6 +1242,24 @@ export function App() {
             </div>
 
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (instanceSettingsOpen) {
+                    setInstanceSettingsOpen(false);
+                  } else {
+                    openInstanceSettings("credentials");
+                  }
+                }}
+                title="Instance & Account Settings (tokens, linked accounts, invites, passkeys)"
+                className={`rounded p-1 transition ${
+                  instanceSettingsOpen
+                    ? "bg-indigo-500/20 text-indigo-300"
+                    : "text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"
+                }`}
+              >
+                <Server className="h-3.5 w-3.5" />
+              </button>
               {transport.capabilities.canGeneratePairCode && (
                 <button
                   type="button"
@@ -1326,6 +1364,25 @@ export function App() {
             </button>
             <button
               type="button"
+              onClick={() => {
+                if (instanceSettingsOpen) {
+                  setInstanceSettingsOpen(false);
+                } else {
+                  openInstanceSettings("credentials");
+                }
+              }}
+              title="Instance & Account Settings"
+              aria-label="Instance & Account Settings"
+              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border transition active:bg-zinc-800 ${
+                instanceSettingsOpen
+                  ? "border-indigo-500/50 bg-indigo-500/20 text-indigo-300"
+                  : "border-zinc-800 bg-zinc-900 text-zinc-300"
+              }`}
+            >
+              <Server className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => void handleLogout()}
               title={`Sign out @${auth.principal.handle}`}
               aria-label="Sign out"
@@ -1340,12 +1397,15 @@ export function App() {
         <nav className="flex items-center gap-1 overflow-x-auto border-t border-zinc-900 px-2.5 py-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const active = activeTab === item.key;
+            const active = !instanceSettingsOpen && activeTab === item.key;
             return (
               <button
                 key={item.key}
                 type="button"
-                onClick={() => setActiveTab(item.key)}
+                onClick={() => {
+                  setInstanceSettingsOpen(false);
+                  setActiveTab(item.key);
+                }}
                 className={`relative inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition ${
                   active
                     ? "bg-zinc-800 text-zinc-100"
@@ -1524,6 +1584,22 @@ export function App() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {/* FULL-BLEED ACTIVE VIEWPORT */}
           <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+            {instanceSettingsOpen ? (
+              <InstanceSettingsView
+                transport={transport}
+                currentPrincipal={auth.principal}
+                serverRole={auth.server_role}
+                projects={projects}
+                initialSection={instanceSettingsSection}
+                onOpenPairModal={
+                  transport.capabilities.canGeneratePairCode
+                    ? () => setPairModalOpen(true)
+                    : undefined
+                }
+                onRefresh={() => refreshWorkspace()}
+              />
+            ) : (
+              <>
             {activeTab === "inbox" && (
               <InboxView
                 transport={transport}
@@ -1645,6 +1721,7 @@ export function App() {
                 insightsCount={insightsCount}
                 onRefresh={() => refreshWorkspace(activeProject.id)}
                 onOpenInsights={() => setActiveTab("insights")}
+                onOpenInstanceSettings={(sec) => openInstanceSettings(sec)}
                 onProjectDeleted={handleProjectDeleted}
               />
             )}
@@ -1670,6 +1747,8 @@ export function App() {
                   </button>
                 </div>
               </div>
+            )}
+              </>
             )}
           </main>
 
@@ -1998,8 +2077,15 @@ export function App() {
           insightsCount={insightsCount}
           onClose={() => setSearchOpen(false)}
           onSelectProject={(pid) => selectProject(pid)}
-          onSelectTab={(tab) => setActiveTab(tab)}
-          onSelectHit={handleSelectSearchHit}
+          onSelectTab={(tab) => {
+            setInstanceSettingsOpen(false);
+            setActiveTab(tab);
+          }}
+          onOpenInstanceSettings={() => openInstanceSettings("credentials")}
+          onSelectHit={(hit) => {
+            setInstanceSettingsOpen(false);
+            handleSelectSearchHit(hit);
+          }}
         />
       )}
     </div>

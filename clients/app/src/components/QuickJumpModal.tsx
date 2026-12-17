@@ -11,6 +11,7 @@ import {
   MessageSquare,
   Scale,
   Search,
+  Server,
   Settings,
   X,
 } from "lucide-react";
@@ -28,6 +29,7 @@ export interface QuickJumpModalProps {
   onClose: () => void;
   onSelectProject: (projectId: string) => void;
   onSelectTab: (tab: AppTabKey) => void;
+  onOpenInstanceSettings?: () => void;
   onSelectHit: (hit: SearchHit) => void;
 }
 
@@ -39,6 +41,13 @@ type PaletteItem =
       label: string;
       hint: string;
       icon: typeof Kanban;
+    }
+  | {
+      id: string;
+      group: "instance_settings";
+      label: string;
+      hint: string;
+      icon: typeof Server;
     }
   | {
       id: string;
@@ -68,7 +77,7 @@ const VIEW_DEFINITIONS: Array<{
   { tab: "decisions", label: "Decisions", keywords: "d# adr choices architecture", icon: Scale },
   { tab: "timeline", label: "Activity", keywords: "timeline events log history", icon: Activity },
   { tab: "insights", label: "Insights", keywords: "analyst performance review", icon: BarChart3 },
-  { tab: "settings", label: "Settings", keywords: "harness gates members sync danger delete", icon: Settings },
+  { tab: "settings", label: "Project Settings", keywords: "project harness gates members sync danger delete", icon: Settings },
 ];
 
 export function QuickJumpModal({
@@ -80,6 +89,7 @@ export function QuickJumpModal({
   onClose,
   onSelectProject,
   onSelectTab,
+  onOpenInstanceSettings,
   onSelectHit,
 }: QuickJumpModalProps) {
   const [query, setQuery] = useState("");
@@ -146,6 +156,22 @@ export function QuickJumpModal({
       }
     }
 
+    if (
+      onOpenInstanceSettings &&
+      (!q ||
+        "instance account settings tokens credentials invites passkeys linked github linear pair".includes(
+          q,
+        ))
+    ) {
+      out.push({
+        id: "instance:settings",
+        group: "instance_settings",
+        label: "Instance & Account Settings",
+        hint: "Tokens, linked accounts, invites, passkeys",
+        icon: Server,
+      });
+    }
+
     // 2. Projects
     for (const p of projects) {
       if (
@@ -175,7 +201,15 @@ export function QuickJumpModal({
     }
 
     return out;
-  }, [query, projects, activeProjectId, activeTab, insightsCount, hits]);
+  }, [
+    query,
+    projects,
+    activeProjectId,
+    activeTab,
+    insightsCount,
+    hits,
+    onOpenInstanceSettings,
+  ]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -188,6 +222,8 @@ export function QuickJumpModal({
     if (!item) return;
     if (item.group === "view") {
       onSelectTab(item.tab);
+    } else if (item.group === "instance_settings") {
+      onOpenInstanceSettings?.();
     } else if (item.group === "project") {
       onSelectProject(item.project.id);
     } else {
@@ -275,9 +311,11 @@ export function QuickJumpModal({
               const groupTitle =
                 item.group === "view"
                   ? "Views"
-                  : item.group === "project"
-                    ? "Projects"
-                    : "Project Search (FTS5)";
+                  : item.group === "instance_settings"
+                    ? "Instance & Account"
+                    : item.group === "project"
+                      ? "Projects"
+                      : "Project Search (FTS5)";
 
               return (
                 <div key={item.id}>
@@ -295,6 +333,9 @@ export function QuickJumpModal({
                     <div className="flex min-w-0 flex-1 items-center gap-2.5">
                       {item.group === "view" && (
                         <item.icon className="h-4 w-4 shrink-0 text-zinc-400" />
+                      )}
+                      {item.group === "instance_settings" && (
+                        <item.icon className="h-4 w-4 shrink-0 text-indigo-400" />
                       )}
                       {item.group === "project" && (
                         <FolderGit2
