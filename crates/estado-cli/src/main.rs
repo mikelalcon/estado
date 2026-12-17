@@ -267,6 +267,8 @@ enum Cmd {
         #[arg(long)]
         sure: Option<u8>,
         #[arg(long)]
+        priority: Option<String>,
+        #[arg(long)]
         blocking: bool,
     },
     /// Answer an open Question (`Q#`) (requires TTY human step-up).
@@ -1997,10 +1999,21 @@ fn run(cli: Cli) -> CliResult<()> {
             body,
             pick,
             sure,
+            priority,
             blocking,
         } => {
             let resolved = resolve_project(&opts)?;
             let auth = acquire_work_auth(&resolved, &opts, "ask question")?;
+            let prio = match priority {
+                Some(ref raw) => parse_priority(raw)?,
+                None => {
+                    if blocking {
+                        1
+                    } else {
+                        2
+                    }
+                }
+            };
             let task_id = match task {
                 Some(c) => Some(
                     find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &c)?
@@ -2020,7 +2033,7 @@ fn run(cli: Cli) -> CliResult<()> {
                     "title": title,
                     "why": why,
                     "body": body,
-                    "priority": if blocking { 1 } else { 2 },
+                    "priority": prio,
                     "blocking": blocking,
                     "pick": pick_json,
                 })),

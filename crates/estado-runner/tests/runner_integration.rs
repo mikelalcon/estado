@@ -182,12 +182,23 @@ fn run_git_test(dir: &Path, args: &[&str]) -> String {
             .output()
     };
 
-    let mut out = run_with("git").expect("failed to execute git");
-    #[cfg(target_os = "macos")]
-    if !out.status.success() && out.stderr.windows(12).any(|w| w == b"xcode-select") {
-        out = run_with("/Library/Developer/CommandLineTools/usr/bin/git")
-            .expect("failed to execute CLT git");
-    }
+    let out = {
+        let initial = run_with("git").expect("failed to execute git");
+        #[cfg(target_os = "macos")]
+        {
+            if !initial.status.success() && initial.stderr.windows(12).any(|w| w == b"xcode-select")
+            {
+                run_with("/Library/Developer/CommandLineTools/usr/bin/git")
+                    .expect("failed to execute CLT git")
+            } else {
+                initial
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            initial
+        }
+    };
     assert!(
         out.status.success(),
         "git {:?} failed: {}",

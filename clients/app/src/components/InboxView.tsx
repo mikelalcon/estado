@@ -63,6 +63,37 @@ function payloadNum(item: InboxItem, key: string): number | null {
   return typeof val === "number" ? val : null;
 }
 
+const PRIORITY_STYLE: Record<number, { label: string; cls: string }> = {
+  0: {
+    label: "P0",
+    cls: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+  },
+  1: {
+    label: "P1",
+    cls: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+  },
+  2: {
+    label: "P2",
+    cls: "border-sky-500/30 bg-sky-500/10 text-sky-300",
+  },
+  3: {
+    label: "P3",
+    cls: "border-zinc-700 bg-zinc-900 text-zinc-400",
+  },
+};
+
+function renderPriorityBadge(priority: number) {
+  const p = Math.min(3, Math.max(0, Math.round(priority)));
+  const style = PRIORITY_STYLE[p] ?? PRIORITY_STYLE[2];
+  return (
+    <span
+      className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${style.cls}`}
+    >
+      {style.label}
+    </span>
+  );
+}
+
 export function InboxView({
   transport,
   projectId,
@@ -99,6 +130,7 @@ export function InboxView({
   const [qTitle, setQTitle] = useState("");
   const [qWhy, setQWhy] = useState("");
   const [qBody, setQBody] = useState("");
+  const [qPriority, setQPriority] = useState(1);
   const [qBlocking, setQBlocking] = useState(true);
   const [qPickText, setQPickText] = useState("");
   const [qPickSure, setQPickSure] = useState(75);
@@ -155,6 +187,7 @@ export function InboxView({
         title,
         why: qWhy.trim() || undefined,
         body: qBody.trim() || undefined,
+        priority: qPriority,
         blocking: qBlocking,
         pick: pickTrim
           ? [pickTrim, Math.min(100, Math.max(0, Math.round(qPickSure)))]
@@ -163,6 +196,7 @@ export function InboxView({
       setQTitle("");
       setQWhy("");
       setQBody("");
+      setQPriority(1);
       setQBlocking(true);
       setQPickText("");
       setQPickSure(75);
@@ -323,6 +357,7 @@ export function InboxView({
       const pickSure =
         liveQ?.current_pick_sure ?? payloadNum(item, "current_pick_sure");
       const askedBy = payloadStr(item, "asked_by_handle");
+      const priority = liveQ?.priority ?? payloadNum(item, "priority") ?? 2;
       const isSelected = selectedQuestion?.qId === qId;
 
       return (
@@ -343,6 +378,7 @@ export function InboxView({
           }`}
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
+            {renderPriorityBadge(priority)}
             <span className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-rose-300">
               <HelpCircle className="h-3 w-3" />
               {code}
@@ -597,9 +633,14 @@ export function InboxView({
       .filter((i) => i.kind === "question.asked" || i.entity_kind === "question")
       .map((i) => payloadStr(i, "question_id") ?? i.entity_id ?? ""),
   );
-  const extraOpenQuestions = questions.filter(
-    (q) => q.state === "open" && !blockingQuestionIds.has(q.id),
-  );
+  const extraOpenQuestions = questions
+    .filter((q) => q.state === "open" && !blockingQuestionIds.has(q.id))
+    .sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        (b.blocking ? 1 : 0) - (a.blocking ? 1 : 0) ||
+        b.created_at_ms - a.created_at_ms,
+    );
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden">
@@ -706,7 +747,7 @@ export function InboxView({
             />
           </div>
           <div className="grid gap-2.5 md:grid-cols-12">
-            <div className="space-y-1 md:col-span-6">
+            <div className="space-y-1 md:col-span-5">
               <label className="text-[11px] text-zinc-400">
                 Initial Pick (optional)
               </label>
@@ -733,7 +774,20 @@ export function InboxView({
                 className="mt-1.5 w-full accent-emerald-400 disabled:opacity-40"
               />
             </div>
-            <div className="flex items-end md:col-span-3">
+            <div className="space-y-1 md:col-span-2">
+              <label className="text-[11px] text-zinc-400">Priority</label>
+              <select
+                value={qPriority}
+                onChange={(e) => setQPriority(Number(e.target.value))}
+                className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+              >
+                <option value={0}>P0</option>
+                <option value={1}>P1</option>
+                <option value={2}>P2</option>
+                <option value={3}>P3</option>
+              </select>
+            </div>
+            <div className="flex items-end md:col-span-2">
               <label className="flex cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 w-full">
                 <input
                   type="checkbox"
@@ -795,7 +849,30 @@ export function InboxView({
           </div>
         ) : (
           <div className="divide-y divide-zinc-800/80">
-            {inbox.blocking.map(renderBlockingItem)}
+            {[...inbox.blocking]
+              .sort((a, b) => {
+                const isQA =
+                  a.kind === "question.asked" || a.entity_kind === "question";
+                const isQB =
+                  b.kind === "question.asked" || b.entity_kind === "question";
+                if (isQA && isQB) {
+                  const qIdA =
+                    payloadStr(a, "question_id") ?? a.entity_id ?? a.id;
+                  const qIdB =
+                    payloadStr(b, "question_id") ?? b.entity_id ?? b.id;
+                  const pA =
+                    questions.find((q) => q.id === qIdA)?.priority ??
+                    payloadNum(a, "priority") ??
+                    2;
+                  const pB =
+                    questions.find((q) => q.id === qIdB)?.priority ??
+                    payloadNum(b, "priority") ??
+                    2;
+                  if (pA !== pB) return pA - pB;
+                }
+                return b.created_at_ms - a.created_at_ms;
+              })
+              .map(renderBlockingItem)}
           </div>
         )}
       </section>
@@ -836,6 +913,7 @@ export function InboxView({
                   }`}
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-2">
+                    {renderPriorityBadge(q.priority)}
                     <span className="inline-flex shrink-0 items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-300">
                       Q{q.num}
                     </span>
@@ -958,6 +1036,8 @@ export function InboxView({
           "Question";
         const isBlocking =
           liveQ?.blocking ?? Boolean(inboxItem);
+        const priority =
+          liveQ?.priority ?? (inboxItem ? payloadNum(inboxItem, "priority") : null) ?? 2;
         const why =
           liveQ?.why ?? (inboxItem ? payloadStr(inboxItem, "why") : null);
         const qBodyText =
@@ -1009,6 +1089,7 @@ export function InboxView({
             <div className="flex h-full w-full flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl sm:max-w-xl">
               <div className="flex items-center justify-between gap-2 border-b border-zinc-800/90 px-4 py-3">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  {renderPriorityBadge(priority)}
                   <span
                     className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium ${
                       isBlocking
