@@ -8,6 +8,7 @@ import {
   Bot,
   Eye,
   Hash,
+  Layers,
   MessageSquare,
   Plus,
   Send,
@@ -34,6 +35,9 @@ import type {
   Thread,
   ThreadSubscription,
 } from "../types/estado";
+
+export const ENTITY_THREADS_ROOM_ID = "__entities__";
+export const ENTITY_THREADS_ROOM_SLUG = "_tasks";
 
 interface RoomsViewProps {
   transport: EstadoTransport;
@@ -76,6 +80,7 @@ export function RoomsView({
   onRefreshProject,
 }: RoomsViewProps) {
   const [rooms, setRooms] = useState<Room[]>([]);
+  const [roomsLoaded, setRoomsLoaded] = useState(false);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [threads, setThreads] = useState<Thread[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
@@ -83,6 +88,7 @@ export function RoomsView({
   );
   const [messages, setMessages] = useState<Message[]>([]);
   const [subscriptions, setSubscriptions] = useState<ThreadSubscription[]>([]);
+  const threadLoadSeqRef = useRef(0);
 
   // Composer + @mention autocomplete
   const [draft, setDraft] = useState("");
@@ -116,8 +122,11 @@ export function RoomsView({
     try {
       const list = await transport.listRooms(projectId);
       setRooms(list);
-      if (list.length === 0) {
-        setSelectedRoomId(null);
+      if (
+        initialRoomSlug === ENTITY_THREADS_ROOM_SLUG ||
+        initialRoomSlug === ENTITY_THREADS_ROOM_ID
+      ) {
+        setSelectedRoomId(ENTITY_THREADS_ROOM_ID);
       } else if (
         initialRoomSlug &&
         list.some((r) => r.slug === initialRoomSlug || r.id === initialRoomSlug)
@@ -126,17 +135,37 @@ export function RoomsView({
           (r) => r.slug === initialRoomSlug || r.id === initialRoomSlug,
         )!;
         setSelectedRoomId(matched.id);
+      } else if (selectedRoomId === ENTITY_THREADS_ROOM_ID) {
+        // Keep the Tasks & Items view selected across refreshes
+      } else if (list.length === 0) {
+        setSelectedRoomId(ENTITY_THREADS_ROOM_ID);
       } else if (!selectedRoomId || !list.some((r) => r.id === selectedRoomId)) {
         setSelectedRoomId(list[0].id);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load rooms");
+    } finally {
+      setRoomsLoaded(true);
     }
   };
 
   const loadThreads = async (roomId: string | null) => {
+    if (!roomId) {
+      setThreads([]);
+      setSelectedThreadId(null);
+      return;
+    }
+    const seq = ++threadLoadSeqRef.current;
     try {
-      const list = await transport.listThreads(projectId, roomId ?? undefined);
+      const isEntityBucket = roomId === ENTITY_THREADS_ROOM_ID;
+      const rawList = await transport.listThreads(
+        projectId,
+        isEntityBucket ? undefined : roomId,
+      );
+      if (seq !== threadLoadSeqRef.current) return;
+      const list = isEntityBucket
+        ? rawList.filter((t) => t.scope_kind === "entity" || t.room_id === null)
+        : rawList.filter((t) => t.room_id === roomId);
       setThreads(list);
       if (initialThreadId && list.some((t) => t.id === initialThreadId)) {
         setSelectedThreadId(initialThreadId);
@@ -147,6 +176,7 @@ export function RoomsView({
         setSelectedThreadId(list[0]?.id ?? null);
       }
     } catch (err) {
+      if (seq !== threadLoadSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load threads");
     }
   };
@@ -167,17 +197,29 @@ export function RoomsView({
   };
 
   useEffect(() => {
+    setRoomsLoaded(false);
+    setSelectedRoomId(null);
+    setThreads([]);
     void loadRooms();
   }, [projectId, transport]);
 
   useEffect(() => {
-    if (selectedRoomId !== null || rooms.length === 0) {
-      void loadThreads(selectedRoomId);
-    }
-  }, [projectId, selectedRoomId, rooms.length, transport]);
+    if (!roomsLoaded || !selectedRoomId) return;
+    void loadThreads(selectedRoomId);
+  }, [projectId, roomsLoaded, selectedRoomId, transport]);
 
   useEffect(() => {
-    if (initialRoomSlug && rooms.length > 0) {
+    if (!initialRoomSlug) return;
+    if (
+      initialRoomSlug === ENTITY_THREADS_ROOM_SLUG ||
+      initialRoomSlug === ENTITY_THREADS_ROOM_ID
+    ) {
+      if (selectedRoomId !== ENTITY_THREADS_ROOM_ID) {
+        setSelectedRoomId(ENTITY_THREADS_ROOM_ID);
+      }
+      return;
+    }
+    if (rooms.length > 0) {
       const matched = rooms.find(
         (r) => r.slug === initialRoomSlug || r.id === initialRoomSlug,
       );
@@ -196,11 +238,15 @@ export function RoomsView({
 
   // Keep parent URL synced with active room slug & thread ID
   useEffect(() => {
-    if (!onLocationChange) return;
+    if (!onLocationChange || !roomsLoaded) return;
+    if (selectedRoomId === ENTITY_THREADS_ROOM_ID) {
+      onLocationChange(ENTITY_THREADS_ROOM_SLUG, selectedThreadId);
+      return;
+    }
     const activeRoom = rooms.find((r) => r.id === selectedRoomId) ?? null;
     if (!activeRoom && selectedRoomId !== null) return;
     onLocationChange(activeRoom?.slug ?? null, selectedThreadId);
-  }, [rooms, selectedRoomId, selectedThreadId]);
+  }, [rooms, roomsLoaded, selectedRoomId, selectedThreadId]);
 
   const activeThreadUnread = selectedThreadId
     ? (unreadByThreadId[selectedThreadId] ?? 0)
@@ -224,7 +270,7 @@ export function RoomsView({
 
   // Also refresh thread list live when new room messages arrive over SSE
   useEffect(() => {
-    if (liveTick > 0 && (selectedRoomId !== null || rooms.length === 0)) {
+    if (liveTick > 0 && roomsLoaded && selectedRoomId) {
       void loadThreads(selectedRoomId);
     }
   }, [liveTick]);
@@ -377,7 +423,13 @@ export function RoomsView({
 
   const handleCreateThread = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedRoomId || !newThreadTitle.trim()) return;
+    if (
+      !selectedRoomId ||
+      selectedRoomId === ENTITY_THREADS_ROOM_ID ||
+      !newThreadTitle.trim()
+    ) {
+      return;
+    }
     setCreatingThread(true);
     setError(null);
     try {
@@ -544,15 +596,38 @@ export function RoomsView({
                 </span>
               </div>
             ))}
+            <div className="mt-2 border-t border-zinc-800/70 pt-2">
+              <button
+                type="button"
+                onClick={() => setSelectedRoomId(ENTITY_THREADS_ROOM_ID)}
+                className={`flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left text-xs transition ${
+                  selectedRoomId === ENTITY_THREADS_ROOM_ID
+                    ? "bg-zinc-900 font-medium text-zinc-100"
+                    : "text-zinc-400 hover:bg-zinc-900/50 hover:text-zinc-200"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Layers className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                  <span className="truncate">Tasks &amp; Items</span>
+                </span>
+                {(unreadByRoomId[ENTITY_THREADS_ROOM_ID] ?? 0) > 0 && (
+                  <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] font-medium text-amber-300 tabular-nums">
+                    {unreadByRoomId[ENTITY_THREADS_ROOM_ID]}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
         </div>
 
         {/* Threads List */}
         <div className="flex min-h-0 flex-1 flex-col p-3">
           <div className="mb-2 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-            Threads
+            {selectedRoomId === ENTITY_THREADS_ROOM_ID
+              ? "Task & Item Chats"
+              : "Threads"}
           </div>
-          {selectedRoomId && (
+          {selectedRoomId && selectedRoomId !== ENTITY_THREADS_ROOM_ID && (
             <form onSubmit={handleCreateThread} className="mb-2 flex gap-1.5">
               <input
                 type="text"

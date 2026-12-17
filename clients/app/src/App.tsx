@@ -50,7 +50,11 @@ import { OverviewView } from "./components/OverviewView";
 import { PairDeviceModal } from "./components/PairDeviceModal";
 import { PartyDrawer } from "./components/PartyDrawer";
 import { QuickJumpModal } from "./components/QuickJumpModal";
-import { RoomsView } from "./components/RoomsView";
+import {
+  ENTITY_THREADS_ROOM_ID,
+  ENTITY_THREADS_ROOM_SLUG,
+  RoomsView,
+} from "./components/RoomsView";
 import { ServerSwitcher } from "./components/ServerSwitcher";
 import { SettingsView } from "./components/SettingsView";
 import { TimelineView } from "./components/TimelineView";
@@ -568,10 +572,11 @@ export function App() {
     const counts: Record<string, number> = {};
     for (const item of unreadRoomItems) {
       const rid =
-        typeof item.payload?.room_id === "string" ? item.payload.room_id : null;
-      if (rid) {
-        counts[rid] = (counts[rid] ?? 0) + 1;
-      }
+        typeof item.payload?.room_id === "string" &&
+        item.payload.room_id.length > 0
+          ? item.payload.room_id
+          : ENTITY_THREADS_ROOM_ID;
+      counts[rid] = (counts[rid] ?? 0) + 1;
     }
     return counts;
   }, [unreadRoomItems]);
@@ -634,6 +639,7 @@ export function App() {
         "task",
         task.id,
       );
+      setFocusRoomSlug(ENTITY_THREADS_ROOM_SLUG);
       setFocusThreadId(th.id);
       setActiveTab("rooms");
     } catch {
