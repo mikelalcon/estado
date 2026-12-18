@@ -316,6 +316,14 @@ enum Cmd {
     },
     /// Reply inline to an existing room or entity thread (`thr_...`).
     Reply { thread_id: String, text: String },
+    /// Show recent message history in a room or entity thread (`thr_...`).
+    Thread {
+        thread_id: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Full-text FTS5 search across Epics, Tasks, Questions, Decisions, Capsules & Messages.
     Search {
         query: String,
@@ -2353,6 +2361,98 @@ fn run(cli: Cli) -> CliResult<()> {
             )?;
             let msg_id = msg_val["id"].as_str().unwrap_or("msg");
             println!("{msg_id} replied in {tid}");
+            Ok(())
+        }
+
+        Cmd::Thread {
+            thread_id,
+            limit,
+            json: json_out,
+        } => {
+            let resolved = resolve_project(&opts)?;
+            let auth = acquire_read_auth(&resolved, &opts)?;
+            let tid = thread_id.trim();
+            let val = api_request(
+                &resolved,
+                "GET",
+                &format!(
+                    "/v1/projects/{}/threads/{tid}/messages",
+                    resolved.project_id
+                ),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            )?;
+            let mut msgs: Vec<estado_core::domain::Message> =
+                serde_json::from_value(val).map_err(|e| CliError::msg(e.to_string()))?;
+            msgs.retain(|m| m.deleted_at_ms.is_none());
+            if limit > 0 && msgs.len() > limit {
+                let start = msgs.len() - limit;
+                msgs = msgs.split_off(start);
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&msgs)
+                        .map_err(|e| CliError::msg(e.to_string()))?
+                );
+                return Ok(());
+            }
+            if msgs.is_empty() {
+                println!("No messages in {tid}");
+                return Ok(());
+            }
+            // Best-effort principal_id -> @handle resolution from project members & agents.
+            let mut handles: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            if let Ok(agents_val) = api_request(
+                &resolved,
+                "GET",
+                &format!("/v1/projects/{}/agents", resolved.project_id),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            ) && let Some(arr) = agents_val.as_array()
+            {
+                for a in arr {
+                    if let (Some(pid), Some(h)) = (a["principal_id"].as_str(), a["handle"].as_str())
+                    {
+                        handles.insert(pid.to_string(), h.to_string());
+                    }
+                }
+            }
+            if let Ok(members_val) = api_request(
+                &resolved,
+                "GET",
+                &format!("/v1/projects/{}/members", resolved.project_id),
+                &auth.token,
+                None,
+                None,
+                auth.session_path.as_deref(),
+            ) && let Some(arr) = members_val.as_array()
+            {
+                for m in arr {
+                    if let (Some(pid), Some(h)) = (m["principal_id"].as_str(), m["handle"].as_str())
+                    {
+                        handles.insert(pid.to_string(), h.to_string());
+                    }
+                }
+            }
+            for m in &msgs {
+                let author = m
+                    .author_principal_id
+                    .as_ref()
+                    .map(|p| {
+                        handles
+                            .get(&p.0)
+                            .map(|h| format!("@{h}"))
+                            .unwrap_or_else(|| p.0.clone())
+                    })
+                    .unwrap_or_else(|| "system".to_string());
+                println!("#{:<3} {}: {}", m.seq_in_thread, author, m.body);
+            }
             Ok(())
         }
 

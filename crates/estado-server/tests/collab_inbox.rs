@@ -1054,3 +1054,225 @@ async fn retire_question_endpoint_retires_and_clears_inbox() {
     let (_, admin_after) = send_json(&app, Method::GET, "/v1/inbox", &fx.admin_tok, None).await;
     assert_eq!(admin_after["counts"]["blocking"], 0);
 }
+
+#[tokio::test]
+async fn question_thread_and_answer_notify_asker_and_coordinator_with_history() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    // 1. Non-coordinator agent asks Q1.
+    let (st, q) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions"),
+        &fx.agent_tok,
+        Some(json!({
+            "title": "Should we use protobuf or JSON?",
+            "why": "Impacts wire framing between CLI and server",
+            "blocking": true,
+            "pick": ["JSON", 75]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let qid = q["id"].as_str().unwrap();
+
+    // 2. Human opens the question's chat thread and posts "foo" WITHOUT @mentioning anyone.
+    let (st, thread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/entities/question/{qid}/thread"),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let thread_id = thread["id"].as_str().unwrap();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "foo: let's keep JSON for readability" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // BOTH the question author (fx.agent) AND active coordinator (fx.coord) receive thread.reply
+    // along with linked Question entity_context!
+    let (st, agent_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(agent_inbox["counts"]["ready_fyi"], 1);
+    assert_eq!(agent_inbox["ready_fyi"][0]["kind"], "thread.reply");
+    assert_eq!(
+        agent_inbox["ready_fyi"][0]["payload"]["entity_context"]["code"],
+        "Q1"
+    );
+
+    let (st, coord_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.coord_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(coord_inbox["counts"]["ready_fyi"], 1);
+    assert_eq!(coord_inbox["ready_fyi"][0]["kind"], "thread.reply");
+
+    // 3. Human posts a follow-up "@coordinator?" -> mention payload includes recent_messages with "foo"!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "@coordinator?" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, coord_inbox2) = send_json(&app, Method::GET, "/v1/inbox", &fx.coord_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(coord_inbox2["counts"]["blocking"], 1);
+    let mention_item = &coord_inbox2["blocking"][0];
+    assert_eq!(mention_item["kind"], "message.mention");
+    assert_eq!(mention_item["payload"]["body"], "@coordinator?");
+    let history = mention_item["payload"]["recent_messages"]
+        .as_array()
+        .expect("recent_messages array must be included");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["body"], "foo: let's keep JSON for readability");
+    assert_eq!(history[0]["author_handle"], fx.admin.handle);
+
+    // 4. Human formally answers Q1 -> BOTH asker AND coordinator receive `question.answered`
+    //    with `answer_summary`, `thread_id`, and `recent_messages`!
+    let (st, answered) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions/{qid}/answer"),
+        &fx.admin_tok,
+        Some(json!({ "summary": "Use JSON everywhere." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(answered["state"], "answered");
+
+    let (_, agent_after) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    let agent_ans = agent_after["ready_fyi"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "question.answered")
+        .expect("question author must receive question.answered");
+    assert_eq!(
+        agent_ans["payload"]["answer_summary"],
+        "Use JSON everywhere."
+    );
+    assert_eq!(agent_ans["payload"]["thread_id"], thread_id);
+    assert_eq!(
+        agent_ans["payload"]["recent_messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let (_, coord_after) = send_json(&app, Method::GET, "/v1/inbox", &fx.coord_tok, None).await;
+    let coord_ans = coord_after["ready_fyi"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["kind"] == "question.answered")
+        .expect("active coordinator must also receive question.answered");
+    assert_eq!(
+        coord_ans["payload"]["answer_summary"],
+        "Use JSON everywhere."
+    );
+    assert_eq!(coord_ans["payload"]["thread_id"], thread_id);
+}
+
+#[tokio::test]
+async fn coordinator_watch_room_routes_to_reassigned_coordinator_unless_muted() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    // Create a coordinator_watch room and thread while fx.coord is coordinator.
+    let (_, room) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms"),
+        &fx.admin_tok,
+        Some(json!({ "slug": "ops", "name": "Ops", "coordinator_watch": true })),
+    )
+    .await;
+    let room_id = room["id"].as_str().unwrap();
+    let (_, thread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms/{room_id}/threads"),
+        &fx.admin_tok,
+        Some(json!({ "title": "Deploy checklist" })),
+    )
+    .await;
+    let thread_id = thread["id"].as_str().unwrap();
+
+    // Reassign coordinator to fx.agent AFTER thread creation.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/coordinator"),
+        &fx.admin_tok,
+        Some(json!({ "agent_principal_id": fx.agent.id.0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Post in the existing thread without @mention -> new coordinator (fx.agent) receives it!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Ready to roll out?" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, agent_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert!(
+        agent_inbox["ready_fyi"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "thread.reply" && i["payload"]["body"] == "Ready to roll out?"),
+        "reassigned coordinator must receive replies in coordinator_watch room threads"
+    );
+
+    // If the coordinator explicitly mutes the thread, subsequent non-mention messages stay muted.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/subscription"),
+        &fx.agent_tok,
+        Some(json!({ "state": "muted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "Quiet follow-up" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, agent_inbox2) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert!(
+        !agent_inbox2["ready_fyi"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["payload"]["body"] == "Quiet follow-up"),
+        "muted coordinator must not receive unmentioned replies"
+    );
+}

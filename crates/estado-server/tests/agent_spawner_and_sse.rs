@@ -896,8 +896,20 @@ async fn sse_server_shutdown_event_and_undelivered_only_prevents_duplicates() {
         .expect("valid frame");
     let txt2 = String::from_utf8(frame2.into_data().unwrap().to_vec()).unwrap();
     assert!(txt2.contains("event: inbox_item"));
-    assert!(txt2.contains("Second ping @agy-owl"));
-    assert!(!txt2.contains("First ping @agy-owl"));
+    let data_line = txt2
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("SSE frame must include data: line");
+    let item2: Value = serde_json::from_str(data_line).expect("valid inbox_item JSON");
+    assert_eq!(item2["payload"]["body"], "Second ping @agy-owl");
+    assert_eq!(
+        item2["payload"]["recent_messages"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|m| m["body"].as_str()),
+        Some("First ping @agy-owl"),
+        "second mention carries prior thread context in recent_messages"
+    );
 }
 
 #[tokio::test]

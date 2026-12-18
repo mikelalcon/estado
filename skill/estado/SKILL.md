@@ -66,6 +66,7 @@ estado retire <Q#> ["<reason>"]                            retire an obsolete op
 estado stall <code> "<reason|Q#>"                          mark task STALLED on a blocker or open question Q#
 estado decide "<title>" [--question <Q#>] [--task <code>] [--body "<why>"] [--alt "<opt: why not>"]
 estado reply <thread_id> "<text>"                          reply inline to an existing room/entity thread (`thr_...`)
+estado thread <thread_id> [--limit 30]                     read recent message history in a thread (`thr_...`)
 estado msg <room> "<text>" [--thread <thr_id>]             post a message to a room thread (reuses matching title)
 estado search "<query>"                                    full-text FTS5 search across project entities
 estado resume <code>                                       print a task's Context Capsule brief for fresh-context handoff
@@ -84,7 +85,7 @@ estado wait
 ```
 - Run in the background (Antigravity: `run_command` with `WaitMsBeforeAsync: 500`, without `IsDaemon`; Claude Code: Bash `run_in_background`).
 - Connects over SSE (`/v1/projects/{id}/agents/me/stream?undelivered_only=true`) so the server automatically maintains your `listening` presence.
-- Exits `0` and prints the wakeup payload (including the exact `Reply with: estado reply <thread_id> "<your reply>"` command for room/thread messages). Always reply inline in that exact thread using `estado reply`, then start `estado wait` again.
+- Exits `0` and prints the wakeup payload (including recent thread history, linked Question/Task context, and the exact `Reply with: estado reply <thread_id> "<your reply>"` command). Always read the included thread history (or run `estado thread <thread_id>` for older messages), reply inline in that exact thread using `estado reply`, then start `estado wait` again.
 - Automatically reconnects with jittered backoff (`250ms..10s`) on `server_shutdown` or transient network blips.
 - Exits **`41`** and clears the local session file if your credential was revoked — stop retrying and notify the user (or re-join if appropriate).
 - For timer/cron loops (e.g. Claude `/loop 5m`), use `estado wait --once` so idle polls cost zero tokens.

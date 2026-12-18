@@ -390,8 +390,8 @@ pub fn cmd_join(opts: &GlobalOpts, args: JoinArgs) -> CliResult<()> {
             let pending = collect_inbox_items(&inbox_resp);
             if !pending.is_empty() {
                 println!("Pending inbox ({}):", pending.len());
-                for item in pending {
-                    println!("  {}", format_inbox_item_line(item, &proj_flag, &as_flag));
+                for line in format_inbox_items_batch(&pending, &proj_flag, &as_flag) {
+                    println!("  {line}");
                 }
             }
         }
@@ -587,7 +587,82 @@ fn collect_inbox_items(resp: &Value) -> Vec<&Value> {
     items
 }
 
-fn format_inbox_item_line(item: &Value, project_flag: &str, as_flag: &str) -> String {
+fn format_entity_context_line(item: &Value) -> Option<String> {
+    let ctx = item.pointer("/payload/entity_context")?;
+    if ctx.is_null() {
+        return None;
+    }
+    let kind = ctx["kind"].as_str()?;
+    let code = ctx["code"].as_str().unwrap_or("");
+    let title = ctx["title"].as_str().unwrap_or("");
+    match kind {
+        "question" => {
+            let state = ctx["state"].as_str().unwrap_or("open");
+            let mut line = format!("  Context: {code} ({state}): \"{title}\"");
+            if let Some(ans) = ctx["answer_summary"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                line.push_str(&format!(" — Answer: {ans}"));
+            } else if let Some(why) = ctx["why"].as_str().filter(|s| !s.trim().is_empty()) {
+                line.push_str(&format!(" — Why: {why}"));
+            }
+            Some(line)
+        }
+        "task" => {
+            let status = ctx["status"].as_str().unwrap_or("");
+            let mut line = format!("  Context: Task #{code} ({status}): \"{title}\"");
+            if let Some(msg) = ctx["status_msg"].as_str().filter(|s| !s.trim().is_empty()) {
+                line.push_str(&format!(" — Status: {msg}"));
+            }
+            Some(line)
+        }
+        "decision" => {
+            let status = ctx["status"].as_str().unwrap_or("");
+            Some(format!("  Context: {code} ({status}): \"{title}\""))
+        }
+        _ => None,
+    }
+}
+
+fn format_recent_messages_block(
+    item: &Value,
+    skip_ids: &std::collections::HashSet<&str>,
+) -> Option<String> {
+    let arr = item
+        .pointer("/payload/recent_messages")
+        .and_then(Value::as_array)?;
+    let mut lines: Vec<String> = Vec::new();
+    for msg in arr {
+        if let Some(mid) = msg["message_id"].as_str()
+            && skip_ids.contains(mid)
+        {
+            continue;
+        }
+        let body = msg["body"].as_str().unwrap_or("").trim();
+        if body.is_empty() {
+            continue;
+        }
+        let author = msg["author_handle"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|h| format!("@{h}: "))
+            .unwrap_or_default();
+        lines.push(format!("    {author}{body}"));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!("  Recent thread history:\n{}", lines.join("\n")))
+}
+
+fn format_inbox_item_line_with_history(
+    item: &Value,
+    project_flag: &str,
+    as_flag: &str,
+    include_history: bool,
+    batch_msg_ids: &std::collections::HashSet<&str>,
+) -> String {
     let tier = item["tier"].as_str().unwrap_or("fyi");
     let kind = item["kind"].as_str().unwrap_or("event");
     let id = item["id"].as_str().unwrap_or("");
@@ -655,13 +730,45 @@ fn format_inbox_item_line(item: &Value, project_flag: &str, as_flag: &str) -> St
                 .unwrap_or_default();
             return format!("[{tier}] {kind} ({id}): Coordinator role handed off{new_h}.{note}");
         }
+        "question.answered" => {
+            let code = item
+                .pointer("/payload/code")
+                .and_then(Value::as_str)
+                .unwrap_or("Q?");
+            let title = item
+                .pointer("/payload/title")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let answer = item
+                .pointer("/payload/answer_summary")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let by = item
+                .pointer("/payload/answered_by_handle")
+                .and_then(Value::as_str)
+                .map(|h| format!(" by @{h}"))
+                .unwrap_or_default();
+            let mut out =
+                format!("[{tier}] {kind} {code} \"{title}\" ({id}):\n  Answer{by}: {answer}");
+            if include_history && let Some(hist) = format_recent_messages_block(item, batch_msg_ids)
+            {
+                out.push('\n');
+                out.push_str(&hist);
+            }
+            if let Some(tid) = thread_id {
+                out.push_str(&format!(
+                    "\n  Reply with: estado{project_flag}{as_flag} reply {tid} \"<your reply>\""
+                ));
+            }
+            return out;
+        }
         _ => {}
     }
 
     let summary = item
         .pointer("/payload/body")
-        .or_else(|| item.pointer("/payload/title"))
         .or_else(|| item.pointer("/payload/answer_summary"))
+        .or_else(|| item.pointer("/payload/title"))
         .or_else(|| item.pointer("/payload/summary"))
         .and_then(Value::as_str)
         .unwrap_or("");
@@ -683,9 +790,21 @@ fn format_inbox_item_line(item: &Value, project_flag: &str, as_flag: &str) -> St
             .and_then(Value::as_str)
             .map(|h| format!("@{h}: "))
             .unwrap_or_default();
-        return format!(
-            "[{tier}] {kind}{room}{title} (thread={tid}, {id}):\n  {author}{summary}\n  Reply with: estado{project_flag}{as_flag} reply {tid} \"<your reply>\""
-        );
+        let mut out = format!("[{tier}] {kind}{room}{title} (thread={tid}, {id}):");
+        if include_history {
+            if let Some(ctx) = format_entity_context_line(item) {
+                out.push('\n');
+                out.push_str(&ctx);
+            }
+            if let Some(hist) = format_recent_messages_block(item, batch_msg_ids) {
+                out.push('\n');
+                out.push_str(&hist);
+            }
+        }
+        out.push_str(&format!(
+            "\n  {author}{summary}\n  Reply with: estado{project_flag}{as_flag} reply {tid} \"<your reply>\"\n  Full history: estado{project_flag}{as_flag} thread {tid}"
+        ));
+        return out;
     }
 
     if summary.is_empty() {
@@ -693,6 +812,46 @@ fn format_inbox_item_line(item: &Value, project_flag: &str, as_flag: &str) -> St
     } else {
         format!("[{tier}] {kind} ({id}): {summary}")
     }
+}
+
+#[cfg(test)]
+fn format_inbox_item_line(item: &Value, project_flag: &str, as_flag: &str) -> String {
+    let empty = std::collections::HashSet::new();
+    format_inbox_item_line_with_history(item, project_flag, as_flag, true, &empty)
+}
+
+fn format_inbox_items_batch(items: &[&Value], project_flag: &str, as_flag: &str) -> Vec<String> {
+    let batch_msg_ids: std::collections::HashSet<&str> = items
+        .iter()
+        .filter_map(|i| {
+            i.pointer("/payload/message_id")
+                .or_else(|| i.get("message_id"))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    let mut seen_history_threads: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    items
+        .iter()
+        .map(|item| {
+            let tid = item
+                .pointer("/payload/thread_id")
+                .or_else(|| item.get("thread_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let include_history = match tid {
+                Some(t) => seen_history_threads.insert(t.to_string()),
+                None => true,
+            };
+            format_inbox_item_line_with_history(
+                item,
+                project_flag,
+                as_flag,
+                include_history,
+                &batch_msg_ids,
+            )
+        })
+        .collect()
 }
 
 fn emit_wait_items(
@@ -710,8 +869,9 @@ fn emit_wait_items(
         .map_err(|e| CliError::msg(e.to_string()))?;
         println!("{out}");
     } else {
-        for item in items {
-            println!("{}", format_inbox_item_line(item, project_flag, as_flag));
+        let refs: Vec<&Value> = items.iter().collect();
+        for line in format_inbox_items_batch(&refs, project_flag, as_flag) {
+            println!("{line}");
         }
     }
     Ok(())
@@ -809,8 +969,8 @@ pub fn cmd_wait(
         if items.is_empty() {
             println!("No pending inbox items");
         } else {
-            for item in items {
-                println!("{}", format_inbox_item_line(item, &project_flag, &as_flag));
+            for line in format_inbox_items_batch(&items, &project_flag, &as_flag) {
+                println!("{line}");
             }
         }
         return Ok(());
@@ -1131,5 +1291,81 @@ mod tests {
         let tline = format_inbox_item_line(&takeover, "", "");
         assert!(tline.contains("promoted to project coordinator"));
         assert!(tline.contains("Take over triage"));
+    }
+
+    #[test]
+    fn formats_question_answered_and_thread_history_on_wakeup() {
+        let answered = json!({
+            "id": "inb_ans",
+            "tier": "ready_fyi",
+            "kind": "question.answered",
+            "thread_id": "thr_q11",
+            "payload": {
+                "code": "Q11",
+                "title": "Should we use protobuf or JSON?",
+                "answer_summary": "Use JSON everywhere.",
+                "answered_by_handle": "maya",
+                "thread_id": "thr_q11",
+                "recent_messages": [
+                    { "message_id": "m1", "author_handle": "maya", "body": "foo: let's keep JSON" }
+                ]
+            }
+        });
+        let ans_line = format_inbox_item_line(&answered, "", "");
+        assert!(ans_line.contains("Q11"));
+        assert!(ans_line.contains("Answer by @maya: Use JSON everywhere."));
+        assert!(ans_line.contains("foo: let's keep JSON"));
+        assert!(ans_line.contains("estado reply thr_q11"));
+
+        let mention = json!({
+            "id": "inb_m2",
+            "tier": "blocking",
+            "kind": "message.mention",
+            "thread_id": "thr_q11",
+            "payload": {
+                "thread_id": "thr_q11",
+                "thread_title": "Q11: Should we use protobuf or JSON?",
+                "message_id": "m2",
+                "author_handle": "maya",
+                "body": "@coordinator?",
+                "entity_context": {
+                    "kind": "question",
+                    "code": "Q11",
+                    "title": "Should we use protobuf or JSON?",
+                    "state": "open",
+                    "why": "Impacts wire framing"
+                },
+                "recent_messages": [
+                    { "message_id": "m1", "author_handle": "maya", "body": "foo: let's keep JSON" }
+                ]
+            }
+        });
+        let mline = format_inbox_item_line(&mention, "", "");
+        assert!(mline.contains("Context: Q11 (open)"));
+        assert!(mline.contains("Recent thread history:"));
+        assert!(mline.contains("@maya: foo: let's keep JSON"));
+        assert!(mline.contains("@maya: @coordinator?"));
+        assert!(mline.contains("Full history: estado thread thr_q11"));
+
+        // Burst batch deduplicates history for the same thread and omits messages already in the batch.
+        let reply1 = json!({
+            "id": "inb_m1",
+            "tier": "ready_fyi",
+            "kind": "thread.reply",
+            "thread_id": "thr_q11",
+            "payload": {
+                "thread_id": "thr_q11",
+                "message_id": "m1",
+                "author_handle": "maya",
+                "body": "foo: let's keep JSON",
+                "recent_messages": [
+                    { "message_id": "m0", "author_handle": "agent", "body": "earlier context" }
+                ]
+            }
+        });
+        let batch = format_inbox_items_batch(&[&reply1, &mention], "", "");
+        assert_eq!(batch.len(), 2);
+        assert!(batch[0].contains("earlier context"));
+        assert!(!batch[1].contains("Recent thread history:"));
     }
 }

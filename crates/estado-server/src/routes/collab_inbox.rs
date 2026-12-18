@@ -307,6 +307,106 @@ async fn create_room_thread(
     Ok((StatusCode::CREATED, Json(thread)))
 }
 
+const RECENT_THREAD_CONTEXT_LIMIT: usize = 10;
+const RECENT_MSG_BODY_MAX_CHARS: usize = 600;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn build_recent_messages_json(
+    store: &dyn estado_core::storage::Storage,
+    thread_id: &ThreadId,
+    exclude_message_id: Option<&MessageId>,
+    pid_to_handle: &mut HashMap<PrincipalId, String>,
+) -> Vec<serde_json::Value> {
+    let Ok(all_msgs) = store.list_messages(thread_id) else {
+        return Vec::new();
+    };
+    let filtered: Vec<&Message> = all_msgs
+        .iter()
+        .filter(|m| m.deleted_at_ms.is_none() && exclude_message_id != Some(&m.id))
+        .collect();
+    let start = filtered.len().saturating_sub(RECENT_THREAD_CONTEXT_LIMIT);
+    filtered[start..]
+        .iter()
+        .map(|m| {
+            let author_handle = m.author_principal_id.as_ref().map(|pid| {
+                if let Some(h) = pid_to_handle.get(pid) {
+                    return h.clone();
+                }
+                let resolved = store
+                    .get_principal(pid)
+                    .map(|p| p.handle)
+                    .unwrap_or_else(|_| pid.0.clone());
+                pid_to_handle.insert(pid.clone(), resolved.clone());
+                resolved
+            });
+            json!({
+                "message_id": m.id.0,
+                "seq_in_thread": m.seq_in_thread,
+                "author_handle": author_handle,
+                "body": truncate_chars(&m.body, RECENT_MSG_BODY_MAX_CHARS),
+                "created_at_ms": m.created_at_ms,
+            })
+        })
+        .collect()
+}
+
+fn build_entity_context_json(
+    store: &dyn estado_core::storage::Storage,
+    project_id: &ProjectId,
+    entity_kind: Option<EntityKind>,
+    entity_id: Option<&str>,
+) -> Option<serde_json::Value> {
+    let (kind, id) = (entity_kind?, entity_id?);
+    match kind {
+        EntityKind::Question => store
+            .get_question(&QuestionId(id.to_string()))
+            .ok()
+            .map(|q| {
+                json!({
+                    "kind": "question",
+                    "code": q.code(),
+                    "title": q.title,
+                    "why": truncate_chars(&q.why, 300),
+                    "state": q.state.as_str(),
+                    "current_pick": q.current_pick,
+                    "current_pick_sure": q.current_pick_sure,
+                    "answer_summary": q.answer_summary,
+                })
+            }),
+        EntityKind::Task => store.get_task(&TaskId(id.to_string())).ok().map(|t| {
+            json!({
+                "kind": "task",
+                "code": t.code,
+                "title": t.title,
+                "status": t.status.as_str(),
+                "status_msg": t.status_msg,
+            })
+        }),
+        EntityKind::Decision => store
+            .list_decisions(project_id)
+            .ok()
+            .and_then(|ds| ds.into_iter().find(|d| d.id.0 == id))
+            .map(|d| {
+                json!({
+                    "kind": "decision",
+                    "code": d.code(),
+                    "title": d.title,
+                    "status": d.status.as_str(),
+                })
+            }),
+        _ => None,
+    }
+}
+
 async fn ensure_entity_thread(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -326,6 +426,55 @@ async fn ensure_entity_thread(
                 SubscriptionState::Subscribed,
                 "authored".into(),
             )?;
+            let existing_subs: HashMap<PrincipalId, SubscriptionState> = store
+                .list_thread_subscriptions(&thread.id)?
+                .into_iter()
+                .map(|s| (s.principal_id, s.state))
+                .collect();
+
+            match kind {
+                EntityKind::Question => {
+                    if let Ok(q) = store.get_question(&QuestionId(entity_id.clone()))
+                        && let Some(asked_by) = q.asked_by
+                        && asked_by != actor.actor_principal_id
+                        && !existing_subs.contains_key(&asked_by)
+                    {
+                        let _ = store.set_thread_subscription(
+                            &thread.id,
+                            &asked_by,
+                            SubscriptionState::Subscribed,
+                            "question_author".into(),
+                        );
+                    }
+                    if let Some(coord) = store.get_project_coordinator(&pid)?
+                        && coord.active
+                        && coord.principal_id != actor.actor_principal_id
+                        && !existing_subs.contains_key(&coord.principal_id)
+                    {
+                        let _ = store.set_thread_subscription(
+                            &thread.id,
+                            &coord.principal_id,
+                            SubscriptionState::Subscribed,
+                            "coordinator_watch".into(),
+                        );
+                    }
+                }
+                EntityKind::Task => {
+                    if let Ok(task) = store.get_task(&TaskId(entity_id.clone()))
+                        && let Some(assignee) = task.assignee_principal_id
+                        && assignee != actor.actor_principal_id
+                        && !existing_subs.contains_key(&assignee)
+                    {
+                        let _ = store.set_thread_subscription(
+                            &thread.id,
+                            &assignee,
+                            SubscriptionState::Subscribed,
+                            "task_assignee".into(),
+                        );
+                    }
+                }
+                _ => {}
+            }
             Ok(thread)
         })
         .await?;
@@ -451,6 +600,7 @@ async fn post_message(
             let mut human_member_ids: Vec<PrincipalId> = Vec::new();
             let mut active_agent_ids: HashSet<PrincipalId> = HashSet::new();
             let mut handle_to_pid: HashMap<String, PrincipalId> = HashMap::new();
+            let mut pid_to_handle: HashMap<PrincipalId, String> = HashMap::new();
             let mut known_pids: HashMap<PrincipalId, PrincipalKind> = HashMap::new();
             let mut candidates: Vec<String> = Vec::new();
 
@@ -462,6 +612,7 @@ async fn post_message(
                     if p.kind == PrincipalKind::Human {
                         human_member_ids.push(p.id.clone());
                     }
+                    pid_to_handle.insert(p.id.clone(), p.handle.clone());
                     if handle_to_pid.insert(h.clone(), p.id.clone()).is_none() {
                         candidates.push(h);
                     }
@@ -471,6 +622,7 @@ async fn post_message(
             for ag in &active_agents {
                 let h = ag.handle.to_ascii_lowercase();
                 active_agent_ids.insert(ag.principal_id.clone());
+                pid_to_handle.insert(ag.principal_id.clone(), ag.handle.clone());
                 if handle_to_pid
                     .insert(h.clone(), ag.principal_id.clone())
                     .is_none()
@@ -550,10 +702,18 @@ async fn post_message(
             )?;
 
             // Thread-scoped inbox fanout:
-            // - Agents ONLY receive an inbox item if explicitly @mentioned OR actively Subscribed
-            //   to THIS exact thread_id (and not the author). Zero unsubscribed room firehose!
+            // - Agents ONLY receive an inbox item if explicitly @mentioned, actively Subscribed
+            //   to THIS exact thread_id, or the owner/coordinator of a Question/Task/coordinator_watch
+            //   thread (and not Muted, and not the author). Zero unsubscribed room firehose!
             // - Humans receive Blocking if directly @mentioned, or ReadyFyi if Subscribed to this thread.
             let subs = store.list_thread_subscriptions(&tid)?;
+            let sub_map: HashMap<PrincipalId, SubscriptionState> = subs
+                .iter()
+                .map(|s| (s.principal_id.clone(), s.state))
+                .collect();
+            let is_muted =
+                |pid: &PrincipalId| matches!(sub_map.get(pid), Some(SubscriptionState::Muted));
+
             let mut recipients: Vec<PrincipalId> = Vec::new();
             let mut recipient_seen: HashSet<PrincipalId> = HashSet::new();
 
@@ -570,6 +730,72 @@ async fn post_message(
                     recipients.push(sub.principal_id.clone());
                 }
             }
+
+            let room = thread.room_id.as_ref().and_then(|room_id| {
+                store
+                    .list_rooms(&pid)
+                    .ok()
+                    .and_then(|rs| rs.into_iter().find(|r| &r.id == room_id))
+            });
+            let room_slug = room.as_ref().map(|r| r.slug.clone());
+
+            // Auto-route Question thread replies to the question author AND active coordinator
+            // (unless explicitly muted), Task threads to their assignee, and coordinator_watch
+            // rooms to the current active coordinator (even if they joined/changed after creation).
+            let mut auto_include = |target: &PrincipalId, reason: &str| {
+                if target == &actor.actor_principal_id || is_muted(target) {
+                    return;
+                }
+                if !sub_map.contains_key(target) {
+                    let _ = store.set_thread_subscription(
+                        &tid,
+                        target,
+                        SubscriptionState::Subscribed,
+                        reason.into(),
+                    );
+                }
+                if recipient_seen.insert(target.clone()) {
+                    recipients.push(target.clone());
+                }
+            };
+
+            match (thread.entity_kind, thread.entity_id.as_deref()) {
+                (Some(EntityKind::Question), Some(eid)) => {
+                    if let Ok(q) = store.get_question(&QuestionId(eid.to_string()))
+                        && let Some(asked_by) = &q.asked_by
+                    {
+                        auto_include(asked_by, "question_author");
+                    }
+                    if let Some(coord) = &coordinator
+                        && coord.active
+                    {
+                        auto_include(&coord.principal_id, "coordinator_watch");
+                    }
+                }
+                (Some(EntityKind::Task), Some(eid)) => {
+                    if let Ok(task) = store.get_task(&TaskId(eid.to_string()))
+                        && let Some(assignee) = &task.assignee_principal_id
+                    {
+                        auto_include(assignee, "task_assignee");
+                    }
+                }
+                _ => {}
+            }
+            if room.as_ref().is_some_and(|r| r.coordinator_watch)
+                && let Some(coord) = &coordinator
+                && coord.active
+            {
+                auto_include(&coord.principal_id, "coordinator_watch");
+            }
+
+            let recent_messages =
+                build_recent_messages_json(store.as_ref(), &tid, Some(&msg.id), &mut pid_to_handle);
+            let entity_context = build_entity_context_json(
+                store.as_ref(),
+                &pid,
+                thread.entity_kind,
+                thread.entity_id.as_deref(),
+            );
 
             let mut notifications: Vec<(PrincipalId, String)> = Vec::new();
             for rid in recipients {
@@ -591,13 +817,6 @@ async fn post_message(
                     (InboxTier::ReadyFyi, "thread.reply")
                 };
 
-                let room_slug = thread.room_id.as_ref().and_then(|room_id| {
-                    store
-                        .list_rooms(&pid)
-                        .ok()
-                        .and_then(|rs| rs.into_iter().find(|r| &r.id == room_id).map(|r| r.slug))
-                });
-
                 let payload = json!({
                     "thread_id": tid.0,
                     "thread_title": thread.title,
@@ -609,6 +828,8 @@ async fn post_message(
                     "author_handle": author_handle,
                     "body": msg.body,
                     "mentioned": is_mentioned,
+                    "recent_messages": recent_messages,
+                    "entity_context": entity_context,
                 });
 
                 if let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
@@ -1001,32 +1222,67 @@ async fn answer_question(
                 }
             }
 
-            // Notify the asking principal (typically an agent) that the question was answered.
+            // Notify BOTH the asking principal and the active project coordinator (deduped)
+            // that the question was answered, along with any existing question thread history.
+            let mut answer_recipients: Vec<PrincipalId> = Vec::new();
+            let mut answer_seen: HashSet<PrincipalId> = HashSet::new();
             if let Some(asked_by) = &answered.asked_by
                 && asked_by != &actor.actor_principal_id
+                && answer_seen.insert(asked_by.clone())
             {
-                let payload = json!({
-                    "question_id": answered.id.0,
-                    "code": answered.code(),
-                    "num": answered.num,
-                    "title": answered.title,
-                    "answer_summary": answered.answer_summary,
-                    "answered_by": actor.actor_principal_id.0,
-                    "answered_by_handle": answered_by_handle,
+                answer_recipients.push(asked_by.clone());
+            }
+            if let Some(coord) = store.get_project_coordinator(&pid)?
+                && coord.active
+                && coord.principal_id != actor.actor_principal_id
+                && answer_seen.insert(coord.principal_id.clone())
+            {
+                answer_recipients.push(coord.principal_id);
+            }
+
+            if !answer_recipients.is_empty() {
+                let q_thread = store.list_threads(&pid, None).ok().and_then(|ts| {
+                    ts.into_iter().find(|t| {
+                        t.entity_kind == Some(EntityKind::Question)
+                            && t.entity_id.as_deref() == Some(answered.id.0.as_str())
+                    })
                 });
-                if let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
-                    project_id: pid.clone(),
-                    recipient_principal_id: asked_by.clone(),
-                    tier: InboxTier::ReadyFyi,
-                    kind: "question.answered".into(),
-                    entity_kind: Some(EntityKind::Question),
-                    entity_id: Some(answered.id.0.clone()),
-                    thread_id: None,
-                    message_id: None,
-                    payload,
-                    dedupe_key: Some(format!("q_answered:{}", answered.id.0)),
-                })? {
-                    notifications.push((asked_by.clone(), item.id));
+                let mut pid_to_handle: HashMap<PrincipalId, String> = HashMap::new();
+                let recent_messages = q_thread
+                    .as_ref()
+                    .map(|t| {
+                        build_recent_messages_json(store.as_ref(), &t.id, None, &mut pid_to_handle)
+                    })
+                    .unwrap_or_default();
+                let q_thread_id = q_thread.as_ref().map(|t| t.id.clone());
+
+                for recipient in answer_recipients {
+                    let payload = json!({
+                        "question_id": answered.id.0,
+                        "code": answered.code(),
+                        "num": answered.num,
+                        "title": answered.title,
+                        "why": truncate_chars(&answered.why, 300),
+                        "answer_summary": answered.answer_summary,
+                        "answered_by": actor.actor_principal_id.0,
+                        "answered_by_handle": answered_by_handle,
+                        "thread_id": q_thread_id.as_ref().map(|t| t.0.as_str()),
+                        "recent_messages": recent_messages,
+                    });
+                    if let Some(item) = store.enqueue_inbox_item(EnqueueInboxInput {
+                        project_id: pid.clone(),
+                        recipient_principal_id: recipient.clone(),
+                        tier: InboxTier::ReadyFyi,
+                        kind: "question.answered".into(),
+                        entity_kind: Some(EntityKind::Question),
+                        entity_id: Some(answered.id.0.clone()),
+                        thread_id: q_thread_id.clone(),
+                        message_id: None,
+                        payload,
+                        dedupe_key: Some(format!("q_answered:{}", answered.id.0)),
+                    })? {
+                        notifications.push((recipient, item.id));
+                    }
                 }
             }
 
