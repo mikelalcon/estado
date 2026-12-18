@@ -326,18 +326,20 @@ const HELP_LEFT: &[HelpSection] = &[
         "NAVIGATION",
         &[
             ("1-7", "switch view"),
-            ("→ l Enter", "focus the details / chat pane"),
-            ("← h Esc", "back: details → list → projects"),
+            ("← → h l", "move one column (pane)"),
+            ("Enter", "open: details / room / thread"),
+            ("Esc", "back one column"),
             ("j/k ↑/↓", "move in the focused pane"),
             ("g / G", "first / last (start / end)"),
             ("PgUp/PgDn", "scroll details or chat by page"),
-            ("Tab", "inspector tab / inbox category / room"),
-            ("Shift+Tab", "previous view"),
+            ("Tab", "next inspector tab / inbox category /"),
+            ("", "Rooms column / view"),
+            ("Shift+Tab", "the same, backwards"),
             ("[ / ]", "focus projects / back to view"),
             ("b", "toggle sidebar"),
             ("S", "switch server"),
             ("Ctrl+K  /", "quick jump"),
-            ("a", "toggle all / open items"),
+            ("A", "toggle all / open items"),
             ("r", "refresh now"),
             ("q  Ctrl+C", "quit"),
         ],
@@ -371,6 +373,18 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("y", "accept pick / acknowledge item"),
             ("P", "pause / unpause project"),
             ("L", "human login (RAM-only)"),
+        ],
+    ),
+    (
+        "ROOMS",
+        &[
+            ("← →", "Rooms · Threads · Messages"),
+            ("↑ ↓", "change room / thread, scroll chat"),
+            ("Enter", "open room → thread → reply box"),
+            ("Esc", "back one column (reply box first)"),
+            ("n", "new thread in the selected room"),
+            ("N", "new room"),
+            ("c", "reply to the open thread"),
         ],
     ),
     (
@@ -559,7 +573,8 @@ fn composer_input_label(kind: &ComposerKind) -> &'static str {
     match kind {
         ComposerKind::RoomReply { .. } | ComposerKind::EntityReply { .. } => " Message ",
         ComposerKind::AnswerQuestion { .. } => " Answer ",
-        ComposerKind::NewTask => " Title ",
+        ComposerKind::NewTask | ComposerKind::NewThread { .. } => " Title ",
+        ComposerKind::NewRoom => " Name ",
         ComposerKind::StallTask { .. } | ComposerKind::PauseProject => " Reason ",
     }
 }
@@ -584,7 +599,7 @@ fn render_composer(
 
     let send_label = match kind {
         ComposerKind::PauseProject => "pause",
-        ComposerKind::NewTask => "create",
+        ComposerKind::NewTask | ComposerKind::NewThread { .. } | ComposerKind::NewRoom => "create",
         ComposerKind::AnswerQuestion { .. } => "answer",
         ComposerKind::StallTask { .. } => "stall",
         _ => "send",
@@ -1001,6 +1016,67 @@ mod tests {
         assert!(s.contains("Implement deterministic handles now?"));
         assert!(s.contains("Yes, ship it"));
         assert!(s.contains("Needs a human session"));
+    }
+
+    /// #164: new thread / new room composers; #159 + #164: help lists the Rooms chat keys.
+    #[test]
+    fn room_and_thread_composers_and_help_list_the_rooms_keys() {
+        let mut app = app();
+        app.overlay = OverlayState::Composer {
+            kind: ComposerKind::NewThread {
+                room_id: "rm_general".into(),
+                room_label: "#general".into(),
+            },
+            input: String::new(),
+            priority: 0,
+            hint: "Starts a thread in #general; you type its first message next.".into(),
+        };
+        let s = screen(&draw(&mut app, 120, 34));
+        for needle in [
+            "New Thread in #general",
+            "Thread title",
+            "first message next",
+            "Enter create",
+        ] {
+            assert!(
+                s.contains(needle),
+                "new-thread composer missing {needle}:\n{s}"
+            );
+        }
+        assert!(!s.contains("Needs a human session"));
+
+        app.overlay = OverlayState::Composer {
+            kind: ComposerKind::NewRoom,
+            input: "Release Planning".into(),
+            priority: 0,
+            hint: "Slug: #release-planning".into(),
+        };
+        let s = screen(&draw(&mut app, 120, 34));
+        for needle in [
+            "Create Room",
+            "Name",
+            "Release Planning",
+            "Slug: #release-planning",
+            "Enter create",
+        ] {
+            assert!(
+                s.contains(needle),
+                "new-room composer missing {needle}:\n{s}"
+            );
+        }
+
+        app.overlay = OverlayState::Help;
+        let s = screen(&draw(&mut app, 140, 46));
+        for needle in [
+            "ROOMS",
+            "new thread",
+            "new room",
+            "back one column",
+            "Shift+Tab",
+            "toggle all",
+        ] {
+            assert!(s.contains(needle), "help missing {needle}:\n{s}");
+        }
     }
 
     #[test]

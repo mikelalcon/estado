@@ -4,6 +4,7 @@
 //! inside the TUI engine for the lifetime of the `estado tui` process and are NEVER
 //! written to disk.
 
+use super::state::CreatedEntity;
 use crate::session::{
     CliError, CliResult, hostname_hint, new_idempotency_key, try_open_browser, url_encode_query,
 };
@@ -51,6 +52,39 @@ pub enum TuiAction {
         paused: bool,
         reason: Option<String>,
     },
+    /// `POST /v1/projects/{pid}/rooms` with `{slug, name}` (web `createRoom`, #164).
+    CreateRoom {
+        name: String,
+        slug: String,
+    },
+    /// `POST /v1/projects/{pid}/rooms/{room_id}/threads` with `{title}` (#164).
+    CreateThread {
+        room_id: String,
+        title: String,
+    },
+}
+
+/// What a successful action reports back: a status line, plus the id of anything it created
+/// so the UI can select it once the next snapshot has it (#164).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionOutcome {
+    pub message: String,
+    pub created: Option<CreatedEntity>,
+}
+
+impl From<String> for ActionOutcome {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            created: None,
+        }
+    }
+}
+
+impl From<&str> for ActionOutcome {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
 }
 
 impl TuiAction {
@@ -74,6 +108,8 @@ impl TuiAction {
             Self::TransitionTask { .. } => "update task".into(),
             Self::CompleteTask { .. } => "complete task".into(),
             Self::AckInboxItem { .. } => "ack inbox item".into(),
+            Self::CreateRoom { .. } => "create room".into(),
+            Self::CreateThread { .. } => "create thread".into(),
         }
     }
 }
@@ -86,7 +122,7 @@ pub fn execute_action(
     project_id: &str,
     token: &str,
     action: &TuiAction,
-) -> CliResult<String> {
+) -> CliResult<ActionOutcome> {
     let idem = new_idempotency_key();
     match action {
         TuiAction::PostThreadMessage { thread_id, body } => {
@@ -140,7 +176,7 @@ pub fn execute_action(
                 Some(&idem),
             )?;
             let code = task["code"].as_str().unwrap_or("?");
-            Ok(format!("Created task #{code}"))
+            Ok(format!("Created task #{code}").into())
         }
         TuiAction::TransitionTask {
             task_id,
@@ -159,7 +195,7 @@ pub fn execute_action(
                 Some(&idem),
             )?;
             let code = task["code"].as_str().unwrap_or("?");
-            Ok(format!("Task #{code} -> {}", status.as_str()))
+            Ok(format!("Task #{code} -> {}", status.as_str()).into())
         }
         TuiAction::CompleteTask { task_id, msg } => {
             let mut payload = json!({ "force": false });
@@ -174,7 +210,7 @@ pub fn execute_action(
                 Some(&idem),
             )?;
             let code = task["code"].as_str().unwrap_or("?");
-            Ok(format!("Task #{code} marked DONE"))
+            Ok(format!("Task #{code} marked DONE").into())
         }
         TuiAction::AnswerQuestion {
             question_id,
@@ -188,7 +224,7 @@ pub fn execute_action(
                 Some(&json!({ "summary": summary })),
                 Some(&idem),
             )?;
-            Ok(format!("Answered {code}"))
+            Ok(format!("Answered {code}").into())
         }
         TuiAction::AckInboxItem { item_id } => {
             client.request_json(
@@ -212,6 +248,50 @@ pub fn execute_action(
                 "Project paused".into()
             } else {
                 "Project resumed".into()
+            })
+        }
+        // No Idempotency-Key on creates: the server doesn't dedupe these routes, so a client
+        // retry after a lost response would create a duplicate room / thread.
+        TuiAction::CreateRoom { name, slug } => {
+            let (_, room) = client.request_json(
+                "POST",
+                &format!("/v1/projects/{project_id}/rooms"),
+                Some(token),
+                Some(&json!({ "slug": slug, "name": name })),
+                None,
+            )?;
+            let room_id = room["id"]
+                .as_str()
+                .ok_or_else(|| CliError::msg("create room response missing id"))?
+                .to_string();
+            let shown = room["slug"].as_str().unwrap_or(slug);
+            Ok(ActionOutcome {
+                message: format!("Created room #{shown}"),
+                created: Some(CreatedEntity::Room {
+                    project_id: project_id.to_string(),
+                    room_id,
+                }),
+            })
+        }
+        TuiAction::CreateThread { room_id, title } => {
+            let (_, thread) = client.request_json(
+                "POST",
+                &format!("/v1/projects/{project_id}/rooms/{room_id}/threads"),
+                Some(token),
+                Some(&json!({ "title": title })),
+                None,
+            )?;
+            let thread_id = thread["id"]
+                .as_str()
+                .ok_or_else(|| CliError::msg("create thread response missing id"))?
+                .to_string();
+            Ok(ActionOutcome {
+                message: format!("Started thread \"{title}\": type the first message"),
+                created: Some(CreatedEntity::Thread {
+                    project_id: project_id.to_string(),
+                    room_id: room_id.clone(),
+                    thread_id,
+                }),
             })
         }
     }
@@ -335,4 +415,129 @@ pub fn poll_human_step_up_cancellable(
         }
     }
     Err(CliError::msg("Human step-up cancelled"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionOutcome, TuiAction, execute_action};
+    use crate::tui::state::CreatedEntity;
+    use estado_client::v2::V2Client;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+
+    /// Serve one HTTP request on an ephemeral loopback port with a canned JSON reply and hand
+    /// back the raw request. Never touches a real Estado server.
+    fn serve_once(status: &'static str, body: &'static str) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let body_start = loop {
+                let n = sock.read(&mut tmp).expect("read");
+                assert!(n > 0, "client closed before sending headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..body_start]).to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < body_start + len {
+                let n = sock.read(&mut tmp).expect("read body");
+                assert!(n > 0, "client closed mid-body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).expect("write");
+            sock.flush().expect("flush");
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        (url, server)
+    }
+
+    fn run(
+        action: &TuiAction,
+        status: &'static str,
+        reply: &'static str,
+    ) -> (ActionOutcome, String) {
+        let (url, server) = serve_once(status, reply);
+        let client = V2Client::new(&url, None, true).expect("client");
+        let out = execute_action(&client, "prj_1", "est_e_placeholder", action).expect("action");
+        (out, server.join().expect("server thread"))
+    }
+
+    /// #164: same endpoint and payload as the web client's `createRoomThread`.
+    #[test]
+    fn create_thread_posts_the_title_to_the_room_and_returns_the_new_thread() {
+        let (out, req) = run(
+            &TuiAction::CreateThread {
+                room_id: "rm_general".into(),
+                title: "Kickoff".into(),
+            },
+            "201 Created",
+            r#"{"id":"thr_new","room_id":"rm_general","title":"Kickoff"}"#,
+        );
+        assert!(
+            req.starts_with("POST /v1/projects/prj_1/rooms/rm_general/threads HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(req.ends_with(r#"{"title":"Kickoff"}"#), "{req}");
+        assert_eq!(
+            out.created,
+            Some(CreatedEntity::Thread {
+                project_id: "prj_1".into(),
+                room_id: "rm_general".into(),
+                thread_id: "thr_new".into(),
+            })
+        );
+        assert!(out.message.contains("Kickoff"), "{}", out.message);
+    }
+
+    /// #164: same endpoint and payload as the web client's `createRoom` (slug + name).
+    #[test]
+    fn create_room_posts_slug_and_name_and_returns_the_new_room() {
+        let (out, req) = run(
+            &TuiAction::CreateRoom {
+                name: "Release Planning".into(),
+                slug: "release-planning".into(),
+            },
+            "201 Created",
+            r#"{"id":"rm_new","slug":"release-planning","name":"Release Planning"}"#,
+        );
+        assert!(
+            req.starts_with("POST /v1/projects/prj_1/rooms HTTP/1.1\r\n"),
+            "{req}"
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap_or_default()).expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({ "slug": "release-planning", "name": "Release Planning" })
+        );
+        assert_eq!(
+            out.created,
+            Some(CreatedEntity::Room {
+                project_id: "prj_1".into(),
+                room_id: "rm_new".into(),
+            })
+        );
+        assert!(out.message.contains("#release-planning"), "{}", out.message);
+        assert!(
+            !TuiAction::CreateRoom {
+                name: "x".into(),
+                slug: "x".into(),
+            }
+            .requires_human_step_up()
+        );
+    }
 }

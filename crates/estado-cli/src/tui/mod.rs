@@ -29,8 +29,8 @@ use estado_core::domain::{EntityKind, QuestionState, TaskStatus};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::{
-    ActiveView, BoardInspectorTab, BoardRow, ClickTarget, ComposerKind, FocusZone, InboxTierTab,
-    InlineReplyTarget, JumpTarget, OverlayState, TuiApp,
+    ActiveView, BoardInspectorTab, BoardRow, ClickTarget, ComposerKind, ENTITY_THREADS_VIRTUAL_ID,
+    FocusZone, InboxTierTab, InlineReplyTarget, JumpTarget, OverlayState, TuiApp,
 };
 use std::io::{self, IsTerminal};
 use std::sync::mpsc::Sender;
@@ -99,6 +99,7 @@ pub fn run_tui(opts: &GlobalOpts, refresh_secs: u64, show_all: bool) -> CliResul
                 Event::Mouse(mouse) => {
                     handle_mouse(&mut app, mouse, &engine.cmd_tx);
                 }
+                Event::Resize(width, height) => app.set_viewport(width, height),
                 _ => {}
             }
         }
@@ -138,6 +139,7 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
             app.active_entity_key = None;
             app.active_entity_thread_id = None;
             app.active_entity_messages.clear();
+            app.pending_select = None;
         }
         EngineEvent::Snapshot(snap) => {
             // Track whether the open Rooms thread got a newer message so we live-reload it.
@@ -217,6 +219,9 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
         }
         EngineEvent::ActionSucceeded { message } => {
             app.set_status(message);
+        }
+        EngineEvent::Created(created) => {
+            app.pending_select = Some(created);
         }
         EngineEvent::ActionFailed { message } => {
             app.pending_question_ids.clear();
@@ -377,9 +382,7 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         }
         KeyCode::Char('b') => {
             app.sidebar_open = !app.sidebar_open;
-            if !app.sidebar_open && app.focus == FocusZone::SidebarProjects {
-                app.focus = FocusZone::MainList;
-            }
+            app.ensure_focus_visible();
         }
         KeyCode::Char('S') => {
             app.overlay = OverlayState::ServerSwitcher {
@@ -397,31 +400,14 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
             app.set_status("Refreshing…");
         }
         KeyCode::Char('a') if app.active_view == ActiveView::Inbox => {
-            if let Some(q) = app.selected_question()
-                && q.state == QuestionState::Open
-                && !app.pending_question_ids.contains(&q.id.0)
-            {
-                let code = format!("Q{}", q.num);
-                let hint = q
-                    .current_pick
-                    .as_deref()
-                    .map(|p| format!("Pick ({}%): {p}", q.current_pick_sure.unwrap_or(50)))
-                    .unwrap_or_default();
-                app.overlay = OverlayState::Composer {
-                    kind: ComposerKind::AnswerQuestion {
-                        question_id: q.id.0.clone(),
-                        code,
-                        title: q.title.clone(),
-                    },
-                    input: String::new(),
-                    priority: 1,
-                    hint,
-                };
-            }
+            answer_selected_question(app);
         }
-        KeyCode::Char('a') => {
+        // `A` toggles show-all everywhere; `a` still does outside Needs You (#159).
+        KeyCode::Char('a') | KeyCode::Char('A') => {
+            let before = app.selected_item_key();
             app.show_all = !app.show_all;
             app.clamp_all_selections();
+            app.reset_scroll_if_selection_changed(before.as_deref());
             request_active_lazy_details(app, cmd_tx);
         }
         KeyCode::Char(c @ '1'..='7') => {
@@ -430,48 +416,15 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
             }
         }
         KeyCode::Char('[') => {
-            if app.sidebar_open {
+            if app.sidebar_visible() {
                 app.focus = FocusZone::SidebarProjects;
             }
         }
         KeyCode::Char(']') => {
             app.focus = FocusZone::MainList;
         }
-        KeyCode::Tab => {
-            if app.focus == FocusZone::SidebarProjects {
-                app.focus = FocusZone::MainList;
-            } else {
-                match app.active_view {
-                    ActiveView::Board => {
-                        app.board_inspector_tab = app.board_inspector_tab.next();
-                        app.inspector_scroll = 0;
-                        request_active_lazy_details(app, cmd_tx);
-                    }
-                    ActiveView::Inbox => {
-                        app.inbox_tier = app.inbox_tier.next();
-                        app.clamp_all_selections();
-                        request_active_lazy_details(app, cmd_tx);
-                    }
-                    ActiveView::Rooms => {
-                        let count = app.room_entries().len();
-                        if count > 0 {
-                            app.room_idx = (app.room_idx + 1) % count;
-                            app.thread_state.select(Some(0));
-                            app.clamp_all_selections();
-                            request_active_lazy_details(app, cmd_tx);
-                        }
-                    }
-                    _ => {
-                        let next = app.active_view.next();
-                        switch_view(app, next, cmd_tx);
-                    }
-                }
-            }
-        }
-        KeyCode::BackTab => {
-            let prev = app.active_view.prev();
-            switch_view(app, prev, cmd_tx);
-        }
+        KeyCode::Tab => cycle_tab(app, true, cmd_tx),
+        KeyCode::BackTab => cycle_tab(app, false, cmd_tx),
         KeyCode::Down | KeyCode::Char('j') => {
             move_selection(app, 1, cmd_tx);
         }
@@ -498,6 +451,18 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         // Interactive actions (#140, #149)
         KeyCode::Char('c') => {
             focus_inline_reply_composer(app);
+        }
+        // Rooms: n starts a thread in the selected room, N creates a room (#164).
+        KeyCode::Char('n') if app.active_view == ActiveView::Rooms => {
+            open_new_thread_composer(app);
+        }
+        KeyCode::Char('N') if app.active_view == ActiveView::Rooms => {
+            app.overlay = OverlayState::Composer {
+                kind: ComposerKind::NewRoom,
+                input: String::new(),
+                priority: 0,
+                hint: room_slug_hint(""),
+            };
         }
         KeyCode::Char('n') => {
             app.overlay = OverlayState::Composer {
@@ -582,15 +547,6 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
     }
 }
 
-/// Views whose right-hand pane (task / question / decision inspector, thread messages) can take
-/// keyboard focus.
-fn has_inspector(view: ActiveView) -> bool {
-    matches!(
-        view,
-        ActiveView::Board | ActiveView::Inbox | ActiveView::Rooms | ActiveView::Decisions
-    )
-}
-
 /// Chat panes stick to the newest message: `inspector_scroll` counts lines up from the bottom.
 fn inspector_bottom_anchored(app: &TuiApp) -> bool {
     app.active_view == ActiveView::Rooms
@@ -611,26 +567,56 @@ fn scroll_inspector(app: &mut TuiApp, lines: i32) {
     };
 }
 
-/// Arrow / vim focus model (#148): ←/h list ⇄ sidebar, →/l/Enter list → inspector, ←/h/Esc back;
-/// while the inspector is focused j/k/↑/↓ scroll it and g/G jump to its start/end.
-/// Returns `true` when the key was consumed.
+/// Spatial focus model (#148, #159). Columns run left to right: sidebar (when drawn) → Rooms
+/// (Rooms view only) → list / Threads → details / Messages. ←/h and →/l move one column, Esc
+/// steps back one column (Messages → Threads → Rooms), Enter opens (room → its threads, list row
+/// → details, Rooms thread → its reply box). ↑/↓ and j/k move within the focused column: they
+/// change room in the Rooms column and scroll the details / Messages pane, where g/G jump to its
+/// start / end. Returns `true` when the key was consumed.
 fn handle_focus_navigation(app: &mut TuiApp, code: KeyCode, cmd_tx: &Sender<EngineCmd>) -> bool {
+    let rooms = app.active_view == ActiveView::Rooms;
     match (app.focus, code) {
         (FocusZone::SidebarProjects, KeyCode::Right | KeyCode::Char('l') | KeyCode::Esc) => {
+            app.focus = if rooms {
+                FocusZone::RoomsList
+            } else {
+                FocusZone::MainList
+            };
+        }
+        (FocusZone::RoomsList, KeyCode::Left | KeyCode::Char('h')) => {
+            if app.sidebar_visible() {
+                app.focus = FocusZone::SidebarProjects;
+            }
+        }
+        (FocusZone::RoomsList, KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter) => {
             app.focus = FocusZone::MainList;
         }
+        // Nothing behind the Rooms column: Esc never jumps into the sidebar.
+        (FocusZone::RoomsList, KeyCode::Esc) => {}
+        (FocusZone::RoomsList, KeyCode::Down | KeyCode::Char('j')) => step_room(app, 1, cmd_tx),
+        (FocusZone::RoomsList, KeyCode::Up | KeyCode::Char('k')) => step_room(app, -1, cmd_tx),
+        (FocusZone::RoomsList, KeyCode::Char('g') | KeyCode::Home) => select_room(app, 0, cmd_tx),
+        (FocusZone::RoomsList, KeyCode::Char('G') | KeyCode::End) => {
+            let last = app.room_entries().len().saturating_sub(1);
+            select_room(app, last, cmd_tx);
+        }
+        (FocusZone::MainList, KeyCode::Enter) if rooms => open_selected_thread(app, cmd_tx),
         (FocusZone::MainList, KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter)
-            if has_inspector(app.active_view) =>
+            if app.active_view.has_inspector() =>
         {
             app.focus = FocusZone::MainSecondary;
             request_active_lazy_details(app, cmd_tx);
         }
-        (FocusZone::MainList, KeyCode::Left | KeyCode::Char('h')) if app.sidebar_open => {
+        (FocusZone::MainList, KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc) if rooms => {
+            app.focus = FocusZone::RoomsList;
+        }
+        (FocusZone::MainList, KeyCode::Left | KeyCode::Char('h')) if app.sidebar_visible() => {
             app.focus = FocusZone::SidebarProjects;
         }
         (FocusZone::MainSecondary, KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc) => {
             app.focus = FocusZone::MainList;
         }
+        (FocusZone::MainSecondary, KeyCode::Enter) if rooms => focus_inline_reply_composer(app),
         (FocusZone::MainSecondary, KeyCode::Down | KeyCode::Char('j')) => scroll_inspector(app, 1),
         (FocusZone::MainSecondary, KeyCode::Up | KeyCode::Char('k')) => scroll_inspector(app, -1),
         (FocusZone::MainSecondary, KeyCode::Char('g') | KeyCode::Home) => {
@@ -650,6 +636,177 @@ fn handle_focus_navigation(app: &mut TuiApp, code: KeyCode, cmd_tx: &Sender<Engi
         _ => return false,
     }
     true
+}
+
+/// Tab / Shift+Tab walk the same axis in both directions (#159): Board inspector tabs, Inbox
+/// categories, Rooms columns (wrapping Rooms → Threads → Messages), otherwise views. With the
+/// sidebar focused both simply return to the main list.
+fn cycle_tab(app: &mut TuiApp, forward: bool, cmd_tx: &Sender<EngineCmd>) {
+    if app.focus == FocusZone::SidebarProjects {
+        app.focus = FocusZone::MainList;
+        return;
+    }
+    match app.active_view {
+        ActiveView::Board => {
+            app.board_inspector_tab = if forward {
+                app.board_inspector_tab.next()
+            } else {
+                app.board_inspector_tab.prev()
+            };
+            app.inspector_scroll = 0;
+            request_active_lazy_details(app, cmd_tx);
+        }
+        ActiveView::Inbox => {
+            let before = app.selected_item_key();
+            app.inbox_tier = if forward {
+                app.inbox_tier.next()
+            } else {
+                app.inbox_tier.prev()
+            };
+            app.clamp_all_selections();
+            app.reset_scroll_if_selection_changed(before.as_deref());
+            request_active_lazy_details(app, cmd_tx);
+        }
+        ActiveView::Rooms => {
+            const COLUMNS: [FocusZone; 3] = [
+                FocusZone::RoomsList,
+                FocusZone::MainList,
+                FocusZone::MainSecondary,
+            ];
+            let i = COLUMNS.iter().position(|z| *z == app.focus).unwrap_or(1);
+            let n = COLUMNS.len();
+            app.focus = COLUMNS[if forward {
+                (i + 1) % n
+            } else {
+                (i + n - 1) % n
+            }];
+            request_active_lazy_details(app, cmd_tx);
+        }
+        _ => {
+            let view = if forward {
+                app.active_view.next()
+            } else {
+                app.active_view.prev()
+            };
+            switch_view(app, view, cmd_tx);
+        }
+    }
+}
+
+/// Select room `idx` (clamped), open its first thread and load it (#159).
+fn select_room(app: &mut TuiApp, idx: usize, cmd_tx: &Sender<EngineCmd>) {
+    let len = app.room_entries().len();
+    if len == 0 {
+        return;
+    }
+    let idx = idx.min(len - 1);
+    if idx == app.room_idx {
+        return;
+    }
+    let before = app.selected_item_key();
+    app.room_idx = idx;
+    app.thread_state.select(Some(0));
+    app.clamp_all_selections();
+    app.reset_scroll_if_selection_changed(before.as_deref());
+    request_active_lazy_details(app, cmd_tx);
+}
+
+fn step_room(app: &mut TuiApp, delta: isize, cmd_tx: &Sender<EngineCmd>) {
+    let target = app.room_idx.saturating_add_signed(delta);
+    select_room(app, target, cmd_tx);
+}
+
+fn in_virtual_room(app: &TuiApp) -> bool {
+    app.active_room_id().as_deref() == Some(ENTITY_THREADS_VIRTUAL_ID)
+}
+
+/// Enter on a thread: open its messages with the reply box focused, ready to type (#159).
+fn open_selected_thread(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
+    if app.selected_thread().is_none() {
+        app.set_status(if in_virtual_room(app) {
+            "No task or question discussions yet."
+        } else {
+            "No threads in this room yet: press n to start one."
+        });
+        return;
+    }
+    app.focus = FocusZone::MainSecondary;
+    request_active_lazy_details(app, cmd_tx);
+    focus_inline_reply_composer(app);
+}
+
+/// `n` in Rooms: compose a new thread for the selected room. The virtual Tasks & Items room only
+/// collects task / question discussions, so it gets a hint instead (#164).
+fn open_new_thread_composer(app: &mut TuiApp) {
+    let entries = app.room_entries();
+    let Some((room_id, room_label, _)) = entries
+        .get(app.room_idx.min(entries.len().saturating_sub(1)))
+        .cloned()
+    else {
+        return;
+    };
+    if room_id == ENTITY_THREADS_VIRTUAL_ID {
+        app.set_status(
+            "Tasks & Items only holds task and question discussions: pick a room (N creates one).",
+        );
+        return;
+    }
+    let hint = format!("Starts a thread in {room_label}; you type its first message next.");
+    app.overlay = OverlayState::Composer {
+        kind: ComposerKind::NewThread {
+            room_id,
+            room_label,
+        },
+        input: String::new(),
+        priority: 0,
+        hint,
+    };
+}
+
+/// Live slug preview for the new-room composer (#164).
+fn room_slug_hint(name: &str) -> String {
+    if name.trim().is_empty() {
+        "The room slug is derived from its name.".to_string()
+    } else {
+        format!("Slug: #{}", state::room_slug(name))
+    }
+}
+
+/// `a` in Needs You answers the selected open question, or says why it can't (#159).
+fn answer_selected_question(app: &mut TuiApp) {
+    let Some(q) = app.selected_question() else {
+        app.set_status(if app.inbox_tier == InboxTierTab::Blocking {
+            "No question selected to answer."
+        } else {
+            "a answers questions: Tab to Blocking and select an open question."
+        });
+        return;
+    };
+    let code = format!("Q{}", q.num);
+    if q.state != QuestionState::Open {
+        let msg = format!("{code} is {}: nothing to answer.", q.state.as_str());
+        app.set_status(msg);
+        return;
+    }
+    if app.pending_question_ids.contains(&q.id.0) {
+        app.set_status(format!("Already answering {code}…"));
+        return;
+    }
+    let hint = q
+        .current_pick
+        .as_deref()
+        .map(|p| format!("Pick ({}%): {p}", q.current_pick_sure.unwrap_or(50)))
+        .unwrap_or_default();
+    app.overlay = OverlayState::Composer {
+        kind: ComposerKind::AnswerQuestion {
+            question_id: q.id.0.clone(),
+            code,
+            title: q.title.clone(),
+        },
+        input: String::new(),
+        priority: 1,
+        hint,
+    };
 }
 
 fn open_quick_jump(app: &mut TuiApp) {
@@ -761,6 +918,9 @@ fn handle_inline_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<E
         KeyCode::Down if app.inline_composer.multiline => {
             app.inline_composer.move_vertical(&tkey, true);
         }
+        // One-line reply: ↑/↓ scroll the chat above, like a chat app (#159).
+        KeyCode::Up => scroll_inspector(app, -1),
+        KeyCode::Down => scroll_inspector(app, 1),
         KeyCode::Tab => {
             app.inline_composer.insert_char(&tkey, ' ');
             app.inline_composer.insert_char(&tkey, ' ');
@@ -931,6 +1091,9 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
             }
             KeyCode::Backspace => {
                 input.pop();
+                if kind == ComposerKind::NewRoom {
+                    hint = room_slug_hint(&input);
+                }
                 app.overlay = OverlayState::Composer {
                     kind,
                     input,
@@ -940,6 +1103,9 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 input.push(c);
+                if kind == ComposerKind::NewRoom {
+                    hint = room_slug_hint(&input);
+                }
                 app.overlay = OverlayState::Composer {
                     kind,
                     input,
@@ -994,6 +1160,14 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
                         paused: true,
                         reason: (!trimmed.is_empty()).then_some(trimmed),
                     },
+                    ComposerKind::NewThread { room_id, .. } => TuiAction::CreateThread {
+                        room_id,
+                        title: trimmed,
+                    },
+                    ComposerKind::NewRoom => TuiAction::CreateRoom {
+                        slug: state::room_slug(&trimmed),
+                        name: trimmed,
+                    },
                 };
                 let _ = cmd_tx.send(EngineCmd::ExecuteAction(action));
             }
@@ -1003,6 +1177,13 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
 }
 
 fn apply_jump_target(app: &mut TuiApp, target: JumpTarget, cmd_tx: &Sender<EngineCmd>) {
+    let before = app.selected_item_key();
+    jump_to(app, target, cmd_tx);
+    app.ensure_focus_visible();
+    app.reset_scroll_if_selection_changed(before.as_deref());
+}
+
+fn jump_to(app: &mut TuiApp, target: JumpTarget, cmd_tx: &Sender<EngineCmd>) {
     match target {
         JumpTarget::Project(pid) => {
             let _ = cmd_tx.send(EngineCmd::SwitchProject { project_id: pid });
@@ -1042,8 +1223,32 @@ fn apply_jump_target(app: &mut TuiApp, target: JumpTarget, cmd_tx: &Sender<Engin
             request_active_lazy_details(app, cmd_tx);
         }
         JumpTarget::Thread(tid) => {
+            // Select the thread's room and row, then open its messages (#159).
             app.active_view = ActiveView::Rooms;
-            let _ = cmd_tx.send(EngineCmd::LoadThread { thread_id: tid });
+            app.inline_composer.focused = false;
+            let room_id = app.snapshot.as_ref().and_then(|s| {
+                s.threads.iter().find(|t| t.id.0 == tid).map(|t| {
+                    t.room_id
+                        .as_ref()
+                        .map_or_else(|| ENTITY_THREADS_VIRTUAL_ID.to_string(), |r| r.0.clone())
+                })
+            });
+            if let Some(rid) = room_id
+                && let Some(ri) = app.room_entries().iter().position(|(id, _, _)| *id == rid)
+            {
+                app.room_idx = ri;
+                if let Some(ti) = app.visible_threads().iter().position(|t| t.id.0 == tid) {
+                    app.thread_state.select(Some(ti));
+                }
+            }
+            app.clamp_all_selections();
+            if app.selected_thread().is_some_and(|t| t.id.0 == tid) {
+                app.focus = FocusZone::MainSecondary;
+            } else {
+                app.focus = FocusZone::MainList;
+                app.set_status("That thread isn't in this project's rooms.");
+            }
+            request_active_lazy_details(app, cmd_tx);
         }
     }
 }
@@ -1058,6 +1263,12 @@ fn switch_view(app: &mut TuiApp, view: ActiveView, cmd_tx: &Sender<EngineCmd>) {
 }
 
 fn move_selection(app: &mut TuiApp, delta: isize, cmd_tx: &Sender<EngineCmd>) {
+    let before = app.selected_item_key();
+    step_selection(app, delta, cmd_tx);
+    app.reset_scroll_if_selection_changed(before.as_deref());
+}
+
+fn step_selection(app: &mut TuiApp, delta: isize, cmd_tx: &Sender<EngineCmd>) {
     if app.focus == FocusZone::SidebarProjects {
         let len = app.projects.len();
         if len > 0 {
@@ -1122,6 +1333,12 @@ fn move_selection(app: &mut TuiApp, delta: isize, cmd_tx: &Sender<EngineCmd>) {
 }
 
 fn move_selection_extreme(app: &mut TuiApp, to_end: bool, cmd_tx: &Sender<EngineCmd>) {
+    let before = app.selected_item_key();
+    select_extreme(app, to_end, cmd_tx);
+    app.reset_scroll_if_selection_changed(before.as_deref());
+}
+
+fn select_extreme(app: &mut TuiApp, to_end: bool, cmd_tx: &Sender<EngineCmd>) {
     match app.active_view {
         ActiveView::Board => {
             let rows = app.board_rows();
@@ -1250,6 +1467,7 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                 ClickTarget::SelectView(v) => switch_view(app, v, cmd_tx),
                 ClickTarget::SelectListRow(idx) => {
                     app.focus = FocusZone::MainList;
+                    let before = app.selected_item_key();
                     match app.active_view {
                         ActiveView::Board => app.board_state.select(Some(idx)),
                         ActiveView::Inbox => app.inbox_state.select(Some(idx)),
@@ -1260,6 +1478,7 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                         ActiveView::Overview => {}
                     }
                     app.clamp_all_selections();
+                    app.reset_scroll_if_selection_changed(before.as_deref());
                     request_active_lazy_details(app, cmd_tx);
                 }
                 ClickTarget::SelectSecondaryRow(_) => {
@@ -1271,23 +1490,27 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                     request_active_lazy_details(app, cmd_tx);
                 }
                 ClickTarget::SelectInboxTier(tier) => {
+                    let before = app.selected_item_key();
                     app.inbox_tier = tier;
                     app.clamp_all_selections();
+                    app.reset_scroll_if_selection_changed(before.as_deref());
                     request_active_lazy_details(app, cmd_tx);
                 }
                 ClickTarget::SelectRoom(idx) => {
-                    app.room_idx = idx;
-                    app.thread_state.select(Some(0));
-                    app.clamp_all_selections();
-                    request_active_lazy_details(app, cmd_tx);
+                    app.focus = FocusZone::RoomsList;
+                    select_room(app, idx, cmd_tx);
                 }
                 ClickTarget::SelectThread(idx) => {
+                    app.focus = FocusZone::MainList;
+                    let before = app.selected_item_key();
                     app.thread_state.select(Some(idx));
                     app.clamp_all_selections();
+                    app.reset_scroll_if_selection_changed(before.as_deref());
                     request_active_lazy_details(app, cmd_tx);
                 }
                 ClickTarget::ToggleSidebar => {
                     app.sidebar_open = !app.sidebar_open;
+                    app.ensure_focus_visible();
                 }
                 ClickTarget::OpenQuickJump => open_quick_jump(app),
                 ClickTarget::OpenServerSwitcher => {
@@ -1372,7 +1595,9 @@ mod mod_tests {
         assert_eq!(app.overlay, OverlayState::None);
         assert_eq!(app.active_view, ActiveView::Rooms);
 
-        // 'n' opens NewTask composer -> Tab bumps priority P2->P3 -> Enter sends CreateTask
+        // 'n' (outside Rooms, where it starts a thread) opens NewTask composer -> Tab bumps
+        // priority P2->P3 -> Enter sends CreateTask
+        handle_key(&mut app, press(KeyCode::Char('2')), &tx);
         handle_key(&mut app, press(KeyCode::Char('n')), &tx);
         assert!(matches!(
             app.overlay,
@@ -1870,5 +2095,615 @@ mod mod_tests {
             Some(HUMAN_SESSION_EXPIRED_NOTICE)
         );
         assert!(!HUMAN_SESSION_EXPIRED_NOTICE.contains('\n'));
+    }
+
+    // -- #159: spatial focus model -------------------------------------------------------------
+
+    fn shift_tab() -> KeyEvent {
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
+    }
+
+    fn drain(rx: &mpsc::Receiver<EngineCmd>) -> Vec<EngineCmd> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            out.push(cmd);
+        }
+        out
+    }
+
+    fn loaded_threads(cmds: &[EngineCmd]) -> Vec<String> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                EngineCmd::LoadThread { thread_id } => Some(thread_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Fixture plus a second room `#random` with one thread, so the Rooms column has two real
+    /// rooms (#general, #random) followed by the virtual "Tasks & Items" room.
+    fn two_room_app() -> TuiApp {
+        use estado_core::ids::{RoomId, ThreadId};
+        let mut app = crate::tui::views::test_support::app();
+        let mut snap = app.snapshot.clone().expect("fixture snapshot");
+        let mut room = snap.rooms[0].clone();
+        room.id = RoomId("rm_random".into());
+        room.slug = "random".into();
+        room.name = "Random".into();
+        room.coordinator_watch = false;
+        snap.rooms.push(room);
+        let mut th = snap
+            .threads
+            .iter()
+            .find(|t| t.id.0 == "thr_planning")
+            .expect("planning thread")
+            .clone();
+        th.id = ThreadId("thr_random".into());
+        th.room_id = Some(RoomId("rm_random".into()));
+        th.title = "random chatter".into();
+        snap.threads.push(th);
+        app.apply_snapshot(snap);
+        app
+    }
+
+    #[test]
+    fn rooms_view_moves_between_columns_with_arrows_enter_and_esc() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = two_room_app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        assert_eq!(app.active_view, ActiveView::Rooms);
+        assert_eq!(app.focus, FocusZone::MainList, "Rooms opens on Threads");
+        drain(&rx);
+
+        // ← from Threads lands on the Rooms column; ↓/↑ change room and load its first thread.
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        assert_eq!(app.focus, FocusZone::RoomsList);
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        assert_eq!(app.room_idx, 1);
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_random"));
+        assert_eq!(loaded_threads(&drain(&rx)), vec!["thr_random".to_string()]);
+        handle_key(&mut app, press(KeyCode::Char('k')), &tx);
+        assert_eq!(app.room_idx, 0);
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_planning"));
+        handle_key(&mut app, press(KeyCode::Char('j')), &tx);
+        assert_eq!(app.room_idx, 1);
+        handle_key(&mut app, press(KeyCode::Up), &tx);
+        assert_eq!(app.room_idx, 0);
+
+        // Enter on a room opens its threads; Enter on a thread opens the chat ready to type.
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        assert!(app.inline_composer.focused, "reply box focused on Enter");
+        assert!(matches!(
+            app.active_inline_reply_target(),
+            Some(InlineReplyTarget::Thread { ref thread_id, .. }) if thread_id == "thr_planning"
+        ));
+        // While typing a one-line reply, ↑/↓ scroll the chat above it.
+        handle_key(&mut app, press(KeyCode::Up), &tx);
+        handle_key(&mut app, press(KeyCode::Up), &tx);
+        assert_eq!(app.inspector_scroll, 2);
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        assert_eq!(app.inspector_scroll, 1);
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        assert!(app.inline_composer.focused);
+
+        // Esc inside the reply box only unfocuses it, then steps back one column at a time.
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert!(!app.inline_composer.focused);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        handle_key(&mut app, press(KeyCode::Up), &tx);
+        assert_eq!(app.inspector_scroll, 1, "↑ in Messages scrolls to older");
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert_eq!(app.focus, FocusZone::RoomsList);
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert_eq!(
+            app.focus,
+            FocusZone::RoomsList,
+            "nothing behind the Rooms column"
+        );
+
+        // ←/→ walk Sidebar ⇄ Rooms ⇄ Threads ⇄ Messages one column at a time.
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        assert_eq!(app.focus, FocusZone::SidebarProjects);
+        handle_key(&mut app, press(KeyCode::Right), &tx);
+        assert_eq!(app.focus, FocusZone::RoomsList);
+        handle_key(&mut app, press(KeyCode::Char('l')), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        handle_key(&mut app, press(KeyCode::Right), &tx);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        assert!(
+            !app.inline_composer.focused,
+            "→ focuses the column, not the reply box"
+        );
+        handle_key(&mut app, press(KeyCode::Char('h')), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        // ↓ in Threads changes thread only within the room.
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        assert_eq!(app.room_idx, 0);
+    }
+
+    #[test]
+    fn clicking_a_room_focuses_the_rooms_column() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = two_room_app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        app.register_click(Rect::new(30, 4, 20, 1), ClickTarget::SelectRoom(1));
+        app.register_click(Rect::new(60, 4, 20, 1), ClickTarget::SelectThread(0));
+        let click = |column| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, click(35), &tx);
+        assert_eq!(app.focus, FocusZone::RoomsList);
+        assert_eq!(app.room_idx, 1);
+        handle_mouse(&mut app, click(65), &tx);
+        assert_eq!(
+            app.focus,
+            FocusZone::MainList,
+            "clicking a thread focuses Threads"
+        );
+    }
+
+    #[test]
+    fn tab_and_shift_tab_move_along_the_same_axis_in_every_view() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+
+        // Board: inspector tabs.
+        handle_key(&mut app, press(KeyCode::Char('2')), &tx);
+        handle_key(&mut app, press(KeyCode::Tab), &tx);
+        assert_eq!(app.board_inspector_tab, BoardInspectorTab::Capsule);
+        handle_key(&mut app, shift_tab(), &tx);
+        assert_eq!(app.board_inspector_tab, BoardInspectorTab::Details);
+        handle_key(&mut app, shift_tab(), &tx);
+        assert_eq!(app.board_inspector_tab, BoardInspectorTab::Chat);
+        assert_eq!(
+            app.active_view,
+            ActiveView::Board,
+            "Shift+Tab stays in Board"
+        );
+
+        // Inbox: categories.
+        handle_key(&mut app, press(KeyCode::Char('3')), &tx);
+        handle_key(&mut app, press(KeyCode::Tab), &tx);
+        assert_eq!(app.inbox_tier, InboxTierTab::Mentions);
+        handle_key(&mut app, shift_tab(), &tx);
+        assert_eq!(app.inbox_tier, InboxTierTab::Blocking);
+        handle_key(&mut app, shift_tab(), &tx);
+        assert_eq!(app.inbox_tier, InboxTierTab::Background);
+        assert_eq!(app.active_view, ActiveView::Inbox);
+
+        // Rooms: columns, wrapping Rooms → Threads → Messages.
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        handle_key(&mut app, press(KeyCode::Tab), &tx);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        handle_key(&mut app, press(KeyCode::Tab), &tx);
+        assert_eq!(app.focus, FocusZone::RoomsList);
+        handle_key(&mut app, shift_tab(), &tx);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        handle_key(&mut app, shift_tab(), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        assert_eq!(app.room_idx, 0, "Tab no longer changes room");
+        assert_eq!(app.active_view, ActiveView::Rooms);
+
+        // Other views: next / previous view.
+        handle_key(&mut app, press(KeyCode::Char('6')), &tx);
+        handle_key(&mut app, press(KeyCode::Tab), &tx);
+        assert_eq!(app.active_view, ActiveView::Party);
+        handle_key(&mut app, shift_tab(), &tx);
+        assert_eq!(app.active_view, ActiveView::Timeline);
+
+        // Sidebar focused: both return to the main list without switching anything.
+        for key in [press(KeyCode::Tab), shift_tab()] {
+            app.focus = FocusZone::SidebarProjects;
+            handle_key(&mut app, key, &tx);
+            assert_eq!(app.focus, FocusZone::MainList);
+            assert_eq!(app.active_view, ActiveView::Timeline);
+        }
+    }
+
+    #[test]
+    fn inbox_a_answers_or_explains_and_shift_a_toggles_all_everywhere() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('3')), &tx);
+
+        // Not on an open question (Mentions category): say why instead of doing nothing.
+        handle_key(&mut app, press(KeyCode::Tab), &tx);
+        assert_eq!(app.inbox_tier, InboxTierTab::Mentions);
+        app.status_banner = None;
+        handle_key(&mut app, press(KeyCode::Char('a')), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+        assert!(!app.show_all, "a never toggles the filter in Needs You");
+        let hint = app.status_banner.as_ref().map(|(m, _)| m.clone());
+        assert!(
+            hint.as_deref().is_some_and(|m| m.contains("question")),
+            "status hint expected, got {hint:?}"
+        );
+
+        // A toggles show-all in Needs You and in every other view.
+        handle_key(&mut app, press(KeyCode::Char('A')), &tx);
+        assert!(app.show_all);
+        handle_key(&mut app, press(KeyCode::Char('A')), &tx);
+        assert!(!app.show_all);
+        for view in ['1', '2', '4', '5', '6', '7'] {
+            handle_key(&mut app, press(KeyCode::Char(view)), &tx);
+            handle_key(&mut app, press(KeyCode::Char('A')), &tx);
+            assert!(app.show_all, "A toggles in view {view}");
+            handle_key(&mut app, press(KeyCode::Char('A')), &tx);
+            assert!(!app.show_all);
+        }
+        // `a` outside Needs You keeps toggling for compatibility.
+        handle_key(&mut app, press(KeyCode::Char('2')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('a')), &tx);
+        assert!(app.show_all);
+    }
+
+    #[test]
+    fn quick_jump_to_a_thread_opens_its_room_thread_and_messages() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = two_room_app();
+        app.overlay = OverlayState::QuickJump {
+            query: "task".into(),
+            results: vec![state::QuickJumpEntry {
+                kind: "message".into(),
+                label: "Task #138 chat".into(),
+                detail: String::new(),
+                target: JumpTarget::Thread("thr_task138".into()),
+            }],
+            selected: 0,
+            loading: false,
+        };
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(app.active_view, ActiveView::Rooms);
+        assert_eq!(
+            app.room_idx, 2,
+            "the virtual Tasks & Items room holds entity threads"
+        );
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_task138"));
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        assert!(loaded_threads(&drain(&rx)).contains(&"thr_task138".to_string()));
+
+        // A thread in a real room selects that room.
+        app.overlay = OverlayState::QuickJump {
+            query: "random".into(),
+            results: vec![state::QuickJumpEntry {
+                kind: "message".into(),
+                label: "random chatter".into(),
+                detail: String::new(),
+                target: JumpTarget::Thread("thr_random".into()),
+            }],
+            selected: 0,
+            loading: false,
+        };
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(app.room_idx, 1);
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_random"));
+    }
+
+    #[test]
+    fn narrow_terminals_never_focus_a_hidden_pane() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = two_room_app();
+        // 60 columns: the project sidebar is not drawn even though it is "open".
+        app.set_viewport(60, 30);
+        assert!(app.sidebar_open);
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        assert_eq!(
+            app.focus,
+            FocusZone::MainList,
+            "← refuses the hidden sidebar"
+        );
+        handle_key(&mut app, press(KeyCode::Char('[')), &tx);
+        assert_eq!(
+            app.focus,
+            FocusZone::MainList,
+            "[ refuses the hidden sidebar"
+        );
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        assert_eq!(app.focus, FocusZone::RoomsList);
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        assert_eq!(app.focus, FocusZone::RoomsList);
+
+        // Shrinking the terminal while the sidebar is focused moves focus back to the view.
+        app.set_viewport(140, 40);
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        assert_eq!(app.focus, FocusZone::SidebarProjects);
+        app.set_viewport(60, 30);
+        assert_eq!(app.focus, FocusZone::MainList);
+
+        // The Rooms column only exists in Rooms: a view switch by jump never strands focus there.
+        app.focus = FocusZone::RoomsList;
+        apply_jump_target(&mut app, JumpTarget::Decision("dec_44".into()), &tx);
+        assert_eq!(app.active_view, ActiveView::Decisions);
+        assert_eq!(app.focus, FocusZone::MainList);
+    }
+
+    // -- #164: create rooms and threads -------------------------------------------------------
+
+    fn type_text(app: &mut TuiApp, text: &str, tx: &Sender<EngineCmd>) {
+        for ch in text.chars() {
+            handle_key(app, press(KeyCode::Char(ch)), tx);
+        }
+    }
+
+    fn executed(cmds: Vec<EngineCmd>) -> Vec<TuiAction> {
+        cmds.into_iter()
+            .filter_map(|c| match c {
+                EngineCmd::ExecuteAction(a) => Some(a),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn n_in_rooms_starts_a_thread_in_the_selected_room() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = two_room_app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        drain(&rx);
+
+        handle_key(&mut app, press(KeyCode::Char('n')), &tx);
+        assert!(
+            matches!(
+                app.overlay,
+                OverlayState::Composer {
+                    kind: ComposerKind::NewThread { ref room_id, .. },
+                    ..
+                } if room_id == "rm_general"
+            ),
+            "new-thread composer for #general, got {:?}",
+            app.overlay
+        );
+        type_text(&mut app, "Kickoff", &tx);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+        let actions = executed(drain(&rx));
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [TuiAction::CreateThread { room_id, title }]
+                    if room_id == "rm_general" && title == "Kickoff"
+            ),
+            "{actions:?}"
+        );
+
+        // From the Rooms column, n targets whichever room is selected; Esc sends nothing.
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        handle_key(&mut app, press(KeyCode::Char('n')), &tx);
+        assert!(matches!(
+            app.overlay,
+            OverlayState::Composer {
+                kind: ComposerKind::NewThread { ref room_id, .. },
+                ..
+            } if room_id == "rm_random"
+        ));
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+        assert!(executed(drain(&rx)).is_empty());
+
+        // The virtual Tasks & Items room has no threads of its own: hint, no composer.
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        assert_eq!(
+            app.active_room_id().as_deref(),
+            Some(state::ENTITY_THREADS_VIRTUAL_ID)
+        );
+        app.status_banner = None;
+        handle_key(&mut app, press(KeyCode::Char('n')), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+        let hint = app.status_banner.as_ref().map(|(m, _)| m.clone());
+        assert!(
+            hint.as_deref().is_some_and(|m| m.contains("Tasks & Items")),
+            "{hint:?}"
+        );
+
+        // Outside Rooms, n still creates a task.
+        handle_key(&mut app, press(KeyCode::Char('2')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('n')), &tx);
+        assert!(matches!(
+            app.overlay,
+            OverlayState::Composer {
+                kind: ComposerKind::NewTask,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn shift_n_in_rooms_creates_a_room_from_its_name() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = two_room_app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        drain(&rx);
+        handle_key(&mut app, press(KeyCode::Char('N')), &tx);
+        assert!(matches!(
+            app.overlay,
+            OverlayState::Composer {
+                kind: ComposerKind::NewRoom,
+                ..
+            }
+        ));
+        type_text(&mut app, "Release Planning!", &tx);
+        let OverlayState::Composer { ref hint, .. } = app.overlay else {
+            panic!("composer closed");
+        };
+        assert!(hint.contains("#release-planning"), "slug preview: {hint}");
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+        let actions = executed(drain(&rx));
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [TuiAction::CreateRoom { name, slug }]
+                    if name == "Release Planning!" && slug == "release-planning"
+            ),
+            "{actions:?}"
+        );
+
+        // N is a Rooms key only.
+        handle_key(&mut app, press(KeyCode::Char('2')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('N')), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+    }
+
+    /// `two_room_app`'s snapshot plus `extra` applied on top.
+    fn snapshot_with(
+        app: &TuiApp,
+        extra: impl FnOnce(&mut state::TuiSnapshot),
+    ) -> state::TuiSnapshot {
+        let mut snap = app.snapshot.clone().expect("snapshot");
+        extra(&mut snap);
+        snap
+    }
+
+    #[test]
+    fn created_thread_is_selected_with_its_reply_box_focused_after_the_next_snapshot() {
+        use crate::tui::views::test_support::NOW;
+        use estado_core::ids::{RoomId, ThreadId};
+        let (tx, rx) = mpsc::channel();
+        let mut app = two_room_app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        drain(&rx);
+
+        apply_engine_event(
+            &mut app,
+            EngineEvent::Created(state::CreatedEntity::Thread {
+                project_id: "prj_estado".into(),
+                room_id: "rm_general".into(),
+                thread_id: "thr_new".into(),
+            }),
+            &tx,
+        );
+        // A snapshot that doesn't have the thread yet changes nothing.
+        let snap = snapshot_with(&app, |_| {});
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap)), &tx);
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_planning"));
+
+        let snap = snapshot_with(&app, |s| {
+            let mut th = s.threads[0].clone();
+            th.id = ThreadId("thr_new".into());
+            th.room_id = Some(RoomId("rm_general".into()));
+            th.title = "Kickoff".into();
+            th.last_message_at_ms = None;
+            th.created_at_ms = NOW - 120_000;
+            s.threads.push(th);
+        });
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap.clone())), &tx);
+        assert_eq!(app.room_idx, 0);
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_new"));
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        assert!(
+            app.inline_composer.focused,
+            "ready to type the first message"
+        );
+        assert!(matches!(
+            app.active_inline_reply_target(),
+            Some(InlineReplyTarget::Thread { ref thread_id, .. }) if thread_id == "thr_new"
+        ));
+        assert!(loaded_threads(&drain(&rx)).contains(&"thr_new".to_string()));
+
+        // Honoured once: later snapshots don't steal the selection back.
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        handle_key(&mut app, press(KeyCode::Up), &tx);
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_planning"));
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap)), &tx);
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_planning"));
+        assert!(!app.inline_composer.focused);
+    }
+
+    #[test]
+    fn created_room_is_selected_after_the_next_snapshot() {
+        use estado_core::ids::RoomId;
+        let (tx, _rx) = mpsc::channel();
+        let mut app = two_room_app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+
+        // A room created in another project (switched away meanwhile) is ignored.
+        apply_engine_event(
+            &mut app,
+            EngineEvent::Created(state::CreatedEntity::Room {
+                project_id: "prj_other".into(),
+                room_id: "rm_new".into(),
+            }),
+            &tx,
+        );
+        let with_room = |app: &TuiApp| {
+            snapshot_with(app, |s| {
+                if !s.rooms.iter().any(|r| r.id.0 == "rm_new") {
+                    let mut room = s.rooms[0].clone();
+                    room.id = RoomId("rm_new".into());
+                    room.slug = "release-planning".into();
+                    s.rooms.push(room);
+                }
+            })
+        };
+        let snap = with_room(&app);
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap)), &tx);
+        assert_eq!(app.room_idx, 0);
+
+        apply_engine_event(
+            &mut app,
+            EngineEvent::Created(state::CreatedEntity::Room {
+                project_id: "prj_estado".into(),
+                room_id: "rm_new".into(),
+            }),
+            &tx,
+        );
+        let snap = with_room(&app);
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap)), &tx);
+        assert_eq!(app.active_room_id().as_deref(), Some("rm_new"));
+        assert_eq!(app.focus, FocusZone::RoomsList);
+    }
+
+    #[test]
+    fn inspector_scroll_resets_when_the_selected_item_changes() {
+        use crate::tui::views::test_support::NOW;
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+
+        // Inbox (Q71 open + Q70 answered with show-all).
+        handle_key(&mut app, press(KeyCode::Char('3')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('A')), &tx);
+        app.inspector_scroll = 7;
+        handle_key(&mut app, press(KeyCode::Char('j')), &tx);
+        assert_eq!(app.inbox_state.selected(), Some(1));
+        assert_eq!(app.inspector_scroll, 0, "new question starts at the top");
+
+        // Decisions (D44 + superseded D43 with show-all).
+        handle_key(&mut app, press(KeyCode::Char('5')), &tx);
+        app.inspector_scroll = 7;
+        handle_key(&mut app, press(KeyCode::Char('G')), &tx);
+        assert_eq!(app.decision_state.selected(), Some(1));
+        assert_eq!(app.inspector_scroll, 0);
+
+        // Board: g/G jumps reset too.
+        handle_key(&mut app, press(KeyCode::Char('2')), &tx);
+        app.inspector_scroll = 7;
+        handle_key(&mut app, press(KeyCode::Char('G')), &tx);
+        assert_eq!(app.inspector_scroll, 0);
+
+        // Rooms: another thread starts at the newest message.
+        let snap = two_thread_snapshot(&app, NOW - 50_000);
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap)), &tx);
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        app.thread_state.select(Some(0));
+        app.inspector_scroll = 7;
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        assert_eq!(app.thread_state.selected(), Some(1));
+        assert_eq!(app.inspector_scroll, 0);
+        // Same selection (no move possible at the end of the list): scroll is kept.
+        app.inspector_scroll = 7;
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        assert_eq!(app.inspector_scroll, 7);
     }
 }

@@ -11,7 +11,7 @@ On a long project with **Antigravity**, **Claude Code**, or **Codex**, asking ag
 - **Questions (`Q#`) & Decisions (`D#`):** Agents log picks with confidence percentages (`--pick`, `--sure`), stall blocked tasks on open questions, and record accepted decisions with rejected alternatives.
 - **Rooms & inline entity chat:** Real-time `@mention` rooms, task/question/decision threads, and a live Party drawer showing agent presence, quota, and approval prompts.
 - **Declarative Harnesses, External Sync & Analyst Reviews:** Built-in harness presets (`.estado/harness.yaml`), GitHub/Linear sync with untrusted-inbound quarantine and mandatory secret redaction, and optional `analyst` performance insights.
-- **Embedded Web UI, Android app, and Terminal TUI:** Everything ships in one Rust binary (`estado serve` embeds the full Web UI), plus an optional Tauri 2 Desktop/Android app and a read-only `estado tui` viewer.
+- **Embedded Web UI, Android app, and Terminal TUI:** Everything ships in one Rust binary (`estado serve` embeds the full Web UI), plus an optional Tauri 2 Desktop/Android app and an interactive `estado tui` terminal app.
 
 ---
 
@@ -102,7 +102,7 @@ Prefer staying in the terminal? Launch the interactive Mission Control app from 
 estado tui                    # --project <slug>, --server <alias>, --all (show done/cancelled)
 ```
 
-Keys: `1`–`7` views (Overview, Board, Needs You, Rooms, Decisions, Timeline, Party) · `j`/`k` move · `Tab` inspector tab / inbox category / next room · `Ctrl+K` or `/` quick jump · `S` switch server · `[` focus projects · `b` hide sidebar · `c` chat/reply · `n` new task · `s`/`d`/`x` start/done/stall · `a`/`y` answer / accept pick · `P` pause · `?` help · `q` quit. Mouse clicks and scrolling work. Answering questions and pausing ask for a one-time browser approval (`L` logs in up front); that session stays in memory only.
+Keys: `1`–`7` views (Overview, Board, Needs You, Rooms, Decisions, Timeline, Party) · `←`/`→` move between panes, `↑`/`↓` (or `j`/`k`) move within one · `Enter` opens, `Esc` steps back · `Tab`/`Shift+Tab` next/previous inspector tab, inbox category, Rooms column or view · `Ctrl+K` or `/` quick jump · `S` switch server · `[` focus projects · `b` hide sidebar · `c` chat/reply · `n` new task (in Rooms: new thread) · `N` new room · `s`/`d`/`x` start/done/stall · `a`/`y` answer / accept pick · `A` show all / open only · `P` pause · `?` help · `q` quit. Rooms works like a chat app: pick a room, `Enter` a thread and type. Mouse clicks and scrolling work. Answering questions and pausing ask for a one-time browser approval (`L` logs in up front); that session stays in memory only.
 
 ---
 
@@ -127,7 +127,7 @@ estado attach [path] [--import-v1]     # attach folder (optionally importing leg
 estado about "<description>"           # update the project's short description
 estado status [--json]                 # overview, rollups, empirical ETA, critical path & tasks
 estado search "<query>"                # full-text FTS5 search across all project entities
-estado tui [--all]                     # read-only interactive terminal viewer (HTTP/SSE)
+estado tui [--all]                     # interactive terminal app (HTTP/SSE)
 estado export --format jsonl|markdown  # export project snapshot over HTTP
 
 # Milestones, Epics, Tasks & Context Capsules

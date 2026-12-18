@@ -277,11 +277,22 @@ impl ActiveView {
     pub fn prev(self) -> Self {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
+
+    /// Views whose right-hand pane (task / question / decision inspector, thread messages) can
+    /// take keyboard focus.
+    pub fn has_inspector(self) -> bool {
+        matches!(
+            self,
+            Self::Board | Self::Inbox | Self::Rooms | Self::Decisions
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusZone {
     SidebarProjects,
+    /// Rooms view only: the Rooms column left of Threads (#159).
+    RoomsList,
     MainList,
     MainSecondary,
 }
@@ -299,6 +310,14 @@ impl BoardInspectorTab {
             Self::Details => Self::Capsule,
             Self::Capsule => Self::Chat,
             Self::Chat => Self::Details,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Details => Self::Chat,
+            Self::Capsule => Self::Details,
+            Self::Chat => Self::Capsule,
         }
     }
 
@@ -327,6 +346,15 @@ impl InboxTierTab {
             Self::Mentions => Self::ReadyFyi,
             Self::ReadyFyi => Self::Background,
             Self::Background => Self::Blocking,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Blocking => Self::Background,
+            Self::Mentions => Self::Blocking,
+            Self::ReadyFyi => Self::Mentions,
+            Self::Background => Self::ReadyFyi,
         }
     }
 
@@ -365,6 +393,20 @@ pub struct QuickJumpEntry {
     pub target: JumpTarget,
 }
 
+/// A room or thread the TUI just created, selected once a snapshot contains it (#164).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreatedEntity {
+    Room {
+        project_id: String,
+        room_id: String,
+    },
+    Thread {
+        project_id: String,
+        room_id: String,
+        thread_id: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComposerKind {
     RoomReply {
@@ -387,6 +429,13 @@ pub enum ComposerKind {
         code: String,
     },
     PauseProject,
+    /// New thread in a real room; the title is all the API needs (#164).
+    NewThread {
+        room_id: String,
+        room_label: String,
+    },
+    /// New room: the user types a name, the slug is derived from it (#164).
+    NewRoom,
 }
 
 impl ComposerKind {
@@ -398,6 +447,8 @@ impl ComposerKind {
             Self::NewTask => "Create New Task".into(),
             Self::StallTask { code, .. } => format!("Stall Task #{code}"),
             Self::PauseProject => "Pause Project (Emergency Brake)".into(),
+            Self::NewThread { room_label, .. } => format!("New Thread in {room_label}"),
+            Self::NewRoom => "Create Room".into(),
         }
     }
 
@@ -410,6 +461,8 @@ impl ComposerKind {
             Self::NewTask => "Task title (Tab toggles P0..P3 priority)...",
             Self::StallTask { .. } => "Stall reason or Q#...",
             Self::PauseProject => "Optional pause reason...",
+            Self::NewThread { .. } => "Thread title...",
+            Self::NewRoom => "Room name (e.g. Release Planning)...",
         }
     }
 }
@@ -710,6 +763,9 @@ pub struct ClickRegion {
 
 pub const ENTITY_THREADS_VIRTUAL_ID: &str = "__entities__";
 
+/// Narrowest terminal that still draws the project sidebar next to the view.
+pub const SIDEBAR_MIN_TOTAL_WIDTH: u16 = 72;
+
 pub struct TuiApp {
     pub servers: Vec<TuiServerInfo>,
     pub active_server_idx: usize,
@@ -738,6 +794,11 @@ pub struct TuiApp {
     pub timeline_state: ListState,
     pub party_state: ListState,
     pub inspector_scroll: u16,
+    /// Last terminal size seen (`None` until the first draw / resize). Decides which panes are
+    /// drawn, so focus never rests on one that isn't (#159).
+    pub viewport: Option<(u16, u16)>,
+    /// Set by the renderer when it drew the docked reply box this frame (#159).
+    pub inline_dock_drawn: bool,
 
     // Lazy-loaded detail caches
     pub active_capsule_task_id: Option<String>,
@@ -754,6 +815,8 @@ pub struct TuiApp {
     pub inline_composer: InlineComposer,
     /// Question IDs whose `AnswerQuestion` request is currently in flight (#163).
     pub pending_question_ids: HashSet<String>,
+    /// Room / thread created by this TUI, selected when the next snapshot contains it (#164).
+    pub pending_select: Option<CreatedEntity>,
     pub click_regions: Vec<ClickRegion>,
     pub now_ms_override: Option<i64>,
     pub should_quit: bool,
@@ -785,6 +848,8 @@ impl TuiApp {
             timeline_state: ListState::default(),
             party_state: ListState::default(),
             inspector_scroll: 0,
+            viewport: None,
+            inline_dock_drawn: false,
             active_capsule_task_id: None,
             active_capsule: None,
             active_thread_id: None,
@@ -797,6 +862,7 @@ impl TuiApp {
             overlay: OverlayState::None,
             inline_composer: InlineComposer::default(),
             pending_question_ids: HashSet::new(),
+            pending_select: None,
             click_regions: Vec::new(),
             now_ms_override: None,
             should_quit: false,
@@ -837,6 +903,80 @@ impl TuiApp {
         }
     }
 
+    /// Record the terminal size and move focus off any pane that is no longer drawn (#159).
+    pub fn set_viewport(&mut self, width: u16, height: u16) {
+        self.viewport = Some((width, height));
+        self.ensure_focus_visible();
+    }
+
+    /// The sidebar is drawn only when open *and* the terminal is wide enough for it.
+    pub fn sidebar_visible(&self) -> bool {
+        self.sidebar_open
+            && self
+                .viewport
+                .is_none_or(|(w, _)| w >= SIDEBAR_MIN_TOTAL_WIDTH)
+    }
+
+    /// Focusable columns of the current view, left to right, as currently drawn (#159).
+    pub fn focus_zones(&self) -> Vec<FocusZone> {
+        let mut zones = Vec::with_capacity(4);
+        if self.sidebar_visible() {
+            zones.push(FocusZone::SidebarProjects);
+        }
+        if self.active_view == ActiveView::Rooms {
+            zones.push(FocusZone::RoomsList);
+        }
+        zones.push(FocusZone::MainList);
+        if self.active_view.has_inspector() {
+            zones.push(FocusZone::MainSecondary);
+        }
+        zones
+    }
+
+    /// Never leave focus on a pane the current view / terminal size doesn't draw.
+    pub fn ensure_focus_visible(&mut self) {
+        if !self.focus_zones().contains(&self.focus) {
+            self.focus = FocusZone::MainList;
+        }
+    }
+
+    /// Identity of the item shown in the current view's inspector, so its scroll position can be
+    /// reset when a different task / question / decision / thread is selected (#159).
+    pub fn selected_item_key(&self) -> Option<String> {
+        let id = match self.active_view {
+            ActiveView::Overview => None,
+            ActiveView::Board => self.selected_task().map(|t| t.id.0.clone()),
+            ActiveView::Inbox if self.inbox_tier == InboxTierTab::Blocking => {
+                self.selected_question().map(|q| q.id.0.clone())
+            }
+            ActiveView::Inbox => self.inbox_state.selected().and_then(|i| {
+                self.inbox_items_for_active_tier()
+                    .get(i)
+                    .map(|it| it.id.clone())
+            }),
+            ActiveView::Rooms => self.selected_thread().map(|t| t.id.0.clone()),
+            ActiveView::Decisions => self.selected_decision().map(|d| d.id.0.clone()),
+            ActiveView::Timeline => self.timeline_state.selected().and_then(|i| {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|s| s.events.get(i).map(|e| e.id.0.clone()))
+            }),
+            ActiveView::Party => self.party_state.selected().and_then(|i| {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|s| s.agents.get(i).map(|a| a.agent.principal_id.0.clone()))
+            }),
+        }?;
+        Some(format!("{}:{id}", self.active_view.label()))
+    }
+
+    /// Start the inspector at the top (or the newest message) when the selection moved on.
+    pub fn reset_scroll_if_selection_changed(&mut self, before: Option<&str>) {
+        if self.selected_item_key().as_deref() != before {
+            self.inspector_scroll = 0;
+        }
+    }
+
     pub fn hit_test(&self, col: u16, row: u16) -> Option<ClickTarget> {
         // Reverse order so top-most overlays win over background panes.
         for r in self.click_regions.iter().rev() {
@@ -871,10 +1011,74 @@ impl TuiApp {
         // to whichever thread just got a message (#168).
         let prev_room = self.snapshot.as_ref().and_then(|_| self.active_room_id());
         let prev_thread = self.selected_thread().map(|t| t.id.0.clone());
+        let prev_item = self.selected_item_key();
         self.snapshot = Some(snap);
         self.last_error = None;
         self.reselect_room_and_thread(prev_room.as_deref(), prev_thread.as_deref());
+        self.apply_pending_select();
         self.clamp_all_selections();
+        self.reset_scroll_if_selection_changed(prev_item.as_deref());
+    }
+
+    /// Select the room / thread this TUI just created once the snapshot contains it (#164):
+    /// a new thread opens with its reply box focused for the first message, a new room gets the
+    /// Rooms column. Honoured once; dropped when the snapshot is another project's.
+    fn apply_pending_select(&mut self) {
+        let Some(pending) = self.pending_select.clone() else {
+            return;
+        };
+        let Some(snap_pid) = self.snapshot.as_ref().map(|s| s.project.id.0.clone()) else {
+            return;
+        };
+        let (project_id, room_id, thread_id) = match &pending {
+            CreatedEntity::Room {
+                project_id,
+                room_id,
+            } => (project_id, room_id, None),
+            CreatedEntity::Thread {
+                project_id,
+                room_id,
+                thread_id,
+            } => (project_id, room_id, Some(thread_id)),
+        };
+        if *project_id != snap_pid {
+            self.pending_select = None;
+            return;
+        }
+        let Some(ri) = self
+            .room_entries()
+            .iter()
+            .position(|(id, _, _)| id == room_id)
+        else {
+            return;
+        };
+        let prev_room = self.room_idx;
+        self.room_idx = ri;
+        let thread_pos = match thread_id {
+            None => Some(0),
+            Some(tid) => {
+                let Some(ti) = self.visible_threads().iter().position(|t| t.id.0 == *tid) else {
+                    self.room_idx = prev_room;
+                    return;
+                };
+                Some(ti)
+            }
+        };
+        self.pending_select = None;
+        self.thread_state.select(thread_pos);
+        let undisturbed = self.active_view == ActiveView::Rooms
+            && matches!(self.overlay, OverlayState::None)
+            && !self.inline_composer.focused;
+        if !undisturbed {
+            return;
+        }
+        match thread_id {
+            None => self.focus = FocusZone::RoomsList,
+            Some(tid) => {
+                self.focus = FocusZone::MainSecondary;
+                self.inline_composer.focus_for(&format!("thread:{tid}"));
+            }
+        }
     }
 
     fn reselect_room_and_thread(&mut self, room_id: Option<&str>, thread_id: Option<&str>) {
@@ -1440,6 +1644,15 @@ impl TuiApp {
                 *selected = dst.len() - 1;
             }
         }
+    }
+}
+
+/// Room slug derived from a typed name, exactly as the server normalises it (#164).
+pub fn room_slug(name: &str) -> String {
+    if name.chars().any(|c| c.is_ascii_alphanumeric()) {
+        estado_core::project::slugify(name)
+    } else {
+        "room".to_string()
     }
 }
 

@@ -38,7 +38,6 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wr
 use std::collections::HashMap;
 
 const SIDEBAR_WIDTH: u16 = 28;
-const SIDEBAR_MIN_TOTAL_WIDTH: u16 = 72;
 const STATUS_BANNER_TTL_MS: i64 = 6_000;
 const WIDE_SPLIT_MIN_WIDTH: u16 = 90;
 const ROOMS_THREE_COL_MIN_WIDTH: u16 = 100;
@@ -61,8 +60,20 @@ const PARTICIPANT_COLORS: [Color; 8] = [
 // ---------------------------------------------------------------------------
 
 /// Render the full Mission Control frame (header, banner, sidebar, active view, footer).
+///
+/// Also keeps focus on drawn panes (#159): the terminal size decides whether the sidebar is drawn,
+/// and a focused reply box that had no room to render this frame gives its focus back.
 pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let area = frame.area();
+    app.set_viewport(area.width, area.height);
+    app.inline_dock_drawn = false;
+    render_frame(frame, app, area);
+    if app.inline_composer.focused && !app.inline_dock_drawn {
+        app.inline_composer.focused = false;
+    }
+}
+
+fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     if area.width < 24 || area.height < 6 {
         frame.render_widget(
             Paragraph::new("estado tui: enlarge terminal").style(theme::muted()),
@@ -91,7 +102,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
         (rows[1], rows[2])
     };
 
-    let main = if app.sidebar_open && area.width >= SIDEBAR_MIN_TOTAL_WIDTH {
+    let main = if app.sidebar_visible() {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(40)])
@@ -338,10 +349,24 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ]
         };
     }
-    let inspector = matches!(
-        app.active_view,
-        ActiveView::Board | ActiveView::Inbox | ActiveView::Rooms | ActiveView::Decisions
-    );
+    if app.active_view == ActiveView::Rooms {
+        // Rooms is a chat app driven by arrows, Enter and Esc (#159, #164).
+        return vec![
+            ("←/→", "columns"),
+            ("↑/↓", "move"),
+            ("Enter", "open"),
+            ("Esc", "back"),
+            ("n", "new thread"),
+            ("N", "new room"),
+            ("c", "reply"),
+            ("Tab", "column"),
+            ("1-7", "views"),
+            ("Ctrl+K", "jump"),
+            ("?", "help"),
+            ("q", "quit"),
+        ];
+    }
+    let inspector = app.active_view.has_inspector();
     let detail_focused = inspector && app.focus == FocusZone::MainSecondary;
     let mut hints: Vec<(&'static str, &'static str)> = if detail_focused {
         vec![
@@ -367,26 +392,25 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("x", "stall"),
             ("c", "chat"),
             ("n", "new"),
-            ("a", "all/open"),
+            ("A", "all/open"),
         ],
         ActiveView::Inbox => vec![
             ("Tab", "category"),
             ("a", "answer"),
             ("y", "accept/ack"),
             ("c", "reply/discuss"),
+            ("A", "all/open"),
         ],
-        ActiveView::Rooms => vec![("Tab", "next room"), ("c", "reply")],
-        ActiveView::Decisions => vec![("c", "discuss"), ("a", "all/active")],
+        ActiveView::Rooms => Vec::new(),
+        ActiveView::Decisions => vec![("c", "discuss"), ("A", "all/active")],
         ActiveView::Timeline => vec![("r", "refresh")],
         ActiveView::Party => vec![("L", "human login"), ("P", "pause")],
     });
-    hints.extend([
-        ("1-7", "views"),
-        ("←", "projects"),
-        ("Ctrl+K", "jump"),
-        ("?", "help"),
-        ("q", "quit"),
-    ]);
+    hints.push(("1-7", "views"));
+    if app.sidebar_visible() {
+        hints.push(("←", "projects"));
+    }
+    hints.extend([("Ctrl+K", "jump"), ("?", "help"), ("q", "quit")]);
     hints
 }
 
@@ -2432,27 +2456,46 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         (room_unread, thread_rows, threads.len(), sel_title)
     };
 
-    // Rooms column
-    let block = theme::panel(format!(" Rooms · {} ", entries.len()), false);
+    // Rooms column: real rooms, then a divider, then the virtual "Tasks & Items" room (#164).
+    let rooms_focused = app.focus == FocusZone::RoomsList;
+    let block = theme::panel(format!(" Rooms · {} ", entries.len()), rooms_focused)
+        .title_bottom(Line::from(Span::styled(" N new room ", theme::muted())));
     let inner = block.inner(rooms_area);
     frame.render_widget(block, rooms_area);
+    // Display rows: `Some(entry index)` for a room, `None` for the divider line.
+    let mut rows: Vec<Option<usize>> = Vec::with_capacity(entries.len() + 1);
+    for (i, (rid, _, _)) in entries.iter().enumerate() {
+        if rid == ENTITY_THREADS_VIRTUAL_ID && i > 0 {
+            rows.push(None);
+        }
+        rows.push(Some(i));
+    }
+    let sel_row = rows.iter().position(|r| *r == Some(room_idx)).unwrap_or(0);
     let visible = inner.height as usize;
-    let start = if room_idx >= visible && visible > 0 {
-        room_idx + 1 - visible
+    let start = if sel_row >= visible && visible > 0 {
+        sel_row + 1 - visible
     } else {
         0
     };
-    for (row, (i, (rid, label, watched))) in entries
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(visible)
-        .enumerate()
-    {
+    for (row, slot) in rows.iter().skip(start).take(visible).enumerate() {
+        let r = row_rect(inner, row as u16);
+        let Some(i) = *slot else {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "─".repeat(inner.width as usize),
+                    theme::muted(),
+                )),
+                r,
+            );
+            continue;
+        };
+        let (rid, label, watched) = &entries[i];
         let active = i == room_idx;
         let unread = room_unread.get(rid).copied().unwrap_or(0);
-        let base = if active {
+        let base = if active && rooms_focused {
             theme::selection(true)
+        } else if active {
+            theme::active_item()
         } else if rid == ENTITY_THREADS_VIRTUAL_ID {
             theme::secondary().add_modifier(Modifier::ITALIC)
         } else {
@@ -2472,7 +2515,6 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             Span::styled(watch, if active { base } else { theme::muted() }),
             Span::styled(badge, theme::badge(Color::LightBlue)),
         ]);
-        let r = row_rect(inner, row as u16);
         frame.render_widget(Paragraph::new(line), r);
         app.register_click(r, ClickTarget::SelectRoom(i));
     }
@@ -2482,14 +2524,22 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .get(room_idx)
         .map_or_else(String::new, |(_, l, _)| l.clone());
     let focused = app.focus == FocusZone::MainList;
-    let block = theme::panel(format!(" {room_label} · {thread_len} threads "), focused);
+    let virtual_room = entries
+        .get(room_idx)
+        .is_some_and(|(id, _, _)| id == ENTITY_THREADS_VIRTUAL_ID);
+    let mut block = theme::panel(format!(" {room_label} · {thread_len} threads "), focused);
+    if !virtual_room {
+        block = block.title_bottom(Line::from(Span::styled(" n new thread ", theme::muted())));
+    }
     let inner = block.inner(threads_area);
     frame.render_widget(block, threads_area);
     if thread_rows.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Span::styled("  No threads yet.", theme::muted())),
-            inner,
-        );
+        let empty = if virtual_room {
+            "  No task or question discussions yet."
+        } else {
+            "  No threads yet: press n to start one."
+        };
+        frame.render_widget(Paragraph::new(Span::styled(empty, theme::muted())), inner);
     } else {
         frame.render_stateful_widget(
             List::new(thread_rows)
@@ -2519,10 +2569,14 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             )
         },
     );
-    let block =
-        theme::panel(title, app.focus == FocusZone::MainSecondary).title_bottom(Line::from(
-            Span::styled(" → focus · k older · c reply ", theme::muted()),
-        ));
+    let messages_focused = app.focus == FocusZone::MainSecondary;
+    let keys = if messages_focused {
+        " ↑/↓ scroll · Enter reply · Esc back "
+    } else {
+        " Enter open · c reply "
+    };
+    let block = theme::panel(title, messages_focused)
+        .title_bottom(Line::from(Span::styled(keys, theme::muted())));
     let inner = block.inner(messages_area);
     frame.render_widget(block, messages_area);
     app.register_click(messages_area, ClickTarget::SelectSecondaryRow(0));
@@ -2641,6 +2695,7 @@ fn render_inline_composer(
     area: Rect,
     target: &InlineReplyTarget,
 ) {
+    app.inline_dock_drawn = true;
     let key = target.key();
     let focused = app.inline_composer.focused;
     let multiline = app.inline_composer.multiline;
@@ -5102,6 +5157,89 @@ mod tests {
         let buf = draw(&mut app, 140, 34);
         assert_eq!(buf[(border_x, 5)].symbol(), "│");
         assert_eq!(buf[(border_x, 5)].fg, super::theme::palette().accent);
+    }
+
+    // -- #159: spatial focus in Rooms ------------------------------------------------------------
+
+    #[test]
+    fn rooms_column_highlights_when_focused_and_footer_lists_room_keys() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        app.focus = FocusZone::MainList;
+        let buf = draw(&mut app, 150, 40);
+        let (x, y) = find(&buf, "Rooms · 2").expect("rooms column title");
+        let left_border = |buf: &Buffer| buf[(x.saturating_sub(3), y + 2)].fg;
+        assert_ne!(left_border(&buf), super::theme::palette().border_focus);
+
+        app.focus = FocusZone::RoomsList;
+        let buf = draw(&mut app, 150, 40);
+        assert_eq!(buf[(x.saturating_sub(3), y + 2)].symbol(), "│");
+        assert_eq!(left_border(&buf), super::theme::palette().border_focus);
+        let s = screen(&buf);
+        for hint in [
+            "←/→ columns",
+            "↑/↓ move",
+            "Enter open",
+            "Esc back",
+            "n new thread",
+            "N new room",
+        ] {
+            assert!(s.contains(hint), "footer missing {hint:?}:\n{s}");
+        }
+    }
+
+    #[test]
+    fn tasks_and_items_room_sits_last_below_a_divider() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        let buf = draw(&mut app, 150, 40);
+        let (gx, gy) = find(&buf, "▸ #general").expect("real room row");
+        let (vx, vy) = find(&buf, "Tasks & Items").expect("virtual room");
+        assert_eq!(vx, gx + 2, "same column");
+        assert_eq!(
+            vy,
+            gy + 2,
+            "one divider row between real rooms and Tasks & Items"
+        );
+        let divider: String = (gx..gx + 6).map(|cx| buf[(cx, vy - 1)].symbol()).collect();
+        assert_eq!(divider, "──────", "divider above Tasks & Items");
+        assert_eq!(app.hit_test(vx, vy), Some(ClickTarget::SelectRoom(1)));
+        assert_eq!(
+            app.hit_test(gx, vy - 1),
+            None,
+            "the divider is not clickable"
+        );
+    }
+
+    #[test]
+    fn messages_pane_title_names_the_chat_keys() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        app.focus = FocusZone::MainSecondary;
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(s.contains("Enter reply"), "messages bottom title:\n{s}");
+        assert!(s.contains("Esc back"), "messages bottom title:\n{s}");
+    }
+
+    #[test]
+    fn drawing_a_narrow_terminal_moves_focus_off_hidden_panes() {
+        let mut app = app();
+        app.focus = FocusZone::SidebarProjects;
+        let _ = draw(&mut app, 60, 24);
+        assert_eq!(
+            app.focus,
+            FocusZone::MainList,
+            "sidebar is not drawn at 60 cols"
+        );
+
+        // A reply box with no room to render loses focus instead of swallowing keys unseen.
+        app.active_view = ActiveView::Rooms;
+        app.focus = FocusZone::MainSecondary;
+        app.inline_composer.focused = true;
+        let _ = draw(&mut app, 140, 34);
+        assert!(app.inline_composer.focused, "drawn: keeps focus");
+        let _ = draw(&mut app, 80, 10);
+        assert!(!app.inline_composer.focused, "not drawn: focus released");
     }
 
     #[test]

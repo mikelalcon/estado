@@ -12,7 +12,7 @@ use super::actions::{
     TuiAction, begin_human_step_up, execute_action, poll_human_step_up_cancellable,
 };
 use super::state::{
-    AgentRosterWire, CalmInboxWire, ProjectMemberWire, SseStatus, TuiOverviewWire,
+    AgentRosterWire, CalmInboxWire, CreatedEntity, ProjectMemberWire, SseStatus, TuiOverviewWire,
     TuiProjectSummary, TuiServerInfo, TuiSnapshot,
 };
 use crate::session::{
@@ -105,6 +105,8 @@ pub enum EngineEvent {
     ActionFailed {
         message: String,
     },
+    /// A room / thread was created; the UI selects it once a snapshot contains it (#164).
+    Created(CreatedEntity),
     HumanStepUpStarted {
         action_hint: String,
         user_code: String,
@@ -460,8 +462,14 @@ pub fn spawn_engine(opts: GlobalOpts, refresh_secs: u64) -> CliResult<TuiEngineH
                     };
                     let mut expired_human: Option<String> = None;
                     match execute_action(&slot.resolved.client, pid, tok, &action) {
-                        Ok(msg) => {
-                            let _ = event_tx.send(EngineEvent::ActionSucceeded { message: msg });
+                        Ok(outcome) => {
+                            let _ = event_tx.send(EngineEvent::ActionSucceeded {
+                                message: outcome.message,
+                            });
+                            // Before the refresh below, so the UI selects it from that snapshot.
+                            if let Some(created) = outcome.created {
+                                let _ = event_tx.send(EngineEvent::Created(created));
+                            }
                             refresh_active_snapshot(slot, pid, &event_tx);
                             if let TuiAction::PostThreadMessage { ref thread_id, .. } = action
                                 && let Ok((messages, subscriptions)) = fetch_thread_messages(
