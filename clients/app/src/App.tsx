@@ -39,7 +39,12 @@ import {
   markInboxHydrated,
   notifyBlockingItem,
 } from "./lib/notify";
-import { buildAppRoute, parseAppRoute, type AppTabKey } from "./lib/router";
+import {
+  buildAppRoute,
+  parseAppRoute,
+  resolveTargetProjectId,
+  type AppTabKey,
+} from "./lib/router";
 import { BoardView } from "./components/BoardView";
 import { DecisionsView } from "./components/DecisionsView";
 import { DeviceApproveView } from "./components/DeviceApproveView";
@@ -119,7 +124,13 @@ export function App() {
   );
 
   const [projects, setProjects] = useState<Project[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectIdState] = useState<string | null>(null);
+  const activeProjectIdRef = useRef<string | null>(null);
+  const setActiveProjectId = useCallback((next: string | null) => {
+    activeProjectIdRef.current = next;
+    setActiveProjectIdState(next);
+  }, []);
+  const refreshSeqRef = useRef(0);
   const [overview, setOverview] = useState<ProjectOverviewResponse | null>(null);
   const [inbox, setInbox] = useState<CalmInboxResponse>(EMPTY_INBOX);
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -130,7 +141,6 @@ export function App() {
       ? parseAppRoute(window.location.pathname)
       : null,
   );
-  const initialRouteConsumedRef = useRef(false);
   const skipNextPushRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<TabKey>(
@@ -347,27 +357,21 @@ export function App() {
   const refreshWorkspace = useCallback(
     async (projectIdOverride?: string) => {
       if (!auth) return;
+      const seq = ++refreshSeqRef.current;
       try {
         const projList = await transport.listProjects();
+        if (seq !== refreshSeqRef.current) return;
         setProjects(projList);
-        let routeMatchedId: string | null = null;
-        if (!initialRouteConsumedRef.current && initialRouteRef.current) {
-          const wanted = initialRouteRef.current.projectSlug;
-          const found = projList.find((p) => p.slug === wanted || p.id === wanted);
-          if (found) {
-            routeMatchedId = found.id;
-            initialRouteConsumedRef.current = true;
-          }
-        }
-        const targetId =
-          projectIdOverride ??
-          routeMatchedId ??
-          (activeProjectId && projList.some((p) => p.id === activeProjectId)
-            ? activeProjectId
-            : projList[0]?.id ?? null);
+        const prevProjectId = activeProjectIdRef.current;
+        const targetId = resolveTargetProjectId({
+          projects: projList,
+          projectIdOverride,
+          currentProjectId: prevProjectId,
+          initialRouteSlug: initialRouteRef.current?.projectSlug ?? null,
+        });
 
-        if (targetId !== activeProjectId) {
-          if (activeProjectId !== null) {
+        if (targetId !== prevProjectId) {
+          if (prevProjectId !== null) {
             setFocusRoomSlug(null);
             setFocusThreadId(null);
           }
@@ -388,6 +392,7 @@ export function App() {
           setQuestions([]);
           setAgents([]);
           const inbOnly = await inboxPromise;
+          if (seq !== refreshSeqRef.current) return;
           setInbox(inbOnly);
           markInboxHydrated(inbOnly.blocking.map((b) => b.id));
           return;
@@ -399,6 +404,7 @@ export function App() {
           transport.listQuestions(targetId).catch(() => [] as Question[]),
           transport.listAgents(targetId).catch(() => [] as AgentRosterEntry[]),
         ]);
+        if (seq !== refreshSeqRef.current) return;
         setOverview(ov);
         setInbox(inb);
         markInboxHydrated(inb.blocking.map((b) => b.id));
@@ -408,7 +414,7 @@ export function App() {
         // Keep last cached state on transient failure
       }
     },
-    [auth, activeProjectId, transport],
+    [auth, setActiveProjectId, transport],
   );
 
   useEffect(() => {

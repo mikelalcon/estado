@@ -98,3 +98,32 @@ export function buildAppRoute(params: {
   }
   return `/projects/${slug}/${seg}`;
 }
+
+/**
+ * Resolve which project should be active during workspace refresh (#171).
+ * Pure & idempotent so overlapping boot/StrictMode/SSE refreshes while
+ * `currentProjectId` is still `null` always preserve the URL's `:slug`
+ * instead of falling back to `projects[0]`.
+ */
+export function resolveTargetProjectId(params: {
+  projects: Array<{ id: string; slug: string }>;
+  projectIdOverride?: string;
+  currentProjectId: string | null;
+  initialRouteSlug: string | null;
+}): string | null {
+  const { projects, projectIdOverride, currentProjectId, initialRouteSlug } =
+    params;
+  if (projectIdOverride && projects.some((p) => p.id === projectIdOverride)) {
+    return projectIdOverride;
+  }
+  if (currentProjectId && projects.some((p) => p.id === currentProjectId)) {
+    return currentProjectId;
+  }
+  if (initialRouteSlug) {
+    const matched = projects.find(
+      (p) => p.slug === initialRouteSlug || p.id === initialRouteSlug,
+    );
+    if (matched) return matched.id;
+  }
+  return projects[0]?.id ?? null;
+}

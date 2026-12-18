@@ -798,6 +798,12 @@ async fn post_message(
                 thread.entity_id.as_deref(),
             );
 
+            let active_coordinator_id: Option<PrincipalId> = coordinator
+                .as_ref()
+                .filter(|c| c.active)
+                .map(|c| c.principal_id.clone());
+            let is_coordinator_watched_room = room.as_ref().is_some_and(|r| r.coordinator_watch);
+
             let mut notifications: Vec<(PrincipalId, String)> = Vec::new();
             for rid in recipients {
                 let kind = match known_pids.get(&rid).copied() {
@@ -812,6 +818,21 @@ async fn post_message(
                 }
 
                 let is_mentioned = mention_seen.contains(&rid);
+
+                // Coordinator-speaks-first invariant (#170): in coordinator-watched rooms
+                // (e.g. #general), when a project has an active coordinator, unmentioned
+                // messages only wake the coordinator (not every subscribed worker who
+                // previously posted there). Workers still wake immediately on direct
+                // @mention, @all, in non-coordinator rooms they were pulled into, or on
+                // their own assigned entity threads (Tasks/Questions/Decisions).
+                if kind == PrincipalKind::Agent
+                    && is_coordinator_watched_room
+                    && !is_mentioned
+                    && let Some(ref coord_id) = active_coordinator_id
+                    && rid != *coord_id
+                {
+                    continue;
+                }
                 // Calm Inbox invariant: Tier 1 Blocking for humans is strictly reserved for actual
                 // blockers (blocking Q#, approval gates, agent awaiting_approval). Regular chat
                 // @mentions of humans route to Ready & FYI; direct @mentions of agents remain

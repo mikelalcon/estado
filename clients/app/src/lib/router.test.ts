@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildAppRoute, parseAppRoute } from "./router.ts";
+import {
+  buildAppRoute,
+  parseAppRoute,
+  resolveTargetProjectId,
+} from "./router.ts";
 
 describe("SPA URL router (parseAppRoute / buildAppRoute)", () => {
   it("parses project, tab, room, and thread URLs cleanly", () => {
@@ -84,5 +88,35 @@ describe("SPA URL router (parseAppRoute / buildAppRoute)", () => {
       roomSlug: null,
       threadId: null,
     });
+  });
+
+  it("preserves URL project slug across overlapping boot refreshes on F5 (#171)", () => {
+    const projects = [
+      { id: "prj_voxel", slug: "voxel" },
+      { id: "prj_estado", slug: "estado" },
+    ];
+    // First boot refresh with null currentProjectId resolves to URL slug 'estado'
+    const first = resolveTargetProjectId({
+      projects,
+      currentProjectId: null,
+      initialRouteSlug: "estado",
+    });
+    assert.equal(first, "prj_estado");
+
+    // Overlapping second boot refresh (StrictMode / SSE) still resolves to 'estado', NOT 'voxel'
+    const second = resolveTargetProjectId({
+      projects,
+      currentProjectId: null,
+      initialRouteSlug: "estado",
+    });
+    assert.equal(second, "prj_estado");
+
+    // Once the user switches to 'voxel', currentProjectId wins over initialRouteSlug
+    const afterSwitch = resolveTargetProjectId({
+      projects,
+      currentProjectId: "prj_voxel",
+      initialRouteSlug: "estado",
+    });
+    assert.equal(afterSwitch, "prj_voxel");
   });
 });

@@ -1356,3 +1356,105 @@ async fn coordinator_watch_room_routes_to_reassigned_coordinator_unless_muted() 
         "muted coordinator must not receive unmentioned replies"
     );
 }
+
+#[tokio::test]
+async fn subscribed_worker_stays_quiet_on_unmentioned_room_messages_when_coordinator_active() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    let (st, room) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms"),
+        &fx.admin_tok,
+        Some(json!({ "slug": "planning", "name": "Planning", "coordinator_watch": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = room["id"].as_str().unwrap();
+
+    let (st, thread) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/rooms/{room_id}/threads"),
+        &fx.admin_tok,
+        Some(json!({ "title": "Main" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let thread_id = thread["id"].as_str().unwrap();
+
+    // Non-coordinator worker posts once -> gets subscribed to the room thread.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.agent_tok,
+        Some(json!({ "body": "Worker checking in" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Human posts an unmentioned message in the room thread -> ONLY coordinator wakes up,
+    // NOT the subscribed worker (#170).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "How is the sprint going?" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, coord_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.coord_tok, None).await;
+    assert!(
+        coord_inbox["ready_fyi"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["payload"]["body"] == "How is the sprint going?"),
+        "active coordinator must receive unmentioned room message"
+    );
+
+    let (_, worker_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert!(
+        !worker_inbox["ready_fyi"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["payload"]["body"] == "How is the sprint going?"),
+        "non-coordinator worker must NOT wake on unmentioned room message when coordinator is active"
+    );
+    assert!(
+        !worker_inbox["blocking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["payload"]["body"] == "How is the sprint going?"),
+        "non-coordinator worker must not get a blocking alert either"
+    );
+
+    // Explicitly @mentioning the worker in the same room thread DOES wake them immediately!
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/threads/{thread_id}/messages"),
+        &fx.admin_tok,
+        Some(json!({ "body": "@maya/agy-owl can you take task 1?" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, worker_inbox2) = send_json(&app, Method::GET, "/v1/inbox", &fx.agent_tok, None).await;
+    assert!(
+        worker_inbox2["blocking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "message.mention"
+                && i["payload"]["body"] == "@maya/agy-owl can you take task 1?"),
+        "directly @mentioned worker must still wake immediately"
+    );
+}
