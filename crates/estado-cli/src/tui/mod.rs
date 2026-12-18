@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod charts;
 pub mod engine;
+pub mod markdown;
 pub mod overlays;
 pub mod settings;
 pub mod state;
@@ -87,6 +88,44 @@ fn write_restore_sequence(out: &mut impl io::Write) -> io::Result<()> {
     execute!(out, DisableMouseCapture, LeaveAlternateScreen, Show)
 }
 
+/// Turn mouse reporting on or off (`M`, #161). Off, the terminal's own text selection works.
+fn write_mouse_capture(out: &mut impl io::Write, on: bool) -> io::Result<()> {
+    if on {
+        execute!(out, EnableMouseCapture)
+    } else {
+        execute!(out, DisableMouseCapture)
+    }
+}
+
+/// OSC 52 "set clipboard" escape for `text` (#161): the terminal copies it, even over SSH.
+fn osc52(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", base64(text.as_bytes()))
+}
+
+/// Write [`osc52`] for `text` through the terminal backend and flush it out.
+fn write_clipboard(out: &mut impl io::Write, text: &str) -> io::Result<()> {
+    out.write_all(osc52(text).as_bytes())?;
+    out.flush()
+}
+
+/// Standard padded base64, enough for OSC 52 without another dependency.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// Undo everything [`TerminalGuard::enter`] set up. Runs once, whichever exit path comes first.
 fn restore_terminal() {
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
@@ -137,8 +176,22 @@ pub fn run_tui(
     app.theme = settings::launch_theme(theme, &tui_settings);
     // `--theme` is remembered like a `T` press; otherwise nothing is written until one.
     let mut saved_theme = theme.is_none().then_some(app.theme);
+    // Mouse capture as the terminal has it; `M` flips `app.mouse_capture` (#161).
+    let mut mouse_captured = true;
 
     while !app.should_quit {
+        if app.mouse_capture != mouse_captured {
+            mouse_captured = app.mouse_capture;
+            if let Err(e) = write_mouse_capture(terminal.backend_mut(), mouse_captured) {
+                app.last_error = Some(format!("Could not switch mouse capture: {e}"));
+            }
+        }
+        if let Some(text) = app.clipboard.take()
+            && let Err(e) = write_clipboard(terminal.backend_mut(), &text)
+        {
+            app.last_error = Some(format!("Could not copy: {e}"));
+        }
+
         if saved_theme != Some(app.theme) {
             saved_theme = Some(app.theme);
             if let Some(path) = settings_path.as_deref() {
@@ -459,6 +512,13 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         return;
     }
 
+    // A scrolled-up chat showing "↓ N newer": G jumps down to them from any pane (#161).
+    if key.code == KeyCode::Char('G') && app.chat_newer > 0 && inspector_bottom_anchored(app) {
+        app.inspector_scroll = 0;
+        app.chat_newer = 0;
+        return;
+    }
+
     // Pane focus & inspector scrolling (#148). Unhandled keys fall through to the actions below.
     if handle_focus_navigation(app, key.code, cmd_tx) {
         return;
@@ -468,16 +528,13 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         KeyCode::Char('q') => {
             app.should_quit = true;
         }
-        KeyCode::Char('?') => {
-            app.overlay = OverlayState::Help;
-        }
+        KeyCode::Char('?') => open_help(app),
         KeyCode::Char('/') => {
             open_quick_jump(app);
         }
-        KeyCode::Char('b') => {
-            app.sidebar_open = !app.sidebar_open;
-            app.ensure_focus_visible();
-        }
+        KeyCode::Char('b') => toggle_sidebar(app),
+        KeyCode::Char('M') => toggle_mouse_capture(app),
+        KeyCode::Char('Y') => copy_selection(app),
         // Cycle colour presets (#165); `run_tui` saves the choice.
         KeyCode::Char('T') => {
             app.theme = app.theme.next();
@@ -632,6 +689,117 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
             }
         }
         _ => {}
+    }
+}
+
+/// `b`: show or hide the sidebar. The choice holds until a resize crosses the auto-collapse
+/// width (#161); a terminal too narrow to fit it says so instead of silently doing nothing.
+fn toggle_sidebar(app: &mut TuiApp) {
+    app.sidebar_open = !app.sidebar_open;
+    app.ensure_focus_visible();
+    if app.sidebar_open && !app.sidebar_visible() {
+        app.set_status(format!(
+            "Too narrow for the sidebar: it needs {} columns.",
+            state::SIDEBAR_MIN_TOTAL_WIDTH
+        ));
+    }
+}
+
+/// `M`: hand the mouse to the terminal (so its own text selection works) or take it back (#161).
+fn toggle_mouse_capture(app: &mut TuiApp) {
+    app.mouse_capture = !app.mouse_capture;
+    app.set_status(if app.mouse_capture {
+        "Mouse capture on: clicks and the wheel drive the TUI (M to release)."
+    } else {
+        "Mouse capture off: drag to select text; M takes the mouse back."
+    });
+}
+
+/// `Y`: copy what is selected to the system clipboard with OSC 52 (#161).
+fn copy_selection(app: &mut TuiApp) {
+    match selection_text(app).filter(|t| !t.trim().is_empty()) {
+        Some(text) => {
+            let preview: String = state::collapse_whitespace(&text).chars().take(48).collect();
+            let more = if text.chars().count() > 48 { "…" } else { "" };
+            app.set_status(format!("Copied: {preview}{more}"));
+            app.clipboard = Some(text);
+        }
+        None => app.set_status("Nothing to copy here: select a task, question or message."),
+    }
+}
+
+/// What `Y` copies: the task's code and title, the question, the message at the bottom of an
+/// open chat, or the selected decision / event / agent / project.
+fn selection_text(app: &TuiApp) -> Option<String> {
+    if app.focus == FocusZone::SidebarProjects {
+        return app
+            .projects
+            .get(app.sidebar_project_idx)
+            .map(|p| p.project.name.clone());
+    }
+    let chat_message = |messages: &[estado_core::domain::Message]| {
+        let idx = app
+            .chat_bottom_msg
+            .unwrap_or(messages.len().saturating_sub(1));
+        messages
+            .get(idx)
+            .filter(|m| m.deleted_at_ms.is_none())
+            .map(|m| m.body.clone())
+    };
+    match app.active_view {
+        ActiveView::Overview => None,
+        ActiveView::Board => {
+            let task = app.selected_task()?;
+            let chat_key = format!("task:{}", task.id.0);
+            if app.board_inspector_tab == BoardInspectorTab::Chat
+                && app.focus == FocusZone::MainSecondary
+                && app.active_entity_key.as_deref() == Some(chat_key.as_str())
+                && let Some(body) = chat_message(&app.active_entity_messages)
+            {
+                return Some(body);
+            }
+            Some(format!("#{} {}", task.code, task.title))
+        }
+        ActiveView::Inbox if app.inbox_tier == InboxTierTab::Blocking => {
+            let q = app.selected_question()?;
+            let mut text = format!("Q{} {}", q.num, q.title);
+            if !q.body.trim().is_empty() {
+                text.push_str("\n\n");
+                text.push_str(q.body.trim());
+            }
+            Some(text)
+        }
+        ActiveView::Inbox => {
+            let items = app.inbox_items_for_active_tier();
+            let item = items.get(app.inbox_state.selected()?)?;
+            ["body", "summary", "title", "thread_title"]
+                .iter()
+                .find_map(|k| item.payload.get(*k).and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .or_else(|| Some(item.kind.clone()))
+        }
+        ActiveView::Rooms => {
+            let thread = app.selected_thread()?;
+            if app.active_thread_id.as_deref() == Some(thread.id.0.as_str())
+                && let Some(body) = chat_message(&app.active_thread_messages)
+            {
+                return Some(body);
+            }
+            Some(thread.title.clone())
+        }
+        ActiveView::Decisions => app
+            .selected_decision()
+            .map(|d| format!("D{} {}", d.num, d.title)),
+        ActiveView::Timeline => {
+            let snap = app.snapshot.as_ref()?;
+            let ev = snap.events.get(app.timeline_state.selected()?)?;
+            Some(state::format_event_summary(ev))
+        }
+        ActiveView::Party => {
+            let snap = app.snapshot.as_ref()?;
+            let agent = snap.agents.get(app.party_state.selected()?)?;
+            Some(format!("@{}", agent.agent.handle))
+        }
     }
 }
 
@@ -895,6 +1063,11 @@ fn answer_selected_question(app: &mut TuiApp) {
     );
 }
 
+fn open_help(app: &mut TuiApp) {
+    app.overlay = OverlayState::Help;
+    app.overlay_scroll = 0;
+}
+
 fn open_quick_jump(app: &mut TuiApp) {
     app.last_search_hits.clear();
     app.overlay = OverlayState::QuickJump {
@@ -1015,6 +1188,35 @@ fn handle_inline_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<E
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let multiline = app.inline_composer.multiline;
 
+    // The `@mention` list owns ↑/↓, Tab, Enter and Esc while it is open (#161).
+    if let Some(popup) = app.mention_popup() {
+        let n = popup.candidates.len();
+        let plain = !ctrl && !alt && !shift;
+        match key.code {
+            KeyCode::Down if plain => {
+                app.inline_composer.mention_selected = (popup.selected + 1) % n;
+                return;
+            }
+            KeyCode::Up if plain => {
+                app.inline_composer.mention_selected = (popup.selected + n - 1) % n;
+                return;
+            }
+            KeyCode::Tab | KeyCode::Enter if plain => {
+                complete_mention(app, &tkey, &popup, popup.selected);
+                return;
+            }
+            KeyCode::Esc => {
+                app.inline_composer.mention_dismissed = Some(popup.start);
+                return;
+            }
+            _ => {}
+        }
+    }
+    let mention_before = app
+        .inline_composer
+        .input(&tkey)
+        .and_then(text_input::TextInput::mention_at_cursor);
+
     match key.code {
         KeyCode::Esc => {
             app.inline_composer.focused = false;
@@ -1036,6 +1238,36 @@ fn handle_inline_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<E
         KeyCode::Tab => insert_reply_text(app, &tkey, "  "),
         _ => edit_reply(app, &tkey, &key),
     }
+    sync_mention(app, &tkey, mention_before);
+}
+
+/// After a reply-box key: a changed `@query` starts at the top match again, and once the cursor
+/// leaves a mention Esc's dismissal of its list is forgotten (#161).
+fn sync_mention(app: &mut TuiApp, draft_key: &str, before: Option<(usize, usize, String)>) {
+    let after = app
+        .inline_composer
+        .input(draft_key)
+        .and_then(text_input::TextInput::mention_at_cursor);
+    if after != before {
+        app.inline_composer.mention_selected = 0;
+    }
+    if after.map(|(start, _, _)| start) != app.inline_composer.mention_dismissed {
+        app.inline_composer.mention_dismissed = None;
+    }
+}
+
+/// Replace the `@query` being typed with `@handle ` (#161).
+fn complete_mention(app: &mut TuiApp, draft_key: &str, popup: &state::MentionPopup, idx: usize) {
+    let Some(handle) = popup.candidates.get(idx) else {
+        return;
+    };
+    app.inline_composer.input_mut(draft_key).replace_range(
+        popup.start,
+        popup.end,
+        &format!("@{handle} "),
+    );
+    app.inline_composer.mention_selected = 0;
+    clear_reply_error(app, draft_key);
 }
 
 /// Bracketed paste (#158): the text goes in at the cursor of the focused input and never sends.
@@ -1288,6 +1520,13 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
                 app.overlay = OverlayState::None;
             }
+            // Scrolling (#161); the renderer clamps to the content.
+            KeyCode::Down | KeyCode::Char('j') => scroll_help(app, 1),
+            KeyCode::Up | KeyCode::Char('k') => scroll_help(app, -1),
+            KeyCode::PageDown => scroll_help(app, OVERLAY_PAGE),
+            KeyCode::PageUp => scroll_help(app, -OVERLAY_PAGE),
+            KeyCode::Home | KeyCode::Char('g') => app.overlay_scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => app.overlay_scroll = u16::MAX,
             _ => {}
         },
         OverlayState::HumanStepUp { .. } => {
@@ -1332,6 +1571,16 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
                     selected = (selected + app.servers.len() - 1) % app.servers.len();
                     app.overlay = OverlayState::ServerSwitcher { selected };
                 }
+            }
+            // By page / to either end, without wrapping (#161).
+            KeyCode::PageDown => scroll_overlay(app, OVERLAY_PAGE as isize),
+            KeyCode::PageUp => scroll_overlay(app, -(OVERLAY_PAGE as isize)),
+            KeyCode::Home | KeyCode::Char('g') => {
+                app.overlay = OverlayState::ServerSwitcher { selected: 0 };
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                let last = app.servers.len().saturating_sub(1);
+                app.overlay = OverlayState::ServerSwitcher { selected: last };
             }
             KeyCode::Enter => {
                 app.overlay = OverlayState::None;
@@ -1759,26 +2008,83 @@ fn step_list(state: &mut ratatui::widgets::ListState, len: usize, delta: isize) 
     state.select(Some(next));
 }
 
+/// Mouse wheel (#161): an open overlay takes it; otherwise it scrolls whatever is under the
+/// pointer: the sidebar's project cursor, the Rooms column's room, a list's selection, or the
+/// detail / chat pane. Only the sidebar takes focus, so its cursor shows.
+fn handle_wheel(app: &mut TuiApp, mouse: &MouseEvent, cmd_tx: &Sender<EngineCmd>) {
+    let delta: isize = if matches!(mouse.kind, MouseEventKind::ScrollDown) {
+        1
+    } else {
+        -1
+    };
+    if !matches!(app.overlay, OverlayState::None) {
+        scroll_overlay(app, delta);
+        return;
+    }
+    let (col, row) = (mouse.column, mouse.row);
+    if app.over_pane(col, row, FocusZone::SidebarProjects) {
+        app.focus = FocusZone::SidebarProjects;
+        step_selection(app, delta, cmd_tx);
+        return;
+    }
+    if app.over_pane(col, row, FocusZone::RoomsList) {
+        step_room(app, delta, cmd_tx);
+        return;
+    }
+    let hit = app.hit_test(col, row);
+    let over_inspector = matches!(
+        hit,
+        Some(
+            ClickTarget::SelectSecondaryRow(_)
+                | ClickTarget::FocusInlineComposer
+                | ClickTarget::ToggleInlineMultiline
+                | ClickTarget::SelectBoardInspectorTab(_)
+                | ClickTarget::JumpToNewest
+        )
+    ) || (hit.is_none() && app.focus == FocusZone::MainSecondary);
+    if over_inspector {
+        scroll_inspector(app, if delta > 0 { 3 } else { -3 });
+    } else {
+        // A list under the pointer scrolls even while the sidebar has focus.
+        if app.focus == FocusZone::SidebarProjects {
+            app.focus = FocusZone::MainList;
+        }
+        move_selection(app, delta, cmd_tx);
+    }
+}
+
+/// Rows PgUp / PgDn move in Help and the Server Switcher.
+const OVERLAY_PAGE: i16 = 10;
+
+fn scroll_help(app: &mut TuiApp, rows: i16) {
+    app.overlay_scroll = app.overlay_scroll.saturating_add_signed(rows);
+}
+
+/// Wheel or PgUp/PgDn inside an overlay: Help scrolls (clamped when drawn), pickers move their
+/// selection. Other modals have nothing to scroll.
+fn scroll_overlay(app: &mut TuiApp, delta: isize) {
+    match &mut app.overlay {
+        OverlayState::Help => {
+            let step = i16::try_from(delta.saturating_mul(3)).unwrap_or(OVERLAY_PAGE);
+            scroll_help(app, step);
+        }
+        OverlayState::ServerSwitcher { selected } => {
+            let last = app.servers.len().saturating_sub(1);
+            *selected = selected.saturating_add_signed(delta).min(last);
+        }
+        OverlayState::QuickJump {
+            selected, results, ..
+        } => {
+            let last = results.len().saturating_sub(1);
+            *selected = selected.saturating_add_signed(delta).min(last);
+        }
+        _ => {}
+    }
+}
+
 pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineCmd>) {
     match mouse.kind {
-        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-            let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
-            let hit = app.hit_test(mouse.column, mouse.row);
-            let over_inspector = matches!(
-                hit,
-                Some(
-                    ClickTarget::SelectSecondaryRow(_)
-                        | ClickTarget::FocusInlineComposer
-                        | ClickTarget::ToggleInlineMultiline
-                        | ClickTarget::SelectBoardInspectorTab(_)
-                )
-            ) || (hit.is_none() && app.focus == FocusZone::MainSecondary);
-            if over_inspector {
-                scroll_inspector(app, if down { 3 } else { -3 });
-            } else if !matches!(hit, Some(ClickTarget::SelectRoom(_))) {
-                move_selection(app, if down { 1 } else { -1 }, cmd_tx);
-            }
-        }
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => handle_wheel(app, &mouse, cmd_tx),
         MouseEventKind::Down(MouseButton::Left) => {
             let Some(target) = app.hit_test(mouse.column, mouse.row) else {
                 app.inline_composer.focused = false;
@@ -1786,7 +2092,9 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
             };
             if !matches!(
                 target,
-                ClickTarget::FocusInlineComposer | ClickTarget::ToggleInlineMultiline
+                ClickTarget::FocusInlineComposer
+                    | ClickTarget::ToggleInlineMultiline
+                    | ClickTarget::MentionCandidate(_)
             ) {
                 app.inline_composer.focused = false;
             }
@@ -1858,19 +2166,14 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                     app.reset_scroll_if_selection_changed(before.as_deref());
                     request_active_lazy_details(app, cmd_tx);
                 }
-                ClickTarget::ToggleSidebar => {
-                    app.sidebar_open = !app.sidebar_open;
-                    app.ensure_focus_visible();
-                }
+                ClickTarget::ToggleSidebar => toggle_sidebar(app),
                 ClickTarget::OpenQuickJump => open_quick_jump(app),
                 ClickTarget::OpenServerSwitcher => {
                     app.overlay = OverlayState::ServerSwitcher {
                         selected: app.active_server_idx,
                     };
                 }
-                ClickTarget::OpenHelp => {
-                    app.overlay = OverlayState::Help;
-                }
+                ClickTarget::OpenHelp => open_help(app),
                 ClickTarget::TriggerHumanLogin => {
                     let _ = cmd_tx.send(EngineCmd::StartHumanStepUp {
                         action_hint: "interactive TUI human session".into(),
@@ -1889,6 +2192,19 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                     {
                         app.overlay = OverlayState::None;
                         apply_jump_target(app, entry.target, cmd_tx);
+                    }
+                }
+                ClickTarget::JumpToNewest => app.inspector_scroll = 0,
+                ClickTarget::MentionCandidate(idx) => {
+                    if let (Some(popup), Some(target)) =
+                        (app.mention_popup(), app.active_inline_reply_target())
+                    {
+                        complete_mention(app, &target.key(), &popup, idx);
+                    }
+                }
+                ClickTarget::Pane(zone) => {
+                    if app.focus_zones().contains(&zone) {
+                        app.focus = zone;
                     }
                 }
             }
@@ -2783,9 +3099,14 @@ mod mod_tests {
     fn narrow_terminals_never_focus_a_hidden_pane() {
         let (tx, _rx) = mpsc::channel();
         let mut app = two_room_app();
-        // 60 columns: the project sidebar is not drawn even though it is "open".
+        // 60 columns: the sidebar collapses on its own (#161), and even `b` can't fit it in.
         app.set_viewport(60, 30);
-        assert!(app.sidebar_open);
+        assert!(!app.sidebar_visible());
+        handle_key(&mut app, press(KeyCode::Char('b')), &tx);
+        assert!(
+            app.sidebar_open && !app.sidebar_visible(),
+            "open but not drawn"
+        );
         handle_key(&mut app, press(KeyCode::Left), &tx);
         assert_eq!(
             app.focus,
@@ -3548,5 +3869,324 @@ mod mod_tests {
         );
         assert!(restore.contains("\x1b[?1049l"), "main screen: {restore:?}");
         assert!(restore.contains("\x1b[?25h"), "cursor shown: {restore:?}");
+    }
+
+    // -- #161: responsive layout, scrolling, mouse, clipboard, mentions ------------------------
+
+    #[test]
+    fn sidebar_auto_collapses_below_116_columns_and_b_wins_until_a_resize_crosses_it() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        app.set_viewport(100, 30);
+        assert!(!app.sidebar_visible(), "auto-collapsed below 116 columns");
+        handle_key(&mut app, press(KeyCode::Char('b')), &tx);
+        assert!(app.sidebar_visible(), "b shows it anyway");
+        app.set_viewport(110, 30);
+        assert!(
+            app.sidebar_visible(),
+            "a narrow-to-narrow resize keeps b's choice"
+        );
+        app.set_viewport(130, 30);
+        assert!(app.sidebar_visible());
+        handle_key(&mut app, press(KeyCode::Char('b')), &tx);
+        assert!(!app.sidebar_visible(), "b hides it on a wide terminal");
+        app.set_viewport(150, 40);
+        assert!(
+            !app.sidebar_visible(),
+            "wide-to-wide resize keeps b's choice"
+        );
+        app.set_viewport(100, 30);
+        app.set_viewport(130, 30);
+        assert!(
+            app.sidebar_visible(),
+            "crossing 116 again goes back to automatic"
+        );
+
+        // The focus guard (#159) still keeps focus off the collapsed sidebar.
+        handle_key(&mut app, press(KeyCode::Char('[')), &tx);
+        assert_eq!(app.focus, FocusZone::SidebarProjects);
+        app.set_viewport(100, 30);
+        assert_eq!(app.focus, FocusZone::MainList);
+    }
+
+    #[test]
+    fn g_or_a_click_on_the_newer_pill_jumps_a_scrolled_up_chat_down() {
+        use crate::tui::views::test_support::{AGENT_A, HUMAN, draw, find, message};
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        app.active_thread_messages = (1..=30).map(|i| message(i, HUMAN, "old")).collect();
+        let _ = draw(&mut app, 150, 30);
+        app.inspector_scroll = 5;
+        let _ = draw(&mut app, 150, 30);
+        app.active_thread_messages
+            .push(message(31, AGENT_A, "new one"));
+        let _ = draw(&mut app, 150, 30);
+        assert_eq!(app.chat_newer, 1);
+        assert_eq!(app.focus, FocusZone::MainList, "threads list focused");
+        handle_key(&mut app, press(KeyCode::Char('G')), &tx);
+        assert_eq!(app.inspector_scroll, 0, "G jumped to the newest message");
+        assert_eq!(
+            app.thread_state.selected(),
+            Some(0),
+            "not to the last thread"
+        );
+        let buf = draw(&mut app, 150, 30);
+        assert!(find(&buf, "newer").is_none());
+
+        // Without a pill, G keeps its list meaning; the pill is clickable too.
+        app.inspector_scroll = 4;
+        let _ = draw(&mut app, 150, 30);
+        app.active_thread_messages
+            .push(message(32, AGENT_A, "another"));
+        let buf = draw(&mut app, 150, 30);
+        let (x, y) = find(&buf, "↓ 1 newer").expect("pill");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x + 2,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, click, &tx);
+        assert_eq!(app.inspector_scroll, 0);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_overlay_sidebar_or_rooms_column_under_the_pointer() {
+        use crate::tui::views::test_support::{draw, find};
+        use estado_core::ids::ThreadId;
+        let (tx, _rx) = mpsc::channel();
+        let wheel = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let down = MouseEventKind::ScrollDown;
+        let mut app = two_room_app();
+        let mut snap = app.snapshot.clone().expect("snapshot");
+        let mut second = snap.threads[0].clone();
+        second.id = ThreadId("thr_second".into());
+        second.title = "second thread".into();
+        snap.threads.push(second);
+        app.apply_snapshot(snap);
+        let _ = draw(&mut app, 150, 40);
+        let board = app.board_state.selected();
+
+        // An open overlay takes the wheel; the board behind it never moves.
+        handle_key(&mut app, press(KeyCode::Char('?')), &tx);
+        let buf = draw(&mut app, 150, 24);
+        let (x, y) = find(&buf, "NAVIGATION").expect("help open");
+        handle_mouse(&mut app, wheel(down, x, y), &tx);
+        assert_eq!(app.overlay_scroll, 3, "help scrolled");
+        assert_eq!(app.board_state.selected(), board);
+        assert_eq!(app.inspector_scroll, 0);
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        handle_key(&mut app, press(KeyCode::Char('S')), &tx);
+        let _ = draw(&mut app, 150, 40);
+        handle_mouse(&mut app, wheel(down, 2, 2), &tx);
+        assert_eq!(app.overlay, OverlayState::ServerSwitcher { selected: 1 });
+        assert_eq!(app.board_state.selected(), board);
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+
+        // Over the sidebar (even its blank rows) the wheel moves the project cursor.
+        let buf = draw(&mut app, 150, 40);
+        let (x, y) = find(&buf, "PROJECTS").expect("sidebar");
+        handle_mouse(&mut app, wheel(down, x + 2, y + 4), &tx);
+        assert_eq!(app.focus, FocusZone::SidebarProjects);
+        assert_eq!(app.sidebar_project_idx, 1);
+        assert_eq!(app.board_state.selected(), board, "the board stays");
+
+        // Rooms: each column scrolls itself.
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        let buf = draw(&mut app, 150, 40);
+        let (x, y) = find(&buf, "Tasks & Items").expect("rooms column");
+        handle_mouse(&mut app, wheel(down, x, y + 3), &tx);
+        assert_eq!(app.room_idx, 1, "wheel over Rooms moves the room cursor");
+        assert_eq!(app.inspector_scroll, 0);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp, x, y + 3), &tx);
+        assert_eq!(app.room_idx, 0);
+        let buf = draw(&mut app, 150, 40);
+        let (x, y) = find(&buf, "1m planning").expect("threads column");
+        handle_mouse(&mut app, wheel(down, x, y + 3), &tx);
+        assert_eq!(app.thread_state.selected(), Some(1), "wheel over Threads");
+        assert_eq!(app.room_idx, 0);
+        let buf = draw(&mut app, 150, 40);
+        let (x, y) = find(&buf, "Loading messages").expect("messages column");
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp, x, y + 2), &tx);
+        assert_eq!(
+            app.inspector_scroll, 3,
+            "wheel over Messages scrolls the chat"
+        );
+        assert_eq!(app.thread_state.selected(), Some(1));
+    }
+
+    fn status(app: &TuiApp) -> String {
+        app.status_banner
+            .as_ref()
+            .map(|(m, _)| m.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn capital_m_toggles_mouse_capture_and_says_so() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        assert!(app.mouse_capture, "captured by default");
+        handle_key(&mut app, press(KeyCode::Char('M')), &tx);
+        assert!(!app.mouse_capture);
+        assert!(
+            status(&app).contains("Mouse capture off"),
+            "{}",
+            status(&app)
+        );
+        handle_key(&mut app, press(KeyCode::Char('M')), &tx);
+        assert!(app.mouse_capture);
+        assert!(
+            status(&app).contains("Mouse capture on"),
+            "{}",
+            status(&app)
+        );
+
+        let mut off = Vec::new();
+        write_mouse_capture(&mut off, false).expect("disable");
+        let off = String::from_utf8_lossy(&off);
+        assert!(off.contains("\x1b[?1000l"), "{off:?}");
+        let mut on = Vec::new();
+        write_mouse_capture(&mut on, true).expect("enable");
+        assert!(String::from_utf8_lossy(&on).contains("\x1b[?1000h"));
+
+        // Typing M into the reply box is text.
+        app.active_view = ActiveView::Rooms;
+        app.inline_composer.focused = true;
+        handle_key(&mut app, press(KeyCode::Char('M')), &tx);
+        assert!(app.mouse_capture);
+    }
+
+    #[test]
+    fn capital_y_copies_the_selection_through_osc_52() {
+        use crate::tui::views::test_support::draw;
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('Y')), &tx);
+        assert_eq!(
+            app.clipboard.as_deref(),
+            Some("#138 Build full 7-view Mission Control TUI")
+        );
+        assert!(status(&app).starts_with("Copied"), "{}", status(&app));
+
+        handle_key(&mut app, press(KeyCode::Char('3')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('Y')), &tx);
+        let q = app.clipboard.clone().unwrap_or_default();
+        assert!(
+            q.starts_with("Q71 Implement deterministic handles now?"),
+            "{q:?}"
+        );
+
+        // Rooms: the message at the bottom of the chat (the newest one when not scrolled).
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        let _ = draw(&mut app, 150, 40);
+        handle_key(&mut app, press(KeyCode::Char('Y')), &tx);
+        assert_eq!(
+            app.clipboard.as_deref(),
+            Some("Found it: @maya/agy-owl please take #143")
+        );
+
+        handle_key(&mut app, press(KeyCode::Char('1')), &tx);
+        app.clipboard = None;
+        handle_key(&mut app, press(KeyCode::Char('Y')), &tx);
+        assert_eq!(app.clipboard, None);
+        assert!(status(&app).contains("Nothing to copy"), "{}", status(&app));
+
+        assert_eq!(osc52("hi"), "\x1b]52;c;aGk=\x07");
+        assert_eq!(osc52("héllo!"), "\x1b]52;c;aMOpbGxvIQ==\x07");
+        let mut out = Vec::new();
+        write_clipboard(&mut out, "hi").expect("write");
+        assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    }
+
+    fn reply_draft(app: &TuiApp) -> String {
+        app.inline_composer.draft(REPLY_KEY).to_string()
+    }
+
+    #[test]
+    fn at_mentions_autocomplete_in_the_reply_box() {
+        let (mut app, tx, rx) = focused_reply_box();
+        type_text(&mut app, "hi @cla", &tx);
+        let popup = app.mention_popup().expect("popup open");
+        assert_eq!(popup.candidates, vec!["maya/claude-owl".to_string()]);
+
+        // Enter completes instead of sending.
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(reply_draft(&app), "hi @maya/claude-owl ");
+        assert!(executed(drain(&rx)).is_empty(), "nothing sent");
+        assert!(app.mention_popup().is_none(), "closed after completing");
+
+        // ↑/↓ choose, Tab completes.
+        type_text(&mut app, "and @ma", &tx);
+        let popup = app.mention_popup().expect("popup open");
+        assert_eq!(
+            popup.candidates,
+            vec!["maya", "maya/agy-owl", "maya/claude-owl"],
+            "prefix matches, then alphabetical"
+        );
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        handle_key(&mut app, press(KeyCode::Up), &tx);
+        assert_eq!(app.mention_popup().map(|p| p.selected), Some(1));
+        assert_eq!(app.inspector_scroll, 0, "↑/↓ chose, didn't scroll the chat");
+        handle_key(&mut app, press(KeyCode::Tab), &tx);
+        assert_eq!(reply_draft(&app), "hi @maya/claude-owl and @maya/agy-owl ");
+
+        // Esc closes the list, not the box; typing on keeps it closed for that mention.
+        type_text(&mut app, "@ag", &tx);
+        assert!(app.mention_popup().is_some());
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert!(app.mention_popup().is_none());
+        assert!(app.inline_composer.focused, "the reply box stays open");
+        type_text(&mut app, "y", &tx);
+        assert!(app.mention_popup().is_none(), "still dismissed");
+        // With the list closed, Enter sends as usual.
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert!(matches!(
+            the_one_action(&rx),
+            TuiAction::PostThreadMessage { .. }
+        ));
+    }
+
+    #[test]
+    fn help_and_server_switcher_scroll_by_line_and_page() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('?')), &tx);
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        handle_key(&mut app, press(KeyCode::Char('j')), &tx);
+        assert_eq!(app.overlay_scroll, 2);
+        handle_key(&mut app, press(KeyCode::PageDown), &tx);
+        assert!(app.overlay_scroll > 5, "a page: {}", app.overlay_scroll);
+        handle_key(&mut app, press(KeyCode::PageUp), &tx);
+        assert_eq!(app.overlay_scroll, 2);
+        handle_key(&mut app, press(KeyCode::Up), &tx);
+        assert_eq!(app.overlay_scroll, 1);
+        handle_key(&mut app, press(KeyCode::Char('G')), &tx);
+        assert_eq!(app.overlay_scroll, u16::MAX, "the renderer clamps it");
+        handle_key(&mut app, press(KeyCode::Char('g')), &tx);
+        assert_eq!(app.overlay_scroll, 0);
+        assert_eq!(app.overlay, OverlayState::Help, "still open");
+        handle_key(&mut app, press(KeyCode::Char('?')), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+
+        app.servers = (0..30).map(|_| app.servers[0].clone()).collect();
+        handle_key(&mut app, press(KeyCode::Char('S')), &tx);
+        handle_key(&mut app, press(KeyCode::PageDown), &tx);
+        let OverlayState::ServerSwitcher { selected } = app.overlay else {
+            panic!("switcher closed")
+        };
+        assert!(selected >= 5, "PgDn jumps a page: {selected}");
+        handle_key(&mut app, press(KeyCode::End), &tx);
+        assert_eq!(app.overlay, OverlayState::ServerSwitcher { selected: 29 });
+        handle_key(&mut app, press(KeyCode::PageUp), &tx);
+        handle_key(&mut app, press(KeyCode::Home), &tx);
+        assert_eq!(app.overlay, OverlayState::ServerSwitcher { selected: 0 });
     }
 }

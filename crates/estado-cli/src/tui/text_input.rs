@@ -138,6 +138,40 @@ impl TextInput {
         }
     }
 
+    /// The `@handle` being typed at the cursor (#161): `(start, end, query)` where `start..end`
+    /// are the char indices of the whole `@handle` token and `query` is the part between `@` and
+    /// the cursor. Only an `@` that starts a word counts, and it needs at least one character.
+    pub fn mention_at_cursor(&self) -> Option<(usize, usize, String)> {
+        let chars: Vec<char> = self.value.chars().collect();
+        let cur = self.cursor().min(chars.len());
+        let mut name_start = cur;
+        while name_start > 0 && is_handle_char(chars[name_start - 1]) {
+            name_start -= 1;
+        }
+        if name_start == 0 || name_start == cur || chars[name_start - 1] != '@' {
+            return None;
+        }
+        let at = name_start - 1;
+        if at > 0 && !chars[at - 1].is_whitespace() {
+            return None;
+        }
+        let mut end = cur;
+        while end < chars.len() && is_handle_char(chars[end]) {
+            end += 1;
+        }
+        Some((at, end, chars[name_start..cur].iter().collect()))
+    }
+
+    /// Replace chars `start..end` with `text`, cursor right after it (mention completion).
+    pub fn replace_range(&mut self, start: usize, end: usize, text: &str) {
+        let len = self.char_count();
+        let (start, end) = (start.min(len), end.min(len).max(start.min(len)));
+        let (a, b) = (self.byte_at(start), self.byte_at(end));
+        self.value.replace_range(a..b, text);
+        self.cursor = start + text.chars().count();
+        self.goal = None;
+    }
+
     /// One-row view `width` columns wide, scrolled horizontally so the cursor stays visible.
     /// Newlines show as `↵`.
     pub fn single_line_view(&self, width: u16) -> LineView {
@@ -296,6 +330,11 @@ fn char_width(c: char) -> usize {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// Characters of an `@handle` (`maya/claude-owl`).
+fn is_handle_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
 }
 
 fn line_start(chars: &[char], cur: usize) -> usize {
@@ -685,5 +724,31 @@ mod tests {
         let view = input.wrapped_view(5);
         assert!(view.rows.iter().all(|r| r.chars().count() <= 2), "{view:?}");
         assert!(view.cursor_col < 5, "{view:?}");
+    }
+
+    #[test]
+    fn mention_at_cursor_finds_the_handle_being_typed() {
+        assert_eq!(
+            typed("hi @cla").mention_at_cursor(),
+            Some((3, 7, "cla".to_string()))
+        );
+        assert_eq!(
+            typed("@maya/ag").mention_at_cursor(),
+            Some((0, 8, "maya/ag".to_string()))
+        );
+        assert_eq!(typed("hi @").mention_at_cursor(), None, "needs a letter");
+        assert_eq!(typed("me@host").mention_at_cursor(), None, "not mid-word");
+        assert_eq!(
+            typed("@ab done").mention_at_cursor(),
+            None,
+            "cursor left it"
+        );
+        // Cursor inside the handle: the whole handle is the token, the query stops at the cursor.
+        let mut input = typed("ask @claude now");
+        input.set_cursor(8);
+        assert_eq!(input.mention_at_cursor(), Some((4, 11, "cla".to_string())));
+
+        input.replace_range(4, 11, "@maya/claude-owl ");
+        assert_eq!(shown(&input), "ask @maya/claude-owl | now");
     }
 }

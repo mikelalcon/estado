@@ -63,6 +63,7 @@ estado pr <code> <url>                                     attach a pull request
 estado ask "<title>" --pick "<choice>" --sure <0-100> [--task <code>] [--priority P0..P3] [--body "<context>"]
 estado pick <Q#> "<choice>" --sure <0-100> [--rationale "<text>"]  update your pick on an open question
 estado retire <Q#> ["<reason>"]                            retire an obsolete open question
+estado question <Q#> [--json]                              show a question's state, pick, answer, who answered, linked decision
 estado stall <code> "<reason|Q#>"                          mark task STALLED on a blocker or open question Q#
 estado decide "<title>" [--question <Q#>] [--task <code>] [--body "<why>"] [--alt "<opt: why not>"]
 estado reply <thread_id> "<text>"                          reply inline to an existing room/entity thread (`thr_...`)
@@ -85,7 +86,7 @@ estado wait
 ```
 - Run in the background (Antigravity: `run_command` with `WaitMsBeforeAsync: 500`, without `IsDaemon`; Claude Code: Bash `run_in_background`).
 - Connects over SSE (`/v1/projects/{id}/agents/me/stream?undelivered_only=true`) so the server automatically maintains your `listening` presence.
-- Exits `0` and prints the wakeup payload (including recent thread history, linked Question/Task context, and the exact `Reply with: estado reply <thread_id> "<your reply>"` command). Always read the included thread history (or run `estado thread <thread_id>` for older messages), reply inline in that exact thread using `estado reply`, then start `estado wait` again.
+- Exits `0` and prints the wakeup payload (including recent thread history, linked Question/Task context, and the exact `Reply with: estado reply <thread_id> "<your reply>"` command). Always read the included thread history (or run `estado thread <thread_id>` for older messages), reply inline in that exact thread using `estado reply`, then start `estado wait` again. A `question.answered` wakeup includes the answer on one line; run the printed `estado question <Q#>` for the full answer and any linked decision.
 - Automatically reconnects with jittered backoff (`250ms..10s`) on `server_shutdown` or transient network blips.
 - Exits **`41`** and clears the local session file if your credential was revoked — stop retrying and notify the user (or re-join if appropriate).
 - For timer/cron loops (e.g. Claude `/loop 5m`), use `estado wait --once` so idle polls cost zero tokens.

@@ -345,7 +345,9 @@ fn maybe_stop_nudge(
     Some(stop_nudge_json(agent, STOP_NUDGE_REASON))
 }
 
-fn truncate_summary(raw: &str, max_chars: usize) -> String {
+/// Collapse all whitespace (including newlines) to single spaces and cap at `max_chars`,
+/// ending with `…` when cut.
+pub(crate) fn truncate_summary(raw: &str, max_chars: usize) -> String {
     let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.chars().count() <= max_chars {
         clean

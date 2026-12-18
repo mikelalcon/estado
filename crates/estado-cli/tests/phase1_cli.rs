@@ -761,6 +761,152 @@ fn pre_minted_container_mode_works_without_servers_json() {
         .stdout(predicate::str::contains("No pending inbox items"));
 }
 
+/// #150: `estado question <Q#>` shows state, pick, answer, answerer and linked decision, and the
+/// `question.answered` wakeup carries the answer plus a `Details:` hint.
+#[test]
+fn question_command_shows_state_answer_and_linked_decision() {
+    let srv = TestServer::start();
+    let empty_home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let project_id = srv.create_project("Parser Repo", repo.path());
+    let (st, joined) = srv
+        .client()
+        .request_json(
+            "POST",
+            &format!("/v1/projects/{project_id}/agents/join"),
+            Some(&srv.admin_token),
+            Some(&json!({ "slug": "q-bot", "tool": "claude" })),
+            None,
+        )
+        .unwrap();
+    assert_eq!(st, 201);
+    let agent_token = joined["token"].as_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let mut cmd = estado_cmd(repo.path(), empty_home.path());
+        cmd.env("ESTADO_AGENT_TOKEN", &agent_token)
+            .env("ESTADO_URL", &srv.base_url)
+            .env("ESTADO_PROJECT", &project_id)
+            .args(args);
+        cmd.assert()
+    };
+
+    run(&[
+        "ask",
+        "Ship the parser behind a flag?",
+        "--pick",
+        "Flag",
+        "--sure",
+        "85",
+        "--priority",
+        "P1",
+        "--body",
+        "Untested on Windows.",
+    ])
+    .success()
+    .stdout("Q1\n");
+    run(&["ask", "Obsolete question"]).success().stdout("Q2\n");
+    run(&["retire", "Q2", "superseded by Q1"]).success();
+
+    run(&["question", "Q1"])
+        .success()
+        .stdout(predicate::str::contains(
+            "QUESTION Q1 [OPEN · P1]: Ship the parser behind a flag?",
+        ))
+        .stdout(predicate::str::contains("BODY: Untested on Windows."))
+        .stdout(predicate::str::contains("ASKED: @maya/q-bot · "))
+        .stdout(predicate::str::contains(
+            "PICK: \"Flag\" (85% sure) by @maya/q-bot",
+        ))
+        .stdout(predicate::str::contains("ANSWER").not());
+
+    // Human answers Q1, then the agent records a decision against it.
+    let (_, questions) = srv
+        .client()
+        .request_json(
+            "GET",
+            &format!("/v1/projects/{project_id}/questions"),
+            Some(&srv.admin_token),
+            None,
+            None,
+        )
+        .unwrap();
+    let q1_id = questions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["num"] == 1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _) = srv
+        .client()
+        .request_json(
+            "POST",
+            &format!("/v1/projects/{project_id}/questions/{q1_id}/answer"),
+            Some(&srv.admin_token),
+            Some(&json!({ "summary": "Yes, behind --parser-v2.\nRevisit after Windows CI." })),
+            None,
+        )
+        .unwrap();
+    assert_eq!(st, 200);
+    run(&["decide", "Ship parser behind a flag", "--question", "Q1"])
+        .success()
+        .stdout("D1\n");
+
+    for code in ["Q1", "q1", "1"] {
+        run(&["question", code])
+            .success()
+            .stdout(predicate::str::contains(
+                "QUESTION Q1 [ANSWERED · P1]: Ship the parser behind a flag?",
+            ))
+            .stdout(predicate::str::contains(
+                "ANSWER: Yes, behind --parser-v2.\nRevisit after Windows CI.",
+            ))
+            .stdout(predicate::str::contains("ANSWERED: @maya · "))
+            .stdout(predicate::str::contains(
+                "DECISION: D1 Ship parser behind a flag [accepted]",
+            ));
+    }
+
+    let out = run(&["question", "Q1", "--json"]).success();
+    let detail: serde_json::Value =
+        serde_json::from_slice(&out.get_output().stdout).expect("question --json is JSON");
+    assert_eq!(detail["code"], "Q1");
+    assert_eq!(detail["state"], "answered");
+    assert_eq!(
+        detail["answer_summary"],
+        "Yes, behind --parser-v2.\nRevisit after Windows CI."
+    );
+    assert_eq!(detail["answered_by_handle"], "maya");
+    assert_eq!(detail["decisions"][0]["code"], "D1");
+
+    run(&["question", "Q2"])
+        .success()
+        .stdout(predicate::str::contains(
+            "QUESTION Q2 [RETIRED · P2]: Obsolete question",
+        ))
+        .stdout(predicate::str::contains("RETIRED: superseded by Q1 · "));
+
+    run(&["question", "Q99"])
+        .failure()
+        .stderr(predicate::str::contains(
+            "question Q99 not found in project",
+        ));
+    run(&["question", "D4"])
+        .failure()
+        .stderr(predicate::str::contains("expected Q#, q# or a number"));
+
+    // The asker's `question.answered` wakeup shows the answer on one line + a details hint.
+    run(&["wait", "--once"])
+        .success()
+        .stdout(predicate::str::contains("question.answered Q1"))
+        .stdout(predicate::str::contains(
+            "Answer by @maya: Yes, behind --parser-v2. Revisit after Windows CI.",
+        ))
+        .stdout(predicate::str::contains("Details: estado question Q1"));
+}
+
 #[test]
 fn init_refuses_legacy_v1_log_without_fresh_flag() {
     let home = tempfile::tempdir().unwrap();

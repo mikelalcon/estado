@@ -592,6 +592,16 @@ pub fn heading() -> Style {
     bold(palette().heading)
 }
 
+/// Inline `code` in Markdown bodies (#161).
+pub fn code() -> Style {
+    fg(palette().special)
+}
+
+/// An `@handle` inside message text.
+pub fn mention() -> Style {
+    bold(Color::Yellow)
+}
+
 /// Key hint (`[?]`, `Ctrl+K`, `Enter`).
 pub fn key() -> Style {
     bold(palette().heading)
@@ -659,6 +669,19 @@ pub fn title_meta(meta: String, focused: bool) -> Line<'static> {
 
 /// Right-aligned key hints for a pane's bottom border (`╰── → focus · c chat ─╯`, #167).
 pub fn hints_line(hints: &[(&str, &str)], focused: bool) -> Line<'static> {
+    list_footer(hints, None, focused).unwrap_or_default()
+}
+
+/// Bottom border of a list pane (#161): its key hints, then the cursor's `idx/total`,
+/// right-aligned (`╰── n new thread · 3/12 ─╯`). `None` when there is neither.
+pub fn list_footer(
+    hints: &[(&str, &str)],
+    pos: Option<(usize, usize)>,
+    focused: bool,
+) -> Option<Line<'static>> {
+    if hints.is_empty() && pos.is_none() {
+        return None;
+    }
     let mut spans = vec![Span::styled(" ", muted())];
     for (i, (k, label)) in hints.iter().enumerate() {
         if i > 0 {
@@ -667,9 +690,16 @@ pub fn hints_line(hints: &[(&str, &str)], focused: bool) -> Line<'static> {
         spans.push(Span::styled((*k).to_string(), key()));
         spans.push(Span::styled(format!(" {label}"), muted()));
     }
+    if let Some((idx, total)) = pos {
+        if !hints.is_empty() {
+            spans.push(Span::styled(" · ", muted()));
+        }
+        let style = if focused { strong() } else { secondary() };
+        spans.push(Span::styled(format!("{idx}/{total}"), style));
+    }
     spans.push(Span::styled(" ", muted()));
     spans.push(Span::styled("─", border(focused)));
-    Line::from(spans).right_aligned()
+    Some(Line::from(spans).right_aligned())
 }
 
 /// Rounded panel with the shared focus treatment.

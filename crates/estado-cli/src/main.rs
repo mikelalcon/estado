@@ -8,6 +8,7 @@ mod agent_cmd;
 mod assets;
 mod hook;
 mod install;
+mod question_cmd;
 mod session;
 mod tui;
 
@@ -288,6 +289,12 @@ enum Cmd {
     Retire {
         code: String,
         reason: Option<String>,
+    },
+    /// Show one Question (`Q74`, `q74` or `74`): state, pick, answer, answerer & linked decisions.
+    Question {
+        code: String,
+        #[arg(long)]
+        json: bool,
     },
     /// Record a Decision (`D#`).
     Decide {
@@ -2156,6 +2163,11 @@ fn run(cli: Cli) -> CliResult<()> {
             println!("{} RETIRED", q.code());
             Ok(())
         }
+
+        Cmd::Question {
+            code,
+            json: json_out,
+        } => question_cmd::cmd_question(&opts, &code, json_out),
 
         Cmd::Decide {
             title,

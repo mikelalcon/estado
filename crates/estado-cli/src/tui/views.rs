@@ -17,10 +17,10 @@
 //! that row hit-testing maps 1:1 to list indices (using the `ListState` offset after render).
 
 use super::state::{
-    ActiveView, AgentRosterWire, BoardInspectorTab, BoardRow, ClickTarget,
-    ENTITY_THREADS_VIRTUAL_ID, FocusZone, InboxTierTab, InlineReplyTarget, SseStatus, TuiApp,
-    TuiSnapshot, collapse_whitespace, format_duration_ms, format_event_summary,
-    format_relative_time, is_mention_item,
+    ActiveView, AgentRosterWire, BoardInspectorTab, BoardRow, BorderScrollbar, ChatMark,
+    ClickTarget, ENTITY_THREADS_VIRTUAL_ID, FocusZone, InboxTierTab, InlineReplyTarget,
+    MentionPopup, SseStatus, TuiApp, TuiSnapshot, collapse_whitespace, format_duration_ms,
+    format_event_summary, format_relative_time, is_mention_item,
 };
 use super::{charts, theme};
 use estado_core::domain::{
@@ -34,7 +34,10 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 use std::collections::HashMap;
 
 const SIDEBAR_WIDTH: u16 = 28;
@@ -67,7 +70,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let area = frame.area();
     app.set_viewport(area.width, area.height);
     app.inline_dock_drawn = false;
+    app.scrollbars.clear();
+    app.chat_newer = 0;
+    app.chat_bottom_msg = None;
     render_frame(frame, app, area);
+    draw_scrollbars(frame, app);
     if app.inline_composer.focused && !app.inline_dock_drawn {
         app.inline_composer.focused = false;
     }
@@ -82,9 +89,11 @@ fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         return;
     }
 
-    let banner = banner_line(app);
+    // Without the sidebar the views stay one click / key away on a one-line bar (#161). Toasts
+    // live on the footer's status line, so they never move the panes when they come and go.
+    let view_bar = !app.sidebar_visible();
     let mut constraints = vec![Constraint::Length(1)];
-    if banner.is_some() {
+    if view_bar {
         constraints.push(Constraint::Length(1));
     }
     constraints.push(Constraint::Min(3));
@@ -93,14 +102,15 @@ fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .direction(Direction::Vertical)
         .constraints(constraints)
         .split(area);
+    let mut rows = rows.iter().copied();
+    let mut next_row = || rows.next().unwrap_or_default();
 
-    render_header(frame, app, rows[0]);
-    let (body, footer) = if let Some(line) = banner {
-        frame.render_widget(Paragraph::new(line), rows[1]);
-        (rows[2], rows[3])
-    } else {
-        (rows[1], rows[2])
-    };
+    render_header(frame, app, next_row());
+    if view_bar {
+        render_view_bar(frame, app, next_row());
+    }
+    let body = next_row();
+    let footer = next_row();
 
     // The sidebar's divider doubles as the main view's left wall (#167).
     let (main, sidebar_wall) = if app.sidebar_visible() {
@@ -255,6 +265,206 @@ fn register_list_rows(
 }
 
 // ---------------------------------------------------------------------------
+// Scrollbars, `idx/total` counters and the newer-messages pill (#161)
+// ---------------------------------------------------------------------------
+
+/// Queue a thumb-only scrollbar on border column `x` beside `rows`, showing `offset` (the first
+/// visible row) out of `total`. Nothing when everything fits.
+fn defer_scrollbar(
+    app: &mut TuiApp,
+    x: u16,
+    rows: Rect,
+    total: usize,
+    offset: usize,
+    focused: bool,
+) {
+    let viewport = usize::from(rows.height);
+    if viewport == 0 || total <= viewport {
+        return;
+    }
+    app.scrollbars.push(BorderScrollbar {
+        track: Rect::new(x, rows.y, 1, rows.height),
+        total,
+        viewport,
+        offset,
+        focused,
+    });
+}
+
+/// Draw the queued scrollbars over the finished panes.
+fn draw_scrollbars(frame: &mut Frame<'_>, app: &mut TuiApp) {
+    for sb in std::mem::take(&mut app.scrollbars) {
+        draw_border_scrollbar(frame, sb);
+    }
+}
+
+/// Draw one scrollbar over a border: only the thumb, so the border shows through as the track.
+pub(crate) fn draw_border_scrollbar(frame: &mut Frame<'_>, sb: BorderScrollbar) {
+    if sb.total <= sb.viewport || sb.track.height == 0 {
+        return;
+    }
+    let max = sb.total - sb.viewport;
+    let mut state = ScrollbarState::new(max + 1)
+        .position(sb.offset.min(max))
+        .viewport_content_length(sb.viewport);
+    let style = if sb.focused {
+        theme::border(true).add_modifier(Modifier::BOLD)
+    } else {
+        theme::text()
+    };
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(None)
+        .thumb_symbol("┃")
+        .thumb_style(style);
+    frame.render_stateful_widget(bar, sb.track, &mut state);
+}
+
+/// The selected row's 1-based position among `len` rows, for the `idx/total` counter.
+fn list_pos(selected: Option<usize>, len: usize) -> Option<(usize, usize)> {
+    (len > 0).then(|| (selected.unwrap_or(0).min(len - 1) + 1, len))
+}
+
+/// `block` with key hints and the `idx/total` counter in its bottom border.
+fn with_list_footer(
+    block: Block<'static>,
+    hints: &[(&str, &str)],
+    pos: Option<(usize, usize)>,
+    focused: bool,
+) -> Block<'static> {
+    match theme::list_footer(hints, pos, focused) {
+        Some(line) => block.title_bottom(line),
+        None => block,
+    }
+}
+
+/// A list pane's frame: `meta` in the top border, the `idx/total` counter in the bottom one.
+/// Stacked above its detail pane the bottom border is that pane's titled top, so the counter
+/// joins the top metadata instead (#161).
+fn list_block(
+    title: String,
+    meta: String,
+    pos: Option<(usize, usize)>,
+    focused: bool,
+    width: u16,
+    bottom_visible: bool,
+) -> Block<'static> {
+    if bottom_visible {
+        let block = theme::panel_with_meta(title, meta, focused, width);
+        return with_list_footer(block, &[], pos, focused);
+    }
+    let meta = match pos {
+        Some((i, n)) => format!(" {i}/{n} ·{meta}"),
+        None => meta,
+    };
+    theme::panel_with_meta(title, meta, focused, width)
+}
+
+/// Track the open chat between frames: while the user is scrolled up, messages that arrive push
+/// in below what they are reading instead of moving it, and are counted as "newer". Returns that
+/// count (0 at the bottom).
+fn track_chat(app: &mut TuiApp, key: &str, msgs: usize, lines: usize) -> usize {
+    let mark = app.chat_mark.get_or_insert_with(ChatMark::default);
+    if mark.key != key {
+        *mark = ChatMark {
+            key: key.to_string(),
+            seen: msgs,
+            msgs,
+            lines,
+        };
+        return 0;
+    }
+    if app.inspector_scroll == 0 {
+        mark.seen = msgs;
+    } else if msgs > mark.msgs {
+        let grown = u16::try_from(lines.saturating_sub(mark.lines)).unwrap_or(u16::MAX);
+        app.inspector_scroll = app.inspector_scroll.saturating_add(grown);
+    }
+    mark.msgs = msgs;
+    mark.lines = lines;
+    if app.inspector_scroll > 0 {
+        msgs.saturating_sub(mark.seen)
+    } else {
+        0
+    }
+}
+
+/// Draw a bottom-anchored chat body (Rooms messages, Board chat): `pane` is the pane holding it
+/// (its right border carries the scrollbar), `chat` is `(key, message count)` once the messages
+/// are loaded and `starts` the first line of each message. A scrolled-up chat with newer
+/// messages gets a clickable `↓ N newer · G` pill.
+fn render_chat_body(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    pane: Rect,
+    area: Rect,
+    chat: Option<(&str, usize)>,
+    (lines, starts): (Vec<Line<'static>>, Vec<usize>),
+) {
+    let total = lines.len();
+    let newer = chat.map_or(0, |(key, msgs)| track_chat(app, key, msgs, total));
+    let scroll = clamp_bottom_scroll(app, total, area.height);
+    if chat.is_some() {
+        let bottom = usize::from(scroll) + usize::from(area.height.saturating_sub(1));
+        app.chat_bottom_msg = starts.iter().rposition(|&start| start <= bottom);
+    }
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), area);
+    let focused = app.focus == FocusZone::MainSecondary;
+    defer_scrollbar(
+        app,
+        pane.right().saturating_sub(1),
+        area,
+        total,
+        usize::from(scroll),
+        focused,
+    );
+    if newer == 0 || app.inspector_scroll == 0 || area.height == 0 {
+        return;
+    }
+    let label = format!(" ↓ {newer} newer · G ");
+    let w = u16::try_from(Span::raw(&label).width()).unwrap_or(u16::MAX);
+    if w + 2 > area.width {
+        return;
+    }
+    let pill = Rect::new(area.right() - w - 1, area.bottom() - 1, w, 1);
+    frame.render_widget(
+        Paragraph::new(Span::styled(label, theme::badge(theme::palette().accent))),
+        pill,
+    );
+    app.register_click(pill, ClickTarget::JumpToNewest);
+    app.chat_newer = newer;
+}
+
+/// Draw a top-anchored, word-wrapped detail body clamped to its content (#148), with a
+/// scrollbar on `pane`'s right border when it overflows.
+fn render_detail_body(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    pane: Rect,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    focused: bool,
+) {
+    let total = wrapped_rows(&lines, area.width);
+    let scroll = clamp_top_scroll(app, &lines, area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        area,
+    );
+    defer_scrollbar(
+        app,
+        pane.right().saturating_sub(1),
+        area,
+        total,
+        usize::from(scroll),
+        focused,
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Header, banner, footer
 // ---------------------------------------------------------------------------
 
@@ -268,7 +478,14 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .snapshot
         .as_ref()
         .map(|s| app.now_ms() - s.fetched_at_ms);
-    let (sse_label, sse_color) = SseStatus::header_label(&app.sse_status, data_age_ms);
+    let (mut sse_label, sse_color) = SseStatus::header_label(&app.sse_status, data_age_ms);
+    // Still trying: the ◌ spins (#161).
+    if matches!(
+        app.sse_status,
+        SseStatus::Connecting | SseStatus::Reconnecting(_)
+    ) {
+        sse_label = sse_label.replacen('◌', charts::spinner(app.now_ms()), 1);
+    }
 
     let mut left = vec![
         seg_click(
@@ -347,20 +564,95 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     }
 }
 
-fn banner_line(app: &TuiApp) -> Option<Line<'static>> {
+/// Live count beside a view's name on the compact view bar: blocking questions (or mentions)
+/// on Needs You, unread messages on Rooms, agents awaiting approval on Party (#161).
+fn view_bar_badge(app: &TuiApp, v: ActiveView) -> Option<(String, Style)> {
+    let badge = |count: usize, marker: &str, color: Color| {
+        (count > 0).then(|| (format!("{marker}{count}"), theme::bold(color)))
+    };
+    match v {
+        ActiveView::Inbox => badge(app.blocking_badge_count(), "•", theme::palette().danger)
+            .or_else(|| badge(app.mention_count(), "@", Color::LightCyan)),
+        ActiveView::Rooms => badge(
+            app.snapshot.as_ref().map_or(0, total_unread),
+            "•",
+            Color::LightBlue,
+        ),
+        ActiveView::Party => badge(app.awaiting_approval_count(), "!", Color::Yellow),
+        _ => None,
+    }
+}
+
+/// One-line view tabs shown while the sidebar is collapsed (#161):
+/// `☰  1 Overview  2 Board  3 Needs You•1  4 Rooms•2 …`. Every tab is clickable and `☰` brings
+/// the sidebar back. When the names don't fit, only the active view keeps its name.
+fn render_view_bar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+    let tabs = |named: fn(ActiveView) -> bool, gap: &'static str| -> Vec<Seg> {
+        let mut segs = vec![seg_click(
+            Span::styled(" ☰ ", theme::key()),
+            ClickTarget::ToggleSidebar,
+        )];
+        for v in ActiveView::ALL {
+            let active = v == app.active_view;
+            let pill = theme::badge(theme::palette().accent);
+            let name = if active || named(v) {
+                format!("{} {}", v.key_num(), v.label())
+            } else {
+                v.key_num().to_string()
+            };
+            segs.push(seg(Span::raw(gap)));
+            let (text, badge) = match view_bar_badge(app, v) {
+                Some((b, style)) => (name, Some((b, if active { pill } else { style }))),
+                None => (name, None),
+            };
+            let mut spans = vec![Span::styled(
+                if active { format!(" {text}") } else { text },
+                if active { pill } else { theme::secondary() },
+            )];
+            if let Some((b, style)) = badge {
+                spans.push(Span::styled(b, style));
+            }
+            if active {
+                spans.push(Span::styled(" ", pill));
+            }
+            for span in spans {
+                segs.push(seg_click(span, ClickTarget::SelectView(v)));
+            }
+        }
+        segs
+    };
+    let mut segs = tabs(|_| true, "  ");
+    if segs_width(&segs) > area.width {
+        segs = tabs(|_| false, " ");
+    }
+    let hint = vec![
+        seg(Span::styled("b", theme::key())),
+        seg(Span::styled(" sidebar ", theme::muted())),
+    ];
+    let used = render_segments(frame, app, area, segs);
+    let hint_w = segs_width(&hint);
+    if used + hint_w + 2 <= area.width {
+        let x = area.x + area.width - hint_w;
+        render_segments(frame, app, Rect::new(x, area.y, hint_w, 1), hint);
+    }
+}
+
+/// The toast for the status line, most urgent first: the last error, a recent status message,
+/// then the pause notice. `(text, style)`.
+fn toast(app: &TuiApp) -> Option<(String, Style)> {
     if let Some(err) = &app.last_error {
-        return Some(Line::from(Span::styled(
+        return Some((
             format!(" ⚠ {} ", collapse_whitespace(err)),
             theme::danger_badge(),
-        )));
+        ));
     }
     if let Some((msg, ts)) = &app.status_banner
         && app.now_ms().saturating_sub(*ts) < STATUS_BANNER_TTL_MS
     {
-        return Some(Line::from(Span::styled(
+        return Some((
             format!(" ✓ {} ", collapse_whitespace(msg)),
             theme::badge(Color::Green),
-        )));
+        ));
     }
     if let Some(snap) = &app.snapshot
         && snap.project.paused
@@ -371,13 +663,13 @@ fn banner_line(app: &TuiApp) -> Option<Line<'static>> {
             .as_deref()
             .filter(|r| !r.trim().is_empty())
             .unwrap_or("dispatches, patrols & runners are halted");
-        return Some(Line::from(Span::styled(
+        return Some((
             format!(
                 " ⏸ Project paused: {} (P to unpause) ",
                 collapse_whitespace(reason)
             ),
             theme::badge(Color::Yellow),
-        )));
+        ));
     }
     None
 }
@@ -392,6 +684,13 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("b", "hide sidebar"),
             ("?", "help"),
             ("q", "quit"),
+        ];
+    }
+    if app.mention_popup().is_some() {
+        return vec![
+            ("↑/↓", "choose"),
+            ("Tab/Enter", "complete"),
+            ("Esc", "close list"),
         ];
     }
     if app.inline_composer.focused {
@@ -481,8 +780,22 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
     hints
 }
 
+/// The status line: a toast (error, status, pause notice) when there is one, then the key
+/// hints for the focused pane in whatever room is left (#161: toasts never shift the layout).
 fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
-    let mut spans = vec![Span::raw(" ")];
+    let mut spans = Vec::new();
+    if let Some((text, style)) = toast(app) {
+        let max = (usize::from(area.width) * 2 / 3).max(24);
+        let text = if str_width(&text) > max {
+            format!("{} ", truncate(text.trim_end(), max.saturating_sub(1)))
+        } else {
+            text
+        };
+        spans.push(Span::styled(text, style));
+        spans.push(Span::raw("  "));
+    } else {
+        spans.push(Span::raw(" "));
+    }
     for (i, (key, label)) in footer_hints(app).into_iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled("  ", theme::muted()));
@@ -497,7 +810,11 @@ fn render_loading(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let mut lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("  Connecting to {}…", app.project_title()),
+            format!(
+                "  {} Connecting to {}…",
+                charts::spinner(app.now_ms()),
+                app.project_title()
+            ),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -528,6 +845,7 @@ fn render_loading(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     // Same focus treatment as the main panes: accent divider + heading-coloured title (#157).
     let focused = app.focus == FocusZone::SidebarProjects;
+    app.register_click(area, ClickTarget::Pane(FocusZone::SidebarProjects));
     let block = Block::default()
         .borders(Borders::RIGHT)
         .border_type(BorderType::Rounded)
@@ -637,6 +955,9 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             frame.render_widget(Paragraph::new(line), r);
             app.register_click(r, ClickTarget::SelectProject(i));
         }
+        let list_rows = Rect::new(inner.x, inner.y + y, inner.width, projects_h - 1);
+        let len = app.projects.len();
+        defer_scrollbar(app, area.right() - 1, list_rows, len, start, focused);
         y += projects_h - 1;
         if !compact {
             y += 1;
@@ -739,12 +1060,21 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     );
 
     if let Some(right) = right_area {
+        let total = wrapped_rows(&progress, content.width);
         let scroll = clamp_top_scroll(app, &progress, content);
         frame.render_widget(
             Paragraph::new(progress)
                 .block(theme::panel(" Milestones & Epics ".into(), true))
                 .scroll((scroll, 0)),
             left_area,
+        );
+        defer_scrollbar(
+            app,
+            left_area.right() - 1,
+            content,
+            total,
+            usize::from(scroll),
+            true,
         );
         let wall = capture_wall(frame, right, true);
         frame.render_widget(
@@ -758,12 +1088,21 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let mut all = pace;
         all.push(Line::from(""));
         all.append(&mut progress);
+        let total = wrapped_rows(&all, content.width);
         let scroll = clamp_top_scroll(app, &all, content);
         frame.render_widget(
             Paragraph::new(all)
                 .block(theme::panel(" Overview ".into(), true))
                 .scroll((scroll, 0)),
             left_area,
+        );
+        defer_scrollbar(
+            app,
+            left_area.right() - 1,
+            content,
+            total,
+            usize::from(scroll),
+            true,
         );
     }
 }
@@ -1296,14 +1635,28 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     let filter = if app.show_all { "all" } else { "open" };
     let focused = app.focus == FocusZone::MainList;
-    let block = theme::panel_with_meta(
+    let task_rows: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, BoardRow::TaskRow { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    let pos = app
+        .board_state
+        .selected()
+        .and_then(|sel| task_rows.iter().position(|&i| i == sel))
+        .map(|p| (p + 1, task_rows.len()));
+    let block = list_block(
         " Board ".into(),
         format!(" {open_count} open / {total} [{filter}] "),
+        pos,
         focused,
         list_area.width,
+        side_by_side,
     );
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
+    app.register_click(list_area, ClickTarget::Pane(FocusZone::MainList));
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new(vec![
@@ -1323,6 +1676,7 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .highlight_symbol("▸ ");
         frame.render_stateful_widget(list, inner, &mut app.board_state);
         let offset = app.board_state.offset();
+        defer_scrollbar(app, list_area.right() - 1, inner, len, offset, focused);
         register_list_rows(
             app,
             inner,
@@ -1477,19 +1831,13 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     match app.board_inspector_tab {
         BoardInspectorTab::Details => {
-            let lines = task_detail_lines(snap, task, now_ms);
-            let scroll = clamp_top_scroll(app, &lines, content);
-            frame.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((scroll, 0)),
-                content,
-            );
+            let lines = task_detail_lines(snap, task, now_ms, width);
+            render_detail_body(frame, app, area, content, lines, focused);
         }
         BoardInspectorTab::Capsule => {
             let lines = if app.active_capsule_task_id.as_deref() == Some(task.id.0.as_str()) {
                 match &app.active_capsule {
-                    Some(cap) => capsule_lines(snap, cap, now_ms),
+                    Some(cap) => capsule_lines(snap, cap, now_ms, width),
                     None => vec![
                         Line::from(Span::styled(
                             "  No Context Capsule recorded yet.",
@@ -1503,17 +1851,11 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 }
             } else {
                 vec![Line::from(Span::styled(
-                    "  Loading capsule…",
+                    format!("  {} Loading capsule…", charts::spinner(now_ms)),
                     theme::muted(),
                 ))]
             };
-            let scroll = clamp_top_scroll(app, &lines, content);
-            frame.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: false })
-                    .scroll((scroll, 0)),
-                content,
-            );
+            render_detail_body(frame, app, area, content, lines, focused);
         }
         BoardInspectorTab::Chat => {
             let key = format!("task:{}", task.id.0);
@@ -1523,20 +1865,19 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 label: format!("Task #{}", task.code),
             };
             let (msg_area, dock_area) = split_with_inline_composer(content, app, Some(&target));
-            let lines = if app.active_entity_key.as_deref() == Some(key.as_str()) {
+            let loaded = app.active_entity_key.as_deref() == Some(key.as_str());
+            let lines = if loaded {
                 if app.active_entity_messages.is_empty() {
-                    vec![Line::from(Span::styled(
-                        "  No messages yet — press c to start the conversation.",
-                        theme::muted(),
-                    ))]
+                    note_lines("  No messages yet — press c to start the conversation.")
                 } else {
-                    message_lines(Some(snap), &app.active_entity_messages, now_ms, width)
+                    chat_lines(Some(snap), &app.active_entity_messages, now_ms, width)
                 }
             } else {
-                vec![Line::from(Span::styled("  Loading chat…", theme::muted()))]
+                note_lines(&format!("  {} Loading chat…", charts::spinner(now_ms)))
             };
-            let scroll = clamp_bottom_scroll(app, lines.len(), msg_area.height);
-            frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), msg_area);
+            let msgs = app.active_entity_messages.len();
+            let chat = (loaded && msgs > 0).then_some((key.as_str(), msgs));
+            render_chat_body(frame, app, area, msg_area, chat, lines);
             if let Some(dock) = dock_area {
                 render_inline_composer(frame, app, dock, &target);
             }
@@ -1544,7 +1885,12 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     }
 }
 
-fn task_detail_lines(snap: &TuiSnapshot, t: &Task, now_ms: i64) -> Vec<Line<'static>> {
+fn task_detail_lines(
+    snap: &TuiSnapshot,
+    t: &Task,
+    now_ms: i64,
+    width: usize,
+) -> Vec<Line<'static>> {
     let (badge, color) = task_status_badge(t.status);
     let mut lines = vec![
         Line::from(Span::styled(
@@ -1662,7 +2008,7 @@ fn task_detail_lines(snap: &TuiSnapshot, t: &Task, now_ms: i64) -> Vec<Line<'sta
     if let Some(msg) = t.status_msg.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(Line::from(""));
         lines.push(section_line("LATEST UPDATE"));
-        push_text(&mut lines, msg, Style::default());
+        push_md(&mut lines, msg, width, Style::default());
     }
     let mut subtasks: Vec<&Task> = snap
         .tasks
@@ -1700,7 +2046,7 @@ fn task_detail_lines(snap: &TuiSnapshot, t: &Task, now_ms: i64) -> Vec<Line<'sta
     if !t.description.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(section_line("DESCRIPTION"));
-        push_text(&mut lines, &t.description, Style::default());
+        push_md(&mut lines, &t.description, width, Style::default());
     }
     lines
 }
@@ -1709,6 +2055,7 @@ fn capsule_lines(
     snap: &TuiSnapshot,
     cap: &estado_core::domain::ContextCapsule,
     now_ms: i64,
+    width: usize,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     if let Some(note) = cap
@@ -1732,17 +2079,22 @@ fn capsule_lines(
                 theme::muted(),
             )));
         }
-        push_text(&mut lines, note, theme::text());
+        push_md(&mut lines, note, width, theme::text());
         lines.push(Line::from(""));
     }
     if !cap.goal.trim().is_empty() {
         lines.push(section_line("GOAL"));
-        push_text(&mut lines, &cap.goal, Style::default());
+        push_md(&mut lines, &cap.goal, width, Style::default());
         lines.push(Line::from(""));
     }
     if !cap.acceptance_criteria.trim().is_empty() {
         lines.push(section_line("ACCEPTANCE"));
-        push_text(&mut lines, &cap.acceptance_criteria, Style::default());
+        push_md(
+            &mut lines,
+            &cap.acceptance_criteria,
+            width,
+            Style::default(),
+        );
         lines.push(Line::from(""));
     }
     let (test_label, test_color) = match cap.test_status {
@@ -1801,7 +2153,7 @@ fn capsule_lines(
     if !cap.plan_md.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(section_line("PLAN"));
-        push_text(&mut lines, &cap.plan_md, Style::default());
+        push_md(&mut lines, &cap.plan_md, width, Style::default());
     }
     lines
 }
@@ -1900,9 +2252,18 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     } else {
         (" Open Questions ", format!(" {} ", items.len()))
     };
-    let block = theme::panel_with_meta(title.into(), meta, focused, list_area.width);
+    let pos = list_pos(app.inbox_state.selected(), items.len());
+    let block = list_block(
+        title.into(),
+        meta,
+        pos,
+        focused,
+        list_area.width,
+        side_by_side || mentions_area.is_some(),
+    );
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
+    app.register_click(list_area, ClickTarget::Pane(FocusZone::MainList));
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new(vec![
@@ -1921,6 +2282,7 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .highlight_symbol("▸ ");
         frame.render_stateful_widget(list, inner, &mut app.inbox_state);
         let offset = app.inbox_state.offset();
+        defer_scrollbar(app, list_area.right() - 1, inner, len, offset, focused);
         register_list_rows(
             app,
             inner,
@@ -1975,13 +2337,7 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             theme::muted(),
         ))],
     };
-    let scroll = clamp_top_scroll(app, &lines, body_area);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        body_area,
-    );
+    render_detail_body(frame, app, right, body_area, lines, detail_focused);
     if let (Some(dock), Some(t)) = (dock_area, target.as_ref()) {
         render_inline_composer(frame, app, dock, t);
     }
@@ -2096,12 +2452,12 @@ fn question_detail_lines(
     if !q.why.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(section_line("WHY"));
-        push_text(&mut lines, &q.why, Style::default());
+        push_md(&mut lines, &q.why, width, Style::default());
     }
     if !q.body.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(section_line("DETAILS"));
-        push_text(&mut lines, &q.body, Style::default());
+        push_md(&mut lines, &q.body, width, Style::default());
     }
     if !q.options.is_empty() {
         lines.push(Line::from(""));
@@ -2152,7 +2508,7 @@ fn question_detail_lines(
     if let Some(ans) = q.answer_summary.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(Line::from(""));
         lines.push(section_line("ANSWER"));
-        push_text(&mut lines, ans, Style::default().fg(Color::Green));
+        push_md(&mut lines, ans, width, Style::default().fg(Color::Green));
         if let Some(by) = &q.answered_by {
             lines.push(Line::from(Span::styled(
                 format!("  — {}", snap.resolve_handle(&by.0)),
@@ -2203,7 +2559,10 @@ fn append_entity_discussion(
         }
     } else {
         lines.push(section_line("DISCUSSION"));
-        lines.push(Line::from(Span::styled("  Loading…", theme::muted())));
+        lines.push(Line::from(Span::styled(
+            format!("  {} Loading…", charts::spinner(app.now_ms())),
+            theme::muted(),
+        )));
     }
 }
 
@@ -2221,18 +2580,25 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .inbox_state
             .selected()
             .and_then(|idx| list.get(idx))
-            .map(|item| inbox_item_detail(app.snapshot.as_ref(), item, now_ms));
+            .map(|item| {
+                let width = usize::from(right.width.saturating_sub(2));
+                inbox_item_detail(app.snapshot.as_ref(), item, now_ms, width)
+            });
         (items, detail)
     };
 
-    let block = theme::panel_with_meta(
+    let pos = list_pos(app.inbox_state.selected(), items.len());
+    let block = list_block(
         format!(" {} ", app.inbox_tier.label()),
         format!(" {} ", items.len()),
+        pos,
         focused,
         left.width,
+        side_by_side,
     );
     let inner = block.inner(left);
     frame.render_widget(block, left);
+    app.register_click(left, ClickTarget::Pane(FocusZone::MainList));
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new(vec![
@@ -2254,6 +2620,7 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             &mut app.inbox_state,
         );
         let offset = app.inbox_state.offset();
+        defer_scrollbar(app, left.right() - 1, inner, len, offset, focused);
         register_list_rows(
             app,
             inner,
@@ -2285,13 +2652,7 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             theme::muted(),
         ))]
     });
-    let scroll = clamp_top_scroll(app, &lines, body_area);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        body_area,
-    );
+    render_detail_body(frame, app, right, body_area, lines, detail_focused);
     if let (Some(dock), Some(t)) = (dock_area, target.as_ref()) {
         render_inline_composer(frame, app, dock, t);
     }
@@ -2361,6 +2722,7 @@ fn inbox_item_detail(
     snap: Option<&TuiSnapshot>,
     item: &InboxItem,
     now_ms: i64,
+    width: usize,
 ) -> Vec<Line<'static>> {
     let (label, color) = inbox_kind_label(&item.kind);
     let mut lines = vec![
@@ -2401,7 +2763,7 @@ fn inbox_item_detail(
     for key in ["title", "why", "body", "summary"] {
         if let Some(text) = payload_str(item, &[key]) {
             lines.push(Line::from(""));
-            push_text(&mut lines, text, Style::default());
+            push_md(&mut lines, text, width, Style::default());
             body_shown = true;
         }
     }
@@ -2553,21 +2915,28 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     // Rooms column: real rooms, then a divider, then the virtual "Tasks & Items" room (#164).
     let rooms_focused = app.focus == FocusZone::RoomsList;
-    let block = theme::panel_with_meta(
-        " Rooms ".into(),
-        format!(" {} ", entries.len()),
-        rooms_focused,
-        rooms_area.width,
-    );
+    let room_pos = list_pos(Some(room_idx), entries.len());
     // Stacked over Threads (2 columns) the bottom border is Threads' titled top: the footer
-    // still lists `N`.
+    // still lists `N`, and the `idx/total` counter moves up into the top border.
     let block = if three_col {
-        block.title_bottom(theme::hints_line(&[("N", "new room")], rooms_focused))
+        with_list_footer(
+            theme::panel_with_meta(
+                " Rooms ".into(),
+                format!(" {} ", entries.len()),
+                rooms_focused,
+                rooms_area.width,
+            ),
+            &[("N", "new room")],
+            room_pos,
+            rooms_focused,
+        )
     } else {
-        block
+        let meta = room_pos.map_or_else(String::new, |(i, n)| format!(" {i}/{n} "));
+        theme::panel_with_meta(" Rooms ".into(), meta, rooms_focused, rooms_area.width)
     };
     let inner = block.inner(rooms_area);
     frame.render_widget(block, rooms_area);
+    app.register_click(rooms_area, ClickTarget::Pane(FocusZone::RoomsList));
     // Display rows: `Some(entry index)` for a room, `None` for the divider line.
     let mut rows: Vec<Option<usize>> = Vec::with_capacity(entries.len() + 1);
     for (i, (rid, _, _)) in entries.iter().enumerate() {
@@ -2624,6 +2993,14 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         frame.render_widget(Paragraph::new(line), r);
         app.register_click(r, ClickTarget::SelectRoom(i));
     }
+    defer_scrollbar(
+        app,
+        rooms_area.right() - 1,
+        inner,
+        rows.len(),
+        start,
+        rooms_focused,
+    );
 
     // Threads column
     let room_label = entries
@@ -2633,16 +3010,24 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let virtual_room = entries
         .get(room_idx)
         .is_some_and(|(id, _, _)| id == ENTITY_THREADS_VIRTUAL_ID);
-    let mut block = theme::panel_with_meta(
-        format!(" {room_label} "),
-        format!(" {thread_len} threads "),
+    let hints: &[(&str, &str)] = if virtual_room {
+        &[]
+    } else {
+        &[("n", "new thread")]
+    };
+    let block = with_list_footer(
+        theme::panel_with_meta(
+            format!(" {room_label} "),
+            format!(" {thread_len} threads "),
+            focused,
+            threads_area.width,
+        ),
+        hints,
+        list_pos(app.thread_state.selected(), thread_len),
         focused,
-        threads_area.width,
     );
-    if !virtual_room {
-        block = block.title_bottom(theme::hints_line(&[("n", "new thread")], focused));
-    }
     let inner = block.inner(threads_area);
+    app.register_click(threads_area, ClickTarget::Pane(FocusZone::MainList));
     // Rooms and Threads share a wall: a column side by side, a row when stacked.
     let rooms_wall = capture_wall(frame, threads_area, three_col);
     frame.render_widget(block, threads_area);
@@ -2663,6 +3048,14 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             &mut app.thread_state,
         );
         let offset = app.thread_state.offset();
+        defer_scrollbar(
+            app,
+            threads_area.right() - 1,
+            inner,
+            thread_len,
+            offset,
+            focused,
+        );
         register_list_rows(
             app,
             inner,
@@ -2768,25 +3161,21 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
     let (content, dock_area) = split_with_inline_composer(body, app, Some(&target));
     let lines = if !loaded {
-        vec![Line::from(Span::styled(
-            "  Loading messages…",
-            theme::muted(),
-        ))]
+        note_lines(&format!("  {} Loading messages…", charts::spinner(now_ms)))
     } else if app.active_thread_messages.is_empty() {
-        vec![Line::from(Span::styled(
-            "  No messages yet — press c to post one.",
-            theme::muted(),
-        ))]
+        note_lines("  No messages yet — press c to post one.")
     } else {
-        message_lines(
+        chat_lines(
             Some(snap),
             &app.active_thread_messages,
             now_ms,
             content.width as usize,
         )
     };
-    let scroll = clamp_bottom_scroll(app, lines.len(), content.height);
-    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content);
+    let msgs = app.active_thread_messages.len();
+    let key = target.key();
+    let chat = (loaded && msgs > 0).then_some((key.as_str(), msgs));
+    render_chat_body(frame, app, messages_area, content, chat, lines);
     if let Some(dock) = dock_area {
         render_inline_composer(frame, app, dock, &target);
     }
@@ -2861,7 +3250,7 @@ fn render_inline_composer(
     let title_w = (area.width as usize).saturating_sub(mode_label.len() + 6);
     let (title, title_style) = if sending {
         (
-            " Sending… ".to_string(),
+            format!(" {} Sending… ", charts::spinner(app.now_ms())),
             theme::bold(theme::palette().warning),
         )
     } else if let Some(err) = &error {
@@ -2976,6 +3365,61 @@ fn render_inline_composer(
         let x = caret.0.min(inner.x + inner.width.saturating_sub(1));
         let y = caret.1.min(inner.y + inner.height.saturating_sub(1));
         app.text_cursor = Some((x, y));
+        if let Some(popup) = app.mention_popup() {
+            let typed = u16::try_from(input.cursor().saturating_sub(popup.start)).unwrap_or(0);
+            render_mention_popup(frame, app, area, x.saturating_sub(typed), &popup);
+        }
+    }
+}
+
+/// The `@mention` list (#161): a small box right above the reply box, starting under the `@`,
+/// the chosen handle on the selection bar. Rows are clickable.
+fn render_mention_popup(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    dock: Rect,
+    anchor_x: u16,
+    popup: &MentionPopup,
+) {
+    let widest = popup
+        .candidates
+        .iter()
+        .map(|h| str_width(h) + 5)
+        .max()
+        .unwrap_or(0);
+    let w = u16::try_from(widest)
+        .unwrap_or(u16::MAX)
+        .max(16)
+        .min(dock.width);
+    let rows = u16::try_from(popup.candidates.len()).unwrap_or(u16::MAX);
+    let h = (rows + 2).min(dock.y);
+    if h < 3 || w < 6 {
+        return;
+    }
+    let x = anchor_x.clamp(dock.x, dock.right() - w);
+    let rect = Rect::new(x, dock.y - h, w, h);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(Span::styled(" @mention ", theme::muted()))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::accent());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    for (i, handle) in popup.candidates.iter().enumerate() {
+        let Ok(row) = u16::try_from(i) else { break };
+        if row >= inner.height {
+            break;
+        }
+        let r = row_rect(inner, row);
+        let style = if i == popup.selected {
+            theme::selection(true)
+        } else {
+            theme::text()
+        };
+        let text = pad_right(&format!(" @{handle}"), usize::from(inner.width));
+        frame.render_widget(Paragraph::new(Span::styled(text, style)), r);
+        app.register_click(r, ClickTarget::MentionCandidate(i));
     }
 }
 
@@ -3025,14 +3469,17 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .map(|d| ListItem::new(decision_row(d)))
         .collect();
     let filter = if app.show_all { "all" } else { "active" };
-    let block = theme::panel_with_meta(
+    let block = list_block(
         " Decisions ".into(),
         format!(" {} [{filter}] ", items.len()),
+        list_pos(app.decision_state.selected(), items.len()),
         focused,
         left.width,
+        side_by_side,
     );
     let inner = block.inner(left);
     frame.render_widget(block, left);
+    app.register_click(left, ClickTarget::Pane(FocusZone::MainList));
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled("  No decisions recorded yet.", theme::muted())),
@@ -3048,6 +3495,7 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             &mut app.decision_state,
         );
         let offset = app.decision_state.offset();
+        defer_scrollbar(app, left.right() - 1, inner, len, offset, focused);
         register_list_rows(
             app,
             inner,
@@ -3085,13 +3533,7 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             theme::muted(),
         ))],
     };
-    let scroll = clamp_top_scroll(app, &lines, body_area);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        body_area,
-    );
+    render_detail_body(frame, app, right, body_area, lines, detail_focused);
     if let (Some(dock), Some(t)) = (dock_area, target.as_ref()) {
         render_inline_composer(frame, app, dock, t);
     }
@@ -3186,7 +3628,7 @@ fn decision_detail_lines(
     if !d.body.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(section_line("RATIONALE"));
-        push_text(&mut lines, &d.body, Style::default());
+        push_md(&mut lines, &d.body, width, Style::default());
     }
     if !d.alternatives.is_empty() {
         lines.push(Line::from(""));
@@ -3249,14 +3691,20 @@ fn render_timeline(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .map(|ev| event_detail_lines(snap, ev, now_ms));
         (items, detail)
     };
-    let block = theme::panel_with_meta(
-        " Timeline ".into(),
-        format!(" latest {} events ", items.len()),
+    let block = with_list_footer(
+        theme::panel_with_meta(
+            " Timeline ".into(),
+            format!(" latest {} events ", items.len()),
+            focused,
+            list_area.width,
+        ),
+        &[],
+        list_pos(app.timeline_state.selected(), items.len()),
         focused,
-        list_area.width,
     );
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
+    app.register_click(list_area, ClickTarget::Pane(FocusZone::MainList));
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled("  No activity yet.", theme::muted())),
@@ -3272,6 +3720,7 @@ fn render_timeline(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             &mut app.timeline_state,
         );
         let offset = app.timeline_state.offset();
+        defer_scrollbar(app, list_area.right() - 1, inner, len, offset, focused);
         register_list_rows(
             app,
             inner,
@@ -3457,14 +3906,20 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
 
     let focused = app.focus == FocusZone::MainList;
-    let block = theme::panel_with_meta(
-        " Party ".into(),
-        format!(" {} agents ", items.len()),
+    let block = with_list_footer(
+        theme::panel_with_meta(
+            " Party ".into(),
+            format!(" {} agents ", items.len()),
+            focused,
+            list_area.width,
+        ),
+        &[],
+        list_pos(app.party_state.selected(), items.len()),
         focused,
-        list_area.width,
     );
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
+    app.register_click(list_area, ClickTarget::Pane(FocusZone::MainList));
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new(vec![
@@ -3486,6 +3941,7 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             &mut app.party_state,
         );
         let offset = app.party_state.offset();
+        defer_scrollbar(app, list_area.right() - 1, inner, len, offset, focused);
         register_list_rows(
             app,
             inner,
@@ -3850,8 +4306,28 @@ fn message_lines(
     now_ms: i64,
     width: usize,
 ) -> Vec<Line<'static>> {
+    chat_lines(snap, messages, now_ms, width).0
+}
+
+/// A one-line muted note in place of a chat ("Loading…", "No messages yet"), no messages.
+fn note_lines(text: &str) -> (Vec<Line<'static>>, Vec<usize>) {
+    (
+        vec![Line::from(Span::styled(text.to_string(), theme::muted()))],
+        Vec::new(),
+    )
+}
+
+/// [`message_lines`] plus the line each message's header starts on (#161: `Y` copies the
+/// message at the bottom of the chat).
+fn chat_lines(
+    snap: Option<&TuiSnapshot>,
+    messages: &[Message],
+    now_ms: i64,
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<usize>) {
     let mut colors: HashMap<String, Color> = HashMap::new();
     let mut lines = Vec::new();
+    let mut starts = Vec::with_capacity(messages.len());
     let body_w = width.saturating_sub(2).max(8);
     for (i, m) in messages.iter().enumerate() {
         let pid = m
@@ -3871,6 +4347,7 @@ fn message_lines(
         if i > 0 {
             lines.push(Line::from(""));
         }
+        starts.push(lines.len());
         let mut header = Vec::new();
         if is_agent {
             header.push(Span::raw("🤖 "));
@@ -3894,40 +4371,14 @@ fn message_lines(
             )));
             continue;
         }
-        for row in wrap_text(&m.body, body_w) {
+        // Lightweight Markdown, pre-wrapped so the line count stays exact (#161).
+        for row in super::markdown::lines(&m.body, body_w, Style::default(), true) {
             let mut spans = vec![Span::raw("  ")];
-            spans.extend(highlight_mentions(&row));
+            spans.extend(row.spans);
             lines.push(Line::from(spans));
         }
     }
-    lines
-}
-
-fn highlight_mentions(text: &str) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut buf = String::new();
-    for (i, word) in text.split(' ').enumerate() {
-        if i > 0 {
-            buf.push(' ');
-        }
-        if word.starts_with('@') && word.len() > 1 {
-            if !buf.is_empty() {
-                spans.push(Span::raw(std::mem::take(&mut buf)));
-            }
-            spans.push(Span::styled(
-                word.to_string(),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else {
-            buf.push_str(word);
-        }
-    }
-    if !buf.is_empty() {
-        spans.push(Span::raw(buf));
-    }
-    spans
+    (lines, starts)
 }
 
 /// Estimated rendered rows of `lines` word-wrapped at `width`, plus one row of slack so the
@@ -4041,6 +4492,11 @@ fn kv_line(label: &str, value: String, style: impl Into<Style>) -> Line<'static>
         Span::styled(format!("{label}: "), theme::label()),
         Span::styled(value, style.into()),
     ])
+}
+
+/// Append a person- or agent-written body as lightweight Markdown, wrapped to `width` (#161).
+fn push_md(lines: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
+    lines.extend(super::markdown::lines(text, width, style, true));
 }
 
 fn push_text(lines: &mut Vec<Line<'static>>, text: &str, style: Style) {
@@ -5149,8 +5605,14 @@ mod tests {
         for view in ActiveView::ALL {
             let mut app = app();
             app.active_view = view;
-            let s = screen(&draw(&mut app, 80, 24));
-            assert!(s.contains("PROJECTS (2)"), "sidebar shown at 80 cols:\n{s}");
+            // #161: 80 columns collapse the sidebar into the one-line view bar.
+            let buf = draw(&mut app, 80, 24);
+            let s = screen(&buf);
+            assert!(
+                !s.contains("PROJECTS (2)"),
+                "sidebar collapsed at 80 cols:\n{s}"
+            );
+            assert!(row_text(&buf, 1).contains(view.label()), "view bar:\n{s}");
             let _ = draw(&mut app, 60, 12);
             let s = screen(&draw(&mut app, 20, 5));
             assert!(s.contains("enlarge"));
@@ -5447,10 +5909,11 @@ mod tests {
         let divider: String = (gx..gx + 6).map(|cx| buf[(cx, vy - 1)].symbol()).collect();
         assert_eq!(divider, "──────", "divider above Tasks & Items");
         assert_eq!(app.hit_test(vx, vy), Some(ClickTarget::SelectRoom(1)));
+        // #161: only the column's own background region (focus / wheel) lies under it.
         assert_eq!(
             app.hit_test(gx, vy - 1),
-            None,
-            "the divider is not clickable"
+            Some(ClickTarget::Pane(super::super::state::FocusZone::RoomsList)),
+            "the divider selects no room"
         );
     }
 
@@ -5665,8 +6128,9 @@ mod tests {
             s.contains("1 threads ─┬"),
             "thread count right-aligned:\n{s}"
         );
+        // #161: the `idx/total` counter follows the hints.
         assert!(
-            s.contains("N new room ─┴"),
+            s.contains("N new room · 1/2 ─┴"),
             "rooms hint on the bottom border:\n{s}"
         );
     }
@@ -5866,5 +6330,351 @@ mod tests {
         let (x, y) = find(&buf, "zqx").expect("query drawn");
         assert_eq!(cursor, Some((x + 3, y)), "{}", screen(&buf));
         assert!(!screen(&buf).contains('▏'));
+    }
+
+    // -- #161 abtop polish: responsive layout, scrollbars, toasts, markdown, spinners ---------
+
+    #[test]
+    fn narrow_terminals_collapse_the_sidebar_into_a_one_line_view_bar() {
+        let mut app = app();
+        let buf = draw(&mut app, 100, 30);
+        let s = screen(&buf);
+        assert!(!s.contains("PROJECTS"), "sidebar auto-collapsed:\n{s}");
+        let bar = row_text(&buf, 1);
+        for needle in [
+            "1 Overview",
+            "2 Board",
+            "3 Needs You•1",
+            "4 Rooms•2",
+            "5 Decisions",
+            "6 Timeline",
+            "7 Party!1",
+        ] {
+            assert!(bar.contains(needle), "view bar missing {needle:?}:\n{s}");
+        }
+        let (x, y) = find(&buf, "4 Rooms").expect("rooms tab");
+        assert_eq!(
+            app.hit_test(x, y),
+            Some(ClickTarget::SelectView(ActiveView::Rooms))
+        );
+        // Still reachable on very narrow terminals: the active view keeps its name.
+        let buf = draw(&mut app, 60, 24);
+        let bar = row_text(&buf, 1);
+        assert!(bar.contains("2 Board"), "active view named:\n{bar}");
+        assert!(bar.contains("3•1") && bar.contains('7'), "{bar}");
+
+        // Wide again: the sidebar is back and the bar is gone.
+        let buf = draw(&mut app, 140, 40);
+        assert!(screen(&buf).contains("PROJECTS (2)"));
+        assert!(!row_text(&buf, 1).contains("1 Overview"));
+    }
+
+    /// Cells on column `x` between rows `y0..y1` that show a scrollbar thumb.
+    fn thumb_rows(buf: &Buffer, x: u16, y0: u16, y1: u16) -> Vec<u16> {
+        (y0..y1).filter(|&y| buf[(x, y)].symbol() == "┃").collect()
+    }
+
+    fn many_tasks(app: &mut super::TuiApp, n: u32) {
+        use super::super::state::TuiSnapshot;
+        use super::test_support::task;
+        use estado_core::domain::TaskStatus;
+        let mut snap: TuiSnapshot = app.snapshot.clone().expect("snapshot");
+        for i in 0..n {
+            snap.tasks.push(task(
+                200 + i,
+                None,
+                TaskStatus::Defined,
+                2,
+                &format!("Extra {i}"),
+            ));
+        }
+        app.apply_snapshot(snap);
+    }
+
+    #[test]
+    fn long_lists_get_a_border_scrollbar_and_an_idx_total_counter() {
+        let mut app = app();
+        app.active_view = ActiveView::Board;
+        // Five tasks fit: no thumb, but the counter still says where the cursor is.
+        let buf = draw(&mut app, 150, 40);
+        let wall = |buf: &Buffer, y: u16| {
+            row_text(buf, y)
+                .chars()
+                .position(|c| c == '┬')
+                .expect("shared wall") as u16
+        };
+        let (_, y) = find(&buf, "─ Board ").expect("board title");
+        let right = wall(&buf, y);
+        let bottom = buf.area.height - 2;
+        assert!(thumb_rows(&buf, right, y + 1, bottom).is_empty());
+        assert!(
+            row_text(&buf, bottom).contains(" 1/4 "),
+            "counter:\n{}",
+            screen(&buf)
+        );
+
+        many_tasks(&mut app, 40);
+        let buf = draw(&mut app, 150, 30);
+        let (_, y) = find(&buf, "─ Board ").expect("board title");
+        let right = wall(&buf, y);
+        let bottom = buf.area.height - 2;
+        let top_thumb = thumb_rows(&buf, right, y + 1, bottom);
+        assert!(
+            !top_thumb.is_empty(),
+            "thumb on the wall:\n{}",
+            screen(&buf)
+        );
+        assert_eq!(top_thumb[0], y + 1, "starts at the top");
+        assert!(
+            row_text(&buf, bottom).contains(" 1/44 "),
+            "{}",
+            screen(&buf)
+        );
+
+        // Jump to the end: the counter and the thumb follow.
+        app.board_state.select(Some(app.board_rows().len() - 1));
+        let buf = draw(&mut app, 150, 30);
+        let thumb = thumb_rows(&buf, right, y + 1, bottom);
+        assert_eq!(
+            thumb.last().copied(),
+            Some(bottom - 1),
+            "thumb at the bottom:\n{}",
+            screen(&buf)
+        );
+        assert!(row_text(&buf, bottom).contains(" 44/44 "));
+
+        // Other lists carry the counter too.
+        app.active_view = ActiveView::Decisions;
+        let buf = draw(&mut app, 150, 30);
+        assert!(row_text(&buf, bottom).contains(" 1/1 "), "{}", screen(&buf));
+
+        // Stacked over its detail pane, a list's bottom border is the detail's titled top: the
+        // counter moves up beside the other metadata.
+        for (view, title, needle) in [
+            (ActiveView::Board, "─ Board ", " 44/44 · "),
+            (ActiveView::Decisions, "─ Decisions ", " 1/1 · "),
+            (ActiveView::Inbox, "─ Open Questions ", " 1/1 · "),
+        ] {
+            app.active_view = view;
+            let buf = draw(&mut app, 84, 30);
+            let (_, y) = find(&buf, title).unwrap_or_else(|| panic!("{title}"));
+            assert!(
+                row_text(&buf, y).contains(needle),
+                "{view:?}:\n{}",
+                screen(&buf)
+            );
+        }
+    }
+
+    #[test]
+    fn overflowing_inspector_and_chat_panes_get_a_scrollbar() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        let buf = draw(&mut app, 150, 40);
+        let right = buf.area.width - 1;
+        assert!(
+            thumb_rows(&buf, right, 2, buf.area.height - 2).is_empty(),
+            "two messages fit"
+        );
+        app.active_thread_messages = (1..=40)
+            .map(|i| message(i, super::test_support::HUMAN, &format!("line {i}")))
+            .collect();
+        let buf = draw(&mut app, 150, 30);
+        let thumb = thumb_rows(&buf, right, 2, buf.area.height - 2);
+        assert!(!thumb.is_empty(), "chat thumb:\n{}", screen(&buf));
+        assert!(
+            thumb.last().copied() >= Some(buf.area.height - 8),
+            "bottom-anchored chat starts at the newest: {thumb:?}"
+        );
+
+        app.active_view = ActiveView::Board;
+        app.focus = super::super::state::FocusZone::MainSecondary;
+        let buf = draw(&mut app, 150, 16);
+        assert!(
+            !thumb_rows(&buf, right, 2, buf.area.height - 2).is_empty(),
+            "details thumb:\n{}",
+            screen(&buf)
+        );
+    }
+
+    #[test]
+    fn scrolled_up_chat_shows_a_newer_pill_that_jumps_down() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        app.active_thread_messages = (1..=30)
+            .map(|i| message(i, super::test_support::HUMAN, &format!("line {i}")))
+            .collect();
+        let s = screen(&draw(&mut app, 150, 30));
+        assert!(!s.contains("newer"), "at the bottom: no pill");
+        app.inspector_scroll = 6;
+        let s = screen(&draw(&mut app, 150, 30));
+        assert!(!s.contains("newer"), "scrolled up, nothing new yet");
+        assert!(s.contains("line 26"), "{s}");
+
+        app.active_thread_messages
+            .push(message(31, super::test_support::AGENT_A, "fresh news"));
+        app.active_thread_messages
+            .push(message(32, super::test_support::AGENT_A, "more news"));
+        let buf = draw(&mut app, 150, 30);
+        let s = screen(&buf);
+        assert!(s.contains("↓ 2 newer"), "pill:\n{s}");
+        assert!(s.contains("line 26"), "reading position kept:\n{s}");
+        assert!(!s.contains("fresh news"));
+        let (x, y) = find(&buf, "↓ 2 newer").expect("pill");
+        assert_eq!(app.hit_test(x + 1, y), Some(ClickTarget::JumpToNewest));
+
+        app.inspector_scroll = 0;
+        let s = screen(&draw(&mut app, 150, 30));
+        assert!(!s.contains("newer"), "gone at the bottom:\n{s}");
+        assert!(s.contains("more news"));
+    }
+
+    #[test]
+    fn mention_popup_sits_above_the_reply_box_and_is_clickable() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        focused_reply(&mut app, "ping @ma", false);
+        let buf = draw(&mut app, 150, 40);
+        let s = screen(&buf);
+        let (_, reply_y) = find(&buf, "Reply to").expect("reply box");
+        let (x, y) = find(&buf, "@mention").expect("popup title");
+        assert_eq!(y + 5, reply_y, "right above the reply box:\n{s}");
+        assert!(row_text(&buf, y + 1).contains("│ @maya "), "{s}");
+        assert!(row_text(&buf, y + 2).contains("│ @maya/agy-owl"), "{s}");
+        assert!(row_text(&buf, y + 3).contains("│ @maya/claude-owl"), "{s}");
+        assert_eq!(
+            app.hit_test(x, y + 2),
+            Some(ClickTarget::MentionCandidate(1))
+        );
+        assert!(s.contains("Tab/Enter complete"), "footer hint:\n{s}");
+    }
+
+    #[test]
+    fn chat_and_inspector_bodies_render_lightweight_markdown() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        let body =
+            "**Ship** it:\n- one\n- `two`\n```\nlet x = **y**;\n```\nsee [docs](https://e.io)";
+        app.active_thread_messages = vec![message(1, super::test_support::HUMAN, body)];
+        let s = screen(&draw(&mut app, 150, 40));
+        for needle in [
+            "Ship it:",
+            "• one",
+            "• two",
+            "│ let x = **y**;",
+            "see docs (https://e.io)",
+        ] {
+            assert!(s.contains(needle), "missing {needle:?}:\n{s}");
+        }
+        assert!(!s.contains("**Ship**") && !s.contains("```"), "{s}");
+
+        // Many markdown messages in a short pane still clamp exactly to the oldest line.
+        app.active_thread_messages = (1..=12)
+            .map(|i| {
+                message(
+                    i,
+                    super::test_support::HUMAN,
+                    &format!("# Note {i}\n{body}"),
+                )
+            })
+            .collect();
+        app.inspector_scroll = u16::MAX;
+        let s = screen(&draw(&mut app, 150, 24));
+        assert!(s.contains("Note 1"), "oldest message reachable:\n{s}");
+
+        // Inspector body: the task description.
+        let mut snap = app.snapshot.clone().expect("snapshot");
+        snap.tasks[0].description = "## Goal\nKeep *calm* and `ship`".into();
+        app.apply_snapshot(snap);
+        app.active_view = ActiveView::Board;
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(
+            s.contains("Goal") && s.contains("Keep calm and ship"),
+            "{s}"
+        );
+        assert!(!s.contains("## Goal") && !s.contains("*calm*"), "{s}");
+    }
+
+    #[test]
+    fn loading_sending_and_reconnecting_states_spin_with_the_clock() {
+        use super::super::charts::spinner;
+        use super::super::state::{PendingSend, SendOrigin, SseStatus, TuiApp};
+        assert_eq!(spinner(0), "⠋");
+        assert_eq!(spinner(80), "⠙");
+        assert_eq!(spinner(800), "⠋", "ten frames loop");
+        let frame = spinner(NOW);
+        let next = spinner(NOW + 80);
+        assert_ne!(frame, next);
+
+        let mut loading = TuiApp::new(false);
+        loading.now_ms_override = Some(NOW);
+        let s = screen(&draw(&mut loading, 100, 30));
+        assert!(s.contains(&format!("{frame} Connecting to")), "{s}");
+        loading.now_ms_override = Some(NOW + 80);
+        let s = screen(&draw(&mut loading, 100, 30));
+        assert!(
+            s.contains(&format!("{next} Connecting to")),
+            "next frame:\n{s}"
+        );
+
+        let mut app = app();
+        app.sse_status = SseStatus::Reconnecting("refused".into());
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(s.contains(&format!("{frame} reconnecting")), "header:\n{s}");
+
+        app.active_view = ActiveView::Rooms;
+        app.active_thread_id = None;
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(s.contains(&format!("{frame} Loading messages…")), "{s}");
+
+        app.active_thread_id = Some("thr_planning".into());
+        focused_reply(&mut app, "on its way", false);
+        app.pending_sends.push(PendingSend {
+            action_id: 7,
+            origin: SendOrigin::Reply {
+                draft_key: "thread:thr_planning".into(),
+            },
+            awaiting_step_up: false,
+        });
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(s.contains(&format!("{frame} Sending…")), "reply box:\n{s}");
+    }
+
+    #[test]
+    fn toasts_overlay_the_status_line_without_moving_any_pane() {
+        let mut app = app();
+        app.active_view = ActiveView::Board;
+        let top = |app: &mut super::TuiApp| {
+            let buf = draw(app, 150, 40);
+            let (_, y) = find(&buf, "─ Board ").expect("board title");
+            (y, buf)
+        };
+        let (quiet_y, quiet) = top(&mut app);
+        let footer = quiet.area.height - 1;
+        assert!(row_text(&quiet, footer).contains("j/k select"));
+
+        app.set_status("Task 138 started");
+        let (y, buf) = top(&mut app);
+        assert_eq!(y, quiet_y, "a status toast doesn't push the panes down");
+        let status_line = row_text(&buf, footer);
+        assert!(status_line.contains("✓ Task 138 started"), "{status_line}");
+        assert!(status_line.contains("j/k select"), "hints still follow it");
+
+        app.last_error = Some("connection refused".into());
+        let (y, buf) = top(&mut app);
+        assert_eq!(y, quiet_y, "nor does an error");
+        assert!(row_text(&buf, footer).contains("⚠ connection refused"));
+
+        app.last_error = Some("x".repeat(400));
+        let (y, buf) = top(&mut app);
+        assert_eq!(y, quiet_y);
+        assert!(row_text(&buf, footer).contains('…'), "long errors are cut");
+
+        app.last_error = None;
+        app.status_banner = None;
+        app.apply_snapshot(snapshot(true));
+        let (y, buf) = top(&mut app);
+        assert_eq!(y, quiet_y, "nor does the pause notice");
+        assert!(row_text(&buf, footer).contains("Project paused"));
     }
 }

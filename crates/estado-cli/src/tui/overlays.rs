@@ -14,9 +14,11 @@
 //! `ClickTarget::CloseOverlay`; the Composer and Step-Up modals only close via `Esc` so a stray
 //! click cannot discard typed text or cancel an in-flight browser approval.
 
-use super::state::{ClickTarget, ComposerKind, OverlayState, QuickJumpEntry, TuiApp};
+use super::state::{
+    BorderScrollbar, ClickTarget, ComposerKind, OverlayState, QuickJumpEntry, TuiApp,
+};
 use super::text_input::TextInput;
-use super::theme;
+use super::{charts, theme, views};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -57,7 +59,8 @@ pub fn render_overlays(frame: &mut Frame<'_>, app: &mut TuiApp) {
             pending,
             error,
         } => {
-            let sending = pending.is_some();
+            // While sending, the spinner frame to show (#161).
+            let sending = pending.map(|_| charts::spinner(app.now_ms()));
             app.text_cursor = render_composer(
                 frame,
                 area,
@@ -88,6 +91,7 @@ pub fn render_overlays(frame: &mut Frame<'_>, app: &mut TuiApp) {
             &user_code,
             &verification_uri,
             error.as_deref(),
+            charts::spinner(app.now_ms()),
         ),
     }
 }
@@ -179,6 +183,21 @@ fn footer_line(items: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Scrollbar thumb on `popup`'s right border beside `inner`'s rows, when `total` rows overflow
+/// them (#161).
+fn popup_scrollbar(frame: &mut Frame<'_>, popup: Rect, inner: Rect, total: usize, offset: usize) {
+    views::draw_border_scrollbar(
+        frame,
+        BorderScrollbar {
+            track: Rect::new(popup.right().saturating_sub(1), inner.y, 1, inner.height),
+            total,
+            viewport: usize::from(inner.height),
+            offset,
+            focused: true,
+        },
+    );
+}
+
 fn row(inner: Rect, offset: u16) -> Rect {
     Rect::new(inner.x, inner.y + offset, inner.width, 1)
 }
@@ -250,7 +269,10 @@ fn render_quick_jump(
     register_backdrop(app, area, popup);
 
     let status = if loading {
-        Span::styled(" searching… ", Style::default().fg(Color::Yellow))
+        Span::styled(
+            format!(" {} searching… ", charts::spinner(app.now_ms())),
+            Style::default().fg(Color::Yellow),
+        )
     } else {
         Span::styled(format!(" {} results ", results.len()), theme::muted())
     };
@@ -336,6 +358,7 @@ fn render_quick_jump(
         }
         app.register_click(row(list_area, r), ClickTarget::QuickJumpRow(idx));
     }
+    popup_scrollbar(frame, popup, list_area, results.len(), offset);
 }
 
 // ---------------------------------------------------------------------------
@@ -359,7 +382,7 @@ const HELP_LEFT: &[HelpSection] = &[
             ("", "Rooms column / view"),
             ("Shift+Tab", "the same, backwards"),
             ("[ / ]", "focus projects / back to view"),
-            ("b", "toggle sidebar"),
+            ("b", "sidebar (auto-hides below 116 cols)"),
             ("T", "next colour theme (remembered)"),
             ("S", "switch server"),
             ("Ctrl+K  /", "quick jump"),
@@ -389,6 +412,7 @@ const HELP_LEFT: &[HelpSection] = &[
             ("Alt+Enter", "new line (Ctrl+J) → multiline"),
             ("Ctrl+O", "reply box 1-line ⇄ multiline"),
             ("Ctrl+S", "send (multiline: Enter = line)"),
+            ("@name", "mention list: ↑/↓, Tab/Enter, Esc"),
             ("paste", "inserted as text, never sends"),
         ],
     ),
@@ -407,6 +431,8 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("y", "accept pick / acknowledge item"),
             ("P", "pause / unpause project"),
             ("L", "human login (RAM-only)"),
+            ("Y", "copy selection (OSC 52 clipboard)"),
+            ("M", "mouse on/off (off: select text)"),
         ],
     ),
     (
@@ -419,13 +445,14 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("n", "new thread in the selected room"),
             ("N", "new room"),
             ("c", "reply to the open thread"),
+            ("G", "jump to the ↓ newer messages"),
         ],
     ),
     (
         "MOUSE",
         &[
             ("click", "tabs, rows, reply bar, [1-line]/[Multiline]"),
-            ("wheel", "scroll pane under pointer (never jumps threads)"),
+            ("wheel", "scrolls the pane or popup under it"),
             ("outside", "click outside a picker to close it"),
         ],
     ),
@@ -466,6 +493,8 @@ fn help_lines(sections: &[HelpSection], key_w: usize) -> Vec<Line<'static>> {
     lines
 }
 
+/// Keyboard & mouse cheat sheet (#139). Two columns when wide; scrolls with ↑/↓, PgUp/PgDn and
+/// the wheel when taller than the terminal, with a scrollbar on its border (#161).
 fn render_help(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let left = help_lines(HELP_LEFT, 11);
     let right = help_lines(HELP_RIGHT, 8);
@@ -475,13 +504,23 @@ fn render_help(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     } else {
         left.len() + right.len() + 1
     };
-    let popup = popup_rect(area, 100, u16::try_from(content_h + 2).unwrap_or(u16::MAX));
+    // 112 wide: both columns' longest lines fit without clipping.
+    let popup = popup_rect(area, 112, u16::try_from(content_h + 2).unwrap_or(u16::MAX));
     frame.render_widget(Clear, popup);
     // Help is read-only: any click (inside or outside) closes it.
     app.register_click(area, ClickTarget::CloseOverlay);
 
+    let rows = usize::from(popup.height.saturating_sub(2));
+    let max_scroll = u16::try_from(content_h.saturating_sub(rows)).unwrap_or(u16::MAX);
+    app.overlay_scroll = app.overlay_scroll.min(max_scroll);
+    let scroll = app.overlay_scroll;
+    let mut footer = Vec::new();
+    if max_scroll > 0 {
+        footer.push(("↑/↓ PgUp/PgDn", "scroll"));
+    }
+    footer.push(("Esc / ? / Enter", "close"));
     let block = modal_block(" Keyboard & Mouse Help ".into(), Color::Cyan)
-        .title_bottom(footer_line(&[("Esc / ? / Enter", "close")]));
+        .title_bottom(footer_line(&footer));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -494,14 +533,15 @@ fn render_help(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             inner.width - half - 1,
             inner.height,
         );
-        frame.render_widget(Paragraph::new(left), l);
-        frame.render_widget(Paragraph::new(right), r);
+        frame.render_widget(Paragraph::new(left).scroll((scroll, 0)), l);
+        frame.render_widget(Paragraph::new(right).scroll((scroll, 0)), r);
     } else {
+        // One row per line (no wrapping) so the scroll range is exact.
         let mut all = left;
         all.push(Line::from(""));
         all.extend(right);
         frame.render_widget(
-            Paragraph::new(all).wrap(Wrap { trim: false }),
+            Paragraph::new(all).scroll((scroll, 0)),
             Rect::new(
                 inner.x + 1,
                 inner.y,
@@ -510,6 +550,7 @@ fn render_help(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             ),
         );
     }
+    popup_scrollbar(frame, popup, inner, content_h, usize::from(scroll));
 }
 
 // ---------------------------------------------------------------------------
@@ -586,8 +627,12 @@ fn render_server_switcher(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, s
             Line::from(spans)
         })
         .collect();
-    for (i, line) in rows.into_iter().enumerate() {
-        let Ok(off) = u16::try_from(i) else {
+    // Scrolled so the selected server stays in view (#161).
+    let visible = usize::from(inner.height);
+    let offset = (selected + 1).saturating_sub(visible);
+    let total = rows.len();
+    for (off, (i, line)) in rows.into_iter().enumerate().skip(offset).enumerate() {
+        let Ok(off) = u16::try_from(off) else {
             break;
         };
         if off >= inner.height {
@@ -597,6 +642,7 @@ fn render_server_switcher(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, s
         frame.render_widget(Paragraph::new(line), r);
         app.register_click(r, ClickTarget::SelectServer(i));
     }
+    popup_scrollbar(frame, popup, inner, total, offset);
 }
 
 // ---------------------------------------------------------------------------
@@ -621,6 +667,7 @@ fn needs_step_up(kind: &ComposerKind) -> bool {
 }
 
 /// Draw the composer modal; returns where the terminal cursor goes (none while sending).
+/// `spinning` is the spinner frame while the submit is in flight.
 #[allow(clippy::too_many_arguments)]
 fn render_composer(
     frame: &mut Frame<'_>,
@@ -629,9 +676,10 @@ fn render_composer(
     input: &TextInput,
     priority: u8,
     hint: &str,
-    sending: bool,
+    spinning: Option<&str>,
     error: Option<&str>,
 ) -> Option<(u16, u16)> {
+    let sending = spinning.is_some();
     let popup = popup_rect(area, 84, 14);
     frame.render_widget(Clear, popup);
 
@@ -658,8 +706,8 @@ fn render_composer(
     } else {
         Color::Yellow
     };
-    let title = if sending {
-        format!(" {} · Sending… ", kind.title())
+    let title = if let Some(spin) = spinning {
+        format!(" {} · {spin} Sending… ", kind.title())
     } else {
         format!(" {} ", kind.title())
     };
@@ -858,6 +906,7 @@ fn render_step_up(
     user_code: &str,
     verification_uri: &str,
     error: Option<&str>,
+    spin: &str,
 ) {
     let popup = popup_rect(area, 80, 17);
     frame.render_widget(Clear, popup);
@@ -918,7 +967,7 @@ fn render_step_up(
             )));
         }
         None => lines.push(Line::from(Span::styled(
-            "◌ Waiting for approval…",
+            format!("{spin} Waiting for approval…"),
             Style::default().fg(Color::Yellow),
         ))),
     }
@@ -1247,5 +1296,130 @@ mod tests {
         let r = popup_rect(small, 96, 24);
         assert!(r.width <= 30 && r.height <= 8);
         assert!(r.x + r.width <= 30 && r.y + r.height <= 8);
+    }
+
+    #[test]
+    fn waiting_and_sending_modals_show_a_spinner() {
+        use super::super::charts::spinner;
+        use super::super::views::test_support::NOW;
+        let frame = spinner(NOW);
+        let mut app = app();
+        app.overlay = OverlayState::HumanStepUp {
+            action_hint: "answer Q71".into(),
+            user_code: "WXYZ-1234".into(),
+            verification_uri: "http://127.0.0.1:7421/device".into(),
+            error: None,
+        };
+        let s = screen(&draw(&mut app, 120, 34));
+        assert!(s.contains(&format!("{frame} Waiting for approval…")), "{s}");
+
+        app.overlay = OverlayState::composer(ComposerKind::NewTask, 2, "");
+        if let OverlayState::Composer {
+            ref mut pending, ..
+        } = app.overlay
+        {
+            *pending = Some(3);
+        }
+        let s = screen(&draw(&mut app, 120, 34));
+        assert!(s.contains(&format!("{frame} Sending…")), "{s}");
+
+        app.overlay = OverlayState::QuickJump {
+            query: "tui".into(),
+            results: Vec::new(),
+            selected: 0,
+            loading: true,
+        };
+        let s = screen(&draw(&mut app, 120, 34));
+        assert!(s.contains(&format!("{frame} searching…")), "{s}");
+    }
+
+    fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    /// Rows of column `x` showing a scrollbar thumb.
+    fn thumb_rows(buf: &ratatui::buffer::Buffer, x: u16) -> Vec<u16> {
+        (0..buf.area.height)
+            .filter(|&y| buf[(x, y)].symbol() == "┃")
+            .collect()
+    }
+
+    #[test]
+    fn help_scrolls_with_a_scrollbar_when_it_overflows() {
+        let mut app = app();
+        app.overlay = OverlayState::Help;
+        let buf = draw(&mut app, 120, 20);
+        let (x, y) = find(&buf, "Keyboard & Mouse Help").expect("help title");
+        let right = row_text(&buf, y)
+            .chars()
+            .enumerate()
+            .filter(|(_, c)| *c == '╮')
+            .map(|(i, _)| i as u16)
+            .find(|&i| i > x)
+            .expect("popup corner");
+        let thumb = thumb_rows(&buf, right);
+        assert_eq!(thumb.first().copied(), Some(y + 1), "thumb at the top");
+        assert!(screen(&buf).contains("scroll"), "scroll hint in the footer");
+        assert!(!screen(&buf).contains("never written to disk"));
+
+        app.overlay_scroll = u16::MAX;
+        let buf = draw(&mut app, 120, 20);
+        assert!(app.overlay_scroll < 60, "clamped: {}", app.overlay_scroll);
+        let s = screen(&buf);
+        assert!(s.contains("never sends"), "end of the left column:\n{s}");
+        let thumb = thumb_rows(&buf, right);
+        assert_eq!(thumb.last().copied(), Some(buf.area.height - 3), "{s}");
+
+        // Everything fits on a tall terminal: no thumb, no scrolling.
+        app.overlay_scroll = 5;
+        let buf = draw(&mut app, 140, 60);
+        assert_eq!(app.overlay_scroll, 0);
+        assert!(!screen(&buf).contains('┃'));
+    }
+
+    #[test]
+    fn server_switcher_keeps_the_selection_in_view_and_shows_a_scrollbar() {
+        use super::super::state::TuiServerInfo;
+        let mut app = app();
+        app.servers = (0..30)
+            .map(|i| TuiServerInfo {
+                name: format!("srv{i:02}"),
+                server_url: format!("https://s{i}.example"),
+                owner_handle: "maya".into(),
+                is_default: i == 0,
+                human_handle: None,
+            })
+            .collect();
+        app.overlay = OverlayState::ServerSwitcher { selected: 25 };
+        let buf = draw(&mut app, 120, 20);
+        let s = screen(&buf);
+        let (x, y) = find(&buf, "srv25").unwrap_or_else(|| panic!("selected in view:\n{s}"));
+        assert_eq!(app.hit_test(x, y), Some(ClickTarget::SelectServer(25)));
+        assert!(
+            find(&buf, "https://s0.example").is_none(),
+            "scrolled past the top:\n{s}"
+        );
+        let (tx, ty) = find(&buf, "Switch Server").expect("title");
+        let right = row_text(&buf, ty)
+            .chars()
+            .enumerate()
+            .filter(|(i, c)| *c == '╮' && *i as u16 > tx)
+            .map(|(i, _)| i as u16)
+            .next()
+            .expect("popup corner");
+        let thumb = thumb_rows(&buf, right);
+        assert!(
+            !thumb.is_empty() && thumb.first().copied() > Some(ty + 1),
+            "thumb partway down:\n{s}"
+        );
+        app.overlay = OverlayState::ServerSwitcher { selected: 29 };
+        let buf = draw(&mut app, 120, 20);
+        assert!(find(&buf, "srv29").is_some());
+        let thumb = thumb_rows(&buf, right);
+        assert_eq!(
+            thumb.last().copied(),
+            Some(buf.area.height - 3),
+            "at the end"
+        );
     }
 }

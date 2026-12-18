@@ -13,16 +13,17 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use estado_core::clock;
 use estado_core::domain::{
-    Approval, ApprovalVerdict, EntityKind, Message, PickHistoryEntry, PrincipalKind, Question,
-    QuestionState, Room, SubscriptionState, Thread, ThreadSubscription,
+    Approval, ApprovalVerdict, DecisionStatus, EntityKind, Message, PickHistoryEntry,
+    PrincipalKind, Question, QuestionState, Room, SubscriptionState, Thread, ThreadSubscription,
     is_blocking_question_priority,
 };
+use estado_core::error::StorageError;
 use estado_core::identity::{
     CredentialKind, DeliveryMode, InboxItem, InboxTier, PresenceState, QuotaState,
     resolve_handle_shorthand,
 };
 use estado_core::ids::{
-    EpicId, MessageId, PrincipalId, ProjectId, QuestionId, RoomId, TaskId, ThreadId,
+    EpicId, MessageId, PrincipalId, ProjectId, QuestionCode, QuestionId, RoomId, TaskId, ThreadId,
 };
 use estado_core::rbac::Action;
 use estado_core::storage::{
@@ -85,6 +86,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/v1/projects/{project_id}/questions",
             post(ask_question).get(list_questions),
+        )
+        .route(
+            "/v1/projects/{project_id}/questions/{question_id}",
+            get(get_question_detail),
         )
         .route(
             "/v1/projects/{project_id}/questions/{question_id}/pick",
@@ -1169,6 +1174,95 @@ async fn list_questions(
         })
         .await?;
     Ok(Json(questions))
+}
+
+/// A decision recorded against a question (`estado decide --question Q#`).
+#[derive(Serialize)]
+struct LinkedDecision {
+    id: String,
+    code: String,
+    num: u32,
+    title: String,
+    status: DecisionStatus,
+}
+
+/// One question plus what an agent needs to act on it: resolved handles and linked decisions.
+#[derive(Serialize)]
+struct QuestionDetail {
+    #[serde(flatten)]
+    question: Question,
+    code: String,
+    asked_by_handle: Option<String>,
+    answered_by_handle: Option<String>,
+    current_pick_by_handle: Option<String>,
+    decisions: Vec<LinkedDecision>,
+}
+
+/// Resolve a question reference within `pid`: `Q74`, `q74`, `74`, or a `qst_` ID.
+/// Anything outside the project is reported as not found.
+fn resolve_question_ref(
+    store: &dyn estado_core::storage::Storage,
+    pid: &ProjectId,
+    raw: &str,
+) -> ApiResult<Question> {
+    let num = raw
+        .parse::<QuestionCode>()
+        .map(|c| c.0)
+        .ok()
+        .or_else(|| raw.parse::<u32>().ok().filter(|n| *n > 0));
+    let found = match num {
+        Some(n) => store
+            .list_questions(pid, None)?
+            .into_iter()
+            .find(|q| q.num == n),
+        None => match store.get_question(&QuestionId(raw.to_string())) {
+            Ok(q) => Some(q).filter(|q| &q.project_id == pid),
+            Err(StorageError::NotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        },
+    };
+    found.ok_or_else(|| ApiError::NotFound(format!("question {raw}")))
+}
+
+async fn get_question_detail(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path((project_id, question_ref)): Path<(String, String)>,
+) -> ApiResult<Json<QuestionDetail>> {
+    let pid = ProjectId(project_id);
+    let raw = question_ref.trim().to_string();
+    let detail = state
+        .blocking(move |store| {
+            auth.authorize(store.as_ref(), Some(&pid), Action::ReadProject)?;
+            let question = resolve_question_ref(store.as_ref(), &pid, &raw)?;
+            let handle_of = |id: &Option<PrincipalId>| {
+                id.as_ref()
+                    .and_then(|p| store.get_principal(p).ok())
+                    .map(|p| p.handle)
+            };
+            let decisions = store
+                .list_decisions(&pid)?
+                .into_iter()
+                .filter(|d| d.question_id.as_ref() == Some(&question.id))
+                .map(|d| LinkedDecision {
+                    code: d.code(),
+                    id: d.id.0,
+                    num: d.num,
+                    title: d.title,
+                    status: d.status,
+                })
+                .collect();
+            Ok(QuestionDetail {
+                code: question.code(),
+                asked_by_handle: handle_of(&question.asked_by),
+                answered_by_handle: handle_of(&question.answered_by),
+                current_pick_by_handle: handle_of(&question.current_pick_by),
+                decisions,
+                question,
+            })
+        })
+        .await?;
+    Ok(Json(detail))
 }
 
 #[derive(Deserialize)]

@@ -14,7 +14,7 @@ use estado_core::identity::{
 };
 use estado_core::ids::{PrincipalId, ProjectId};
 use estado_core::storage::{
-    CreateCredentialInput, CreateProjectInput, EnsurePrincipalInput, Storage,
+    AskQuestionInput, CreateCredentialInput, CreateProjectInput, EnsurePrincipalInput, Storage,
     UpsertProjectAgentInput,
 };
 use estado_server::tokens::{mint_agent_token, mint_user_token};
@@ -1244,6 +1244,9 @@ async fn question_thread_and_answer_notify_asker_and_coordinator_with_history() 
         agent_ans["payload"]["answer_summary"],
         "Use JSON everywhere."
     );
+    assert_eq!(agent_ans["payload"]["code"], "Q1");
+    assert_eq!(agent_ans["payload"]["answered_by"], fx.admin.id.0);
+    assert_eq!(agent_ans["payload"]["answered_by_handle"], fx.admin.handle);
     assert_eq!(agent_ans["payload"]["thread_id"], thread_id);
     assert_eq!(
         agent_ans["payload"]["recent_messages"]
@@ -1457,4 +1460,230 @@ async fn subscribed_worker_stays_quiet_on_unmentioned_room_messages_when_coordin
                 && i["payload"]["body"] == "@maya/agy-owl can you take task 1?"),
         "directly @mentioned worker must still wake immediately"
     );
+}
+
+/// #150: `GET /v1/projects/{pid}/questions/{ref}` returns one question (by `Q#`, `q#`, bare
+/// number, or `qst_` ID) with resolved handles and linked decisions, under `ReadProject` RBAC.
+#[tokio::test]
+async fn get_single_question_by_code_or_id_with_answer_and_linked_decision() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+
+    let (st, q) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions"),
+        &fx.agent_tok,
+        Some(json!({
+            "title": "Print the answer on wakeup?",
+            "body": "Agents only see the title today.",
+            "priority": 1,
+            "pick": ["Yes, one line", 85]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{q}");
+    let qid = q["id"].as_str().unwrap().to_string();
+
+    // Open: state, pick and asker handle are visible to a read-only viewer.
+    let (st, open) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/questions/Q1"),
+        &fx.viewer_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{open}");
+    assert_eq!(open["id"], qid.as_str());
+    assert_eq!(open["code"], "Q1");
+    assert_eq!(open["state"], "open");
+    assert_eq!(open["current_pick"], "Yes, one line");
+    assert_eq!(open["current_pick_sure"], 85);
+    assert_eq!(open["asked_by_handle"], "maya/agy-owl");
+    assert!(open["answer_summary"].is_null());
+    assert_eq!(open["decisions"], json!([]));
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions/{qid}/answer"),
+        &fx.admin_tok,
+        Some(json!({ "summary": "Yes: one truncated line plus a details hint." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, dec) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/decisions"),
+        &fx.agent_tok,
+        Some(json!({ "title": "Show answers inline on wakeup", "question_id": qid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{dec}");
+
+    // Answered: every accepted reference form resolves to the same question.
+    for r in ["Q1", "q1", "1", qid.as_str()] {
+        let (st, got) = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/projects/{pid}/questions/{r}"),
+            &fx.agent_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "ref {r}: {got}");
+        assert_eq!(got["id"], qid.as_str(), "ref {r}");
+        assert_eq!(got["state"], "answered");
+        assert_eq!(
+            got["answer_summary"],
+            "Yes: one truncated line plus a details hint."
+        );
+        assert_eq!(got["answered_by"], fx.admin.id.0);
+        assert_eq!(got["answered_by_handle"], "maya");
+        assert!(got["resolved_at_ms"].as_i64().is_some());
+        let decisions = got["decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), 1, "ref {r}: {got}");
+        assert_eq!(decisions[0]["code"], "D1");
+        assert_eq!(decisions[0]["title"], "Show answers inline on wakeup");
+        assert_eq!(decisions[0]["status"], "accepted");
+    }
+
+    // Unknown codes and IDs are a clear 404.
+    for r in ["Q99", "99", "qst_does_not_exist"] {
+        let (st, err) = send_json(
+            &app,
+            Method::GET,
+            &format!("/v1/projects/{pid}/questions/{r}"),
+            &fx.agent_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "ref {r}: {err}");
+        assert_eq!(err["error"]["code"], "not_found");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("question {r}")),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_single_question_enforces_read_project_rbac_and_project_scope() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/questions"),
+        &fx.agent_tok,
+        Some(json!({ "title": "Scoped question" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // No credential -> 401.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/projects/{pid}/questions/Q1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // A human with no membership in the project -> 403.
+    let store = fx.state.storage.clone();
+    let outsider = store
+        .ensure_principal(EnsurePrincipalInput {
+            kind: PrincipalKind::Human,
+            handle: "outsider".into(),
+            display_name: "Outsider".into(),
+            owner_principal_id: None,
+            color: None,
+        })
+        .unwrap();
+    let tok = mint_user_token();
+    let now = clock::now_ms();
+    store
+        .create_credential(CreateCredentialInput {
+            principal_id: outsider.id.clone(),
+            owner_principal_id: None,
+            kind: CredentialKind::UserDevice,
+            token_prefix: tok.prefix,
+            token_hash: tok.hash,
+            name: "outsider-cli".into(),
+            scopes: vec!["project:read".into(), "project:write".into()],
+            project_id: None,
+            session_id: None,
+            parent_session_id: None,
+            parent_credential_id: None,
+            policy_json: None,
+            sliding_ttl_secs: 3600,
+            idle_expires_at_ms: now + 3_600_000,
+            absolute_expires_at_ms: now + 86_400_000,
+        })
+        .unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/questions/Q1"),
+        &tok.raw,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // A question from ANOTHER project is not reachable through this project's path.
+    let actor = ActorContext::human(fx.admin.id.clone());
+    let other = store
+        .create_project(
+            &actor,
+            CreateProjectInput {
+                slug: "other".into(),
+                name: "Other".into(),
+                description: String::new(),
+                root_path: None,
+                git_remote: None,
+                code_mode: CodeMode::LocalGit,
+                inbound_trust_policy: InboundTrustPolicy::ProjectMembersOnly,
+            },
+        )
+        .unwrap();
+    let foreign = store
+        .ask_question(
+            &actor,
+            AskQuestionInput {
+                project_id: other.id.clone(),
+                task_id: None,
+                epic_id: None,
+                title: "Foreign question".into(),
+                why: String::new(),
+                body: String::new(),
+                options: vec![],
+                priority: 2,
+                blocking: false,
+                pick: None,
+            },
+        )
+        .unwrap();
+    let (st, err) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/questions/{}", foreign.id.0),
+        &fx.admin_tok,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{err}");
 }

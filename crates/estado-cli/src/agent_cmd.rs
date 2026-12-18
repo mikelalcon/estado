@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_LOCAL_SERVER_URL: &str = "http://127.0.0.1:7421";
 const BACKOFF_MS: &[u64] = &[250, 500, 1_000, 2_000, 5_000, 10_000];
+/// Cap for the one-line answer in a `question.answered` wakeup (#150).
+const WAKEUP_ANSWER_MAX_CHARS: usize = 280;
 
 pub fn parse_presence_state(raw: &str) -> CliResult<PresenceState> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -739,10 +741,13 @@ fn format_inbox_item_line_with_history(
                 .pointer("/payload/title")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            // One line, whitespace collapsed and capped; `estado question` shows it in full.
             let answer = item
                 .pointer("/payload/answer_summary")
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .map(|a| crate::hook::truncate_summary(a, WAKEUP_ANSWER_MAX_CHARS))
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(|| "(not in wakeup; see details)".to_string());
             let by = item
                 .pointer("/payload/answered_by_handle")
                 .and_then(Value::as_str)
@@ -760,6 +765,9 @@ fn format_inbox_item_line_with_history(
                     "\n  Reply with: estado{project_flag}{as_flag} reply {tid} \"<your reply>\""
                 ));
             }
+            out.push_str(&format!(
+                "\n  Details: estado{project_flag}{as_flag} question {code}"
+            ));
             return out;
         }
         _ => {}
@@ -1316,6 +1324,7 @@ mod tests {
         assert!(ans_line.contains("Answer by @maya: Use JSON everywhere."));
         assert!(ans_line.contains("foo: let's keep JSON"));
         assert!(ans_line.contains("estado reply thr_q11"));
+        assert!(ans_line.contains("Details: estado question Q11"));
 
         let mention = json!({
             "id": "inb_m2",
@@ -1367,5 +1376,74 @@ mod tests {
         assert_eq!(batch.len(), 2);
         assert!(batch[0].contains("earlier context"));
         assert!(!batch[1].contains("Recent thread history:"));
+    }
+
+    /// #150: the `question.answered` wakeup carries the answer on ONE line (whitespace collapsed,
+    /// long answers truncated) plus a `Details:` hint for the full `estado question` view.
+    #[test]
+    fn question_answered_wakeup_shows_one_line_answer_and_details_hint() {
+        let multi_line = json!({
+            "id": "inb_q74",
+            "tier": "ready_fyi",
+            "kind": "question.answered",
+            "payload": {
+                "code": "Q74",
+                "title": "Ship the parser?",
+                "answer_summary": "Yes.\n\nShip it behind\tthe flag.",
+                "answered_by": "prn_maya",
+                "answered_by_handle": "maya"
+            }
+        });
+        let out = format_inbox_item_line(&multi_line, " --project estado", " --as maya/claude-owl");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0],
+            "[ready_fyi] question.answered Q74 \"Ship the parser?\" (inb_q74):"
+        );
+        assert_eq!(lines[1], "  Answer by @maya: Yes. Ship it behind the flag.");
+        assert_eq!(
+            lines.last().copied(),
+            Some("  Details: estado --project estado --as maya/claude-owl question Q74")
+        );
+        assert_eq!(lines.len(), 3, "no thread -> no reply hint: {out}");
+
+        let huge = "word ".repeat(400);
+        let long = json!({
+            "id": "inb_q75",
+            "tier": "ready_fyi",
+            "kind": "question.answered",
+            "payload": {
+                "code": "Q75",
+                "title": "Long one",
+                "answer_summary": huge,
+                "answered_by_handle": "maya"
+            }
+        });
+        let out = format_inbox_item_line(&long, "", "");
+        let answer_line = out
+            .lines()
+            .find(|l| l.starts_with("  Answer by @maya: "))
+            .expect("answer line");
+        assert!(
+            answer_line.chars().count() <= 320,
+            "answer must be truncated: {} chars",
+            answer_line.chars().count()
+        );
+        assert!(answer_line.ends_with('…'), "{answer_line}");
+        assert!(out.contains("Details: estado question Q75"));
+
+        // Older servers without `answer_summary` still point the agent at the details view.
+        let bare = json!({
+            "id": "inb_q76",
+            "tier": "ready_fyi",
+            "kind": "question.answered",
+            "payload": { "code": "Q76", "title": "Bare" }
+        });
+        let out = format_inbox_item_line(&bare, "", "");
+        assert!(
+            out.contains("  Answer: (not in wakeup; see details)"),
+            "{out}"
+        );
+        assert!(out.contains("Details: estado question Q76"), "{out}");
     }
 }

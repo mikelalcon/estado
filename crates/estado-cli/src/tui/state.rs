@@ -297,7 +297,12 @@ mod live_status_tests {
 
         app.sse_status = SseStatus::Reconnecting("connection refused".into());
         let s = screen(&draw(&mut app, 170, 46));
-        assert!(s.contains("◌ reconnecting · data 2m old"), "{s}");
+        // #161: the ◌ is an animated spinner on screen.
+        let spin = crate::tui::charts::spinner(NOW);
+        assert!(
+            s.contains(&format!("{spin} reconnecting · data 2m old")),
+            "{s}"
+        );
     }
 }
 
@@ -678,7 +683,25 @@ pub struct InlineComposer {
     pub drafts: HashMap<String, TextInput>,
     /// `(draft key, one-line message)` of the last failed send, shown on that reply box.
     pub error: Option<(String, String)>,
+    /// Highlighted row of the `@mention` list (#161).
+    pub mention_selected: usize,
+    /// Start of the `@mention` whose list Esc closed; it stays closed until that mention ends.
+    pub mention_dismissed: Option<usize>,
 }
+
+/// The `@mention` completion list open over the reply box (#161).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionPopup {
+    /// Char range of the `@handle` token the completion replaces.
+    pub start: usize,
+    pub end: usize,
+    /// Matching handles, best first (no `@`).
+    pub candidates: Vec<String>,
+    pub selected: usize,
+}
+
+/// Most handles the `@mention` list shows.
+pub const MENTION_LIST_MAX: usize = 6;
 
 impl InlineComposer {
     pub fn draft(&self, key: &str) -> &str {
@@ -728,6 +751,36 @@ pub enum ClickTarget {
     TriggerHumanLogin,
     CloseOverlay,
     QuickJumpRow(usize),
+    /// The "↓ N newer" pill of a scrolled-up chat pane (#161).
+    JumpToNewest,
+    /// A pane's background (below its rows): wheel scrolls it, a click focuses it (#161).
+    Pane(FocusZone),
+    /// A row of the `@mention` list: completes that handle (#161).
+    MentionCandidate(usize),
+}
+
+/// Thumb-only scrollbar drawn over a pane border once every pane is drawn, so a shared wall
+/// drawn later can't cover it (#161). `track` is the border span beside the scrolled rows;
+/// `offset` is the first visible row out of `total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorderScrollbar {
+    pub track: Rect,
+    pub total: usize,
+    pub viewport: usize,
+    pub offset: usize,
+    pub focused: bool,
+}
+
+/// The open chat pane as of the last frame, to count messages that arrived while the user was
+/// scrolled up and keep their reading position (#161).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatMark {
+    /// Reply target key of the chat (`thread:<id>`, `task:<id>`).
+    pub key: String,
+    /// Messages the user has seen at the bottom.
+    pub seen: usize,
+    pub msgs: usize,
+    pub lines: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -744,6 +797,9 @@ pub const ENTITY_THREADS_VIRTUAL_ID: &str = "__entities__";
 
 /// Narrowest terminal that still draws the project sidebar next to the view.
 pub const SIDEBAR_MIN_TOTAL_WIDTH: u16 = 72;
+
+/// Below this width the sidebar collapses on its own and a one-line view bar replaces it (#161).
+pub const SIDEBAR_AUTO_COLLAPSE_WIDTH: u16 = 116;
 
 /// A list whose selection stays on the same item, by id, when its rows change (#172).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -818,6 +874,8 @@ pub struct TuiApp {
     pub last_search_hits: Vec<SearchHit>,
 
     pub overlay: OverlayState,
+    /// First row shown in a scrollable overlay (Help); the renderer clamps it (#161).
+    pub overlay_scroll: u16,
     pub inline_composer: InlineComposer,
     /// Question IDs whose `AnswerQuestion` request is currently in flight (#163).
     pub pending_question_ids: HashSet<String>,
@@ -828,6 +886,17 @@ pub struct TuiApp {
     /// Room / thread created by this TUI, selected when the next snapshot contains it (#164).
     pub pending_select: Option<CreatedEntity>,
     pub click_regions: Vec<ClickRegion>,
+    /// Scrollbars queued by this frame's panes, drawn last (#161).
+    pub scrollbars: Vec<BorderScrollbar>,
+    pub chat_mark: Option<ChatMark>,
+    /// Newer messages below a scrolled-up chat this frame; `G` jumps to them (#161).
+    pub chat_newer: usize,
+    /// Index of the message at the bottom of the chat drawn this frame; `Y` copies it (#161).
+    pub chat_bottom_msg: Option<usize>,
+    /// Whether the TUI wants mouse events; `M` hands the mouse back to the terminal (#161).
+    pub mouse_capture: bool,
+    /// Text `Y` copied, written to the terminal as OSC 52 by the event loop (#161).
+    pub clipboard: Option<String>,
     pub now_ms_override: Option<i64>,
     pub should_quit: bool,
 }
@@ -871,12 +940,19 @@ impl TuiApp {
             active_entity_messages: Vec::new(),
             last_search_hits: Vec::new(),
             overlay: OverlayState::None,
+            overlay_scroll: 0,
             inline_composer: InlineComposer::default(),
             pending_question_ids: HashSet::new(),
             pending_sends: Vec::new(),
             text_cursor: None,
             pending_select: None,
             click_regions: Vec::new(),
+            scrollbars: Vec::new(),
+            chat_mark: None,
+            chat_newer: 0,
+            chat_bottom_msg: None,
+            mouse_capture: true,
+            clipboard: None,
             now_ms_override: None,
             should_quit: false,
         }
@@ -910,6 +986,72 @@ impl TuiApp {
         self.status_banner = Some((msg.into(), self.now_ms()));
     }
 
+    /// The `@mention` list for the focused reply box, when a handle is being typed that matches
+    /// someone and Esc hasn't closed the list for it (#161).
+    pub fn mention_popup(&self) -> Option<MentionPopup> {
+        if !self.inline_composer.focused {
+            return None;
+        }
+        let key = self.active_inline_reply_target()?.key();
+        if self.reply_sending(&key) {
+            return None;
+        }
+        let (start, end, query) = self.inline_composer.input(&key)?.mention_at_cursor()?;
+        if self.inline_composer.mention_dismissed == Some(start) {
+            return None;
+        }
+        let candidates = self.mention_candidates(&query);
+        let last = candidates.len().checked_sub(1)?;
+        Some(MentionPopup {
+            start,
+            end,
+            selected: self.inline_composer.mention_selected.min(last),
+            candidates,
+        })
+    }
+
+    /// Handles matching `query` (case-insensitive) among the snapshot's principals, project
+    /// members and agents: handles starting with it first, then ones with a `/`-segment
+    /// starting with it, then any containing it; alphabetical within each.
+    pub fn mention_candidates(&self, query: &str) -> Vec<String> {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let q = query.to_lowercase();
+        let mut handles: Vec<&str> = snap
+            .member_handles
+            .values()
+            .map(String::as_str)
+            .chain(snap.agents.iter().map(|a| a.agent.handle.as_str()))
+            .map(|h| h.trim_start_matches('@'))
+            .filter(|h| !h.is_empty())
+            .collect();
+        handles.sort_unstable();
+        handles.dedup();
+        let rank = |h: &str| {
+            let h = h.to_lowercase();
+            if h.starts_with(&q) {
+                Some(0)
+            } else if h.split('/').any(|seg| seg.starts_with(&q)) {
+                Some(1)
+            } else if h.contains(&q) {
+                Some(2)
+            } else {
+                None
+            }
+        };
+        let mut ranked: Vec<(u8, &str)> = handles
+            .into_iter()
+            .filter_map(|h| rank(h).map(|r| (r, h)))
+            .collect();
+        ranked.sort();
+        ranked
+            .into_iter()
+            .take(MENTION_LIST_MAX)
+            .map(|(_, h)| h.to_string())
+            .collect()
+    }
+
     /// True while the reply drafted under `draft_key` is being sent (#158).
     pub fn reply_sending(&self, draft_key: &str) -> bool {
         self.pending_sends
@@ -924,7 +1066,16 @@ impl TuiApp {
     }
 
     /// Record the terminal size and move focus off any pane that is no longer drawn (#159).
+    ///
+    /// The sidebar follows the width (#161): a resize that crosses
+    /// [`SIDEBAR_AUTO_COLLAPSE_WIDTH`] opens or collapses it, while a resize that stays on the
+    /// same side keeps whatever `b` chose last. Before the first size is known it counts as wide.
     pub fn set_viewport(&mut self, width: u16, height: u16) {
+        let wide = |w: u16| w >= SIDEBAR_AUTO_COLLAPSE_WIDTH;
+        let was_wide = self.viewport.is_none_or(|(w, _)| wide(w));
+        if wide(width) != was_wide {
+            self.sidebar_open = wide(width);
+        }
         self.viewport = Some((width, height));
         self.ensure_focus_visible();
     }
@@ -995,6 +1146,18 @@ impl TuiApp {
         if self.selected_item_key().as_deref() != before {
             self.inspector_scroll = 0;
         }
+    }
+
+    /// Whether `(col, row)` lies anywhere in the pane registered as [`ClickTarget::Pane`]`(zone)`
+    /// this frame, even over one of its rows (#161).
+    pub fn over_pane(&self, col: u16, row: u16, zone: FocusZone) -> bool {
+        self.click_regions.iter().any(|r| {
+            r.target == ClickTarget::Pane(zone)
+                && col >= r.area.x
+                && col < r.area.x.saturating_add(r.area.width)
+                && row >= r.area.y
+                && row < r.area.y.saturating_add(r.area.height)
+        })
     }
 
     pub fn hit_test(&self, col: u16, row: u16) -> Option<ClickTarget> {

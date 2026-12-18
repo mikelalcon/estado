@@ -113,6 +113,21 @@ pub fn braille_chart(
     rows
 }
 
+/// Braille spinner frames for loading, sending and waiting states (#161).
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// How long each spinner frame shows. The event loop already redraws every tick, so the
+/// spinner needs no timer of its own: it is a pure function of the clock.
+const SPINNER_FRAME_MS: i64 = 80;
+
+/// The spinner frame to draw at `now_ms`.
+pub fn spinner(now_ms: i64) -> &'static str {
+    let frame = now_ms
+        .div_euclid(SPINNER_FRAME_MS)
+        .rem_euclid(SPINNER.len() as i64);
+    SPINNER[usize::try_from(frame).unwrap_or(0)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
