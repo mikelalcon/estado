@@ -1,0 +1,1048 @@
+//! Modal overlays & mouse hit-test regions (`#139`).
+//!
+//! Renders centered popups over the active view when `app.overlay != OverlayState::None`:
+//! - `QuickJump` (`Ctrl+K` / `/`): search input, live FTS5 loading indicator, scrollable results
+//!   with color-coded kind pills (`view`, `project`, `task`, `question`, `decision`, `message`).
+//! - `Help` (`?`): 2-column keybinding cheat sheet (navigation, actions, mouse, views).
+//! - `ServerSwitcher` (`S`): configured servers with URL, owner, default star, RAM human handle.
+//! - `Composer`: room/entity replies, answers, new task (P0..P3 chips), stall & pause reasons.
+//! - `HumanStepUp`: RFC 8628 device code + verification URL for the RAM-only `est_u_` session.
+//!
+//! Overlays are modal: while one is open, every background click region registered by
+//! `views::render` is dropped so clicks can never leak through to the view underneath. Read-only
+//! pickers (Help, Quick Jump, Server Switcher) also register the backdrop around the popup as
+//! `ClickTarget::CloseOverlay`; the Composer and Step-Up modals only close via `Esc` so a stray
+//! click cannot discard typed text or cancel an in-flight browser approval.
+
+use super::state::{ClickTarget, ComposerKind, OverlayState, QuickJumpEntry, TuiApp};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+
+/// Render the active overlay (if any) above the current view.
+pub fn render_overlays(frame: &mut Frame<'_>, app: &mut TuiApp) {
+    if matches!(app.overlay, OverlayState::None) {
+        return;
+    }
+    let area = frame.area();
+    // Modal: background regions must not receive clicks while a popup is open.
+    app.click_regions.clear();
+    dim_backdrop(frame, area);
+
+    match app.overlay.clone() {
+        OverlayState::None => {}
+        OverlayState::Help => render_help(frame, app, area),
+        OverlayState::QuickJump {
+            query,
+            results,
+            selected,
+            loading,
+        } => render_quick_jump(frame, app, area, &query, &results, selected, loading),
+        OverlayState::ServerSwitcher { selected } => {
+            render_server_switcher(frame, app, area, selected);
+        }
+        OverlayState::Composer {
+            kind,
+            input,
+            priority,
+            hint,
+        } => render_composer(frame, area, &kind, &input, priority, &hint),
+        OverlayState::HumanStepUp {
+            action_hint,
+            user_code,
+            verification_uri,
+            error,
+        } => render_step_up(
+            frame,
+            area,
+            &action_hint,
+            &user_code,
+            &verification_uri,
+            error.as_deref(),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry & backdrop
+// ---------------------------------------------------------------------------
+
+/// Centered popup of at most `width` x `height`, clamped to fit inside `area` with a margin.
+pub fn popup_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width
+        .min(area.width.saturating_sub(4))
+        .max(area.width.min(20));
+    let h = height
+        .min(area.height.saturating_sub(2))
+        .max(area.height.min(5));
+    Rect::new(
+        area.x + (area.width.saturating_sub(w)) / 2,
+        area.y + (area.height.saturating_sub(h)) / 2,
+        w,
+        h,
+    )
+}
+
+fn dim_backdrop(frame: &mut Frame<'_>, area: Rect) {
+    frame.buffer_mut().set_style(
+        area,
+        Style::default()
+            .fg(Color::DarkGray)
+            .bg(Color::Reset)
+            .remove_modifier(Modifier::BOLD),
+    );
+}
+
+/// Register the four strips around `popup` as `CloseOverlay` (clicks inside the popup that miss
+/// a row do nothing).
+fn register_backdrop(app: &mut TuiApp, area: Rect, popup: Rect) {
+    let right = area.x + area.width;
+    let bottom = area.y + area.height;
+    let popup_right = popup.x + popup.width;
+    let popup_bottom = popup.y + popup.height;
+    let strips = [
+        Rect::new(area.x, area.y, area.width, popup.y.saturating_sub(area.y)),
+        Rect::new(
+            area.x,
+            popup_bottom,
+            area.width,
+            bottom.saturating_sub(popup_bottom),
+        ),
+        Rect::new(
+            area.x,
+            popup.y,
+            popup.x.saturating_sub(area.x),
+            popup.height,
+        ),
+        Rect::new(
+            popup_right,
+            popup.y,
+            right.saturating_sub(popup_right),
+            popup.height,
+        ),
+    ];
+    for r in strips {
+        app.register_click(r, ClickTarget::CloseOverlay);
+    }
+}
+
+fn modal_block(title: String, color: Color) -> Block<'static> {
+    Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(color))
+}
+
+fn dim() -> Style {
+    Style::default().fg(Color::DarkGray)
+}
+
+fn key_span(key: &str) -> Span<'static> {
+    Span::styled(
+        key.to_string(),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn footer_line(items: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, (k, label)) in items.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", dim()));
+        }
+        spans.push(key_span(k));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(Color::Gray),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn row(inner: Rect, offset: u16) -> Rect {
+    Rect::new(inner.x, inner.y + offset, inner.width, 1)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Quick Jump
+// ---------------------------------------------------------------------------
+
+fn kind_pill_color(kind: &str) -> Color {
+    match kind {
+        "view" => Color::Blue,
+        "project" => Color::Green,
+        "task" => Color::Cyan,
+        "question" => Color::Yellow,
+        "decision" => Color::Magenta,
+        "message" => Color::LightGreen,
+        "epic" | "milestone" => Color::LightMagenta,
+        _ => Color::Gray,
+    }
+}
+
+fn quick_jump_row(entry: &QuickJumpEntry, width: usize) -> Line<'static> {
+    let pill = format!(" {:<8} ", truncate(&entry.kind, 8));
+    let label_w = width.saturating_sub(pill.chars().count() + 1).max(8);
+    let label = truncate(&entry.label, label_w);
+    let detail_w = label_w.saturating_sub(label.chars().count() + 2);
+    let mut spans = vec![
+        Span::styled(
+            pill,
+            Style::default()
+                .fg(Color::Black)
+                .bg(kind_pill_color(&entry.kind))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            label,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let detail = entry
+        .detail
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !detail.is_empty() && detail_w > 3 {
+        spans.push(Span::styled(
+            format!("  {}", truncate(&detail, detail_w)),
+            dim(),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn render_quick_jump(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    area: Rect,
+    query: &str,
+    results: &[QuickJumpEntry],
+    selected: usize,
+    loading: bool,
+) {
+    let popup = popup_rect(area, 96, 24);
+    frame.render_widget(Clear, popup);
+    register_backdrop(app, area, popup);
+
+    let status = if loading {
+        Span::styled(" searching… ", Style::default().fg(Color::Yellow))
+    } else {
+        Span::styled(format!(" {} results ", results.len()), dim())
+    };
+    let block = modal_block(" Quick Jump ".into(), Color::Cyan)
+        .title(Line::from(status).alignment(Alignment::Right))
+        .title_bottom(footer_line(&[
+            ("↑/↓", "select"),
+            ("Enter", "jump"),
+            ("Esc", "close"),
+        ]));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 3 {
+        return;
+    }
+
+    // Search input
+    let mut input = vec![Span::styled(
+        " › ",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if query.is_empty() {
+        input.push(Span::styled("▏", Style::default().fg(Color::Yellow)));
+        input.push(Span::styled(
+            "Search tasks, Q#, D#, messages, projects, views…",
+            dim(),
+        ));
+    } else {
+        input.push(Span::styled(
+            query.to_string(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+        input.push(Span::styled("▏", Style::default().fg(Color::Yellow)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(input)), row(inner, 0));
+    frame.render_widget(
+        Paragraph::new(Span::styled("─".repeat(inner.width as usize), dim())),
+        row(inner, 1),
+    );
+
+    let list_area = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
+    if results.is_empty() {
+        let msg = if loading {
+            "  Searching the server index…".to_string()
+        } else if query.trim().is_empty() {
+            "  Type to search.".to_string()
+        } else {
+            format!("  No matches for \"{}\".", query.trim())
+        };
+        frame.render_widget(Paragraph::new(Span::styled(msg, dim())), list_area);
+        return;
+    }
+    let width = list_area.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem<'static>> = results
+        .iter()
+        .map(|e| ListItem::new(quick_jump_row(e, width)))
+        .collect();
+    let mut state = ListState::default();
+    state.select(Some(selected.min(results.len() - 1)));
+    frame.render_stateful_widget(
+        List::new(items)
+            .highlight_style(Style::default().bg(Color::DarkGray))
+            .highlight_symbol("▸ "),
+        list_area,
+        &mut state,
+    );
+    let offset = state.offset();
+    for r in 0..list_area.height {
+        let idx = offset + r as usize;
+        if idx >= results.len() {
+            break;
+        }
+        app.register_click(row(list_area, r), ClickTarget::QuickJumpRow(idx));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Help
+// ---------------------------------------------------------------------------
+
+type HelpSection = (&'static str, &'static [(&'static str, &'static str)]);
+
+const HELP_LEFT: &[HelpSection] = &[
+    (
+        "NAVIGATION",
+        &[
+            ("1-7", "switch view"),
+            ("Tab", "inspector tab / inbox tier / next room"),
+            ("Shift+Tab", "previous view"),
+            ("j/k ↑/↓", "move selection"),
+            ("g / G", "first / last"),
+            ("Enter", "open · load details"),
+            ("PgUp/PgDn", "scroll inspector or chat"),
+            ("[ / ]", "focus projects / back to view"),
+            ("b", "toggle sidebar"),
+            ("S", "switch server"),
+            ("Ctrl+K  /", "quick jump"),
+            ("a", "toggle all / open items"),
+            ("r", "refresh now"),
+            ("q  Ctrl+C", "quit"),
+        ],
+    ),
+    (
+        "VIEWS",
+        &[
+            ("1", "Overview · milestones, epics, ETA"),
+            ("2", "Board · tasks + inspector"),
+            ("3", "Needs You · questions & inbox"),
+            ("4", "Rooms · threads & chat"),
+            ("5", "Decisions"),
+            ("6", "Timeline"),
+            ("7", "Party · agents & quotas"),
+        ],
+    ),
+];
+
+const HELP_RIGHT: &[HelpSection] = &[
+    (
+        "ACTIONS",
+        &[
+            ("c", "chat / reply on selection"),
+            ("n", "new task (Tab cycles P0..P3)"),
+            ("s", "start task (Board)"),
+            ("d", "mark task done (Board)"),
+            ("x", "stall task with reason (Board)"),
+            ("a", "answer question (Needs You)"),
+            ("y", "accept pick / acknowledge item"),
+            ("P", "pause / unpause project"),
+            ("L", "human login (RAM-only)"),
+        ],
+    ),
+    (
+        "MOUSE",
+        &[
+            ("click", "tabs, rows, sidebar, header buttons"),
+            ("wheel", "move selection"),
+            ("outside", "click outside a picker to close it"),
+        ],
+    ),
+    (
+        "HUMAN STEP-UP",
+        &[
+            ("a/y P", "answers and pause need a human session:"),
+            ("", "approve once in the browser; the token"),
+            ("", "stays in RAM and is never written to disk"),
+        ],
+    ),
+];
+
+fn help_lines(sections: &[HelpSection], key_w: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (i, (title, rows)) in sections.iter().enumerate() {
+        if i > 0 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            (*title).to_string(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (key, desc) in *rows {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {key:<key_w$}"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled((*desc).to_string(), Style::default().fg(Color::Gray)),
+            ]));
+        }
+    }
+    lines
+}
+
+fn render_help(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+    let left = help_lines(HELP_LEFT, 11);
+    let right = help_lines(HELP_RIGHT, 8);
+    let two_col = area.width >= 90;
+    let content_h = if two_col {
+        left.len().max(right.len())
+    } else {
+        left.len() + right.len() + 1
+    };
+    let popup = popup_rect(area, 100, u16::try_from(content_h + 2).unwrap_or(u16::MAX));
+    frame.render_widget(Clear, popup);
+    // Help is read-only: any click (inside or outside) closes it.
+    app.register_click(area, ClickTarget::CloseOverlay);
+
+    let block = modal_block(" Keyboard & Mouse Help ".into(), Color::Cyan)
+        .title_bottom(footer_line(&[("Esc / ? / Enter", "close")]));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if two_col {
+        let half = inner.width / 2;
+        let l = Rect::new(inner.x + 1, inner.y, half.saturating_sub(1), inner.height);
+        let r = Rect::new(
+            inner.x + half + 1,
+            inner.y,
+            inner.width - half - 1,
+            inner.height,
+        );
+        frame.render_widget(Paragraph::new(left), l);
+        frame.render_widget(Paragraph::new(right), r);
+    } else {
+        let mut all = left;
+        all.push(Line::from(""));
+        all.extend(right);
+        frame.render_widget(
+            Paragraph::new(all).wrap(Wrap { trim: false }),
+            Rect::new(
+                inner.x + 1,
+                inner.y,
+                inner.width.saturating_sub(1),
+                inner.height,
+            ),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server Switcher
+// ---------------------------------------------------------------------------
+
+fn render_server_switcher(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, selected: usize) {
+    let height = u16::try_from(app.servers.len().max(1) + 4).unwrap_or(u16::MAX);
+    let popup = popup_rect(area, 96, height);
+    frame.render_widget(Clear, popup);
+    register_backdrop(app, area, popup);
+
+    let block = modal_block(" Switch Server ".into(), Color::Blue).title_bottom(footer_line(&[
+        ("↑/↓", "select"),
+        ("Enter", "switch"),
+        ("Esc", "cancel"),
+    ]));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if app.servers.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled("  No servers configured.", dim())),
+                Line::from(Span::styled(
+                    "  Run `estado login [server-url]` to connect this machine.",
+                    dim(),
+                )),
+            ]),
+            inner,
+        );
+        return;
+    }
+
+    let active = app.active_server_idx;
+    let rows: Vec<Line<'static>> = app
+        .servers
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let is_sel = i == selected;
+            let base = if is_sel {
+                Style::default().bg(Color::DarkGray).fg(Color::White)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let mut spans = vec![
+                Span::styled(if is_sel { "▸ " } else { "  " }, base.fg(Color::Cyan)),
+                Span::styled(if i == active { "● " } else { "  " }, base.fg(Color::Green)),
+                Span::styled(
+                    format!("{:<14}", truncate(&s.name, 14)),
+                    base.add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {:<36}", truncate(&s.server_url, 36)),
+                    base.fg(Color::Gray),
+                ),
+                Span::styled(
+                    format!(" @{}", s.owner_handle.trim_start_matches('@')),
+                    base.fg(Color::Cyan),
+                ),
+            ];
+            if s.is_default {
+                spans.push(Span::styled(" ★ default", base.fg(Color::Yellow)));
+            }
+            if let Some(h) = &s.human_handle {
+                spans.push(Span::styled(
+                    format!("  👤 @{h} (RAM)"),
+                    base.fg(Color::Green).add_modifier(Modifier::BOLD),
+                ));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    for (i, line) in rows.into_iter().enumerate() {
+        let Ok(off) = u16::try_from(i) else {
+            break;
+        };
+        if off >= inner.height {
+            break;
+        }
+        let r = row(inner, off);
+        frame.render_widget(Paragraph::new(line), r);
+        app.register_click(r, ClickTarget::SelectServer(i));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Composer
+// ---------------------------------------------------------------------------
+
+fn composer_input_label(kind: &ComposerKind) -> &'static str {
+    match kind {
+        ComposerKind::RoomReply { .. } | ComposerKind::EntityReply { .. } => " Message ",
+        ComposerKind::AnswerQuestion { .. } => " Answer ",
+        ComposerKind::NewTask => " Title ",
+        ComposerKind::StallTask { .. } | ComposerKind::PauseProject => " Reason ",
+    }
+}
+
+fn needs_step_up(kind: &ComposerKind) -> bool {
+    matches!(
+        kind,
+        ComposerKind::AnswerQuestion { .. } | ComposerKind::PauseProject
+    )
+}
+
+fn render_composer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    kind: &ComposerKind,
+    input: &str,
+    priority: u8,
+    hint: &str,
+) {
+    let popup = popup_rect(area, 84, 14);
+    frame.render_widget(Clear, popup);
+
+    let send_label = match kind {
+        ComposerKind::PauseProject => "pause",
+        ComposerKind::NewTask => "create",
+        ComposerKind::AnswerQuestion { .. } => "answer",
+        ComposerKind::StallTask { .. } => "stall",
+        _ => "send",
+    };
+    let mut footer = vec![("Enter", send_label), ("Esc", "cancel")];
+    if matches!(kind, ComposerKind::NewTask) {
+        footer.push(("Tab", "priority"));
+    }
+    let color = if matches!(kind, ComposerKind::PauseProject) {
+        Color::LightRed
+    } else {
+        Color::Yellow
+    };
+    let block =
+        modal_block(format!(" {} ", kind.title()), color).title_bottom(footer_line(&footer));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 4 {
+        return;
+    }
+
+    let mut y = 0u16;
+    // Context line: question title / hint
+    let mut ctx: Vec<Line<'static>> = Vec::new();
+    if let ComposerKind::AnswerQuestion { title, .. } = kind {
+        ctx.push(Line::from(Span::styled(
+            title.clone(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if !hint.trim().is_empty() && !matches!(kind, ComposerKind::NewTask) {
+        ctx.push(Line::from(Span::styled(
+            hint.to_string(),
+            Style::default().fg(Color::Cyan),
+        )));
+    }
+    for line in ctx {
+        if y + 3 >= inner.height {
+            break;
+        }
+        frame.render_widget(Paragraph::new(line), row(inner, y));
+        y += 1;
+    }
+
+    // Priority chips for New Task
+    if matches!(kind, ComposerKind::NewTask) && y + 3 < inner.height {
+        let mut spans = vec![Span::styled("Priority ", Style::default().fg(Color::Gray))];
+        for p in 0..4u8 {
+            let style = if p == priority {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(match p {
+                        0 => Color::Red,
+                        1 => Color::Yellow,
+                        2 => Color::White,
+                        _ => Color::Gray,
+                    })
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                dim()
+            };
+            spans.push(Span::styled(format!(" P{p} "), style));
+            spans.push(Span::raw(" "));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), row(inner, y));
+        y += 1;
+    }
+
+    // Step-up notice
+    let notice_h = u16::from(needs_step_up(kind));
+    let box_h = inner.height.saturating_sub(y + notice_h).max(3);
+    let box_area = Rect::new(
+        inner.x,
+        inner.y + y,
+        inner.width,
+        box_h.min(inner.height - y),
+    );
+    let input_block = Block::default()
+        .title(Span::styled(
+            composer_input_label(kind),
+            Style::default().fg(Color::Gray),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Gray));
+    let input_inner = input_block.inner(box_area);
+    frame.render_widget(input_block, box_area);
+
+    let text = if input.is_empty() {
+        Line::from(vec![
+            Span::styled("▏", Style::default().fg(Color::Yellow)),
+            Span::styled(kind.placeholder().to_string(), dim()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(input.to_string(), Style::default().fg(Color::White)),
+            Span::styled("▏", Style::default().fg(Color::Yellow)),
+        ])
+    };
+    // Keep the cursor visible: estimate wrapped rows and scroll to the end.
+    let w = usize::from(input_inner.width.max(1));
+    let rows = (input.chars().count() + 1).div_ceil(w);
+    let scroll = u16::try_from(rows.saturating_sub(usize::from(input_inner.height))).unwrap_or(0);
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        input_inner,
+    );
+
+    if notice_h > 0 {
+        let ny = inner.y + inner.height - 1;
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "🔒 Needs a human session — you'll approve once in the browser (RAM-only).",
+                Style::default().fg(Color::Yellow),
+            )),
+            Rect::new(inner.x, ny, inner.width, 1),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Human Step-Up (RAM-only)
+// ---------------------------------------------------------------------------
+
+fn render_step_up(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    action_hint: &str,
+    user_code: &str,
+    verification_uri: &str,
+    error: Option<&str>,
+) {
+    let popup = popup_rect(area, 80, 17);
+    frame.render_widget(Clear, popup);
+    let color = if error.is_some() {
+        Color::LightRed
+    } else {
+        Color::Yellow
+    };
+    let block = modal_block(" 🔒 Human Step-Up · RAM-only ".into(), color)
+        .title_bottom(footer_line(&[("Esc", "cancel")]));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Action  ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                action_hint.to_string(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "1. Open this URL in your browser (it may have opened already):",
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(Span::styled(
+            format!("   {verification_uri}"),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "2. Check that the browser shows this code, then approve:",
+            Style::default().fg(Color::Gray),
+        )),
+        Line::from(vec![
+            Span::raw("   "),
+            Span::styled(
+                format!("  {user_code}  "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+    ];
+    match error {
+        Some(err) => {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "✗ Step-up failed: {}",
+                    err.split_whitespace().collect::<Vec<_>>().join(" ")
+                ),
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                "Press Esc to close, then L to try again.",
+                dim(),
+            )));
+        }
+        None => lines.push(Line::from(Span::styled(
+            "◌ Waiting for approval…",
+            Style::default().fg(Color::Yellow),
+        ))),
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "The resulting est_u_ token lives only in this process's memory: it is never \
+         written to disk and is discarded when you quit.",
+        dim(),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        Rect::new(
+            inner.x + 1,
+            inner.y,
+            inner.width.saturating_sub(2),
+            inner.height,
+        ),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::state::{ActiveView, ClickTarget, ComposerKind, OverlayState};
+    use super::super::views::test_support::{app, draw, find, screen};
+    use super::popup_rect;
+    use ratatui::layout::Rect;
+
+    fn has_view_regions(app: &super::super::state::TuiApp) -> bool {
+        app.click_regions.iter().any(|r| {
+            matches!(
+                r.target,
+                ClickTarget::SelectView(_) | ClickTarget::SelectListRow(_) | ClickTarget::OpenHelp
+            )
+        })
+    }
+
+    #[test]
+    fn quick_jump_lists_pills_rows_and_backdrop_closes() {
+        let mut app = app();
+        app.active_view = ActiveView::Board;
+        app.overlay = OverlayState::QuickJump {
+            query: "tui".into(),
+            results: Vec::new(),
+            selected: 0,
+            loading: true,
+        };
+        app.rebuild_quick_jump_results();
+        let buf = draw(&mut app, 140, 40);
+        let s = screen(&buf);
+        assert!(s.contains("Quick Jump"));
+        assert!(s.contains("searching…"));
+        assert!(s.contains("› tui"));
+        assert!(s.contains(" task "), "kind pill:\n{s}");
+        assert!(s.contains("#138 Build full 7-view Mission Control TUI"));
+        assert!(
+            !has_view_regions(&app),
+            "background clicks must not leak through"
+        );
+
+        let (x, y) = find(&buf, "#138 Build full").expect("first result");
+        let Some(ClickTarget::QuickJumpRow(i)) = app.hit_test(x, y) else {
+            panic!("result row not clickable");
+        };
+        let OverlayState::QuickJump { ref results, .. } = app.overlay else {
+            unreachable!()
+        };
+        assert!(results[i].label.contains("#138"));
+        assert_eq!(app.hit_test(0, 0), Some(ClickTarget::CloseOverlay));
+        // Clicking inside the popup chrome (search box) does nothing.
+        let (x, y) = find(&buf, "› tui").expect("search input");
+        assert_eq!(app.hit_test(x, y), None);
+    }
+
+    #[test]
+    fn quick_jump_empty_states() {
+        let mut app = app();
+        app.overlay = OverlayState::QuickJump {
+            query: "zzzz-no-match".into(),
+            results: Vec::new(),
+            selected: 0,
+            loading: false,
+        };
+        app.rebuild_quick_jump_results();
+        let s = screen(&draw(&mut app, 120, 30));
+        assert!(s.contains("No matches for \"zzzz-no-match\""));
+    }
+
+    #[test]
+    fn help_overlay_shows_cheat_sheet_and_any_click_closes() {
+        let mut app = app();
+        app.overlay = OverlayState::Help;
+        let buf = draw(&mut app, 140, 44);
+        let s = screen(&buf);
+        for needle in [
+            "NAVIGATION",
+            "VIEWS",
+            "ACTIONS",
+            "MOUSE",
+            "HUMAN STEP-UP",
+            "Ctrl+K",
+            "pause / unpause",
+        ] {
+            assert!(s.contains(needle), "help missing {needle}:\n{s}");
+        }
+        let (x, y) = find(&buf, "NAVIGATION").expect("help body");
+        assert_eq!(app.hit_test(x, y), Some(ClickTarget::CloseOverlay));
+        assert_eq!(app.hit_test(0, 0), Some(ClickTarget::CloseOverlay));
+        // Single-column fallback on narrow terminals.
+        let s = screen(&draw(&mut app, 70, 50));
+        assert!(s.contains("NAVIGATION") && s.contains("ACTIONS"));
+    }
+
+    #[test]
+    fn server_switcher_rows_are_clickable() {
+        let mut app = app();
+        app.overlay = OverlayState::ServerSwitcher { selected: 1 };
+        let buf = draw(&mut app, 140, 30);
+        let s = screen(&buf);
+        assert!(s.contains("Switch Server"));
+        assert!(s.contains("★ default"));
+        assert!(s.contains("@maya (RAM)"));
+        assert!(s.contains("https://estado.team.example"));
+        let (x, y) = find(&buf, "https://estado.team.example").expect("team row");
+        assert_eq!(app.hit_test(x, y), Some(ClickTarget::SelectServer(1)));
+        let (x, y) = find(&buf, "http://127.0.0.1:7421").expect("local row");
+        assert_eq!(app.hit_test(x, y), Some(ClickTarget::SelectServer(0)));
+
+        app.servers.clear();
+        let s = screen(&draw(&mut app, 140, 30));
+        assert!(s.contains("estado login"));
+    }
+
+    #[test]
+    fn composer_shows_title_placeholder_priority_and_step_up_notice() {
+        let mut app = app();
+        app.overlay = OverlayState::Composer {
+            kind: ComposerKind::NewTask,
+            input: String::new(),
+            priority: 1,
+            hint: String::new(),
+        };
+        let buf = draw(&mut app, 120, 34);
+        let s = screen(&buf);
+        assert!(s.contains("Create New Task"));
+        assert!(s.contains("Task title"), "placeholder:\n{s}");
+        for chip in [" P0 ", " P1 ", " P2 ", " P3 "] {
+            assert!(s.contains(chip));
+        }
+        assert!(s.contains("Tab priority"));
+        // Composer has no backdrop-close: a stray click must not discard typed text.
+        assert_eq!(app.hit_test(0, 0), None);
+        assert!(!has_view_regions(&app));
+
+        app.overlay = OverlayState::Composer {
+            kind: ComposerKind::AnswerQuestion {
+                question_id: "qst_71".into(),
+                code: "Q71".into(),
+                title: "Implement deterministic handles now?".into(),
+            },
+            input: "Yes, ship it".into(),
+            priority: 1,
+            hint: "Pick (80%): Yes".into(),
+        };
+        let s = screen(&draw(&mut app, 120, 34));
+        assert!(s.contains("Answer Q71"));
+        assert!(s.contains("Implement deterministic handles now?"));
+        assert!(s.contains("Yes, ship it"));
+        assert!(s.contains("Needs a human session"));
+    }
+
+    #[test]
+    fn human_step_up_shows_code_uri_and_errors() {
+        let mut app = app();
+        app.overlay = OverlayState::HumanStepUp {
+            action_hint: "answer Q71".into(),
+            user_code: "WXYZ-1234".into(),
+            verification_uri: "http://127.0.0.1:7421/device".into(),
+            error: None,
+        };
+        let s = screen(&draw(&mut app, 120, 34));
+        for needle in [
+            "Human Step-Up",
+            "answer Q71",
+            "WXYZ-1234",
+            "http://127.0.0.1:7421/device",
+            "Waiting for approval",
+            "never",
+        ] {
+            assert!(s.contains(needle), "step-up missing {needle}:\n{s}");
+        }
+        assert_eq!(app.hit_test(0, 0), None, "step-up only closes via Esc");
+
+        app.overlay = OverlayState::HumanStepUp {
+            action_hint: "answer Q71".into(),
+            user_code: "WXYZ-1234".into(),
+            verification_uri: "http://127.0.0.1:7421/device".into(),
+            error: Some("expired_token".into()),
+        };
+        let s = screen(&draw(&mut app, 120, 34));
+        assert!(s.contains("Step-up failed: expired_token"));
+    }
+
+    #[test]
+    fn overlays_survive_tiny_terminals() {
+        let overlays = [
+            OverlayState::Help,
+            OverlayState::ServerSwitcher { selected: 0 },
+            OverlayState::QuickJump {
+                query: String::new(),
+                results: Vec::new(),
+                selected: 0,
+                loading: false,
+            },
+            OverlayState::Composer {
+                kind: ComposerKind::PauseProject,
+                input: "x".repeat(500),
+                priority: 0,
+                hint: String::new(),
+            },
+            OverlayState::HumanStepUp {
+                action_hint: "pause".into(),
+                user_code: "AAAA".into(),
+                verification_uri: "http://x".into(),
+                error: None,
+            },
+        ];
+        for ov in overlays {
+            let mut app = app();
+            app.overlay = ov;
+            if matches!(app.overlay, OverlayState::QuickJump { .. }) {
+                app.rebuild_quick_jump_results();
+            }
+            for (w, h) in [(30, 8), (50, 12), (24, 6)] {
+                let _ = draw(&mut app, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn popup_rect_is_centered_and_clamped() {
+        let area = Rect::new(0, 0, 100, 40);
+        let r = popup_rect(area, 60, 20);
+        assert_eq!((r.x, r.y, r.width, r.height), (20, 10, 60, 20));
+        let small = Rect::new(0, 0, 30, 8);
+        let r = popup_rect(small, 96, 24);
+        assert!(r.width <= 30 && r.height <= 8);
+        assert!(r.x + r.width <= 30 && r.y + r.height <= 8);
+    }
+}

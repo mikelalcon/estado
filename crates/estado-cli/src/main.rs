@@ -3307,11 +3307,7 @@ fn run(cli: Cli) -> CliResult<()> {
             result
         }
 
-        Cmd::Tui { refresh_secs, all } => {
-            let resolved = resolve_project(&opts)?;
-            let auth = acquire_read_auth(&resolved, &opts)?;
-            tui::run_tui(resolved, auth, refresh_secs, all)
-        }
+        Cmd::Tui { refresh_secs, all } => tui::run_tui(&opts, refresh_secs, all),
     }
 }
 

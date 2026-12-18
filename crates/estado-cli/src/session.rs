@@ -342,6 +342,62 @@ fn entry_to_resolved_server(entry: &V2ServerEntry) -> CliResult<ResolvedServer> 
     })
 }
 
+/// Load all configured servers from `~/.estado/v2/servers.json` (plus optional container env),
+/// returning `(entry, resolved_server, is_default)` tuples for multi-server clients like `estado tui`.
+pub fn list_configured_servers() -> CliResult<Vec<(V2ServerEntry, ResolvedServer, bool)>> {
+    let cfg: ServersConfig = server_store()?.load()?;
+    let default_name = cfg.default_server.clone();
+    let mut out = Vec::new();
+    for (_alias, entry) in cfg.servers {
+        if let Ok(resolved) = entry_to_resolved_server(&entry) {
+            let is_default = default_name
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&entry.name));
+            out.push((entry, resolved, is_default));
+        }
+    }
+    if out.is_empty()
+        && let Some(c) = load_container_env()
+    {
+        let client = V2Client::new(
+            &c.server_url,
+            c.tls_fingerprint.as_deref(),
+            c.allow_insecure_http,
+        )?;
+        let entry = V2ServerEntry {
+            name: "container".into(),
+            server_url: client.canonical_url(),
+            enroll_token: String::new(),
+            credential_id: String::new(),
+            owner_handle: "agent".into(),
+            tls_fingerprint: c.tls_fingerprint,
+            allow_insecure_http: c.allow_insecure_http,
+        };
+        let resolved = ResolvedServer {
+            server_url: client.canonical_url(),
+            enroll_token: None,
+            client,
+            container_agent_token: Some(c.agent_token),
+        };
+        out.push((entry, resolved, true));
+    }
+    Ok(out)
+}
+
+/// Best-effort local directory binding detection (`(server_url, project_id, slug)`) without
+/// failing when run outside any Estado project folder (used by `estado tui`).
+pub fn detect_local_project_binding(
+    dir: Option<&Path>,
+) -> Option<(Option<String>, String, Option<String>)> {
+    let cwd = cwd_or_dir(dir).ok()?;
+    if let Some((_, b)) = find_binding_upwards(&cwd, "local.json")
+        .or_else(|| find_binding_upwards(&cwd, "project.json"))
+    {
+        return Some((b.server_url, b.project_id, b.slug));
+    }
+    None
+}
+
 /// Resolve server from `--server` / `ESTADO_SERVER` / `ESTADO_URL` / binding URL / default server.
 pub fn resolve_server(
     opts: &GlobalOpts,
