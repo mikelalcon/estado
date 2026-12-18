@@ -1295,7 +1295,8 @@ async fn suite8_subtraction_pruning_detection_and_one_click_prune_promotion() {
                 why: "Needs sign-off".into(),
                 body: String::new(),
                 options: vec!["Approve".into(), "Hold".into()],
-                priority: 1,
+                // D47: a question the task cannot continue without is P0.
+                priority: 0,
                 blocking: true,
                 pick: None,
             },

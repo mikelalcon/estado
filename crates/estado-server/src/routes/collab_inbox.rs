@@ -15,6 +15,7 @@ use estado_core::clock;
 use estado_core::domain::{
     Approval, ApprovalVerdict, EntityKind, Message, PickHistoryEntry, PrincipalKind, Question,
     QuestionState, Room, SubscriptionState, Thread, ThreadSubscription,
+    is_blocking_question_priority,
 };
 use estado_core::identity::{
     CredentialKind, DeliveryMode, InboxItem, InboxTier, PresenceState, QuotaState,
@@ -971,8 +972,17 @@ async fn promote_message(
 // 2. Multi-Party Questions, Pick Re-evaluation & Approvals
 // ===========================================================================
 
-fn default_question_priority() -> u8 {
-    1
+/// Priority for a question asked with neither `priority` nor `blocking`.
+const DEFAULT_QUESTION_PRIORITY: u8 = 1;
+
+/// D47: urgency comes from priority alone. An explicit `priority` always wins;
+/// the legacy `blocking: true` flag without one means P0.
+fn resolve_question_priority(priority: Option<u8>, blocking: bool) -> u8 {
+    match priority {
+        Some(p) => p,
+        None if blocking => 0,
+        None => DEFAULT_QUESTION_PRIORITY,
+    }
 }
 
 #[derive(Deserialize)]
@@ -994,8 +1004,9 @@ struct AskQuestionReq {
     body: String,
     #[serde(default)]
     options: Vec<String>,
-    #[serde(default = "default_question_priority")]
-    priority: u8,
+    #[serde(default)]
+    priority: Option<u8>,
+    /// Deprecated alias for `priority: 0` (D47); ignored when `priority` is given.
     #[serde(default)]
     blocking: bool,
     pick: Option<PickInput>,
@@ -1018,6 +1029,7 @@ async fn ask_question(
         Some(PickInput::Text(t)) => Some((t, req.pick_sure.unwrap_or(50))),
         None => None,
     };
+    let priority = resolve_question_priority(req.priority, req.blocking);
     let pid = ProjectId(project_id);
     let actor = auth.actor_context();
     let asked_by_handle = auth.principal.handle.clone();
@@ -1036,13 +1048,13 @@ async fn ask_question(
                     why: req.why,
                     body: req.body,
                     options: req.options,
-                    priority: req.priority,
-                    blocking: req.blocking,
+                    priority,
+                    blocking: is_blocking_question_priority(priority),
                     pick,
                 },
             )?;
 
-            let tier = if q.blocking {
+            let tier = if q.is_blocking() {
                 InboxTier::Blocking
             } else {
                 InboxTier::ReadyFyi

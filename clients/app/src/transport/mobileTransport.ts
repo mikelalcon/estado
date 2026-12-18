@@ -1261,7 +1261,6 @@ export class MobileTransport implements EstadoTransport {
       body?: string;
       task_id?: string | null;
       priority?: number;
-      blocking?: boolean;
       pick?: [string, number] | null;
     },
   ): Promise<Question> {

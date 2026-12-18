@@ -836,10 +836,11 @@ fn query_human_starvation(
     window_end_ms: i64,
     now_ms: i64,
 ) -> ApiResult<HumanStarvationMetrics> {
+    // D47: a question is blocking when it is P0; the stored `blocking` column is legacy.
     let open_blocking_questions: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM questions
-             WHERE project_id = ?1 AND state = 'open' AND blocking = 1",
+             WHERE project_id = ?1 AND state = 'open' AND priority = 0",
             [project_id],
             |r| r.get(0),
         )
@@ -847,7 +848,7 @@ fn query_human_starvation(
 
     let mut q_stmt = conn
         .prepare(
-            "SELECT state, blocking, created_at_ms, resolved_at_ms
+            "SELECT state, priority, created_at_ms, resolved_at_ms
              FROM questions
              WHERE project_id = ?1
                AND created_at_ms <= ?3
@@ -868,10 +869,10 @@ fn query_human_starvation(
         .map_err(map_sql)?;
 
     for row in q_rows {
-        let (state, blocking, created_at_ms, resolved_at_ms) = row.map_err(map_sql)?;
+        let (state, priority, created_at_ms, resolved_at_ms) = row.map_err(map_sql)?;
         if let Some(res_ms) = resolved_at_ms {
             latencies.push((res_ms - created_at_ms).max(0));
-        } else if state == "open" && blocking != 0 {
+        } else if state == "open" && priority == 0 {
             latencies.push((now_ms - created_at_ms).max(0));
         }
     }
@@ -1595,7 +1596,7 @@ fn query_subtraction_pruning(
             .map_err(map_sql)?
     };
 
-    // 3. Load open blocking question IDs.
+    // 3. Load open blocking (P0, D47) question IDs.
     let open_blocking_questions: HashSet<String> = {
         let mut stmt = conn
             .prepare(
@@ -1603,7 +1604,7 @@ fn query_subtraction_pruning(
                  FROM questions
                  WHERE project_id = ?1
                    AND state = 'open'
-                   AND blocking = 1",
+                   AND priority = 0",
             )
             .map_err(map_sql)?;
         stmt.query_map([project_id], |r| r.get::<_, String>(0))

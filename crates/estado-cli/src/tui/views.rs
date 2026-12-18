@@ -1004,7 +1004,7 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
         .iter()
         .filter(|q| q.state == QuestionState::Open)
         .collect();
-    let blocking_qs = open_qs.iter().filter(|q| q.blocking).count();
+    let blocking_qs = open_qs.iter().filter(|q| q.is_blocking()).count();
     lines.push(Line::from(vec![
         Span::styled("  Open Q ", dim()),
         Span::styled(
@@ -1904,7 +1904,7 @@ fn question_row(q: &Question) -> Line<'static> {
             },
             Style::default().fg(Color::Green),
         ));
-    } else if q.blocking {
+    } else if q.is_blocking() {
         spans.push(Span::styled(
             "BLOCKING ",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -1969,7 +1969,7 @@ fn question_detail_lines(
             Style::default().fg(priority_color(q.priority)),
         ),
     ];
-    if q.blocking {
+    if q.is_blocking() {
         meta.push(Span::styled(
             " · BLOCKING",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -4136,7 +4136,8 @@ pub(crate) mod test_support {
         }
     }
 
-    fn question(num: u32, state: QuestionState, blocking: bool, title: &str) -> Question {
+    /// Mirrors the server (D47): `blocking` is derived from `priority == 0`.
+    pub fn question(num: u32, state: QuestionState, priority: u8, title: &str) -> Question {
         Question {
             id: QuestionId(format!("qst_{num}")),
             project_id: pid(),
@@ -4148,8 +4149,8 @@ pub(crate) mod test_support {
             body: "Server-side reclaim by session id".into(),
             options: vec!["Yes now".into(), "Later".into()],
             state,
-            priority: 2,
-            blocking,
+            priority,
+            blocking: priority == 0,
             current_pick: Some("Yes: reclaim by session id".into()),
             current_pick_sure: Some(80),
             current_pick_by: Some(PrincipalId(AGENT_A.into())),
@@ -4388,10 +4389,10 @@ pub(crate) mod test_support {
                 question(
                     71,
                     QuestionState::Open,
-                    true,
+                    0,
                     "Implement deterministic handles now?",
                 ),
-                question(70, QuestionState::Answered, false, "Build all of MS4?"),
+                question(70, QuestionState::Answered, 2, "Build all of MS4?"),
             ],
             decisions: vec![
                 Decision {
@@ -4631,8 +4632,38 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::super::state::{ActiveView, BoardInspectorTab, BoardRow, ClickTarget, InboxTierTab};
-    use super::test_support::{NOW, app, capsule, draw, find, message, screen, snapshot};
-    use super::{bottom_anchored_scroll, truncate, wrap_text};
+    use super::test_support::{NOW, app, capsule, draw, find, message, question, screen, snapshot};
+    use super::{bottom_anchored_scroll, question_detail_lines, question_row, truncate, wrap_text};
+    use estado_core::domain::{Question, QuestionState};
+    use ratatui::text::Line;
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn blocking_badge_follows_priority_not_stored_flag() {
+        // D47: only P0 pages the human; a stale `blocking: true` on a P2 question is ignored.
+        let p0 = question(71, QuestionState::Open, 0, "Ship tonight?");
+        let p2 = Question {
+            blocking: true,
+            ..question(72, QuestionState::Open, 2, "Rename later?")
+        };
+        assert!(line_text(&question_row(&p0)).contains("BLOCKING"));
+        assert!(!line_text(&question_row(&p2)).contains("BLOCKING"));
+
+        let app = app();
+        let snap = snapshot(false);
+        let detail = |q: &Question| {
+            question_detail_lines(&app, &snap, q, 100)
+                .iter()
+                .map(line_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(detail(&p0).contains("BLOCKING"));
+        assert!(!detail(&p2).contains("BLOCKING"));
+    }
 
     #[test]
     fn renders_all_seven_views_with_sidebar() {

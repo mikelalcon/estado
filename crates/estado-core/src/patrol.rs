@@ -170,13 +170,13 @@ pub fn evaluate_patrol(
         }
     }
 
-    // 3. Unanswered blocking questions older than threshold
+    // 3. Unanswered blocking (P0, D47) questions older than threshold
     let q_warn_ms = thresholds
         .unanswered_blocking_q_warn_secs
         .max(0)
         .saturating_mul(1_000);
     for q in open_questions {
-        if q.state != QuestionState::Open || !q.blocking {
+        if q.state != QuestionState::Open || !q.is_blocking() {
             continue;
         }
         let age_ms = now_ms.saturating_sub(q.created_at_ms);
@@ -553,8 +553,9 @@ mod tests {
             body: String::new(),
             options: vec![],
             state: QuestionState::Open,
-            priority: 1,
-            blocking: true,
+            // D47: urgency comes from priority alone; the stored flag is ignored.
+            priority: 0,
+            blocking: false,
             current_pick: None,
             current_pick_sure: None,
             current_pick_by: None,
@@ -567,6 +568,14 @@ mod tests {
             updated_at_ms: now - 3_600_000,
             resolved_at_ms: None,
         };
+        let quiet_q = Question {
+            id: QuestionId::new(),
+            num: 8,
+            priority: 1,
+            blocking: true,
+            ..q.clone()
+        };
+        let p0_id = q.id.clone();
 
         let digest = evaluate_patrol(
             &proj,
@@ -576,7 +585,7 @@ mod tests {
             &[],
             &[coord],
             &[tel],
-            &[q],
+            &[q, quiet_q],
             now,
             &PatrolThresholds::default(),
         )
@@ -585,6 +594,13 @@ mod tests {
         let kinds: HashSet<&str> = digest.findings.iter().map(|f| f.kind.as_str()).collect();
         assert!(kinds.contains("stalled_task"));
         assert!(kinds.contains("blocking_question"));
+        let blocking_q_ids: Vec<_> = digest
+            .findings
+            .iter()
+            .filter(|f| f.kind == "blocking_question")
+            .map(|f| f.entity_id.clone())
+            .collect();
+        assert_eq!(blocking_q_ids, vec![Some(p0_id.0.clone())]);
         assert!(kinds.contains("pace_drift"));
         assert!(kinds.contains("coordinator_quota_low"));
         assert!(serde_json::to_vec(&digest).unwrap().len() <= MAX_PATROL_DIGEST_BYTES);

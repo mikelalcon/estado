@@ -219,6 +219,7 @@ describe("bucketTasks & sortInProgress", () => {
       id: "q_1",
       num: 1,
       task_id: "t_q_p1",
+      priority: 0,
       blocking: true,
       state: "open",
     });
@@ -243,6 +244,30 @@ describe("bucketTasks & sortInProgress", () => {
       resorted.map((b) => b.task.id),
       orderedIds,
     );
+  });
+
+  it("only P0 questions make a task a blocker, whatever the stored blocking flag says (D47)", () => {
+    const task = mkTask({
+      id: "t_quiet_q",
+      code: "6",
+      task_num: 6,
+      status: "in_progress",
+      priority: 2,
+      updated_at_ms: 1_000,
+    });
+    const quietQ = mkQuestion({
+      id: "q_quiet",
+      num: 2,
+      task_id: "t_quiet_q",
+      priority: 1,
+      blocking: true,
+    });
+    const quiet = bucketTasks([task], [quietQ]);
+    assert.equal(quiet.in_progress[0].openBlockingQuestionIds.length, 0);
+
+    const p0Q = { ...quietQ, priority: 0, blocking: false };
+    const paged = bucketTasks([task], [p0Q]);
+    assert.deepEqual(paged.in_progress[0].openBlockingQuestionIds, ["q_quiet"]);
   });
 
   it("supports sorting by task number and latest progress/update (including subtask updates)", () => {

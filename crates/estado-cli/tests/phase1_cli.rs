@@ -483,7 +483,8 @@ fn unified_http_cli_end_to_end_multi_agent_and_sse_revocation() {
         ])
         .assert()
         .success()
-        .stdout("Q1\n");
+        .stdout("Q1\n")
+        .stderr(predicate::str::contains("--blocking is deprecated"));
 
     estado_cmd(repo.path(), v2_home.path())
         .env("ESTADO_SESSION", "pane-alpha")

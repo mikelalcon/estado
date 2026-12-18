@@ -816,6 +816,85 @@ async fn multi_party_question_pick_history_and_calm_3_tier_inbox() {
     assert_eq!(owl_inbox["ready_fyi"][0]["entity_id"], qid);
 }
 
+/// D47: question urgency comes from priority alone. P0 pages humans (Blocking tier),
+/// P1-P3 land quietly in Ready & FYI, and the legacy `blocking` flag is derived.
+#[tokio::test]
+async fn question_urgency_is_derived_from_priority() {
+    let fx = setup_fixture();
+    let app = build_router(fx.state.clone());
+    let pid = &fx.project_id.0;
+    let path = format!("/v1/projects/{pid}/questions");
+
+    // P1 question, even with a stale `blocking: true`, is quiet: explicit priority wins.
+    let (st, p1) = send_json(
+        &app,
+        Method::POST,
+        &path,
+        &fx.agent_tok,
+        Some(json!({ "title": "Rename the config key?", "priority": 1, "blocking": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{p1}");
+    assert_eq!(p1["priority"], 1);
+    assert_eq!(p1["blocking"], false);
+
+    let (st, inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.admin_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inbox["counts"]["blocking"], 0);
+    assert_eq!(inbox["counts"]["ready_fyi"], 1);
+    assert_eq!(inbox["ready_fyi"][0]["kind"], "question.asked");
+    assert_eq!(inbox["ready_fyi"][0]["entity_id"], p1["id"]);
+
+    // P0 question pages the human: Blocking tier, derived `blocking: true`.
+    let (st, p0) = send_json(
+        &app,
+        Method::POST,
+        &path,
+        &fx.agent_tok,
+        Some(json!({ "title": "Drop the prod table?", "priority": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{p0}");
+    assert_eq!(p0["priority"], 0);
+    assert_eq!(p0["blocking"], true);
+
+    let (st, inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.admin_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inbox["counts"]["blocking"], 1);
+    assert_eq!(inbox["blocking"][0]["entity_id"], p0["id"]);
+
+    // Legacy `blocking: true` without a priority becomes P0.
+    let (st, legacy) = send_json(
+        &app,
+        Method::POST,
+        &path,
+        &fx.agent_tok,
+        Some(json!({ "title": "Ship tonight?", "blocking": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{legacy}");
+    assert_eq!(legacy["priority"], 0);
+    assert_eq!(legacy["blocking"], true);
+
+    // No priority and no flag keeps the quiet default.
+    let (st, plain) = send_json(
+        &app,
+        Method::POST,
+        &path,
+        &fx.agent_tok,
+        Some(json!({ "title": "Prefer tabs?" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{plain}");
+    assert_ne!(plain["priority"], 0);
+    assert_eq!(plain["blocking"], false);
+
+    let (st, inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.admin_tok, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inbox["counts"]["blocking"], 2);
+    assert_eq!(inbox["counts"]["ready_fyi"], 2);
+}
+
 #[tokio::test]
 async fn live_sse_stream_delivers_events_and_closes_on_revocation() {
     let fx = setup_fixture();

@@ -25,6 +25,12 @@ import {
   requestBrowserNotificationPermission,
 } from "../lib/notify";
 import { categorizeInbox } from "../lib/inboxCategories";
+import {
+  DEFAULT_QUESTION_PRIORITY,
+  QUESTION_PRIORITY_OPTIONS,
+  compareQuestionsByUrgency,
+  isBlockingQuestion,
+} from "../lib/questionUrgency";
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import { EntityChatPanel } from "./EntityChatPanel";
@@ -133,8 +139,7 @@ export function InboxView({
   const [qTitle, setQTitle] = useState("");
   const [qWhy, setQWhy] = useState("");
   const [qBody, setQBody] = useState("");
-  const [qPriority, setQPriority] = useState(1);
-  const [qBlocking, setQBlocking] = useState(true);
+  const [qPriority, setQPriority] = useState(DEFAULT_QUESTION_PRIORITY);
   const [qPickText, setQPickText] = useState("");
   const [qPickSure, setQPickSure] = useState(75);
   const [asking, setAsking] = useState(false);
@@ -191,7 +196,6 @@ export function InboxView({
         why: qWhy.trim() || undefined,
         body: qBody.trim() || undefined,
         priority: qPriority,
-        blocking: qBlocking,
         pick: pickTrim
           ? [pickTrim, Math.min(100, Math.max(0, Math.round(qPickSure)))]
           : null,
@@ -199,8 +203,7 @@ export function InboxView({
       setQTitle("");
       setQWhy("");
       setQBody("");
-      setQPriority(1);
-      setQBlocking(true);
+      setQPriority(DEFAULT_QUESTION_PRIORITY);
       setQPickText("");
       setQPickSure(75);
       setShowAskForm(false);
@@ -691,12 +694,7 @@ export function InboxView({
   );
   const extraOpenQuestions = questions
     .filter((q) => q.state === "open" && !blockingQuestionIds.has(q.id))
-    .sort(
-      (a, b) =>
-        a.priority - b.priority ||
-        (b.blocking ? 1 : 0) - (a.blocking ? 1 : 0) ||
-        b.created_at_ms - a.created_at_ms,
-    );
+    .sort(compareQuestionsByUrgency);
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden">
@@ -833,28 +831,20 @@ export function InboxView({
                 className="mt-1.5 w-full accent-emerald-400 disabled:opacity-40"
               />
             </div>
-            <div className="space-y-1 md:col-span-2">
+            <div className="space-y-1 md:col-span-4">
               <label className="text-[11px] text-zinc-400">Priority</label>
               <select
                 value={qPriority}
                 onChange={(e) => setQPriority(Number(e.target.value))}
+                title="P0 pages the human (Needs You + push). P1-P3 wait quietly."
                 className="w-full rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
               >
-                <option value={0}>P0</option>
-                <option value={1}>P1</option>
-                <option value={2}>P2</option>
-                <option value={3}>P3</option>
+                {QUESTION_PRIORITY_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
               </select>
-            </div>
-            <div className="flex items-end md:col-span-2">
-              <label className="flex cursor-pointer items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 w-full">
-                <input
-                  type="checkbox"
-                  checked={qBlocking}
-                  onChange={(e) => setQBlocking(e.target.checked)}
-                />
-                Blocking
-              </label>
             </div>
           </div>
           <div className="flex justify-end gap-2">
@@ -976,7 +966,7 @@ export function InboxView({
                     <span className="inline-flex shrink-0 items-center gap-1 rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-300">
                       Q{q.num}
                     </span>
-                    {q.blocking && (
+                    {isBlockingQuestion(q) && (
                       <span className="shrink-0 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300">
                         blocking
                       </span>
@@ -1128,10 +1118,11 @@ export function InboxView({
           "Question";
         const qState = liveQ?.state ?? "open";
         const isResolved = qState === "answered" || qState === "retired";
-        const isBlocking =
-          !isResolved && (liveQ?.blocking ?? Boolean(inboxItem));
         const priority =
-          liveQ?.priority ?? (inboxItem ? payloadNum(inboxItem, "priority") : null) ?? 2;
+          liveQ?.priority ??
+          (inboxItem ? payloadNum(inboxItem, "priority") : null) ??
+          DEFAULT_QUESTION_PRIORITY;
+        const isBlocking = !isResolved && isBlockingQuestion({ priority });
         const why =
           liveQ?.why ?? (inboxItem ? payloadStr(inboxItem, "why") : null);
         const qBodyText =

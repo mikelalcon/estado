@@ -1458,7 +1458,8 @@ impl HarnessStore {
                             "Waive failing gate".into(),
                             "Split or re-scope task".into(),
                         ],
-                        priority: task.priority,
+                        // The task is auto-stalled until a human decides: P0 pages them (D47).
+                        priority: 0,
                         blocking: true,
                         pick: Some(("Reset retry cap and resume".into(), 60)),
                     },

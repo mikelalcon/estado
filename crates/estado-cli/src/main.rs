@@ -266,9 +266,11 @@ enum Cmd {
         pick: Option<String>,
         #[arg(long)]
         sure: Option<u8>,
+        /// P0 pages the human (use only when you cannot continue); P1-P3 are quiet. Default P2.
         #[arg(long)]
         priority: Option<String>,
-        #[arg(long)]
+        /// Deprecated alias for `--priority P0`.
+        #[arg(long, hide = true)]
         blocking: bool,
     },
     /// Answer an open Question (`Q#`) (requires TTY human step-up).
@@ -647,6 +649,21 @@ fn parse_priority(s: &str) -> CliResult<u8> {
         )));
     }
     Ok(p)
+}
+
+/// D47: question urgency comes from priority alone. `--blocking` is a deprecated
+/// alias for `--priority P0` and conflicts with any other explicit priority.
+fn resolve_ask_priority(priority: Option<&str>, blocking: bool) -> CliResult<u8> {
+    let explicit = priority.map(parse_priority).transpose()?;
+    match (explicit, blocking) {
+        (Some(p), true) if p != 0 => Err(CliError::msg(format!(
+            "--blocking means --priority P0 and conflicts with --priority P{p}; \
+             drop --blocking for a quiet P{p} question, or use --priority P0 to page the human"
+        ))),
+        (Some(p), _) => Ok(p),
+        (None, true) => Ok(0),
+        (None, false) => Ok(2),
+    }
 }
 
 fn format_duration_ms(ms: i64) -> String {
@@ -2018,16 +2035,10 @@ fn run(cli: Cli) -> CliResult<()> {
         } => {
             let resolved = resolve_project(&opts)?;
             let auth = acquire_work_auth(&resolved, &opts, "ask question")?;
-            let prio = match priority {
-                Some(ref raw) => parse_priority(raw)?,
-                None => {
-                    if blocking {
-                        1
-                    } else {
-                        2
-                    }
-                }
-            };
+            let prio = resolve_ask_priority(priority.as_deref(), blocking)?;
+            if blocking {
+                eprintln!("note: --blocking is deprecated; use --priority P0 (it pages the human)");
+            }
             let task_id = match task {
                 Some(c) => Some(
                     find_task_by_code(&resolved, &auth.token, auth.session_path.as_deref(), &c)?
@@ -2048,7 +2059,6 @@ fn run(cli: Cli) -> CliResult<()> {
                     "why": why,
                     "body": body,
                     "priority": prio,
-                    "blocking": blocking,
                     "pick": pick_json,
                 })),
                 Some(&new_idempotency_key()),
@@ -3646,6 +3656,26 @@ mod cli_tests {
     #[test]
     fn clap_definition_has_no_flag_collisions() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn ask_priority_defaults_to_quiet_p2() {
+        assert_eq!(resolve_ask_priority(None, false).unwrap(), 2);
+        assert_eq!(resolve_ask_priority(Some("P1"), false).unwrap(), 1);
+        assert_eq!(resolve_ask_priority(Some("p0"), false).unwrap(), 0);
+    }
+
+    #[test]
+    fn ask_blocking_flag_is_alias_for_p0() {
+        assert_eq!(resolve_ask_priority(None, true).unwrap(), 0);
+        assert_eq!(resolve_ask_priority(Some("P0"), true).unwrap(), 0);
+    }
+
+    #[test]
+    fn ask_blocking_flag_conflicts_with_non_p0_priority() {
+        let err = resolve_ask_priority(Some("P2"), true).unwrap_err().message;
+        assert!(err.contains("--blocking"), "{err}");
+        assert!(err.contains("P0"), "{err}");
     }
 
     #[test]

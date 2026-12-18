@@ -155,7 +155,7 @@ estado pushed <code> [branch]          # record pushed git branch (defaults to c
 estado pr <code> <url>                 # attach pull request URL
 
 # Questions, Decisions & Rooms
-estado ask "<title>" --pick "<choice>" --sure <0..100> [--task <code>] [--blocking] [--body "<ctx>"]
+estado ask "<title>" --pick "<choice>" --sure <0..100> [--task <code>] [--priority P0..P3] [--body "<ctx>"]  # P0 pages the human; P1-P3 are quiet (default P2)
 estado pick <Q#> "<choice>" --sure <0..100> [--rationale "<text>"]
 estado answer <Q#> "<summary>"         # human-only (interactive TTY step-up)
 estado retire <Q#> ["<reason>"]        # retire obsolete question

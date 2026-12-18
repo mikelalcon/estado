@@ -9,6 +9,7 @@ import type {
   TaskStatus,
   WorkflowBucket,
 } from "../types/estado.ts";
+import { isBlockingQuestion } from "./questionUrgency.ts";
 
 export const SIZE_WEIGHTS: Record<TaskSize, number> = {
   XS: 1,
@@ -168,10 +169,10 @@ export function bucketTasks(
     }
   }
 
-  // Index open blocking questions by task_id
+  // Index open blocking (P0, D47) questions by task_id
   const blockingQsByTask = new Map<string, string[]>();
   for (const q of openQuestions) {
-    if (q.state === "open" && q.blocking && q.task_id) {
+    if (q.state === "open" && isBlockingQuestion(q) && q.task_id) {
       const list = blockingQsByTask.get(q.task_id) ?? [];
       list.push(q.id);
       blockingQsByTask.set(q.task_id, list);

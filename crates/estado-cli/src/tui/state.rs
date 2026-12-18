@@ -1047,7 +1047,6 @@ impl TuiApp {
             b_open
                 .cmp(&a_open)
                 .then_with(|| a.priority.cmp(&b.priority))
-                .then_with(|| b.blocking.cmp(&a.blocking))
                 .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
         });
         qs

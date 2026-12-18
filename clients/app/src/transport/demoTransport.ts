@@ -10,6 +10,10 @@ import {
   buildDefaultHarnessPresets,
   defaultTaskScope,
 } from "../lib/harnessBuilder";
+import {
+  DEFAULT_QUESTION_PRIORITY,
+  isBlockingQuestion,
+} from "../lib/questionUrgency";
 import type {
   AgentRoleProfile,
   AgentRosterEntry,
@@ -900,7 +904,6 @@ export class DemoTransport implements EstadoTransport {
       title: "[v1] Confirm v2 migration rollout checklist",
       why: "Imported open question from v1 .estado/log",
       priority: 2,
-      blocking: false,
     });
     return {
       tasks_imported: includeDone ? 2 : 1,
@@ -1372,7 +1375,6 @@ export class DemoTransport implements EstadoTransport {
       body?: string;
       task_id?: string | null;
       priority?: number;
-      blocking?: boolean;
       pick?: [string, number] | null;
     },
   ): Promise<Question> {
@@ -1390,8 +1392,8 @@ export class DemoTransport implements EstadoTransport {
       body: input.body ?? "",
       options: [],
       state: "open",
-      priority: input.priority ?? 1,
-      blocking: input.blocking ?? true,
+      priority: input.priority ?? DEFAULT_QUESTION_PRIORITY,
+      blocking: isBlockingQuestion({ priority: input.priority ?? DEFAULT_QUESTION_PRIORITY }),
       current_pick: input.pick ? input.pick[0] : null,
       current_pick_sure: input.pick ? input.pick[1] : null,
       current_pick_by: input.pick ? DEMO_AUTH.principal.id : null,
@@ -1405,7 +1407,7 @@ export class DemoTransport implements EstadoTransport {
       resolved_at_ms: null,
     };
     this.state.questions.unshift(q);
-    if (q.blocking) {
+    if (isBlockingQuestion(q)) {
       this.state.inbox.blocking.unshift({
         id: `inb_q_${now}`,
         project_id: projectId,
@@ -2267,8 +2269,9 @@ export class DemoTransport implements EstadoTransport {
         {
           label: "Open Blocking Q#",
           value: String(
-            this.state.questions.filter((q) => q.state === "open" && q.blocking)
-              .length,
+            this.state.questions.filter(
+              (q) => q.state === "open" && isBlockingQuestion(q),
+            ).length,
           ),
           tone: "ok",
         },

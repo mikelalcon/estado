@@ -16,6 +16,7 @@ import type {
   Thread,
   ThreadSubscription,
 } from "../types/estado";
+import { isBlockingQuestion } from "./questionUrgency";
 import { computeWeightedRollup, effectiveTaskPct } from "./workflow";
 
 const now = Date.now();
@@ -1264,7 +1265,9 @@ export function buildDemoOverview(state: DemoState, projectId: string): ProjectO
       };
     });
 
-  const openBlockingQs = state.questions.filter((q) => q.state === "open" && q.blocking);
+  const openBlockingQs = state.questions.filter(
+    (q) => q.state === "open" && isBlockingQuestion(q),
+  );
   const eta_summary =
     openBlockingQs.length > 0
       ? {

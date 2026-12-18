@@ -269,6 +269,8 @@ pub struct AskQuestionInput {
     pub body: String,
     pub options: Vec<String>,
     pub priority: u8,
+    /// Deprecated and ignored: storage derives `blocking` from `priority == 0` (D47).
+    /// Callers that only know "this blocks" must pass `priority: 0`.
     pub blocking: bool,
     pub pick: Option<(String, u8)>,
 }

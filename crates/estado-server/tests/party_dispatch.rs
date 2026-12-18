@@ -907,7 +907,8 @@ async fn coordinator_patrol_quiet_skips_when_clean_and_delivers_compact_digest_o
                 why: "Cannot proceed without sign-off".into(),
                 body: String::new(),
                 options: vec!["Yes".into(), "No".into()],
-                priority: 1,
+                // D47: only P0 questions are blocking.
+                priority: 0,
                 blocking: true,
                 pick: None,
             },

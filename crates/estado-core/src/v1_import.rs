@@ -999,23 +999,6 @@ pub fn import_v1_log_into_project(
         }
     }
 
-    // Track which questions are actively blocking an open stalled task/subtask.
-    let mut blocking_q_codes: HashSet<String> = HashSet::new();
-    for t in &snapshot.tasks {
-        if t.status == TaskStatus::Stalled
-            && let Some(ref qc) = t.stall_question_code
-        {
-            blocking_q_codes.insert(qc.clone());
-        }
-        for st in &t.subtasks {
-            if st.status == TaskStatus::Stalled
-                && let Some(ref qc) = st.stall_question_code
-            {
-                blocking_q_codes.insert(qc.clone());
-            }
-        }
-    }
-
     // Pass 1: Create missing tasks & subtasks (leaving final transitions until after questions).
     let mut pending_subtask_transitions: Vec<PendingTransition<'_>> = Vec::new();
     let mut pending_task_transitions: Vec<PendingTransition<'_>> = Vec::new();
@@ -1141,7 +1124,6 @@ pub fn import_v1_log_into_project(
             .as_deref()
             .and_then(|c| v1_code_to_task_id.get(c))
             .cloned();
-        let blocking = blocking_q_codes.contains(&v1q.code) || v1q.priority <= 1;
         let created_q = store.ask_question(
             actor,
             AskQuestionInput {
@@ -1153,7 +1135,8 @@ pub fn import_v1_log_into_project(
                 body: String::new(),
                 options: v1q.options.clone(),
                 priority: v1q.priority,
-                blocking,
+                // D47: urgency comes from priority alone (storage derives this too).
+                blocking: crate::domain::is_blocking_question_priority(v1q.priority),
                 pick: v1q.pick.clone(),
             },
         )?;

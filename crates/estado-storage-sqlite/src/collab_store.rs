@@ -12,7 +12,7 @@ use estado_core::clock;
 use estado_core::domain::{
     ActorContext, Approval, CapsuleEntityKind, ContextCapsule, Decision, EntityKind, EventEnvelope,
     Message, PickHistoryEntry, Question, QuestionState, Room, SubscriptionState, TaskSize, Thread,
-    ThreadSubscription,
+    ThreadSubscription, is_blocking_question_priority,
 };
 use estado_core::error::{StorageError, StorageResult};
 use estado_core::ids::{
@@ -378,6 +378,8 @@ impl CollabStore for SqliteStorage {
                 "pick sure_pct must be 0..=100".into(),
             ));
         }
+        // D47: urgency comes from priority alone; the caller's `blocking` flag is ignored.
+        let blocking = is_blocking_question_priority(input.priority);
         let now_ms = clock::now_ms();
         let (q, seq) = self.inner.pool.write_tx(|tx| {
             let num: i64 = tx
@@ -414,7 +416,7 @@ impl CollabStore for SqliteStorage {
                     input.body,
                     opts_json,
                     input.priority as i64,
-                    if input.blocking { 1i64 } else { 0i64 },
+                    if blocking { 1i64 } else { 0i64 },
                     pick_text,
                     pick_sure,
                     pick_by,
@@ -449,7 +451,7 @@ impl CollabStore for SqliteStorage {
                 "question.asked",
                 Some("question"),
                 Some(&id.0),
-                &json!({ "num": num, "title": input.title, "priority": input.priority, "blocking": input.blocking }),
+                &json!({ "num": num, "title": input.title, "priority": input.priority, "blocking": blocking }),
                 now_ms,
             )?;
 

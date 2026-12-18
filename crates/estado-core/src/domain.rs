@@ -702,6 +702,8 @@ pub struct Question {
     pub options: Vec<String>,
     pub state: QuestionState,
     pub priority: u8,
+    /// Derived from `priority` (D47): `priority == 0`. Kept for API compatibility;
+    /// decide urgency with [`Question::is_blocking`], not this stored flag.
     pub blocking: bool,
     pub current_pick: Option<String>,
     pub current_pick_sure: Option<u8>,
@@ -716,9 +718,20 @@ pub struct Question {
     pub resolved_at_ms: Option<i64>,
 }
 
+/// D47: question urgency comes from priority alone. Only P0 questions are
+/// blocking (they page humans); P1-P3 questions are quiet.
+pub fn is_blocking_question_priority(priority: u8) -> bool {
+    priority == 0
+}
+
 impl Question {
     pub fn code(&self) -> String {
         format!("Q{}", self.num)
+    }
+
+    /// Whether this question needs a human now (P0). See [`is_blocking_question_priority`].
+    pub fn is_blocking(&self) -> bool {
+        is_blocking_question_priority(self.priority)
     }
 }
 

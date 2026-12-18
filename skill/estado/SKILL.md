@@ -60,7 +60,7 @@ estado committed <code> [<sha>]                            record commit SHA on 
 estado no-commit <code>                                    mark a task as requiring no git commit
 estado pushed <code> [<branch>]                            record pushed git branch on a task (defaults to current branch)
 estado pr <code> <url>                                     attach a pull request URL to a task
-estado ask "<title>" --pick "<choice>" --sure <0-100> [--task <code>] [--blocking] [--body "<context>"]
+estado ask "<title>" --pick "<choice>" --sure <0-100> [--task <code>] [--priority P0..P3] [--body "<context>"]
 estado pick <Q#> "<choice>" --sure <0-100> [--rationale "<text>"]  update your pick on an open question
 estado retire <Q#> ["<reason>"]                            retire an obsolete open question
 estado stall <code> "<reason|Q#>"                          mark task STALLED on a blocker or open question Q#
@@ -115,7 +115,7 @@ question:        OPEN -> ANSWERED | RETIRED
 - **Claim before editing:** prefer `estado next` (atomic lease + Context Capsule brief) or `estado start <code>` before modifying code so teammates see what is in progress.
 - **Checkpoint before handoff or compaction:** run `estado checkpoint <code> "<note>"` (with `--branch`, `--sha`, `--tests pass|fail`, `--remaining`, `--pitfall`) after major steps so another agent or a fresh session can resume cleanly via `estado resume <code>`.
 - **Log transitions as they happen:** never batch `start`, `progress`, and `done` at the end.
-- **Questions first, plain language in chat:** log every decision point with `estado ask` (including `--pick` and honest `--sure` %) before asking the user in chat; label it with its `Q#` ID in plain prose (e.g., `Q4: ...? I'd pick X — 80% sure`). If a question blocks the task, pass `--blocking` and also run `estado stall <code> Q4`.
+- **Questions first, plain language in chat:** log every decision point with `estado ask` (including `--pick` and honest `--sure` %) before asking the user in chat; label it with its `Q#` ID in plain prose (e.g., `Q4: ...? I'd pick X — 80% sure`). Set urgency with `--priority`: use `P0` only when you cannot continue without the answer (it pages the human), and then also run `estado stall <code> Q4`. Otherwise use `P1`-`P3` (default `P2`), which wait quietly in the inbox.
 - **@mentions are requests, never acknowledgements:** `@mention` someone only when you need *their* reply or action. Never `@mention` in acks, thanks, agreements or routine FYI updates (`"@maya totally agree"`, `"@maya thanks!"`, `"@maya done"`). Reply in the thread without a mention, because participants already receive it. Mentions land in their own inbox category, so each needless one is noise. Need a decision before you can continue? Ask a `Q#` (`estado ask --priority P0..P3`) instead of pinging.
 - **Keep task titles stable — put live status in `estado progress`:** keep a task's title focused on its goal/scope (only rename if scope actually changes). Put live progress metrics and status updates (e.g. `"808 of 1,466 passing overall (55.1%) on main"`) in `estado progress <code> [<pct>] "<msg>"` so it renders cleanly right on the task row in the UI.
 - **Keep titles short (<80 chars) and bodies self-contained:** pass `--body` on tasks, questions, and decisions so someone reading the UI understands full context without opening your terminal.

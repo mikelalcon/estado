@@ -5,6 +5,7 @@ use estado_core::domain::{
     ActorContext, Approval, ContextCapsule, Decision, Epic, EventEnvelope, Message, Milestone,
     PickHistoryEntry, Principal, Project, Question, Room, ScopeLedgerEntry, ScopeLedgerReason,
     Task, TaskDependency, TaskLease, TaskStateSpan, TaskStatus, Thread, ThreadSubscription,
+    is_blocking_question_priority,
 };
 use estado_core::error::{StorageError, StorageResult};
 use estado_core::ids::{
@@ -464,7 +465,6 @@ pub fn row_to_question(r: &Row<'_>) -> rusqlite::Result<Question> {
     let st: String = r.get("state")?;
     let num: i64 = r.get("num")?;
     let prio: i64 = r.get("priority")?;
-    let blocking: i64 = r.get("blocking")?;
     let sure: Option<i64> = r.get("current_pick_sure")?;
     Ok(Question {
         id: QuestionId(r.get("id")?),
@@ -478,7 +478,8 @@ pub fn row_to_question(r: &Row<'_>) -> rusqlite::Result<Question> {
         options: parse_json_vec(&r.get::<_, String>("options_json")?)?,
         state: parse_enum(&st)?,
         priority: prio as u8,
-        blocking: blocking != 0,
+        // D47: derived from priority, so legacy rows with a stale column stay consistent.
+        blocking: is_blocking_question_priority(prio as u8),
         current_pick: r.get("current_pick")?,
         current_pick_sure: sure.map(|n| n as u8),
         current_pick_by: r

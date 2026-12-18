@@ -10,7 +10,7 @@
     "build:web": "VITE_TARGET=web tsc --noEmit && VITE_TARGET=web vite build --outDir dist-web && node scripts/verify-web-bundle.mjs",
     "build:mobile": "VITE_TARGET=mobile tsc --noEmit && VITE_TARGET=mobile vite build --outDir dist-mobile",
     "preview:web": "vite preview --outDir dist-web",
-    "test": "node --test src/lib/workflow.test.ts src/lib/offlineOutbox.test.ts src/lib/harnessBuilder.test.ts src/lib/router.test.ts src/lib/markdown.test.ts src/lib/pairUri.test.ts src/lib/backStack.test.ts src/lib/notify.test.ts src/lib/inboxCategories.test.ts"
+    "test": "node --test src/lib/workflow.test.ts src/lib/offlineOutbox.test.ts src/lib/harnessBuilder.test.ts src/lib/router.test.ts src/lib/markdown.test.ts src/lib/pairUri.test.ts src/lib/backStack.test.ts src/lib/notify.test.ts src/lib/inboxCategories.test.ts src/lib/questionUrgency.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
