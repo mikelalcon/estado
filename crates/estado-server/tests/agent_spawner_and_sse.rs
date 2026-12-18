@@ -1148,3 +1148,158 @@ async fn role_change_notifies_agent_and_sse_backfill_emits_batch_end() {
         "expected : batch_end boundary marker after backfill burst, got: {combined}"
     );
 }
+
+#[tokio::test]
+async fn deterministic_agent_handles_reconnect_reclaim_and_ghost_reaper() {
+    use estado_core::storage::PartyStore as _;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStorage::open(&dir.path().join("reclaim.db")).unwrap());
+    let state = AppState::new(store.clone(), ServerConfig::default());
+    let app = build_router(state.clone());
+
+    let (admin_tok, _) = bootstrap_admin(&state, &app, "maya").await;
+    let (_, proj) = send_json(
+        &app,
+        Method::POST,
+        "/v1/projects",
+        Some(&admin_tok),
+        Some(json!({ "name": "Reclaim Demo", "slug": "reclaim-demo" })),
+    )
+    .await;
+    let pid = proj["id"].as_str().unwrap();
+
+    // 1. First join in worktree A with session_id "sess-a1" -> deterministic hash-seeded handle.
+    let (st, j1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        Some(&admin_tok),
+        Some(json!({
+            "tool": "claude",
+            "session_id": "sess-a1",
+            "worktree_path": "/work/repo-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let h1 = j1["principal"]["handle"].as_str().unwrap().to_string();
+    let tok1 = j1["token"].as_str().unwrap().to_string();
+    assert!(h1.starts_with("maya/claude-"));
+    assert_eq!(j1["reclaimed"], false);
+
+    // 2. 143.1: Re-join with the SAME session_id -> reuses exact handle & revokes old token!
+    let (st, j1_re) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        Some(&admin_tok),
+        Some(json!({
+            "tool": "claude",
+            "session_id": "sess-a1",
+            "worktree_path": "/work/repo-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(j1_re["principal"]["handle"], h1);
+    assert_eq!(j1_re["reclaimed"], true);
+    let tok1_re = j1_re["token"].as_str().unwrap().to_string();
+    // Old superseded token is revoked!
+    let (st_old, _) = send_json(&app, Method::GET, "/v1/auth/me", Some(&tok1), None).await;
+    assert_eq!(st_old, StatusCode::UNAUTHORIZED);
+    let (st_new, _) = send_json(&app, Method::GET, "/v1/auth/me", Some(&tok1_re), None).await;
+    assert_eq!(st_new, StatusCode::OK);
+
+    // 3. 143.2: Mark agent 1 offline (simulating server restart / disconnect without leave),
+    //    then join a NEW session in a DIFFERENT worktree B -> must NOT steal briefly-offline A!
+    let _ = store.reset_all_presence_offline();
+
+    let (st, j_b) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        Some(&admin_tok),
+        Some(json!({
+            "tool": "claude",
+            "session_id": "sess-b1",
+            "worktree_path": "/work/repo-b"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let h_b = j_b["principal"]["handle"].as_str().unwrap().to_string();
+    assert_ne!(
+        h_b, h1,
+        "must not steal briefly-offline agent from different worktree"
+    );
+
+    // 4. Now a NEW session joins in the SAME worktree A -> reclaims offline h1 (no duplicate!)
+    let (st, j_a2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/agents/join"),
+        Some(&admin_tok),
+        Some(json!({
+            "tool": "claude",
+            "session_id": "sess-a2",
+            "worktree_path": "/work/repo-a"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(j_a2["principal"]["handle"], h1);
+    assert_eq!(j_a2["reclaimed"], true);
+
+    // Only 2 agents total in roster (h1 and h_b — zero ghost duplicates!).
+    let (_, roster) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/agents"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(roster.as_array().unwrap().len(), 2);
+
+    // 5. 143.4: Ghost reaper deactivates non-coordinator agents offline >= 24h while sparing online ones.
+    let _ = store.reset_all_presence_offline();
+    // Promote h1 to coordinator so it must be spared even when offline > 24h.
+    let h1_pid = j_a2["principal"]["id"].as_str().unwrap();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/projects/{pid}/coordinator"),
+        Some(&admin_tok),
+        Some(json!({ "agent_principal_id": h1_pid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let future_ms = estado_core::clock::now_ms()
+        + estado_server::patrol_worker::DEFAULT_GHOST_AGENT_OFFLINE_MS
+        + 5_000;
+    let reaped = estado_server::patrol_worker::reap_stale_offline_agents_at(
+        &state,
+        future_ms,
+        estado_server::patrol_worker::DEFAULT_GHOST_AGENT_OFFLINE_MS,
+    )
+    .await;
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(
+        reaped[0].1.len(),
+        1,
+        "only non-coordinator h_b should be reaped"
+    );
+
+    let (_, roster_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/projects/{pid}/agents"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    let remaining = roster_after.as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["handle"], h1);
+}

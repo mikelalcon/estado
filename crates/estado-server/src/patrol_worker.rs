@@ -4,12 +4,119 @@ use crate::error::ApiResult;
 use crate::state::AppState;
 use estado_core::clock;
 use estado_core::domain::{ActorContext, PrincipalKind, QuestionState};
-use estado_core::identity::InboxTier;
+use estado_core::identity::{InboxTier, PresenceState};
 use estado_core::ids::{PrincipalId, ProjectId, TaskId};
 use estado_core::patrol::{PatrolDigest, PatrolThresholds, evaluate_patrol};
 use estado_core::storage::{EnqueueInboxInput, EnsurePrincipalInput, TaskFilter};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::MissedTickBehavior;
+
+/// Default age after which an offline, non-coordinator agent with no active SSE stream
+/// or task leases is deactivated as a ghost (`24 hours`).
+pub const DEFAULT_GHOST_AGENT_OFFLINE_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Deactivate stale offline non-coordinator ghost agents (`active=0`) and revoke their
+/// credentials once they have been offline for at least `max_offline_ms`.
+pub async fn reap_stale_offline_agents_at(
+    state: &AppState,
+    now_ms: i64,
+    max_offline_ms: i64,
+) -> Vec<(ProjectId, Vec<PrincipalId>)> {
+    let revocations = Arc::clone(&state.revocations);
+    let results = state
+        .blocking(move |store| {
+            let projects = store.list_projects()?;
+            if projects.is_empty() {
+                return Ok(Vec::new());
+            }
+            let sweeper = store.ensure_principal(EnsurePrincipalInput {
+                kind: PrincipalKind::Agent,
+                handle: "bot/sweeper".into(),
+                display_name: "Lease Sweeper".into(),
+                owner_principal_id: None,
+                color: None,
+            })?;
+            let actor = ActorContext {
+                actor_principal_id: sweeper.id,
+                owner_principal_id: None,
+                credential_id: None,
+            };
+
+            let mut out: Vec<(ProjectId, Vec<PrincipalId>, Vec<String>)> = Vec::new();
+            for proj in projects {
+                let Ok(agents) = store.list_project_agents(&proj.id, true) else {
+                    continue;
+                };
+                let tel_map: HashMap<PrincipalId, _> = store
+                    .list_telemetry(&proj.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| (t.principal_id.clone(), t))
+                    .collect();
+                let lease_holders: HashSet<PrincipalId> = store
+                    .list_active_leases(&proj.id, now_ms)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|l| l.holder_principal_id)
+                    .collect();
+
+                let mut reaped_pids = Vec::new();
+                let mut revoked_creds = Vec::new();
+                for ag in agents {
+                    if ag.is_coordinator
+                        || lease_holders.contains(&ag.principal_id)
+                        || revocations.has_active_stream(&ag.principal_id, Some(&proj.id))
+                    {
+                        continue;
+                    }
+                    let stale_offline = match tel_map.get(&ag.principal_id) {
+                        Some(t) => {
+                            t.presence_state == PresenceState::Offline
+                                && now_ms.saturating_sub(t.updated_at_ms) >= max_offline_ms
+                        }
+                        None => now_ms.saturating_sub(ag.joined_at_ms) >= max_offline_ms,
+                    };
+                    if stale_offline
+                        && store
+                            .leave_project_agent(&actor, &proj.id, &ag.principal_id)
+                            .is_ok()
+                    {
+                        if let Ok(cids) = store.revoke_project_agent_credentials(
+                            &proj.id,
+                            &ag.principal_id,
+                            &actor.actor_principal_id,
+                            now_ms,
+                        ) {
+                            revoked_creds.extend(cids);
+                        }
+                        reaped_pids.push(ag.principal_id);
+                    }
+                }
+                if !reaped_pids.is_empty() {
+                    tracing::info!(
+                        project_id = %proj.id.0,
+                        reaped_count = reaped_pids.len(),
+                        "reaped stale offline ghost agents"
+                    );
+                    out.push((proj.id, reaped_pids, revoked_creds));
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap_or_default();
+
+    let mut summary = Vec::with_capacity(results.len());
+    for (pid, pids, cids) in results {
+        for cid in cids {
+            state.revocations.revoke_credential(&cid);
+        }
+        summary.push((pid, pids));
+    }
+    summary
+}
 
 /// Reap all expired task leases across every project as of `now_ms`.
 pub async fn run_lease_sweep_at(state: &AppState, now_ms: i64) -> Vec<(ProjectId, Vec<TaskId>)> {
@@ -205,6 +312,12 @@ pub fn spawn_background_workers(state: AppState) -> tokio::task::JoinHandle<()> 
                 }
                 _ = patrol_interval.tick() => {
                     let _ = run_patrol_sweep_once(&state).await;
+                    let _ = reap_stale_offline_agents_at(
+                        &state,
+                        clock::now_ms(),
+                        DEFAULT_GHOST_AGENT_OFFLINE_MS,
+                    )
+                    .await;
                 }
             }
         }

@@ -118,39 +118,159 @@ fn sanitize_tool_prefix(raw: Option<&str>) -> String {
     }
 }
 
-fn pick_auto_agent_slug(
+const RECLAIM_OTHER_WORKTREE_MIN_OFFLINE_MS: i64 = 10 * 60 * 1_000;
+
+fn deterministic_animal_offset(owner_handle: &str, prefix: &str, seed_scope: &str) -> usize {
+    // Stable FNV-1a 64-bit hash so the same (owner, tool, worktree/project) always starts
+    // at the same deterministic animal slot.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [
+        owner_handle.trim().to_ascii_lowercase().as_str(),
+        "\0",
+        prefix,
+        "\0",
+        seed_scope.trim(),
+    ] {
+        for b in part.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    (h as usize) % AUTO_AGENT_ANIMALS.len()
+}
+
+fn extract_agent_slug(handle: &str) -> &str {
+    handle.split_once('/').map(|(_, s)| s).unwrap_or(handle)
+}
+
+fn normalize_worktree_opt(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_auto_agent_slug(
     store: &dyn estado_core::storage::Storage,
+    revocations: &crate::revocation::RevocationRegistry,
     project_id: &ProjectId,
+    owner_id: &PrincipalId,
     owner_handle: &str,
     tool: Option<&str>,
-) -> ApiResult<String> {
+    role_profile: AgentRoleProfile,
+    session_id: Option<&str>,
+    worktree_path: Option<&str>,
+    now_ms: i64,
+) -> ApiResult<(String, Option<PrincipalId>)> {
     let prefix = sanitize_tool_prefix(tool);
-    let mut active_handles: HashSet<String> = store
-        .list_project_agents(project_id, true)?
+    let prefix_dash = format!("{prefix}-");
+    let norm_wt = normalize_worktree_opt(worktree_path);
+
+    // 143.1: Exact `session_id` match for the same owner + project -> reuse exact handle.
+    if let Some(sid) = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        && let Some(existing) = store.find_project_agent_by_session(project_id, owner_id, sid)?
+    {
+        let slug = extract_agent_slug(&existing.handle).to_string();
+        let tool_matches = existing
+            .tool
+            .as_deref()
+            .map(|t| sanitize_tool_prefix(Some(t)) == prefix)
+            .unwrap_or_else(|| slug.starts_with(&prefix_dash));
+        if tool_matches && !slug.is_empty() {
+            return Ok((slug, Some(existing.principal_id)));
+        }
+    }
+
+    let project_agents = store.list_project_agents(project_id, true)?;
+    let telemetry_map: HashMap<PrincipalId, AgentTelemetry> = store
+        .list_telemetry(project_id)?
+        .into_iter()
+        .map(|t| (t.principal_id.clone(), t))
+        .collect();
+
+    // 143.2: Reclaim an OFFLINE agent slot owned by the same owner + matching tool prefix
+    // (preferring exact worktree_path match first so we never steal a briefly-offline agent
+    // from another folder).
+    let mut offline_candidates: Vec<(u8, i64, String, PrincipalId)> = Vec::new();
+    for ag in &project_agents {
+        if ag.owner_principal_id.as_ref() != Some(owner_id) {
+            continue;
+        }
+        let slug = extract_agent_slug(&ag.handle);
+        if !slug.starts_with(&prefix_dash) {
+            continue;
+        }
+        if revocations.has_active_stream(&ag.principal_id, Some(project_id)) {
+            continue;
+        }
+        let tel = telemetry_map.get(&ag.principal_id);
+        let is_offline = match tel {
+            None => true,
+            Some(t) => t.presence_state == PresenceState::Offline,
+        };
+        if !is_offline {
+            continue;
+        }
+        let offline_since = tel.map(|t| t.updated_at_ms).unwrap_or(ag.joined_at_ms);
+        let ag_wt = normalize_worktree_opt(ag.worktree_path.as_deref());
+        let same_wt = norm_wt.is_some() && ag_wt == norm_wt;
+        let eligible_fallback = ag_wt.is_none()
+            || norm_wt.is_none()
+            || now_ms.saturating_sub(offline_since) >= RECLAIM_OTHER_WORKTREE_MIN_OFFLINE_MS;
+        if !same_wt && !eligible_fallback {
+            continue;
+        }
+        // Lower rank wins: exact worktree + same role (0), exact worktree (1),
+        // fallback same role (2), fallback any role (3).
+        let rank = match (same_wt, ag.role_profile == role_profile) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        offline_candidates.push((
+            rank,
+            ag.joined_at_ms,
+            slug.to_string(),
+            ag.principal_id.clone(),
+        ));
+    }
+    offline_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if let Some((_, _, slug, pid)) = offline_candidates.into_iter().next() {
+        return Ok((slug, Some(pid)));
+    }
+
+    // 143.3: Allocate a fresh collision-free handle seeded deterministically by
+    // hash(owner_handle, tool_prefix, worktree_path_or_project_id).
+    let mut active_handles: HashSet<String> = project_agents
         .into_iter()
         .map(|a| a.handle.to_ascii_lowercase())
         .collect();
-    // Avoid colliding with handles currently active in OTHER projects on the same server
-    // so running agents across multiple projects always get distinct, unambiguous handles.
     for h in store.list_all_active_agent_handles()? {
         active_handles.insert(h.to_ascii_lowercase());
     }
 
-    for animal in AUTO_AGENT_ANIMALS {
+    let seed_scope = norm_wt.unwrap_or(project_id.0.as_str());
+    let start_idx = deterministic_animal_offset(owner_handle, &prefix, seed_scope);
+    for offset in 0..AUTO_AGENT_ANIMALS.len() {
+        let animal = AUTO_AGENT_ANIMALS[(start_idx + offset) % AUTO_AGENT_ANIMALS.len()];
         let slug = format!("{prefix}-{animal}");
         if let Ok(canonical) = format_byoa_handle(owner_handle, &slug)
             && !active_handles.contains(&canonical)
         {
-            return Ok(slug);
+            return Ok((slug, None));
         }
     }
     for n in 2..=999 {
-        for animal in AUTO_AGENT_ANIMALS {
+        for offset in 0..AUTO_AGENT_ANIMALS.len() {
+            let animal = AUTO_AGENT_ANIMALS[(start_idx + offset) % AUTO_AGENT_ANIMALS.len()];
             let slug = format!("{prefix}-{animal}-{n}");
             if let Ok(canonical) = format_byoa_handle(owner_handle, &slug)
                 && !active_handles.contains(&canonical)
             {
-                return Ok(slug);
+                return Ok((slug, None));
             }
         }
     }
@@ -204,7 +324,8 @@ async fn join_agent(
     let minted = mint_agent_token();
     let now_ms = clock::now_ms();
 
-    let body = state
+    let revocations = std::sync::Arc::clone(&state.revocations);
+    let (body, superseded_creds) = state
         .blocking(move |store| {
             let required_action = if is_spawner {
                 Action::EnrollAgent
@@ -256,15 +377,37 @@ async fn join_agent(
                 (None, None)
             };
 
-            let slug = match req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(s) => s.to_string(),
-                None => pick_auto_agent_slug(
-                    store.as_ref(),
-                    &pid,
-                    &auth.principal.handle,
-                    req.tool.as_deref(),
-                )?,
-            };
+            let (slug, reclaimed_pid) =
+                match req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => (s.to_string(), None),
+                    None if req.subagent_ro => {
+                        let (s, _) = resolve_auto_agent_slug(
+                            store.as_ref(),
+                            &revocations,
+                            &pid,
+                            &owner_id,
+                            &auth.principal.handle,
+                            req.tool.as_deref(),
+                            role_profile,
+                            None,
+                            req.worktree_path.as_deref(),
+                            now_ms,
+                        )?;
+                        (s, None)
+                    }
+                    None => resolve_auto_agent_slug(
+                        store.as_ref(),
+                        &revocations,
+                        &pid,
+                        &owner_id,
+                        &auth.principal.handle,
+                        req.tool.as_deref(),
+                        role_profile,
+                        req.session_id.as_deref(),
+                        req.worktree_path.as_deref(),
+                        now_ms,
+                    )?,
+                };
 
             // Strictly enforce `@<owner_handle>/<slug>` namespace (rejects '/' or invalid slugs).
             let canonical_handle = format_byoa_handle(&auth.principal.handle, &slug)?;
@@ -308,13 +451,29 @@ async fn join_agent(
                     absolute_expires_at_ms: now_ms + ttl_secs * 1_000,
                 })?;
 
-                return Ok(json!({
-                    "principal": principal,
-                    "credential": cred,
-                    "token": minted.raw,
-                    "subagent_ro": true,
-                }));
+                return Ok((
+                    json!({
+                        "principal": principal,
+                        "credential": cred,
+                        "token": minted.raw,
+                        "subagent_ro": true,
+                    }),
+                    Vec::new(),
+                ));
             }
+
+            // Revoke superseded credentials when reconnecting / reclaiming an existing agent slot
+            // so stale tokens never accumulate.
+            let superseded_creds = if let Some(ref old_pid) = reclaimed_pid {
+                store.revoke_project_agent_credentials(
+                    &pid,
+                    old_pid,
+                    &actor.actor_principal_id,
+                    now_ms,
+                )?
+            } else {
+                Vec::new()
+            };
 
             let max_concurrent_tasks = req.max_concurrent_tasks.unwrap_or(1);
             let delivery_mode = req.delivery_mode.unwrap_or(DeliveryMode::Push);
@@ -402,15 +561,23 @@ async fn join_agent(
                 approval_source: None,
             })?;
 
-            Ok(json!({
-                "agent": agent,
-                "principal": principal,
-                "credential": cred,
-                "token": minted.raw,
-                "subagent_ro": false,
-            }))
+            Ok((
+                json!({
+                    "agent": agent,
+                    "principal": principal,
+                    "credential": cred,
+                    "token": minted.raw,
+                    "subagent_ro": false,
+                    "reclaimed": reclaimed_pid.is_some(),
+                }),
+                superseded_creds,
+            ))
         })
         .await?;
+
+    for cid in &superseded_creds {
+        state.revocations.revoke_credential(cid);
+    }
 
     let agent_handle = body
         .get("principal")
