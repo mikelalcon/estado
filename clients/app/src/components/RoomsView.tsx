@@ -6,6 +6,7 @@ import {
   Bell,
   BellOff,
   Bot,
+  CheckCircle2,
   Eye,
   Hash,
   Layers,
@@ -31,6 +32,7 @@ import type {
   EntityKind,
   Message,
   Principal,
+  Question,
   Room,
   Thread,
   ThreadSubscription,
@@ -44,6 +46,7 @@ interface RoomsViewProps {
   projectId: string;
   currentPrincipal: Principal;
   agents: AgentRosterEntry[];
+  questions?: Question[];
   initialRoomSlug?: string | null;
   initialThreadId?: string | null;
   unreadByRoomId?: Record<string, number>;
@@ -70,6 +73,7 @@ export function RoomsView({
   projectId,
   currentPrincipal,
   agents,
+  questions = [],
   initialRoomSlug,
   initialThreadId,
   unreadByRoomId = {},
@@ -347,6 +351,12 @@ export function RoomsView({
     );
     return agents.filter((a) => subIds.has(a.principal_id));
   }, [agents, subscriptions]);
+
+  const questionsById = useMemo(() => {
+    const map = new Map<string, Question>();
+    for (const q of questions) map.set(q.id, q);
+    return map;
+  }, [questions]);
 
   const mySub = subscriptions.find(
     (s) => s.principal_id === currentPrincipal.id,
@@ -647,7 +657,16 @@ export function RoomsView({
             </form>
           )}
           <div className="flex-1 space-y-1 overflow-y-auto">
-            {threads.map((th) => (
+            {threads.map((th) => {
+              const linkedQuestion =
+                th.entity_kind === "question" && th.entity_id
+                  ? questionsById.get(th.entity_id) ?? null
+                  : null;
+              const isQuestionResolved =
+                linkedQuestion !== null &&
+                (linkedQuestion.state === "answered" ||
+                  linkedQuestion.state === "retired");
+              return (
               <div
                 key={th.id}
                 className={`group flex w-full items-start justify-between gap-1 rounded-md px-2 py-1.5 transition ${
@@ -666,14 +685,25 @@ export function RoomsView({
                 >
                   <div className="flex items-center justify-between gap-1.5 text-xs font-medium">
                     <span className="flex min-w-0 items-center gap-1.5">
-                      <MessageSquare className="h-3 w-3 shrink-0 text-zinc-500" />
+                      {isQuestionResolved ? (
+                        <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                      ) : (
+                        <MessageSquare className="h-3 w-3 shrink-0 text-zinc-500" />
+                      )}
                       <span className="truncate">{threadDisplayTitle(th)}</span>
                     </span>
-                    {(unreadByThreadId[th.id] ?? 0) > 0 && (
-                      <span className="shrink-0 rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] text-amber-300 tabular-nums">
-                        {unreadByThreadId[th.id]}
-                      </span>
-                    )}
+                    <span className="flex shrink-0 items-center gap-1">
+                      {isQuestionResolved && (
+                        <span className="rounded border border-emerald-500/35 bg-emerald-500/15 px-1 py-0.2 text-[9px] font-medium text-emerald-300">
+                          Resolved
+                        </span>
+                      )}
+                      {(unreadByThreadId[th.id] ?? 0) > 0 && (
+                        <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 font-mono text-[10px] text-amber-300 tabular-nums">
+                          {unreadByThreadId[th.id]}
+                        </span>
+                      )}
+                    </span>
                   </div>
                   <div className="mt-0.5 pl-4 text-[10px] text-zinc-500">
                     {th.last_message_at_ms
@@ -693,7 +723,8 @@ export function RoomsView({
                   <Trash2 className="h-3 w-3" />
                 </button>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </aside>
@@ -736,6 +767,27 @@ export function RoomsView({
                   <h2 className="truncate text-xs font-semibold text-zinc-100">
                     {threadDisplayTitle(activeThread)}
                   </h2>
+                  {activeThread.entity_kind === "question" &&
+                    activeThread.entity_id &&
+                    (() => {
+                      const q = questionsById.get(activeThread.entity_id);
+                      if (!q) return null;
+                      if (q.state === "answered" || q.state === "retired") {
+                        return (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-200">
+                            <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                            {q.state === "answered"
+                              ? "Resolved · Answered"
+                              : "Resolved · Retired"}
+                          </span>
+                        );
+                      }
+                      return (
+                        <span className="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                          Open
+                        </span>
+                      );
+                    })()}
                 </div>
                 <button
                   type="button"
@@ -755,6 +807,32 @@ export function RoomsView({
                   )}
                 </button>
               </div>
+
+              {activeThread.entity_kind === "question" &&
+                activeThread.entity_id &&
+                (() => {
+                  const q = questionsById.get(activeThread.entity_id);
+                  if (!q || (q.state !== "answered" && q.state !== "retired")) {
+                    return null;
+                  }
+                  const summary =
+                    q.state === "answered"
+                      ? q.answer_summary
+                      : q.retire_reason;
+                  return (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-100">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      <span className="font-medium text-emerald-200">
+                        Question {q.state === "answered" ? "answered" : "retired"}
+                      </span>
+                      {summary && (
+                        <span className="min-w-0 truncate text-emerald-100/90">
+                          — {summary}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
 
               {/* Subscribed-Agent Transparency Strip (78.7) */}
               <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-md border border-zinc-800/80 bg-zinc-900/50 px-2.5 py-1.5 text-[11px]">

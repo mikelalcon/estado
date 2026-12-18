@@ -1662,6 +1662,7 @@ export function App() {
                 projectId={activeProjectId}
                 currentPrincipal={auth.principal}
                 agents={agents}
+                questions={questions}
                 initialRoomSlug={focusRoomSlug}
                 initialThreadId={focusThreadId}
                 unreadByRoomId={unreadByRoomId}
