@@ -17,7 +17,7 @@
 //! that row hit-testing maps 1:1 to list indices (using the `ListState` offset after render).
 
 use super::state::{
-    ActiveView, AgentRosterWire, BoardInspectorTab, BoardRow, BorderScrollbar, ChatMark,
+    ActiveView, AgentRosterWire, BoardInspectorTab, BoardRow, BoardSort, BorderScrollbar, ChatMark,
     ClickTarget, ENTITY_THREADS_VIRTUAL_ID, FocusZone, InboxTierTab, InlineReplyTarget,
     MentionPopup, SseStatus, TuiApp, TuiSnapshot, collapse_whitespace, format_duration_ms,
     format_event_summary, format_relative_time, is_mention_item,
@@ -717,6 +717,11 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
     }
     if app.active_view == ActiveView::Rooms {
         // Rooms is a chat app driven by arrows, Enter and Esc (#159, #164).
+        let archive = if app.focus == FocusZone::RoomsList {
+            ("X", "archive room")
+        } else {
+            ("X", "delete thread")
+        };
         return vec![
             ("←/→", "columns"),
             ("↑/↓", "move"),
@@ -725,6 +730,8 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("n", "new thread"),
             ("N", "new room"),
             ("c", "reply"),
+            ("m", "mute"),
+            archive,
             ("Tab", "column"),
             ("1-7", "views"),
             ("Ctrl+K", "jump"),
@@ -756,21 +763,46 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("s", "start"),
             ("d", "done"),
             ("x", "stall"),
+            ("X", "cancel"),
             ("c", "chat"),
             ("n", "new"),
+            ("e", "edit"),
+            ("f", "filter"),
+            ("o", "sort"),
+            ("A", "all/open"),
+        ],
+        ActiveView::Inbox if app.inbox_tier == InboxTierTab::Blocking => vec![
+            ("Tab", "category"),
+            ("a", "answer"),
+            ("y", "accept pick"),
+            ("R", "retire"),
+            ("c", "discuss"),
+            ("V", "approvals"),
             ("A", "all/open"),
         ],
         ActiveView::Inbox => vec![
             ("Tab", "category"),
-            ("a", "answer"),
-            ("y", "accept/ack"),
-            ("c", "reply/discuss"),
-            ("A", "all/open"),
+            ("y", "ack"),
+            ("C", "ack all"),
+            ("o", "open thread"),
+            ("c", "reply"),
+            ("V", "approvals"),
         ],
         ActiveView::Rooms => Vec::new(),
-        ActiveView::Decisions => vec![("c", "discuss"), ("A", "all/active")],
+        ActiveView::Decisions => vec![
+            ("n", "record"),
+            ("s", "supersede"),
+            ("c", "discuss"),
+            ("A", "all/active"),
+        ],
         ActiveView::Timeline => vec![("r", "refresh")],
-        ActiveView::Party => vec![("L", "human login"), ("P", "pause")],
+        ActiveView::Party => vec![
+            ("o", "open task"),
+            ("c", "message"),
+            ("X", "remove"),
+            ("L", "human login"),
+            ("P", "pause"),
+        ],
     });
     hints.push(("1-7", "views"));
     if app.sidebar_visible() {
@@ -1634,6 +1666,15 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
 
     let filter = if app.show_all { "all" } else { "open" };
+    // #162: the sort (when not the default) and the local filter ride in the top border.
+    let mut meta = format!(" {open_count} open / {total} [{filter}]");
+    if app.board_sort != BoardSort::Priority {
+        meta.push_str(&format!(" ↕{}", app.board_sort.label()));
+    }
+    if let Some(f) = &app.board_filter {
+        meta.push_str(&format!(" ⧩ {}", truncate(&f.raw, 28)));
+    }
+    meta.push(' ');
     let focused = app.focus == FocusZone::MainList;
     let task_rows: Vec<usize> = rows
         .iter()
@@ -1648,7 +1689,7 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .map(|p| (p + 1, task_rows.len()));
     let block = list_block(
         " Board ".into(),
-        format!(" {open_count} open / {total} [{filter}] "),
+        meta,
         pos,
         focused,
         list_area.width,
@@ -1658,14 +1699,16 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     frame.render_widget(block, list_area);
     app.register_click(list_area, ClickTarget::Pane(FocusZone::MainList));
     if items.is_empty() {
+        let hint = if app.board_filter.is_some() {
+            "  No task matches the filter: f changes it, an empty filter clears it."
+        } else {
+            "  Press n to create one, or a to show done/cancelled."
+        };
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(""),
                 Line::from(Span::styled("  No tasks here.", theme::muted())),
-                Line::from(Span::styled(
-                    "  Press n to create one, or a to show done/cancelled.",
-                    theme::muted(),
-                )),
+                Line::from(Span::styled(hint, theme::muted())),
             ]),
             inner,
         );
@@ -2492,6 +2535,7 @@ fn question_detail_lines(
         }
         lines.push(Line::from(spans));
     }
+    append_pick_history(&mut lines, app, snap, q, width);
     if open {
         lines.push(Line::from(""));
         let mut actions = Vec::new();
@@ -2529,6 +2573,58 @@ fn question_detail_lines(
         width,
     );
     lines
+}
+
+/// Every pick proposed for `q`, oldest first, once loaded (#162).
+fn append_pick_history(
+    lines: &mut Vec<Line<'static>>,
+    app: &TuiApp,
+    snap: &TuiSnapshot,
+    q: &Question,
+    width: usize,
+) {
+    let Some(entries) = app
+        .pick_history
+        .as_ref()
+        .filter(|h| h.question_id == q.id.0)
+        .and_then(|h| h.entries.as_ref())
+        .filter(|e| !e.is_empty())
+    else {
+        return;
+    };
+    let now_ms = app.now_ms();
+    lines.push(Line::from(""));
+    lines.push(section_line(&format!("PICK HISTORY ({})", entries.len())));
+    let mut sorted: Vec<_> = entries.iter().collect();
+    sorted.sort_by_key(|e| e.created_at_ms);
+    for e in sorted {
+        let mut spans = vec![
+            Span::styled(format!("  {:>3}% ", e.sure_pct), sure_color(e.sure_pct)),
+            Span::styled(
+                truncate(&collapse_whitespace(&e.pick_text), width.saturating_sub(30)),
+                theme::text(),
+            ),
+        ];
+        let by = e
+            .principal_id
+            .as_ref()
+            .map(|p| format!(" — {}", snap.resolve_handle(&p.0)))
+            .unwrap_or_default();
+        spans.push(Span::styled(
+            format!("{by} · {}", format_relative_time(now_ms, e.created_at_ms)),
+            theme::muted(),
+        ));
+        lines.push(Line::from(spans));
+        if let Some(why) = e.rationale.as_deref().filter(|r| !r.trim().is_empty()) {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "        {}",
+                    truncate(&collapse_whitespace(why), width.saturating_sub(8))
+                ),
+                theme::muted(),
+            )));
+        }
+    }
 }
 
 fn append_entity_discussion(
@@ -5125,6 +5221,7 @@ pub(crate) mod test_support {
                 thread("thr_task138", None, "", Some((EntityKind::Task, "tsk_138"))),
             ],
             member_handles,
+            me_principal_id: Some(HUMAN.into()),
             fetched_at_ms: NOW - 2_000,
         }
     }

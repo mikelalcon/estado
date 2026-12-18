@@ -32,8 +32,8 @@ use crate::session::{
 use estado_client::v2::{SseItem, V2Client, V2ClientError};
 use estado_core::clock;
 use estado_core::domain::{
-    ContextCapsule, Decision, EntityKind, EventEnvelope, Message, Question, Room, SearchHit,
-    Thread, ThreadSubscription,
+    ContextCapsule, Decision, EntityKind, EventEnvelope, Message, PickHistoryEntry, Question, Room,
+    SearchHit, Thread, ThreadSubscription,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -72,6 +72,10 @@ pub enum EngineCmd {
     },
     LoadThread {
         thread_id: String,
+    },
+    /// A question's pick history (#162).
+    LoadPickHistory {
+        question_id: String,
     },
     AckInboxItems {
         item_ids: Vec<String>,
@@ -113,6 +117,10 @@ pub enum EngineEvent {
         entity_key: String,
         thread_id: String,
         messages: Vec<Message>,
+    },
+    PickHistoryLoaded {
+        question_id: String,
+        entries: Vec<PickHistoryEntry>,
     },
     SearchResults {
         query: String,
@@ -649,6 +657,11 @@ impl Control {
                     self.work(WorkJob::Thread { ctx, thread_id });
                 }
             }
+            EngineCmd::LoadPickHistory { question_id } => {
+                if let Some(ctx) = self.read_ctx() {
+                    self.work(WorkJob::PickHistory { ctx, question_id });
+                }
+            }
             EngineCmd::AckInboxItems { item_ids } => {
                 let slot = &self.slots[self.active_server_idx];
                 if !item_ids.is_empty()
@@ -983,6 +996,10 @@ enum WorkJob {
         ctx: ReadCtx,
         thread_id: String,
     },
+    PickHistory {
+        ctx: ReadCtx,
+        question_id: String,
+    },
     AckInbox {
         client: V2Client,
         token: String,
@@ -1061,6 +1078,26 @@ fn run_work_job(shared: &Shared, job: WorkJob) {
                 );
             }
         }
+        WorkJob::PickHistory { ctx, question_id } => {
+            let path = format!(
+                "/v1/projects/{}/questions/{question_id}/picks",
+                ctx.project_id
+            );
+            // A failed load just shows no history.
+            let entries = ctx
+                .client
+                .request_json("GET", &path, Some(&ctx.token), None, None)
+                .ok()
+                .and_then(|(_, v)| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            shared.emit_if_current(
+                ctx.generation,
+                EngineEvent::PickHistoryLoaded {
+                    question_id,
+                    entries,
+                },
+            );
+        }
         WorkJob::AckInbox {
             client,
             token,
@@ -1111,7 +1148,9 @@ fn run_action(shared: &Shared, job: ActionJob) {
                 shared.emit(EngineEvent::Created(created));
             }
             shared.request_refresh();
-            if let TuiAction::PostThreadMessage { ref thread_id, .. } = action
+            // A post or a mute toggle changes the open thread's messages / subscriber strip.
+            if let TuiAction::PostThreadMessage { ref thread_id, .. }
+            | TuiAction::SetThreadSubscription { ref thread_id, .. } = action
                 && let Ok((messages, subscriptions)) =
                     fetch_thread_messages(&client, &tok, &pid, thread_id)
             {
@@ -1410,6 +1449,12 @@ fn fetch_snapshot(client: &V2Client, token: &str, pid: &str) -> CliResult<TuiSna
     let threads: Vec<Thread> = parse_or_default(threads);
 
     let mut member_handles: HashMap<String, String> = HashMap::new();
+    let me_principal_id = me
+        .as_ref()
+        .ok()
+        .and_then(|v| v.pointer("/principal/id"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
     // Resolve the logged-in principal's own @handle via /v1/auth/me so human handles
     // never show as raw `prn_...` IDs in Rooms `Subscribed:` strips or messages (#149).
     if let Ok(me_val) = me
@@ -1468,6 +1513,7 @@ fn fetch_snapshot(client: &V2Client, token: &str, pid: &str) -> CliResult<TuiSna
         rooms,
         threads,
         member_handles,
+        me_principal_id,
         fetched_at_ms: clock::now_ms(),
     })
 }
@@ -2088,6 +2134,9 @@ mod concurrency_tests {
             .send(EngineCmd::ExecuteAction(TuiAction::CreateTask {
                 title: "Ship it".into(),
                 priority: 1,
+                description: String::new(),
+                epic_id: None,
+                milestone_id: None,
             }))
             .expect("send");
         let msg = wait_for(&engine.event_rx, Duration::from_secs(5), |ev| match ev {
@@ -2613,6 +2662,9 @@ mod concurrency_tests {
             .send(EngineCmd::ExecuteAction(TuiAction::CreateTask {
                 title: "Ship it".into(),
                 priority: 1,
+                description: String::new(),
+                epic_id: None,
+                milestone_id: None,
             }))
             .expect("send");
         let seen = Mutex::new(Vec::new());
@@ -2664,6 +2716,9 @@ mod concurrency_tests {
             .send(EngineCmd::ExecuteAction(TuiAction::CreateTask {
                 title: "Ship it".into(),
                 priority: 1,
+                description: String::new(),
+                epic_id: None,
+                milestone_id: None,
             }))
             .expect("send");
         let outcome = wait_for(&engine.event_rx, Duration::from_secs(5), |ev| match ev {

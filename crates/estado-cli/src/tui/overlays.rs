@@ -15,7 +15,8 @@
 //! click cannot discard typed text or cancel an in-flight browser approval.
 
 use super::state::{
-    BorderScrollbar, ClickTarget, ComposerKind, OverlayState, QuickJumpEntry, TuiApp,
+    ApprovalRow, BorderScrollbar, ClickTarget, ComposerForm, ComposerKind, ConfirmPrompt,
+    OverlayState, QuickJumpEntry, TuiApp,
 };
 use super::text_input::TextInput;
 use super::{charts, theme, views};
@@ -58,20 +59,35 @@ pub fn render_overlays(frame: &mut Frame<'_>, app: &mut TuiApp) {
             hint,
             pending,
             error,
+            form,
         } => {
             // While sending, the spinner frame to show (#161).
             let sending = pending.map(|_| charts::spinner(app.now_ms()));
+            let target = (kind == ComposerKind::NewTask)
+                .then(|| {
+                    let idx = form.as_ref().map_or(0, |f| f.target);
+                    app.task_targets().into_iter().nth(idx).map(|t| t.label)
+                })
+                .flatten();
             app.text_cursor = render_composer(
                 frame,
                 area,
-                &kind,
-                &input,
-                priority,
-                &hint,
-                sending,
-                error.as_deref(),
+                &ComposerView {
+                    kind: &kind,
+                    input: &input,
+                    priority,
+                    hint: &hint,
+                    spinning: sending,
+                    error: error.as_deref(),
+                    form: form.as_ref(),
+                    target: target.as_deref(),
+                },
             );
         }
+        OverlayState::Confirm { prompt, action, .. } => {
+            render_confirm(frame, app, area, &prompt, action.requires_human_step_up());
+        }
+        OverlayState::Approvals { selected } => render_approvals(frame, app, area, selected),
         OverlayState::ConfirmAcceptPick {
             code,
             title,
@@ -367,6 +383,7 @@ fn render_quick_jump(
 
 type HelpSection = (&'static str, &'static [(&'static str, &'static str)]);
 
+// Each column fits 40 rows (the popup on a 44-row terminal) without scrolling.
 const HELP_LEFT: &[HelpSection] = &[
     (
         "NAVIGATION",
@@ -378,8 +395,7 @@ const HELP_LEFT: &[HelpSection] = &[
             ("j/k ↑/↓", "move in the focused pane"),
             ("g / G", "first / last (start / end)"),
             ("PgUp/PgDn", "scroll details or chat by page"),
-            ("Tab", "next inspector tab / inbox category /"),
-            ("", "Rooms column / view"),
+            ("Tab", "inspector tab / category / column / view"),
             ("Shift+Tab", "the same, backwards"),
             ("[ / ]", "focus projects / back to view"),
             ("b", "sidebar (auto-hides below 116 cols)"),
@@ -389,18 +405,14 @@ const HELP_LEFT: &[HelpSection] = &[
             ("A", "toggle all / open items"),
             ("r", "refresh now"),
             ("q  Ctrl+C", "quit"),
+            ("y / n", "confirm prompts: do it / go back"),
         ],
     ),
     (
         "VIEWS",
         &[
-            ("1", "Overview · milestones, epics, ETA"),
-            ("2", "Board · tasks + inspector"),
-            ("3", "Needs You · questions & inbox"),
-            ("4", "Rooms · threads & chat"),
-            ("5", "Decisions"),
-            ("6", "Timeline"),
-            ("7", "Party · agents & quotas"),
+            ("1 2 3 4", "Overview · Board · Needs You · Rooms"),
+            ("5 6 7", "Decisions · Timeline · Party"),
         ],
     ),
     (
@@ -412,8 +424,18 @@ const HELP_LEFT: &[HelpSection] = &[
             ("Alt+Enter", "new line (Ctrl+J) → multiline"),
             ("Ctrl+O", "reply box 1-line ⇄ multiline"),
             ("Ctrl+S", "send (multiline: Enter = line)"),
+            ("Ctrl+G", "edit in $VISUAL / $EDITOR (not sent)"),
+            ("↓↑ Ctrl+T", "forms: title ⇄ body, task epic"),
             ("@name", "mention list: ↑/↓, Tab/Enter, Esc"),
             ("paste", "inserted as text, never sends"),
+        ],
+    ),
+    (
+        "DECISIONS · PARTY",
+        &[
+            ("n / s", "record / supersede decision"),
+            ("o / c", "agent's task / message the agent"),
+            ("X", "remove agent (human, confirm)"),
         ],
     ),
 ];
@@ -424,15 +446,30 @@ const HELP_RIGHT: &[HelpSection] = &[
         &[
             ("c", "focus docked reply bar (Enter sends)"),
             ("n", "new task (Tab cycles P0..P3)"),
-            ("s", "start task (Board)"),
-            ("d", "mark task done (Board)"),
-            ("x", "stall task with reason (Board)"),
-            ("a", "answer question (Needs You)"),
-            ("y", "accept pick / acknowledge item"),
+            ("V", "approvals: sign off gates, waiting agents"),
             ("P", "pause / unpause project"),
             ("L", "human login (RAM-only)"),
-            ("Y", "copy selection (OSC 52 clipboard)"),
-            ("M", "mouse on/off (off: select text)"),
+            ("Y / M", "copy selection (OSC 52) / mouse on-off"),
+        ],
+    ),
+    (
+        "BOARD",
+        &[
+            ("s / d", "start / mark done (asks first)"),
+            ("x / X", "stall / cancel task, with a reason"),
+            ("e / D", "edit title & body / delete task"),
+            ("N", "new subtask of the selected task"),
+            ("f", "filter (status @who p1 text)"),
+            ("o", "sort: priority / updated / number"),
+        ],
+    ),
+    (
+        "NEEDS YOU",
+        &[
+            ("a / y", "answer / accept pick or ack item"),
+            ("R", "retire question (reason, confirm)"),
+            ("C", "ack all in the category"),
+            ("o Enter", "open the item's thread in Rooms"),
         ],
     ),
     (
@@ -442,26 +479,25 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("↑ ↓", "change room / thread, scroll chat"),
             ("Enter", "open room → thread → reply box"),
             ("Esc", "back one column (reply box first)"),
-            ("n", "new thread in the selected room"),
-            ("N", "new room"),
+            ("n / N", "new thread in the room / new room"),
             ("c", "reply to the open thread"),
+            ("m", "mute / unmute thread"),
+            ("X", "archive room / delete thread"),
             ("G", "jump to the ↓ newer messages"),
         ],
     ),
     (
         "MOUSE",
         &[
-            ("click", "tabs, rows, reply bar, [1-line]/[Multiline]"),
+            ("click", "tabs, rows, reply bar; outside: close picker"),
             ("wheel", "scrolls the pane or popup under it"),
-            ("outside", "click outside a picker to close it"),
         ],
     ),
     (
         "HUMAN STEP-UP",
         &[
-            ("a/y P", "answers and pause need a human session:"),
-            ("", "approve once in the browser; the token"),
-            ("", "stays in RAM and is never written to disk"),
+            ("a/y P V X", "need one browser approval; the session is"),
+            ("", "RAM only, never written to disk"),
         ],
     ),
 ];
@@ -653,13 +689,89 @@ fn composer_input_label(kind: &ComposerKind) -> &'static str {
     match kind {
         ComposerKind::RoomReply { .. } | ComposerKind::EntityReply { .. } => " Message ",
         ComposerKind::AnswerQuestion { .. } => " Answer ",
-        ComposerKind::NewTask | ComposerKind::NewThread { .. } => " Title ",
+        ComposerKind::NewTask
+        | ComposerKind::NewThread { .. }
+        | ComposerKind::NewSubtask { .. }
+        | ComposerKind::EditTask { .. }
+        | ComposerKind::NewDecision { .. } => " Title ",
         ComposerKind::NewRoom => " Name ",
-        ComposerKind::StallTask { .. } | ComposerKind::PauseProject => " Reason ",
+        ComposerKind::StallTask { .. }
+        | ComposerKind::PauseProject
+        | ComposerKind::CancelTask { .. }
+        | ComposerKind::RetireQuestion { .. } => " Reason ",
+        ComposerKind::BoardFilter => " Filter ",
     }
 }
 
-fn needs_step_up(kind: &ComposerKind) -> bool {
+/// What a composer modal shows (#162 adds the body field and the task's epic / milestone).
+struct ComposerView<'a> {
+    kind: &'a ComposerKind,
+    input: &'a TextInput,
+    priority: u8,
+    hint: &'a str,
+    /// Spinner frame while the submit is in flight.
+    spinning: Option<&'a str>,
+    error: Option<&'a str>,
+    form: Option<&'a ComposerForm>,
+    /// Where a new task goes (`NewTask` only).
+    target: Option<&'a str>,
+}
+
+/// Draw `input` into the box `area` (a top-bordered field labelled `label`); returns the caret.
+fn render_text_field(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    label: &str,
+    input: &TextInput,
+    placeholder: &str,
+    focused: bool,
+    sending: bool,
+) -> Option<(u16, u16)> {
+    let label_style = if focused && !sending {
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        theme::secondary()
+    };
+    let block = Block::default()
+        .title(Span::styled(label.to_string(), label_style))
+        .borders(Borders::TOP)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::muted());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    if input.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(placeholder.to_string(), theme::muted()))
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        return Some((inner.x, inner.y));
+    }
+    // Wrapped rows, scrolled so the cursor's row stays in view.
+    let view = input.wrapped_view(inner.width);
+    let scroll = (view.cursor_row + 1).saturating_sub(usize::from(inner.height));
+    let style = if sending {
+        theme::secondary()
+    } else {
+        theme::text()
+    };
+    let lines: Vec<Line<'static>> = view
+        .rows
+        .into_iter()
+        .skip(scroll)
+        .map(|r| Line::from(Span::styled(r, style)))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+    let cursor_row = u16::try_from(view.cursor_row - scroll).unwrap_or(0);
+    Some((inner.x + view.cursor_col, inner.y + cursor_row))
+}
+
+pub(crate) fn needs_step_up(kind: &ComposerKind) -> bool {
     matches!(
         kind,
         ComposerKind::AnswerQuestion { .. } | ComposerKind::PauseProject
@@ -667,46 +779,60 @@ fn needs_step_up(kind: &ComposerKind) -> bool {
 }
 
 /// Draw the composer modal; returns where the terminal cursor goes (none while sending).
-/// `spinning` is the spinner frame while the submit is in flight.
-#[allow(clippy::too_many_arguments)]
-fn render_composer(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    kind: &ComposerKind,
-    input: &TextInput,
-    priority: u8,
-    hint: &str,
-    spinning: Option<&str>,
-    error: Option<&str>,
-) -> Option<(u16, u16)> {
-    let sending = spinning.is_some();
-    let popup = popup_rect(area, 84, 14);
+fn render_composer(frame: &mut Frame<'_>, area: Rect, v: &ComposerView<'_>) -> Option<(u16, u16)> {
+    let kind = v.kind;
+    let sending = v.spinning.is_some();
+    let body_focused = v.form.is_some_and(|f| f.body_focused);
+    let popup = popup_rect(area, 84, if v.form.is_some() { 22 } else { 14 });
     frame.render_widget(Clear, popup);
 
     let send_label = match kind {
         ComposerKind::PauseProject => "pause",
-        ComposerKind::NewTask | ComposerKind::NewThread { .. } | ComposerKind::NewRoom => "create",
+        ComposerKind::NewTask
+        | ComposerKind::NewThread { .. }
+        | ComposerKind::NewRoom
+        | ComposerKind::NewSubtask { .. } => "create",
+        ComposerKind::EditTask { .. } => "save",
+        ComposerKind::NewDecision { .. } => "record",
         ComposerKind::AnswerQuestion { .. } => "answer",
         ComposerKind::StallTask { .. } => "stall",
+        ComposerKind::CancelTask { .. } | ComposerKind::RetireQuestion { .. } => "next",
+        ComposerKind::BoardFilter => "apply",
         _ => "send",
     };
     let mut footer = if sending {
         vec![("Esc", "hide (keeps sending)")]
+    } else if body_focused {
+        vec![
+            ("Ctrl+S", send_label),
+            ("Enter", "new line"),
+            ("↑", "title"),
+            ("Esc", "cancel"),
+        ]
     } else {
         vec![("Enter", send_label), ("Esc", "cancel")]
     };
-    if !sending && kind.allows_newlines() {
+    if !sending && !body_focused && kind.allows_newlines() {
         footer.push(("Alt+Enter", "new line"));
     }
-    if !sending && matches!(kind, ComposerKind::NewTask) {
+    if !sending && v.form.is_some() && !body_focused {
+        footer.push(("↓", "body"));
+    }
+    if !sending && kind.has_priority() {
         footer.push(("Tab", "priority"));
+    }
+    if !sending && v.target.is_some() {
+        footer.push(("Ctrl+T", "epic"));
+    }
+    if !sending && kind != &ComposerKind::BoardFilter {
+        footer.push(("Ctrl+G", "$EDITOR"));
     }
     let color = if matches!(kind, ComposerKind::PauseProject) {
         Color::LightRed
     } else {
         Color::Yellow
     };
-    let title = if let Some(spin) = spinning {
+    let title = if let Some(spin) = v.spinning {
         format!(" {} · {spin} Sending… ", kind.title())
     } else {
         format!(" {} ", kind.title())
@@ -721,7 +847,7 @@ fn render_composer(
     let mut y = 0u16;
     // Context lines: last error, question title, hint.
     let mut ctx: Vec<Line<'static>> = Vec::new();
-    if let Some(err) = error {
+    if let Some(err) = v.error {
         ctx.push(Line::from(Span::styled(
             truncate(&format!("⚠ {err}"), usize::from(inner.width)),
             Style::default()
@@ -729,15 +855,17 @@ fn render_composer(
                 .add_modifier(Modifier::BOLD),
         )));
     }
-    if let ComposerKind::AnswerQuestion { title, .. } = kind {
+    if let ComposerKind::AnswerQuestion { title, .. } | ComposerKind::RetireQuestion { title, .. } =
+        kind
+    {
         ctx.push(Line::from(Span::styled(
             title.clone(),
             theme::text().add_modifier(Modifier::BOLD),
         )));
     }
-    if !hint.trim().is_empty() && !matches!(kind, ComposerKind::NewTask) {
+    if !v.hint.trim().is_empty() && !matches!(kind, ComposerKind::NewTask) {
         ctx.push(Line::from(Span::styled(
-            hint.to_string(),
+            v.hint.to_string(),
             Style::default().fg(Color::Cyan),
         )));
     }
@@ -749,11 +877,11 @@ fn render_composer(
         y += 1;
     }
 
-    // Priority chips for New Task
-    if matches!(kind, ComposerKind::NewTask) && y + 3 < inner.height {
+    // Priority chips for task composers
+    if kind.has_priority() && y + 3 < inner.height {
         let mut spans = vec![Span::styled("Priority ", theme::secondary())];
         for p in 0..4u8 {
-            let style = if p == priority {
+            let style = if p == v.priority {
                 theme::priority_chip(p)
             } else {
                 theme::muted()
@@ -764,58 +892,81 @@ fn render_composer(
         frame.render_widget(Paragraph::new(Line::from(spans)), row(inner, y));
         y += 1;
     }
+    // Epic / milestone of a new task (#162)
+    if let Some(target) = v.target
+        && y + 3 < inner.height
+    {
+        let line = Line::from(vec![
+            Span::styled("File under ", theme::secondary()),
+            Span::styled(
+                truncate(target, usize::from(inner.width).saturating_sub(24)),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  (Ctrl+T)", theme::muted()),
+        ]);
+        frame.render_widget(Paragraph::new(line), row(inner, y));
+        y += 1;
+    }
 
     // Step-up notice
     let notice_h = u16::from(needs_step_up(kind));
-    let box_h = inner.height.saturating_sub(y + notice_h).max(3);
-    let box_area = Rect::new(
-        inner.x,
-        inner.y + y,
-        inner.width,
-        box_h.min(inner.height - y),
-    );
+    let room = inner.height.saturating_sub(y + notice_h);
     let label = if sending {
         " Sending… "
     } else {
         composer_input_label(kind)
     };
-    let input_block = Block::default()
-        .title(Span::styled(label, theme::secondary()))
-        .borders(Borders::TOP)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::muted());
-    let input_inner = input_block.inner(box_area);
-    frame.render_widget(input_block, box_area);
-
-    let mut caret = None;
-    if input_inner.width > 0 && input_inner.height > 0 {
-        if input.is_empty() {
-            frame.render_widget(
-                Paragraph::new(Span::styled(kind.placeholder().to_string(), theme::muted()))
-                    .wrap(Wrap { trim: false }),
-                input_inner,
+    let caret = match v.form {
+        Some(form) => {
+            // Title: a short box; the body takes the rest.
+            let title_h = room.min(3);
+            let title_area = Rect::new(inner.x, inner.y + y, inner.width, title_h);
+            let title_caret = render_text_field(
+                frame,
+                title_area,
+                label,
+                v.input,
+                kind.placeholder(),
+                !form.body_focused,
+                sending,
             );
-            caret = Some((input_inner.x, input_inner.y));
-        } else {
-            // Wrapped rows, scrolled so the cursor's row stays in view.
-            let view = input.wrapped_view(input_inner.width);
-            let scroll = (view.cursor_row + 1).saturating_sub(usize::from(input_inner.height));
-            let style = if sending {
-                theme::secondary()
+            let body_y = y + title_h;
+            let body_h = inner.height.saturating_sub(body_y + notice_h);
+            let body_caret = if body_h >= 2 {
+                render_text_field(
+                    frame,
+                    Rect::new(inner.x, inner.y + body_y, inner.width, body_h),
+                    " Body ",
+                    &form.body,
+                    "Details (markdown). Enter adds a line, Ctrl+S sends.",
+                    form.body_focused,
+                    sending,
+                )
             } else {
-                theme::text()
+                None
             };
-            let lines: Vec<Line<'static>> = view
-                .rows
-                .into_iter()
-                .skip(scroll)
-                .map(|r| Line::from(Span::styled(r, style)))
-                .collect();
-            frame.render_widget(Paragraph::new(lines), input_inner);
-            let cursor_row = u16::try_from(view.cursor_row - scroll).unwrap_or(0);
-            caret = Some((input_inner.x + view.cursor_col, input_inner.y + cursor_row));
+            if form.body_focused {
+                body_caret
+            } else {
+                title_caret
+            }
         }
-    }
+        None => {
+            let box_h = room.max(3).min(inner.height - y);
+            let box_area = Rect::new(inner.x, inner.y + y, inner.width, box_h);
+            render_text_field(
+                frame,
+                box_area,
+                label,
+                v.input,
+                kind.placeholder(),
+                true,
+                sending,
+            )
+        }
+    };
 
     if notice_h > 0 {
         let ny = inner.y + inner.height - 1;
@@ -828,6 +979,162 @@ fn render_composer(
         );
     }
     if sending { None } else { caret }
+}
+
+// ---------------------------------------------------------------------------
+// Confirm (#162)
+// ---------------------------------------------------------------------------
+
+/// Yes / no prompt before an irreversible action: Enter or `y` confirms, Esc or `n` cancels.
+fn render_confirm(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    area: Rect,
+    prompt: &ConfirmPrompt,
+    human: bool,
+) {
+    // 72 wide: borders and a 1-column margin each side leave 68 for the text.
+    let wrap_w = 68usize;
+    let notice = human && !prompt.lines.iter().any(|l| l.starts_with('🔒'));
+    let body_rows: usize = prompt
+        .lines
+        .iter()
+        .map(|l| l.chars().count().div_ceil(wrap_w).max(1))
+        .sum::<usize>()
+        + usize::from(notice);
+    let height = u16::try_from(body_rows + 2).unwrap_or(u16::MAX);
+    let popup = popup_rect(area, 72, height);
+    frame.render_widget(Clear, popup);
+    register_backdrop(app, area, popup);
+    let block = modal_block(prompt.title.clone(), Color::LightRed).title_bottom(footer_line(&[
+        ("Enter / y", prompt.confirm_label.as_str()),
+        ("Esc / n", "cancel"),
+    ]));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, text) in prompt.lines.iter().enumerate() {
+        let style = if i == 0 {
+            theme::text().add_modifier(Modifier::BOLD)
+        } else if text.starts_with('🔒') {
+            Style::default().fg(Color::Yellow)
+        } else {
+            theme::secondary()
+        };
+        lines.push(Line::from(Span::styled(text.clone(), style)));
+    }
+    if notice {
+        lines.push(Line::from(Span::styled(
+            "🔒 Needs a human session (approve once in the browser).",
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }),
+        Rect::new(
+            inner.x + 1,
+            inner.y,
+            inner.width.saturating_sub(2),
+            inner.height,
+        ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Approvals (#162)
+// ---------------------------------------------------------------------------
+
+fn render_approvals(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, selected: usize) {
+    let rows = app.approval_rows();
+    let now_ms = app.now_ms();
+    let height = u16::try_from(rows.len() * 3 + 4).unwrap_or(u16::MAX);
+    let popup = popup_rect(area, 90, height.max(8));
+    frame.render_widget(Clear, popup);
+    register_backdrop(app, area, popup);
+    let selected = selected.min(rows.len().saturating_sub(1));
+    let footer: &[(&str, &str)] = match rows.get(selected) {
+        Some(ApprovalRow::Gate { .. }) => &[
+            ("a", "approve"),
+            ("x", "reject"),
+            ("c", "changes"),
+            ("o", "task"),
+            ("Esc", "close"),
+        ],
+        _ => &[("o", "open task"), ("d", "dismiss"), ("Esc", "close")],
+    };
+    let block = modal_block(format!(" Approvals · {} ", rows.len()), Color::Yellow)
+        .title_bottom(footer_line(footer));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let width = usize::from(inner.width.saturating_sub(4));
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let marker = if i == selected { "▸ " } else { "  " };
+        let head_style = if i == selected {
+            theme::selection(true)
+        } else {
+            theme::text()
+        };
+        match r {
+            ApprovalRow::Gate { label, title, .. } => {
+                lines.push(Line::from(vec![
+                    Span::styled(marker, head_style),
+                    Span::styled(" sign-off ", theme::badge(Color::Magenta)),
+                    Span::styled(
+                        format!(" {label} "),
+                        head_style.add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(truncate(title, width.saturating_sub(20)), head_style),
+                ]));
+                lines.push(Line::from(Span::styled(
+                    "    Human approval gate: a approves, x rejects, c requests changes.",
+                    theme::muted(),
+                )));
+            }
+            ApprovalRow::Agent {
+                handle,
+                summary,
+                since_ms,
+                ..
+            } => {
+                let waiting = since_ms
+                    .map(|t| {
+                        format!(
+                            " · waiting {}",
+                            super::state::format_relative_time(now_ms, t)
+                        )
+                    })
+                    .unwrap_or_default();
+                lines.push(Line::from(vec![
+                    Span::styled(marker, head_style),
+                    Span::styled(" awaiting approval ", theme::badge(Color::Yellow)),
+                    Span::styled(
+                        format!(" @{handle}"),
+                        head_style.add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(waiting, theme::muted()),
+                ]));
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", truncate(summary, width)),
+                    Style::default().fg(Color::Yellow),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "    Answer it in the agent's terminal: the server can't approve tool prompts.",
+                    theme::muted(),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+    frame.render_widget(
+        Paragraph::new(lines),
+        Rect::new(
+            inner.x + 1,
+            inner.y,
+            inner.width.saturating_sub(1),
+            inner.height,
+        ),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,6 +1427,7 @@ mod tests {
             hint: String::new(),
             pending: None,
             error: None,
+            form: None,
         };
         let buf = draw(&mut app, 120, 34);
         let s = screen(&buf);
@@ -1144,6 +1452,7 @@ mod tests {
             hint: "Pick (80%): Yes".into(),
             pending: None,
             error: None,
+            form: None,
         };
         let s = screen(&draw(&mut app, 120, 34));
         assert!(s.contains("Answer Q71"));
@@ -1166,6 +1475,7 @@ mod tests {
             hint: "Starts a thread in #general; you type its first message next.".into(),
             pending: None,
             error: None,
+            form: None,
         };
         let s = screen(&draw(&mut app, 120, 34));
         for needle in [
@@ -1188,6 +1498,7 @@ mod tests {
             hint: "Slug: #release-planning".into(),
             pending: None,
             error: None,
+            form: None,
         };
         let s = screen(&draw(&mut app, 120, 34));
         for needle in [
@@ -1267,6 +1578,7 @@ mod tests {
                 hint: String::new(),
                 pending: None,
                 error: None,
+                form: None,
             },
             OverlayState::HumanStepUp {
                 action_hint: "pause".into(),

@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod charts;
+pub mod editor;
 pub mod engine;
 pub mod markdown;
 pub mod overlays;
@@ -15,6 +16,9 @@ pub mod state;
 pub mod text_input;
 pub mod theme;
 pub mod views;
+
+#[cfg(test)]
+mod parity_tests;
 
 use crate::session::{CliError, CliResult, GlobalOpts};
 use actions::ActionId;
@@ -29,7 +33,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use engine::{EngineCmd, EngineEvent, spawn_engine};
-use estado_core::domain::{EntityKind, QuestionState, TaskStatus};
+use estado_core::domain::{ApprovalVerdict, EntityKind, QuestionState, TaskStatus};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::{
@@ -126,6 +130,59 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Hand the terminal to a child program (the Ctrl+G editor) and take it back (#162): leave
+/// bracketed paste, mouse capture and the alternate screen, turn raw mode off (`raw(false)`),
+/// run `f`, then restore all of it, mouse capture only if it was on (`M`).
+fn suspended<W: io::Write, T>(
+    out: &mut W,
+    mouse_on: bool,
+    raw: &mut dyn FnMut(bool),
+    f: impl FnOnce() -> T,
+) -> T {
+    let _ = write_restore_sequence(out);
+    raw(false);
+    let result = f();
+    raw(true);
+    let _ = write_enter_sequence(out);
+    if !mouse_on {
+        let _ = write_mouse_capture(out, false);
+    }
+    result
+}
+
+/// Run `$VISUAL` / `$EDITOR` on the field `target` names, with the TUI suspended, and load the
+/// result back into it unsent (#162).
+fn run_editor_request(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut TuiApp,
+    target: &state::EditorTarget,
+) {
+    let Some(text) = editor_text(app, target) else {
+        return;
+    };
+    let command = editor::editor_command();
+    let mut raw = |on: bool| {
+        let _ = if on {
+            enable_raw_mode()
+        } else {
+            disable_raw_mode()
+        };
+        TERMINAL_ACTIVE.store(on, Ordering::SeqCst);
+    };
+    let result = suspended(terminal.backend_mut(), app.mouse_capture, &mut raw, || {
+        editor::edit_text(&command, &text)
+    });
+    // The editor drew over the screen: repaint everything.
+    let _ = terminal.clear();
+    match result {
+        Ok(edited) => {
+            apply_editor_text(app, target, edited);
+            app.set_status("Loaded from the editor: review it, then send.");
+        }
+        Err(e) => app.last_error = Some(format!("Editor `{command}` failed: {e}")),
+    }
+}
+
 /// Undo everything [`TerminalGuard::enter`] set up. Runs once, whichever exit path comes first.
 fn restore_terminal() {
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
@@ -209,6 +266,11 @@ pub fn run_tui(
         terminal
             .draw(|frame| draw_frame(frame, &mut app))
             .map_err(|e| CliError::msg(e.to_string()))?;
+
+        if let Some(target) = app.editor_request.take() {
+            run_editor_request(&mut terminal, &mut app, &target);
+            continue;
+        }
 
         if event::poll(Duration::from_millis(UI_TICK_MS))
             .map_err(|e| CliError::msg(e.to_string()))?
@@ -340,6 +402,18 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
                 mark_thread_read(app, &thread_id, cmd_tx);
             }
         }
+        EngineEvent::PickHistoryLoaded {
+            question_id,
+            entries,
+        } => {
+            if let Some(h) = app
+                .pick_history
+                .as_mut()
+                .filter(|h| h.question_id == question_id)
+            {
+                h.entries = Some(entries);
+            }
+        }
         EngineEvent::SearchResults { query, hits } => {
             if let OverlayState::QuickJump {
                 query: ref cur_q,
@@ -458,15 +532,17 @@ fn request_active_lazy_details(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
         ActiveView::Inbox => {
             if let Some(q) = app.selected_question() {
                 let qid = q.id.0.clone();
+                let version = q.version;
                 let key = format!("question:{qid}");
                 if app.active_entity_key.as_deref() != Some(key.as_str()) {
                     let _ = cmd_tx.send(EngineCmd::LoadEntityChat {
                         entity_kind: EntityKind::Question,
-                        entity_id: qid,
+                        entity_id: qid.clone(),
                     });
                 } else if let Some(eth) = app.active_entity_thread_id.clone() {
                     mark_thread_read(app, &eth, cmd_tx);
                 }
+                request_pick_history(app, qid, version, cmd_tx);
             }
         }
         ActiveView::Decisions => {
@@ -485,6 +561,29 @@ fn request_active_lazy_details(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
         }
         _ => {}
     }
+}
+
+/// Load the selected question's pick history once per question version; a newer pick bumps the
+/// version and reloads it, keeping the old list on screen meanwhile (#162).
+fn request_pick_history(
+    app: &mut TuiApp,
+    question_id: String,
+    version: i64,
+    cmd_tx: &Sender<EngineCmd>,
+) {
+    let current = app.pick_history.as_ref();
+    if current.is_some_and(|h| h.question_id == question_id && h.version == version) {
+        return;
+    }
+    let entries = current
+        .filter(|h| h.question_id == question_id)
+        .and_then(|h| h.entries.clone());
+    app.pick_history = Some(state::PickHistory {
+        question_id: question_id.clone(),
+        version,
+        entries,
+    });
+    let _ = cmd_tx.send(EngineCmd::LoadPickHistory { question_id });
 }
 
 pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
@@ -597,12 +696,20 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
                     app.focus = FocusZone::MainList;
                     let _ = cmd_tx.send(EngineCmd::SwitchProject { project_id: pid });
                 }
+            } else if app.active_view == ActiveView::Inbox
+                && app.focus == FocusZone::MainSecondary
+                && app.inbox_tier != InboxTierTab::Blocking
+            {
+                // Enter on an inbox item's details opens its thread (#162).
+                open_inbox_item_thread(app, cmd_tx);
             } else {
                 request_active_lazy_details(app, cmd_tx);
             }
         }
+        // Approvals: gates to sign off and agents waiting on a permission prompt (#162).
+        KeyCode::Char('V') => open_approvals(app),
         // Interactive actions (#140, #149)
-        KeyCode::Char('c') => {
+        KeyCode::Char('c') if app.active_view != ActiveView::Party => {
             focus_inline_reply_composer(app);
         }
         // Rooms: n starts a thread in the selected room, N creates a room (#164).
@@ -612,6 +719,55 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         KeyCode::Char('N') if app.active_view == ActiveView::Rooms => {
             app.overlay = OverlayState::composer(ComposerKind::NewRoom, 0, room_slug_hint(""));
         }
+        // Rooms: X archives the room (Rooms column) or deletes the thread, m mutes (#162).
+        KeyCode::Char('X') if app.active_view == ActiveView::Rooms => confirm_archive(app),
+        KeyCode::Char('m') if app.active_view == ActiveView::Rooms => toggle_mute(app, cmd_tx),
+        // Needs You: o opens the item's thread, C acks a category, R retires (#162).
+        KeyCode::Char('o') if app.active_view == ActiveView::Inbox => {
+            open_inbox_item_thread(app, cmd_tx);
+        }
+        KeyCode::Char('C') if app.active_view == ActiveView::Inbox => confirm_ack_all(app),
+        KeyCode::Char('R') if app.active_view == ActiveView::Inbox => open_retire_composer(app),
+        // Board: N subtask, e edit, X cancel, D delete, f filter, o sort (#162).
+        KeyCode::Char('N') if app.active_view == ActiveView::Board => open_subtask_composer(app),
+        KeyCode::Char('e') if app.active_view == ActiveView::Board => open_edit_composer(app),
+        KeyCode::Char('X') if app.active_view == ActiveView::Board => open_cancel_composer(app),
+        KeyCode::Char('D') if app.active_view == ActiveView::Board => confirm_delete_task(app),
+        KeyCode::Char('f') if app.active_view == ActiveView::Board => {
+            let raw = app
+                .board_filter
+                .as_ref()
+                .map(|f| f.raw.clone())
+                .unwrap_or_default();
+            app.overlay = OverlayState::composer_with(
+                ComposerKind::BoardFilter,
+                0,
+                "Status, @assignee, p0..p3 or words; Enter applies, empty clears.",
+                &raw,
+                "",
+            );
+        }
+        KeyCode::Char('o') if app.active_view == ActiveView::Board => {
+            app.change_lists(|a| a.board_sort = a.board_sort.next());
+            request_active_lazy_details(app, cmd_tx);
+            let label = app.board_sort.label();
+            app.set_status(format!("Board sorted by {label} (o for next)"));
+        }
+        // Decisions: n records one, s supersedes the selected one (#162).
+        KeyCode::Char('n') if app.active_view == ActiveView::Decisions => {
+            app.overlay = OverlayState::composer(
+                ComposerKind::NewDecision { supersedes: None },
+                0,
+                "Recorded as accepted. ↓ moves to the body.",
+            );
+        }
+        KeyCode::Char('s') if app.active_view == ActiveView::Decisions => {
+            open_supersede_composer(app);
+        }
+        // Party: o opens the agent's task, c messages it there, X removes it (#162).
+        KeyCode::Char('o') if app.active_view == ActiveView::Party => open_agent_task(app, cmd_tx),
+        KeyCode::Char('c') if app.active_view == ActiveView::Party => message_agent(app),
+        KeyCode::Char('X') if app.active_view == ActiveView::Party => confirm_remove_agent(app),
         KeyCode::Char('n') => {
             app.overlay = OverlayState::composer(
                 ComposerKind::NewTask,
@@ -628,14 +784,8 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
                 }));
             }
         }
-        KeyCode::Char('d') if app.active_view == ActiveView::Board => {
-            if let Some(t) = app.selected_task() {
-                let _ = cmd_tx.send(EngineCmd::ExecuteAction(TuiAction::CompleteTask {
-                    task_id: t.id.0.clone(),
-                    msg: None,
-                }));
-            }
-        }
+        // Done is final for the Board: ask first (#162).
+        KeyCode::Char('d') if app.active_view == ActiveView::Board => confirm_complete_task(app),
         KeyCode::Char('x') if app.active_view == ActiveView::Board => {
             if let Some(t) = app.selected_task() {
                 app.overlay = OverlayState::composer(
@@ -1063,6 +1213,427 @@ fn answer_selected_question(app: &mut TuiApp) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Web parity actions (#162): every irreversible one goes through a confirm prompt
+// ---------------------------------------------------------------------------
+
+/// `d` on Board: confirm, then mark the selected task done.
+fn confirm_complete_task(app: &mut TuiApp) {
+    let Some(t) = app.selected_task() else {
+        return;
+    };
+    if t.status.is_terminal() {
+        let msg = format!("#{} is already {}.", t.code, t.status.as_str());
+        app.set_status(msg);
+        return;
+    }
+    app.overlay = OverlayState::confirm(
+        format!(" Mark #{} done? ", t.code),
+        vec![
+            t.title.clone(),
+            "Closes the task; agents stop working on it.".into(),
+        ],
+        "mark done",
+        TuiAction::CompleteTask {
+            task_id: t.id.0.clone(),
+            msg: None,
+        },
+        None,
+    );
+}
+
+/// `X` on Board: ask why, then confirm the cancel.
+fn open_cancel_composer(app: &mut TuiApp) {
+    let Some(t) = app.selected_task() else {
+        return;
+    };
+    if t.status.is_terminal() {
+        let msg = format!("#{} is already {}.", t.code, t.status.as_str());
+        app.set_status(msg);
+        return;
+    }
+    let (task_id, code) = (t.id.0.clone(), t.code.clone());
+    let hint = format!("Cancelling #{code}: {}", t.title);
+    app.overlay = OverlayState::composer(ComposerKind::CancelTask { task_id, code }, 0, hint);
+}
+
+/// `D` on Board: confirm, then soft-delete the selected task.
+fn confirm_delete_task(app: &mut TuiApp) {
+    let Some(t) = app.selected_task() else {
+        return;
+    };
+    app.overlay = OverlayState::confirm(
+        format!(" Delete #{}? ", t.code),
+        vec![
+            t.title.clone(),
+            "The task is deleted and leaves the Board.".into(),
+        ],
+        "delete",
+        TuiAction::DeleteTask {
+            task_id: t.id.0.clone(),
+            code: t.code.clone(),
+        },
+        None,
+    );
+}
+
+/// `e` on Board: edit the selected task's title, body and priority.
+fn open_edit_composer(app: &mut TuiApp) {
+    let Some(t) = app.selected_task() else {
+        return;
+    };
+    let kind = ComposerKind::EditTask {
+        task_id: t.id.0.clone(),
+        code: t.code.clone(),
+        priority: t.priority,
+    };
+    app.overlay = OverlayState::composer_with(
+        kind,
+        t.priority,
+        "↓ edits the body · Tab cycles P0..P3",
+        &t.title.clone(),
+        &t.description.clone(),
+    );
+}
+
+/// `N` on Board: a subtask of the selected task.
+fn open_subtask_composer(app: &mut TuiApp) {
+    let Some(t) = app.selected_task() else {
+        app.set_status("Select a task to add a subtask to.");
+        return;
+    };
+    if t.parent_task_id.is_some() {
+        let msg = format!("#{} is a subtask: add subtasks to its parent.", t.code);
+        app.set_status(msg);
+        return;
+    }
+    let kind = ComposerKind::NewSubtask {
+        parent_id: t.id.0.clone(),
+        parent_code: t.code.clone(),
+    };
+    app.overlay = OverlayState::composer(kind, t.priority, task_form_hint(t.priority));
+}
+
+fn task_form_hint(priority: u8) -> String {
+    format!("Priority: P{priority} (Tab cycles P0..P3) · ↓ adds a body")
+}
+
+/// `X` in Rooms: archive the selected room (Rooms column) or delete the selected thread.
+fn confirm_archive(app: &mut TuiApp) {
+    if app.focus == FocusZone::RoomsList {
+        let entries = app.room_entries();
+        let Some((room_id, label, _)) = entries
+            .get(app.room_idx.min(entries.len().saturating_sub(1)))
+            .cloned()
+        else {
+            return;
+        };
+        let slug = label.trim_start_matches('#').to_string();
+        if room_id == ENTITY_THREADS_VIRTUAL_ID {
+            app.set_status("Tasks & Items isn't a room: it lists task and question discussions.");
+            return;
+        }
+        // Like the web, #general always stays.
+        if slug == "general" {
+            app.set_status("#general can't be archived.");
+            return;
+        }
+        app.overlay = OverlayState::confirm(
+            format!(" Archive room #{slug}? "),
+            vec!["Its threads leave the Rooms list.".into()],
+            "archive",
+            TuiAction::ArchiveRoom { room_id, slug },
+            None,
+        );
+        return;
+    }
+    if in_virtual_room(app) {
+        app.set_status(
+            "Task and question discussions belong to their item: they can't be deleted here.",
+        );
+        return;
+    }
+    let Some(th) = app.selected_thread() else {
+        return;
+    };
+    let title = if th.title.trim().is_empty() {
+        "Thread".to_string()
+    } else {
+        th.title.clone()
+    };
+    app.overlay = OverlayState::confirm(
+        format!(" Delete thread \"{title}\"? "),
+        vec!["The thread and all its messages are deleted.".into()],
+        "delete",
+        TuiAction::DeleteThread {
+            thread_id: th.id.0.clone(),
+            title,
+        },
+        None,
+    );
+}
+
+/// `m` in Rooms: mute or unmute this TUI's subscription to the open thread, as the web's
+/// toggle does (subscribed → muted, otherwise → subscribed).
+fn toggle_mute(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
+    let Some(subscribed) = app.subscribed_to_open_thread() else {
+        app.set_status("Open a thread first (Enter), then m mutes or unmutes it.");
+        return;
+    };
+    let Some(thread_id) = app.selected_thread().map(|t| t.id.0.clone()) else {
+        return;
+    };
+    app.set_status(if subscribed {
+        "Muting…"
+    } else {
+        "Unmuting…"
+    });
+    let _ = cmd_tx.send(EngineCmd::ExecuteAction(TuiAction::SetThreadSubscription {
+        thread_id,
+        muted: subscribed,
+    }));
+}
+
+/// `o` / Enter on a Mentions or Ready & FYI item: open its thread in Rooms (#159 jump path).
+fn open_inbox_item_thread(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
+    if app.inbox_tier == InboxTierTab::Blocking {
+        app.set_status("o opens an item's thread: Tab to Mentions or Ready & FYI.");
+        return;
+    }
+    let thread_id = app.inbox_state.selected().and_then(|idx| {
+        app.inbox_items_for_active_tier()
+            .get(idx)
+            .and_then(|item| item.thread_id.as_ref().map(|t| t.0.clone()))
+    });
+    match thread_id {
+        Some(tid) => apply_jump_target(app, JumpTarget::Thread(tid), cmd_tx),
+        None => app.set_status("This item isn't in a thread."),
+    }
+}
+
+/// `C` in Needs You: acknowledge every item of the open category, after a confirm. Each item
+/// is acked on its own, like the web: a tier-wide ack would also clear mentions in that tier.
+fn confirm_ack_all(app: &mut TuiApp) {
+    if app.inbox_tier == InboxTierTab::Blocking {
+        app.set_status("Ack All covers Mentions, Ready & FYI and Background: Tab to one.");
+        return;
+    }
+    let label = app.inbox_tier.label().to_string();
+    let item_ids: Vec<String> = app
+        .inbox_items_for_active_tier()
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+    if item_ids.is_empty() {
+        app.set_status(format!("Nothing to acknowledge in {label}."));
+        return;
+    }
+    let n = item_ids.len();
+    app.overlay = OverlayState::confirm(
+        format!(" Acknowledge all {label}? "),
+        vec![format!(
+            "{n} item(s) leave Needs You. This can't be undone."
+        )],
+        "ack all",
+        TuiAction::AckInboxItems { item_ids, label },
+        None,
+    );
+}
+
+/// `R` in Needs You: retire the selected open question with a reason (a confirm follows).
+fn open_retire_composer(app: &mut TuiApp) {
+    let Some(q) = app.selected_question() else {
+        app.set_status("R retires questions: Tab to Blocking and select an open question.");
+        return;
+    };
+    let code = format!("Q{}", q.num);
+    if q.state != QuestionState::Open {
+        let msg = format!("{code} is {}: nothing to retire.", q.state.as_str());
+        app.set_status(msg);
+        return;
+    }
+    let kind = ComposerKind::RetireQuestion {
+        question_id: q.id.0.clone(),
+        code,
+        title: q.title.clone(),
+    };
+    app.overlay = OverlayState::composer(kind, 0, "Retiring closes it without an answer.");
+}
+
+/// `V`: the approvals list.
+fn open_approvals(app: &mut TuiApp) {
+    if app.approval_rows().is_empty() {
+        app.set_status("No approvals pending: no sign-off gates, no agent waiting on a prompt.");
+        return;
+    }
+    app.overlay = OverlayState::Approvals { selected: 0 };
+}
+
+/// `s` in Decisions: record a decision that supersedes the selected one (confirm follows).
+fn open_supersede_composer(app: &mut TuiApp) {
+    let Some(d) = app.selected_decision() else {
+        return;
+    };
+    let code = format!("D{}", d.num);
+    if d.status == estado_core::domain::DecisionStatus::Superseded {
+        app.set_status(format!("{code} is already superseded."));
+        return;
+    }
+    let kind = ComposerKind::NewDecision {
+        supersedes: Some((d.id.0.clone(), code.clone())),
+    };
+    app.overlay = OverlayState::composer_with(
+        kind,
+        0,
+        format!("Edit {code} into its replacement; {code} becomes superseded."),
+        &d.title.clone(),
+        &d.body.clone(),
+    );
+}
+
+fn selected_agent(app: &TuiApp) -> Option<&state::AgentRosterWire> {
+    let snap = app.snapshot.as_ref()?;
+    snap.agents.get(app.party_state.selected()?)
+}
+
+/// The selected agent's current task: `(id, code)`.
+fn agent_task(app: &TuiApp) -> Option<(String, String)> {
+    let agent = selected_agent(app)?;
+    let task_id = agent
+        .telemetry
+        .as_ref()?
+        .current_task_id
+        .as_ref()?
+        .0
+        .clone();
+    let code = app
+        .snapshot
+        .as_ref()?
+        .tasks
+        .iter()
+        .find(|t| t.id.0 == task_id)
+        .map_or_else(|| task_id.clone(), |t| t.code.clone());
+    Some((task_id, code))
+}
+
+/// `o` in Party: open the selected agent's current task on the Board.
+fn open_agent_task(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
+    match agent_task(app) {
+        Some((task_id, _)) => apply_jump_target(app, JumpTarget::Task(task_id), cmd_tx),
+        None => app.set_status("This agent isn't working on a task."),
+    }
+}
+
+/// `c` in Party: message the selected agent on its current task's chat; the `@mention` wakes it.
+fn message_agent(app: &mut TuiApp) {
+    let Some(handle) = selected_agent(app).map(|a| a.agent.handle.clone()) else {
+        return;
+    };
+    let Some((task_id, code)) = agent_task(app) else {
+        app.set_status(format!(
+            "@{handle} has no current task to talk on: mention it in a Rooms thread."
+        ));
+        return;
+    };
+    let kind = ComposerKind::EntityReply {
+        entity_kind: EntityKind::Task,
+        entity_id: task_id,
+        label: format!("Task #{code} (to @{handle})"),
+    };
+    app.overlay = OverlayState::composer_with(
+        kind,
+        0,
+        format!("Posts on #{code}'s chat, mentioning @{handle}."),
+        &format!("@{handle} "),
+        "",
+    );
+}
+
+/// `X` in Party: remove the selected agent from the project (web "Remove"), after a confirm
+/// and a human step-up.
+fn confirm_remove_agent(app: &mut TuiApp) {
+    let Some(agent) = selected_agent(app) else {
+        return;
+    };
+    let handle = agent.agent.handle.clone();
+    app.overlay = OverlayState::confirm(
+        format!(" Remove @{handle}? "),
+        vec![
+            "The agent leaves this project and its task leases are released.".into(),
+            "🔒 Needs a human session (approve once in the browser).".into(),
+        ],
+        "remove",
+        TuiAction::RemoveAgent {
+            principal_id: agent.agent.principal_id.0.clone(),
+            handle,
+        },
+        None,
+    );
+}
+
+/// The text Ctrl+G hands to the editor for `target` (#162): the reply draft, or the composer's
+/// focused field. `None` once that field is gone or locked while sending.
+fn editor_text(app: &TuiApp, target: &state::EditorTarget) -> Option<String> {
+    match target {
+        state::EditorTarget::Reply { draft_key } => (!app.reply_sending(draft_key))
+            .then(|| app.inline_composer.draft(draft_key).to_string()),
+        state::EditorTarget::Composer => match &app.overlay {
+            OverlayState::Composer {
+                input,
+                form,
+                pending: None,
+                ..
+            } => Some(match form {
+                Some(f) if f.body_focused => f.body.as_str().to_string(),
+                _ => input.as_str().to_string(),
+            }),
+            _ => None,
+        },
+    }
+}
+
+/// Put the editor's text back into `target`'s field, cursor at the end, never sending it
+/// (#162). The editor's trailing newline is dropped; one-line fields get newlines as spaces.
+fn apply_editor_text(app: &mut TuiApp, target: &state::EditorTarget, text: String) {
+    let text = text_input::normalize_paste(&text);
+    let text = text.trim_end_matches('\n');
+    match target {
+        state::EditorTarget::Reply { draft_key } => {
+            if app.reply_sending(draft_key) {
+                return;
+            }
+            *app.inline_composer.input_mut(draft_key) = TextInput::new(text);
+            if text.contains('\n') {
+                app.inline_composer.multiline = true;
+            }
+            clear_reply_error(app, draft_key);
+            app.inline_composer.focus_for(draft_key);
+        }
+        state::EditorTarget::Composer => {
+            if let OverlayState::Composer {
+                kind,
+                input,
+                form,
+                hint,
+                pending: None,
+                error,
+                ..
+            } = &mut app.overlay
+            {
+                match form {
+                    Some(f) if f.body_focused => f.body = TextInput::new(text),
+                    _ if kind.allows_newlines() => *input = TextInput::new(text),
+                    _ => *input = TextInput::new(&text_input::flatten_newlines(text)),
+                }
+                *error = None;
+                if *kind == ComposerKind::NewRoom {
+                    *hint = room_slug_hint(input.as_str());
+                }
+            }
+        }
+    }
+}
+
 fn open_help(app: &mut TuiApp) {
     app.overlay = OverlayState::Help;
     app.overlay_scroll = 0;
@@ -1227,6 +1798,16 @@ fn handle_inline_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<E
         KeyCode::Char('o') if ctrl => {
             app.inline_composer.multiline = !multiline;
         }
+        // Edit the draft in $VISUAL / $EDITOR; it comes back unsent (#162).
+        KeyCode::Char('g') if ctrl => {
+            if app.reply_sending(&tkey) {
+                app.set_status(STILL_SENDING_NOTICE);
+            } else {
+                app.editor_request = Some(state::EditorTarget::Reply {
+                    draft_key: tkey.clone(),
+                });
+            }
+        }
         KeyCode::Char('s') if ctrl => submit_inline_composer(app, cmd_tx),
         KeyCode::Enter if ctrl => submit_inline_composer(app, cmd_tx),
         KeyCode::Char('j') if ctrl => insert_reply_text(app, &tkey, "\n"),
@@ -1282,6 +1863,15 @@ pub fn handle_paste(app: &mut TuiApp, text: &str, cmd_tx: &Sender<EngineCmd>) {
         OverlayState::QuickJump { query, .. } => {
             query.insert_str(&text_input::flatten_newlines(&text));
             quick_jump_query_changed(app, cmd_tx);
+        }
+        OverlayState::Composer {
+            form: Some(form),
+            pending: None,
+            error,
+            ..
+        } if form.body_focused => {
+            form.body.insert_str(&text);
+            *error = None;
         }
         OverlayState::Composer {
             kind,
@@ -1411,7 +2001,8 @@ fn restore_failed_composer(
         OverlayState::None
         | OverlayState::Help
         | OverlayState::QuickJump { .. }
-        | OverlayState::ServerSwitcher { .. } => {
+        | OverlayState::ServerSwitcher { .. }
+        | OverlayState::Approvals { .. } => {
             let mut restored = stashed;
             if let OverlayState::Composer {
                 pending,
@@ -1534,6 +2125,17 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
                 cancel_step_up(app, cmd_tx);
             }
         }
+        // #162: Enter or y confirms, Esc or n goes back to where the prompt came from.
+        OverlayState::Confirm { action, back, .. } => match key.code {
+            KeyCode::Enter | KeyCode::Char('y') => {
+                confirm_action(app, *action, back.map(|b| *b), cmd_tx);
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                app.overlay = back.map(|b| *b).unwrap_or_default();
+            }
+            _ => {}
+        },
+        OverlayState::Approvals { selected } => handle_approvals_key(app, key, selected, cmd_tx),
         OverlayState::ConfirmAcceptPick {
             question_id,
             code,
@@ -1597,6 +2199,133 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
     }
 }
 
+/// Send a confirmed action (#162). One that came from a composer (a reason, a title) is sent
+/// as that composer's draft: it stays up "Sending…" and comes back with the error on failure.
+fn confirm_action(
+    app: &mut TuiApp,
+    action: TuiAction,
+    back: Option<OverlayState>,
+    cmd_tx: &Sender<EngineCmd>,
+) {
+    if let Some(composer @ OverlayState::Composer { .. }) = back {
+        app.overlay = composer;
+        send_from_composer(app, action, cmd_tx);
+        return;
+    }
+    app.overlay = OverlayState::None;
+    let _ = cmd_tx.send(EngineCmd::ExecuteAction(action));
+}
+
+/// Approvals list keys (#162): j/k move; on a sign-off gate a / x / c approve, reject or
+/// request changes (confirm, then human step-up); on a waiting agent o opens its task and d
+/// dismisses the alert: its prompt is answered in the agent's own terminal.
+fn handle_approvals_key(
+    app: &mut TuiApp,
+    key: KeyEvent,
+    selected: usize,
+    cmd_tx: &Sender<EngineCmd>,
+) {
+    let rows = app.approval_rows();
+    let last = rows.len().saturating_sub(1);
+    let selected = selected.min(last);
+    let row = rows.get(selected).cloned();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('V') => {
+            app.overlay = OverlayState::None;
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.overlay = OverlayState::Approvals {
+                selected: (selected + 1).min(last),
+            };
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.overlay = OverlayState::Approvals {
+                selected: selected.saturating_sub(1),
+            };
+        }
+        KeyCode::Char(c @ ('a' | 'x' | 'c')) => {
+            let verdict = match c {
+                'a' => ApprovalVerdict::Approved,
+                'x' => ApprovalVerdict::Rejected,
+                _ => ApprovalVerdict::ChangesRequested,
+            };
+            match row {
+                Some(state::ApprovalRow::Gate {
+                    item_id,
+                    entity_kind,
+                    entity_id,
+                    label,
+                    title,
+                }) => {
+                    let verb = actions::verdict_verb(verdict);
+                    app.overlay = OverlayState::confirm(
+                        format!(" {} {label}? ", capitalize(verb)),
+                        vec![
+                            title,
+                            "🔒 Sign-off needs a human session (approve once in the browser)."
+                                .into(),
+                        ],
+                        verb,
+                        TuiAction::RecordApproval {
+                            entity_kind,
+                            entity_id,
+                            label,
+                            verdict,
+                            inbox_item_id: Some(item_id),
+                        },
+                        Some(OverlayState::Approvals { selected }),
+                    );
+                }
+                Some(state::ApprovalRow::Agent { handle, .. }) => {
+                    app.set_status(format!(
+                        "@{handle} is waiting on a permission prompt in its own terminal: answer it there (o opens its task)."
+                    ));
+                }
+                None => {}
+            }
+        }
+        KeyCode::Char('o') | KeyCode::Enter => {
+            let task_id = match row {
+                Some(state::ApprovalRow::Agent { task_id, .. }) => task_id,
+                Some(state::ApprovalRow::Gate {
+                    entity_kind: EntityKind::Task,
+                    entity_id,
+                    ..
+                }) => Some(entity_id),
+                _ => None,
+            };
+            match task_id {
+                Some(tid) => {
+                    app.overlay = OverlayState::None;
+                    apply_jump_target(app, JumpTarget::Task(tid), cmd_tx);
+                }
+                None => app.set_status("No task to open for this approval."),
+            }
+        }
+        KeyCode::Char('d') => {
+            if let Some(state::ApprovalRow::Agent {
+                alert_item_id: Some(item_id),
+                ..
+            }) = row
+            {
+                let _ = cmd_tx.send(EngineCmd::ExecuteAction(TuiAction::AckInboxItem {
+                    item_id,
+                }));
+                app.set_status("Alert dismissed; it clears by itself once the agent resumes.");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 fn handle_quick_jump_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
     let OverlayState::QuickJump {
         query,
@@ -1650,6 +2379,7 @@ fn handle_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCm
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let targets = app.task_targets().len();
     let OverlayState::Composer {
         kind,
         input,
@@ -1657,6 +2387,7 @@ fn handle_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCm
         hint,
         pending,
         error,
+        form,
     } = &mut app.overlay
     else {
         return;
@@ -1668,12 +2399,65 @@ fn handle_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCm
         }
         return;
     }
+    // Ctrl+G: edit the focused field in $VISUAL / $EDITOR (#162).
+    if ctrl && key.code == KeyCode::Char('g') {
+        app.editor_request = Some(state::EditorTarget::Composer);
+        return;
+    }
+    // The body of a task / decision composer (#162): multi-line, Enter adds a line, Ctrl+S
+    // sends, ↑ on its first line goes back to the title.
+    if let Some(form) = form.as_mut().filter(|f| f.body_focused) {
+        let on_first_line = !form
+            .body
+            .as_str()
+            .chars()
+            .take(form.body.cursor())
+            .any(|c| c == '\n');
+        match key.code {
+            KeyCode::Esc => app.overlay = OverlayState::None,
+            KeyCode::Up if on_first_line => form.body_focused = false,
+            KeyCode::BackTab => form.body_focused = false,
+            KeyCode::Char('s') if ctrl => submit_composer(app, cmd_tx),
+            KeyCode::Enter if ctrl => submit_composer(app, cmd_tx),
+            KeyCode::Enter => {
+                form.body.insert_char('\n');
+                *error = None;
+            }
+            KeyCode::Char('t') if ctrl && targets > 1 && *kind == ComposerKind::NewTask => {
+                form.target = (form.target + 1) % targets;
+            }
+            KeyCode::Tab if kind.has_priority() => {
+                *priority = (*priority + 1) % 4;
+                *hint = task_form_hint(*priority);
+            }
+            _ => {
+                if form.body.handle_key(&key, true) == Edit::Edited {
+                    *error = None;
+                }
+            }
+        }
+        return;
+    }
     let multiline = kind.allows_newlines();
     match key.code {
         KeyCode::Esc => app.overlay = OverlayState::None,
+        KeyCode::Down if form.is_some() => {
+            if let Some(form) = form.as_mut() {
+                form.body_focused = true;
+            }
+        }
+        KeyCode::Char('t') if ctrl && targets > 1 && matches!(kind, ComposerKind::NewTask) => {
+            if let Some(form) = form.as_mut() {
+                form.target = (form.target + 1) % targets;
+            }
+        }
         KeyCode::Tab if matches!(kind, ComposerKind::NewTask) => {
             *priority = (*priority + 1) % 4;
             *hint = format!("Priority: P{priority} (press Tab to cycle P0..P3)");
+        }
+        KeyCode::Tab if kind.has_priority() => {
+            *priority = (*priority + 1) % 4;
+            *hint = task_form_hint(*priority);
         }
         KeyCode::Char('j') if ctrl && multiline => {
             input.insert_char('\n');
@@ -1702,6 +2486,7 @@ fn submit_composer(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
         input,
         priority,
         pending: None,
+        form,
         ..
     } = &app.overlay
     else {
@@ -1709,8 +2494,79 @@ fn submit_composer(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
     };
     let (kind, priority) = (kind.clone(), *priority);
     let trimmed = input.as_str().trim().to_string();
+    let body = form
+        .as_ref()
+        .map(|f| f.body.as_str().trim().to_string())
+        .unwrap_or_default();
+    let target = form
+        .as_ref()
+        .and_then(|f| app.task_targets().into_iter().nth(f.target))
+        .filter(|t| t.epic_id.is_some() || t.milestone_id.is_some());
+    // The Board filter applies locally; an empty one clears it (#162).
+    if kind == ComposerKind::BoardFilter {
+        app.overlay = OverlayState::None;
+        let filter = state::BoardFilter::parse(&trimmed);
+        app.set_status(match &filter {
+            Some(f) => format!("Board filtered: {} (f to change, empty clears)", f.raw),
+            None => "Board filter cleared".to_string(),
+        });
+        app.change_lists(|a| a.board_filter = filter);
+        request_active_lazy_details(app, cmd_tx);
+        return;
+    }
     let allow_empty = matches!(kind, ComposerKind::PauseProject);
     if trimmed.is_empty() && !allow_empty {
+        return;
+    }
+    // Irreversible ones ask first; Esc / n on the prompt comes back here with the text (#162).
+    let confirm = match &kind {
+        ComposerKind::CancelTask { task_id, code } => Some((
+            format!(" Cancel #{code}? "),
+            "cancel task",
+            TuiAction::TransitionTask {
+                task_id: task_id.clone(),
+                status: TaskStatus::Cancelled,
+                reason: Some(trimmed.clone()),
+            },
+        )),
+        ComposerKind::RetireQuestion {
+            question_id, code, ..
+        } => Some((
+            format!(" Retire {code}? "),
+            "retire",
+            TuiAction::RetireQuestion {
+                question_id: question_id.clone(),
+                code: code.clone(),
+                reason: trimmed.clone(),
+            },
+        )),
+        ComposerKind::NewDecision {
+            supersedes: Some((old_id, code)),
+        } => Some((
+            format!(" Supersede {code}? "),
+            "supersede",
+            TuiAction::CreateDecision {
+                title: trimmed.clone(),
+                body: body.clone(),
+                supersedes: Some(old_id.clone()),
+            },
+        )),
+        _ => None,
+    };
+    if let Some((title, label, action)) = confirm {
+        let reason = match &kind {
+            ComposerKind::NewDecision { .. } => format!("New decision: {trimmed}"),
+            _ => format!("Reason: {trimmed}"),
+        };
+        let what = match &kind {
+            ComposerKind::RetireQuestion { title, .. } => title.clone(),
+            ComposerKind::NewDecision { .. } => {
+                "The old decision is marked superseded by this one.".to_string()
+            }
+            _ => "The task is cancelled; it leaves the open Board.".to_string(),
+        };
+        let back = app.overlay.clone();
+        app.overlay = OverlayState::confirm(title, vec![what, reason], label, action, Some(back));
         return;
     }
     let action = match kind {
@@ -1743,7 +2599,37 @@ fn submit_composer(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
         ComposerKind::NewTask => TuiAction::CreateTask {
             title: trimmed,
             priority,
+            description: body,
+            epic_id: target.as_ref().and_then(|t| t.epic_id.clone()),
+            milestone_id: target.and_then(|t| t.milestone_id),
         },
+        ComposerKind::NewSubtask { parent_id, .. } => TuiAction::CreateSubtask {
+            parent_id,
+            title: trimmed,
+            priority,
+            description: body,
+        },
+        ComposerKind::EditTask {
+            task_id,
+            code,
+            priority: before,
+        } => TuiAction::UpdateTask {
+            task_id,
+            code,
+            title: trimmed,
+            description: body,
+            priority: (priority != before).then_some(priority),
+        },
+        ComposerKind::NewDecision { supersedes: None } => TuiAction::CreateDecision {
+            title: trimmed,
+            body,
+            supersedes: None,
+        },
+        // Routed to a confirm or applied locally above.
+        ComposerKind::CancelTask { .. }
+        | ComposerKind::RetireQuestion { .. }
+        | ComposerKind::NewDecision { .. }
+        | ComposerKind::BoardFilter => return,
         ComposerKind::StallTask { task_id, .. } => TuiAction::TransitionTask {
             task_id,
             status: TaskStatus::Stalled,
@@ -1762,7 +2648,12 @@ fn submit_composer(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
             name: trimmed,
         },
     };
-    // Keep the modal up ("Sending…") with the text until the engine reports back.
+    send_from_composer(app, action, cmd_tx);
+}
+
+/// Send `action` as the open composer's draft: the modal stays up ("Sending…") with its text
+/// until the engine reports back (#158).
+fn send_from_composer(app: &mut TuiApp, action: TuiAction, cmd_tx: &Sender<EngineCmd>) {
     let mut stashed = app.overlay.clone();
     if let OverlayState::Composer { error, .. } = &mut stashed {
         *error = None;
@@ -2063,6 +2954,11 @@ fn scroll_help(app: &mut TuiApp, rows: i16) {
 /// Wheel or PgUp/PgDn inside an overlay: Help scrolls (clamped when drawn), pickers move their
 /// selection. Other modals have nothing to scroll.
 fn scroll_overlay(app: &mut TuiApp, delta: isize) {
+    let approvals_last = if matches!(app.overlay, OverlayState::Approvals { .. }) {
+        app.approval_rows().len().saturating_sub(1)
+    } else {
+        0
+    };
     match &mut app.overlay {
         OverlayState::Help => {
             let step = i16::try_from(delta.saturating_mul(3)).unwrap_or(OVERLAY_PAGE);
@@ -2077,6 +2973,9 @@ fn scroll_overlay(app: &mut TuiApp, delta: isize) {
         } => {
             let last = results.len().saturating_sub(1);
             *selected = selected.saturating_add_signed(delta).min(last);
+        }
+        OverlayState::Approvals { selected } => {
+            *selected = selected.saturating_add_signed(delta).min(approvals_last);
         }
         _ => {}
     }
@@ -2184,7 +3083,11 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                     if matches!(app.overlay, OverlayState::HumanStepUp { .. }) {
                         cancel_step_up(app, cmd_tx);
                     }
-                    app.overlay = OverlayState::None;
+                    // A confirm goes back to the composer / picker it came from (#162).
+                    app.overlay = match std::mem::take(&mut app.overlay) {
+                        OverlayState::Confirm { back, .. } => back.map(|b| *b).unwrap_or_default(),
+                        _ => OverlayState::None,
+                    };
                 }
                 ClickTarget::QuickJumpRow(idx) => {
                     if let OverlayState::QuickJump { ref results, .. } = app.overlay
@@ -2283,6 +3186,7 @@ mod mod_tests {
                 ref action @ TuiAction::CreateTask {
                     ref title,
                     priority,
+                    ..
                 },
             ) = cmd
             {
@@ -2490,6 +3394,9 @@ mod mod_tests {
             !TuiAction::CreateTask {
                 title: "t".into(),
                 priority: 2,
+                description: String::new(),
+                epic_id: None,
+                milestone_id: None,
             }
             .requires_human_step_up()
         );
@@ -3275,10 +4182,20 @@ mod mod_tests {
         succeed(&mut app, &actions[0], &tx);
         assert_eq!(app.overlay, OverlayState::None);
 
-        // N is a Rooms key only.
+        // Outside Rooms N never creates a room: on the Board it adds a subtask (#162).
         handle_key(&mut app, press(KeyCode::Char('2')), &tx);
         handle_key(&mut app, press(KeyCode::Char('N')), &tx);
-        assert_eq!(app.overlay, OverlayState::None);
+        assert!(
+            matches!(
+                app.overlay,
+                OverlayState::Composer {
+                    kind: ComposerKind::NewSubtask { .. },
+                    ..
+                }
+            ),
+            "{:?}",
+            app.overlay
+        );
     }
 
     /// `two_room_app`'s snapshot plus `extra` applied on top.

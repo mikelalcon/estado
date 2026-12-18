@@ -10,13 +10,13 @@
 //! - `tui/overlays.rs` (Ctrl+K Quick Jump, ? Help, Composer/Step-Up modals, mouse helpers)
 //! - `tui/mod.rs` (event loop, keyboard/mouse dispatch, terminal lifecycle)
 
-use super::actions::ActionId;
+use super::actions::{ActionId, TuiAction};
 use super::text_input::TextInput;
 use estado_core::clock;
 use estado_core::domain::{
     ContextCapsule, Decision, DecisionStatus, EntityKind, Epic, EventEnvelope, Message, Milestone,
-    Project, Question, QuestionState, Room, SearchHit, Task, TaskStatus, Thread,
-    ThreadSubscription,
+    PickHistoryEntry, Project, Question, QuestionState, Room, SearchHit, SubscriptionState, Task,
+    TaskStatus, Thread, ThreadSubscription,
 };
 use estado_core::identity::{AgentTelemetry, InboxItem, PresenceState, ProjectAgent};
 use estado_core::metrics::{
@@ -142,6 +142,9 @@ pub struct TuiSnapshot {
     pub rooms: Vec<Room>,
     pub threads: Vec<Thread>,
     pub member_handles: HashMap<String, String>,
+    /// Principal of the TUI's own credential (`/v1/auth/me`): whose inbox and thread
+    /// subscriptions these are (#162).
+    pub me_principal_id: Option<String>,
     pub fetched_at_ms: i64,
 }
 
@@ -526,6 +529,34 @@ pub enum ComposerKind {
     },
     /// New room: the user types a name, the slug is derived from it (#164).
     NewRoom,
+    /// New subtask of a Board task (#162).
+    NewSubtask {
+        parent_id: String,
+        parent_code: String,
+    },
+    /// Edit a task's title and body (#162); `priority` is the task's current one.
+    EditTask {
+        task_id: String,
+        code: String,
+        priority: u8,
+    },
+    /// Reason for cancelling a task; a confirm follows (#162).
+    CancelTask {
+        task_id: String,
+        code: String,
+    },
+    /// Reason for retiring a question; a confirm follows (#162).
+    RetireQuestion {
+        question_id: String,
+        code: String,
+        title: String,
+    },
+    /// Local Board filter (`f`): status, `@assignee`, `p0`..`p3` and text words (#162).
+    BoardFilter,
+    /// Record a decision, optionally superseding `(id, code)` of an older one (#162).
+    NewDecision {
+        supersedes: Option<(String, String)>,
+    },
 }
 
 impl ComposerKind {
@@ -539,7 +570,40 @@ impl ComposerKind {
             Self::PauseProject => "Pause Project (Emergency Brake)".into(),
             Self::NewThread { room_label, .. } => format!("New Thread in {room_label}"),
             Self::NewRoom => "Create Room".into(),
+            Self::NewSubtask { parent_code, .. } => format!("New Subtask of #{parent_code}"),
+            Self::EditTask { code, .. } => format!("Edit Task #{code}"),
+            Self::CancelTask { code, .. } => format!("Cancel Task #{code}"),
+            Self::RetireQuestion { code, .. } => format!("Retire {code}"),
+            Self::BoardFilter => "Filter Board".into(),
+            Self::NewDecision { supersedes: None } => "Record Decision".into(),
+            Self::NewDecision {
+                supersedes: Some((_, code)),
+            } => format!("Supersede {code}"),
         }
+    }
+
+    /// Composers with a second, multi-line Body field (#162).
+    pub fn has_body(&self) -> bool {
+        matches!(
+            self,
+            Self::NewTask
+                | Self::NewSubtask { .. }
+                | Self::EditTask { .. }
+                | Self::NewDecision { .. }
+        )
+    }
+
+    /// Composers where Tab cycles the P0..P3 priority.
+    pub fn has_priority(&self) -> bool {
+        matches!(
+            self,
+            Self::NewTask | Self::NewSubtask { .. } | Self::EditTask { .. }
+        )
+    }
+
+    /// Composers that apply locally and never send anything.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::BoardFilter)
     }
 
     /// Messages and answers may span lines (Alt+Enter / Ctrl+J, pastes); titles, names and
@@ -562,8 +626,189 @@ impl ComposerKind {
             Self::PauseProject => "Optional pause reason...",
             Self::NewThread { .. } => "Thread title...",
             Self::NewRoom => "Room name (e.g. Release Planning)...",
+            Self::NewSubtask { .. } => "Subtask title (Tab cycles P0..P3)...",
+            Self::EditTask { .. } => "Task title...",
+            Self::CancelTask { .. } => "Why cancel it (e.g. duplicate of #12)...",
+            Self::RetireQuestion { .. } => "Why retire it (e.g. no longer relevant)...",
+            Self::BoardFilter => "e.g. stalled @claude p1 login  (empty clears)",
+            Self::NewDecision { .. } => "Decision title...",
         }
     }
+}
+
+/// The second field of the task / decision composers (#162). `↓` from the title moves into
+/// the body, `↑` from its first line moves back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerForm {
+    pub body: TextInput,
+    pub body_focused: bool,
+    /// Where a new task goes, an index into [`TuiApp::task_targets`] (`0`: nowhere); Ctrl+T
+    /// cycles it.
+    pub target: usize,
+}
+
+/// An epic or milestone a new task can be filed under (#162).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskTarget {
+    pub label: String,
+    pub epic_id: Option<String>,
+    pub milestone_id: Option<String>,
+}
+
+/// What a confirm prompt says (#162).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmPrompt {
+    pub title: String,
+    pub lines: Vec<String>,
+    /// What Enter / `y` does, e.g. "archive".
+    pub confirm_label: String,
+}
+
+/// A row of the approvals overlay (`V`, #162).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalRow {
+    /// `approval.requested` gate: a human signs off on an entity (web "Human Approval Gate").
+    Gate {
+        item_id: String,
+        entity_kind: EntityKind,
+        entity_id: String,
+        label: String,
+        title: String,
+    },
+    /// An agent paused on a tool permission prompt; it is answered in the agent's terminal.
+    Agent {
+        handle: String,
+        summary: String,
+        since_ms: Option<i64>,
+        task_id: Option<String>,
+        /// The owner's `agent.awaiting_approval` alert, which `d` dismisses.
+        alert_item_id: Option<String>,
+    },
+}
+
+/// Sort order of the Board's In Progress / Pending groups (`o` cycles, #162).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoardSort {
+    #[default]
+    Priority,
+    Updated,
+    Number,
+}
+
+impl BoardSort {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Priority => Self::Updated,
+            Self::Updated => Self::Number,
+            Self::Number => Self::Priority,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Priority => "priority",
+            Self::Updated => "updated",
+            Self::Number => "number",
+        }
+    }
+}
+
+/// Local Board filter (`f`, #162). Words are ANDed: a status (`stalled`, `review`,
+/// `status:done`...), `@assignee` (handle substring), `p0`..`p3`, or text matched against the
+/// task's code and title.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoardFilter {
+    pub raw: String,
+    pub statuses: Vec<TaskStatus>,
+    pub assignee: Option<String>,
+    pub priority: Option<u8>,
+    pub words: Vec<String>,
+}
+
+impl BoardFilter {
+    /// `None` for an empty query (no filter).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = collapse_whitespace(raw);
+        if raw.is_empty() {
+            return None;
+        }
+        let mut f = Self {
+            raw: raw.clone(),
+            ..Self::default()
+        };
+        for word in raw.split(' ') {
+            let lower = word.to_lowercase();
+            let status_word = lower
+                .strip_prefix("status:")
+                .or_else(|| lower.strip_prefix("s:"))
+                .unwrap_or(&lower);
+            if let Some(status) = parse_status_word(status_word) {
+                f.statuses.push(status);
+            } else if let Some(handle) = lower.strip_prefix('@').filter(|h| !h.is_empty()) {
+                f.assignee = Some(handle.to_string());
+            } else if let Some(p) = lower
+                .strip_prefix('p')
+                .and_then(|n| n.parse::<u8>().ok())
+                .filter(|p| *p <= 3)
+            {
+                f.priority = Some(p);
+            } else {
+                f.words.push(lower);
+            }
+        }
+        Some(f)
+    }
+
+    pub fn matches(&self, snap: &TuiSnapshot, t: &Task) -> bool {
+        if !self.statuses.is_empty() && !self.statuses.contains(&t.status) {
+            return false;
+        }
+        if self.priority.is_some_and(|p| p != t.priority) {
+            return false;
+        }
+        if let Some(want) = &self.assignee {
+            let assignee = t
+                .assignee_principal_id
+                .as_ref()
+                .map(|p| snap.resolve_handle(&p.0).to_lowercase());
+            if !assignee.is_some_and(|h| h.contains(want.as_str())) {
+                return false;
+            }
+        }
+        let haystack = format!("#{} {}", t.code, t.title).to_lowercase();
+        self.words.iter().all(|w| haystack.contains(w.as_str()))
+    }
+}
+
+fn parse_status_word(word: &str) -> Option<TaskStatus> {
+    Some(match word {
+        "defined" | "todo" | "pending" => TaskStatus::Defined,
+        "in_progress" | "progress" | "active" | "started" => TaskStatus::InProgress,
+        "in_review" | "review" => TaskStatus::InReview,
+        "stalled" | "blocked" => TaskStatus::Stalled,
+        "done" => TaskStatus::Done,
+        "cancelled" | "canceled" => TaskStatus::Cancelled,
+        "failed" => TaskStatus::Failed,
+        _ => return None,
+    })
+}
+
+/// A question's pick history (`GET /questions/{id}/picks`) as of `version` (#162).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickHistory {
+    pub question_id: String,
+    pub version: i64,
+    /// `None` while loading.
+    pub entries: Option<Vec<PickHistoryEntry>>,
+}
+
+/// The text field Ctrl+G hands to `$VISUAL` / `$EDITOR` (#162).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorTarget {
+    /// A docked reply box draft (`InlineReplyTarget::key`).
+    Reply { draft_key: String },
+    /// The open composer's focused field.
+    Composer,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -590,6 +835,19 @@ pub enum OverlayState {
         pending: Option<ActionId>,
         /// One-line reason the last send failed; the typed text is kept (#158).
         error: Option<String>,
+        /// Body and task target of the task / decision composers (#162).
+        form: Option<ComposerForm>,
+    },
+    /// Yes / no before an irreversible action (#162): Enter or `y` sends `action`, Esc or `n`
+    /// goes back to `back` (the composer that collected its text, or the picker it came from).
+    Confirm {
+        prompt: ConfirmPrompt,
+        action: Box<TuiAction>,
+        back: Option<Box<OverlayState>>,
+    },
+    /// Pending approval gates and agents waiting on a permission prompt (`V`, #162).
+    Approvals {
+        selected: usize,
     },
     /// Explicit confirmation modal before accepting a question's recommended pick (#163).
     /// Only `Enter` confirms (never `y`), preventing double-tap / key-repeat cascades.
@@ -611,6 +869,7 @@ pub enum OverlayState {
 impl OverlayState {
     /// A fresh, empty composer modal.
     pub fn composer(kind: ComposerKind, priority: u8, hint: impl Into<String>) -> Self {
+        let form = kind.has_body().then(ComposerForm::default);
         Self::Composer {
             kind,
             input: TextInput::default(),
@@ -618,6 +877,44 @@ impl OverlayState {
             hint: hint.into(),
             pending: None,
             error: None,
+            form,
+        }
+    }
+
+    /// A composer opened with `title` and `body` already typed (task edit, #162).
+    pub fn composer_with(
+        kind: ComposerKind,
+        priority: u8,
+        hint: impl Into<String>,
+        title: &str,
+        body: &str,
+    ) -> Self {
+        let mut overlay = Self::composer(kind, priority, hint);
+        if let Self::Composer { input, form, .. } = &mut overlay {
+            *input = TextInput::new(title);
+            if let Some(form) = form {
+                form.body = TextInput::new(body);
+            }
+        }
+        overlay
+    }
+
+    /// A confirm prompt for `action` (#162).
+    pub fn confirm(
+        title: impl Into<String>,
+        lines: Vec<String>,
+        confirm_label: impl Into<String>,
+        action: TuiAction,
+        back: Option<OverlayState>,
+    ) -> Self {
+        Self::Confirm {
+            prompt: ConfirmPrompt {
+                title: title.into(),
+                lines,
+                confirm_label: confirm_label.into(),
+            },
+            action: Box::new(action),
+            back: back.map(Box::new),
         }
     }
 }
@@ -897,6 +1194,14 @@ pub struct TuiApp {
     pub mouse_capture: bool,
     /// Text `Y` copied, written to the terminal as OSC 52 by the event loop (#161).
     pub clipboard: Option<String>,
+    /// Local Board filter (`f`) and sort (`o`) (#162).
+    pub board_filter: Option<BoardFilter>,
+    pub board_sort: BoardSort,
+    /// Pick history of the selected question (#162).
+    pub pick_history: Option<PickHistory>,
+    /// Field Ctrl+G asked to edit in `$VISUAL` / `$EDITOR`; the event loop runs the editor
+    /// (#162).
+    pub editor_request: Option<EditorTarget>,
     pub now_ms_override: Option<i64>,
     pub should_quit: bool,
 }
@@ -953,6 +1258,10 @@ impl TuiApp {
             chat_bottom_msg: None,
             mouse_capture: true,
             clipboard: None,
+            board_filter: None,
+            board_sort: BoardSort::Priority,
+            pick_history: None,
+            editor_request: None,
             now_ms_override: None,
             should_quit: false,
         }
@@ -1289,9 +1598,15 @@ impl TuiApp {
     /// Flip show-all (`A`) keeping every list on the item it had selected: revealing done
     /// tasks can insert rows above the selection (#172).
     pub fn toggle_show_all(&mut self) {
+        self.change_lists(|app| app.show_all = !app.show_all);
+    }
+
+    /// Apply `change` to what the lists show (show-all, the Board filter or sort) keeping every
+    /// list on the item it had selected (#172, #162).
+    pub fn change_lists(&mut self, change: impl FnOnce(&mut Self)) {
         let before = self.selected_item_key();
         let ids = self.selected_ids(&SelectableList::ALL);
-        self.show_all = !self.show_all;
+        change(self);
         self.reselect_by_id(&ids);
         self.clamp_all_selections();
         self.reset_scroll_if_selection_changed(before.as_deref());
@@ -1448,18 +1763,33 @@ impl TuiApp {
         let Some(ref snap) = self.snapshot else {
             return Vec::new();
         };
+        let filter = self.board_filter.as_ref();
+        let shown = |t: &Task| {
+            t.deleted_at_ms.is_none()
+                && (self.show_all || !matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled))
+                && filter.is_none_or(|f| f.matches(snap, t))
+        };
+        // Filtered (#162), a matching subtask whose parent doesn't match is listed on its own.
+        let shown_ids: HashSet<&str> = if filter.is_some() {
+            snap.tasks
+                .iter()
+                .filter(|t| shown(t))
+                .map(|t| t.id.0.as_str())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut by_parent: HashMap<Option<&str>, Vec<(usize, &Task)>> = HashMap::new();
         for (idx, t) in snap.tasks.iter().enumerate() {
-            if t.deleted_at_ms.is_some() {
+            if !shown(t) {
                 continue;
             }
-            if !self.show_all && matches!(t.status, TaskStatus::Done | TaskStatus::Cancelled) {
-                continue;
-            }
-            by_parent
-                .entry(t.parent_task_id.as_ref().map(|p| p.0.as_str()))
-                .or_default()
-                .push((idx, t));
+            let parent = t
+                .parent_task_id
+                .as_ref()
+                .map(|p| p.0.as_str())
+                .filter(|p| filter.is_none() || shown_ids.contains(p));
+            by_parent.entry(parent).or_default().push((idx, t));
         }
 
         let top_level = by_parent.remove(&None).unwrap_or_default();
@@ -1487,11 +1817,21 @@ impl TuiApp {
             }
         }
 
+        let sort = self.board_sort;
         let sort_group = |v: &mut Vec<(usize, &Task)>| {
-            v.sort_by(|(_, a), (_, b)| {
-                a.priority
+            v.sort_by(|(_, a), (_, b)| match sort {
+                BoardSort::Priority => a
+                    .priority
                     .cmp(&b.priority)
-                    .then_with(|| a.task_num.cmp(&b.task_num))
+                    .then_with(|| a.task_num.cmp(&b.task_num)),
+                BoardSort::Updated => b
+                    .updated_at_ms
+                    .cmp(&a.updated_at_ms)
+                    .then_with(|| a.task_num.cmp(&b.task_num)),
+                BoardSort::Number => a
+                    .task_num
+                    .cmp(&b.task_num)
+                    .then_with(|| a.sub_num.cmp(&b.sub_num)),
             });
         };
         sort_group(&mut in_progress);
@@ -1535,6 +1875,119 @@ impl TuiApp {
             push_section(&mut rows, "DONE / CANCELLED", completed, &by_parent);
         }
         rows
+    }
+
+    /// Epics, then milestones, a new task can be filed under; the first entry is "none"
+    /// (#162). Closed ones are left out.
+    pub fn task_targets(&self) -> Vec<TaskTarget> {
+        let mut out = vec![TaskTarget {
+            label: "none".into(),
+            epic_id: None,
+            milestone_id: None,
+        }];
+        let Some(snap) = self.snapshot.as_ref() else {
+            return out;
+        };
+        out.extend(
+            snap.epics
+                .iter()
+                .filter(|e| e.closed_at_ms.is_none())
+                .map(|e| TaskTarget {
+                    label: format!("E{} {}", e.num, e.title),
+                    epic_id: Some(e.id.0.clone()),
+                    milestone_id: None,
+                }),
+        );
+        out.extend(
+            snap.milestones
+                .iter()
+                .filter(|m| m.closed_at_ms.is_none())
+                .map(|m| TaskTarget {
+                    label: format!("MS{} {}", m.num, m.title),
+                    epic_id: None,
+                    milestone_id: Some(m.id.0.clone()),
+                }),
+        );
+        out
+    }
+
+    /// Pending approval gates, then agents waiting on a permission prompt (#162).
+    pub fn approval_rows(&self) -> Vec<ApprovalRow> {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        let items = || {
+            snap.inbox
+                .blocking
+                .iter()
+                .chain(&snap.inbox.ready_fyi)
+                .chain(&snap.inbox.background)
+        };
+        let text = |item: &InboxItem, key: &str| {
+            item.payload
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+        };
+        let mut rows: Vec<ApprovalRow> = items()
+            .filter(|i| i.kind == "approval.requested" && i.acked_at_ms.is_none())
+            .filter_map(|i| {
+                let entity_kind = i.entity_kind?;
+                let entity_id = i.entity_id.clone()?;
+                let label = text(i, "code")
+                    .map(|c| format!("#{}", c.trim_start_matches('#')))
+                    .unwrap_or_else(|| entity_id.clone());
+                Some(ApprovalRow::Gate {
+                    item_id: i.id.clone(),
+                    entity_kind,
+                    entity_id,
+                    label,
+                    title: text(i, "title").unwrap_or_else(|| "Human sign-off required".into()),
+                })
+            })
+            .collect();
+        for a in &snap.agents {
+            let Some(tel) = a
+                .telemetry
+                .as_ref()
+                .filter(|t| t.presence_state == PresenceState::AwaitingApproval)
+            else {
+                continue;
+            };
+            let alert = items().find(|i| {
+                i.kind == "agent.awaiting_approval"
+                    && i.acked_at_ms.is_none()
+                    && i.payload.get("agent_principal_id").and_then(|v| v.as_str())
+                        == Some(a.agent.principal_id.0.as_str())
+            });
+            rows.push(ApprovalRow::Agent {
+                handle: a.agent.handle.clone(),
+                summary: tel
+                    .approval_summary
+                    .clone()
+                    .unwrap_or_else(|| "Waiting for a tool permission approval".into()),
+                since_ms: tel.approval_since_ms,
+                task_id: tel.current_task_id.as_ref().map(|t| t.0.clone()),
+                alert_item_id: alert.map(|i| i.id.clone()),
+            });
+        }
+        rows
+    }
+
+    /// Whether this TUI's principal is subscribed (not muted, not absent) to the loaded thread,
+    /// as the web decides it for its mute toggle (#162). `None` until that thread is loaded.
+    pub fn subscribed_to_open_thread(&self) -> Option<bool> {
+        let thread = self.selected_thread()?;
+        if self.active_thread_id.as_deref() != Some(thread.id.0.as_str()) {
+            return None;
+        }
+        let me = self.snapshot.as_ref()?.me_principal_id.as_deref()?;
+        Some(
+            self.active_thread_subs
+                .iter()
+                .any(|sub| sub.principal_id.0 == me && sub.state == SubscriptionState::Subscribed),
+        )
     }
 
     pub fn board_selectable_indices(&self) -> Vec<usize> {
