@@ -15,11 +15,14 @@
 //! click cannot discard typed text or cancel an in-flight browser approval.
 
 use super::state::{ClickTarget, ComposerKind, OverlayState, QuickJumpEntry, TuiApp};
+use super::theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+};
 
 /// Render the active overlay (if any) above the current view.
 pub fn render_overlays(frame: &mut Frame<'_>, app: &mut TuiApp) {
@@ -95,8 +98,7 @@ pub fn popup_rect(area: Rect, width: u16, height: u16) -> Rect {
 fn dim_backdrop(frame: &mut Frame<'_>, area: Rect) {
     frame.buffer_mut().set_style(
         area,
-        Style::default()
-            .fg(Color::DarkGray)
+        theme::muted()
             .bg(Color::Reset)
             .remove_modifier(Modifier::BOLD),
     );
@@ -136,17 +138,7 @@ fn register_backdrop(app: &mut TuiApp, area: Rect, popup: Rect) {
 }
 
 fn modal_block(title: String, color: Color) -> Block<'static> {
-    Block::default()
-        .title(Span::styled(
-            title,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(color))
-}
-
-fn dim() -> Style {
-    Style::default().fg(Color::DarkGray)
+    theme::callout(title, color)
 }
 
 fn key_span(key: &str) -> Span<'static> {
@@ -162,13 +154,10 @@ fn footer_line(items: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
     for (i, (k, label)) in items.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled(" · ", dim()));
+            spans.push(Span::styled(" · ", theme::muted()));
         }
         spans.push(key_span(k));
-        spans.push(Span::styled(
-            format!(" {label}"),
-            Style::default().fg(Color::Gray),
-        ));
+        spans.push(Span::styled(format!(" {label}"), theme::secondary()));
     }
     Line::from(spans)
 }
@@ -212,20 +201,9 @@ fn quick_jump_row(entry: &QuickJumpEntry, width: usize) -> Line<'static> {
     let label = truncate(&entry.label, label_w);
     let detail_w = label_w.saturating_sub(label.chars().count() + 2);
     let mut spans = vec![
-        Span::styled(
-            pill,
-            Style::default()
-                .fg(Color::Black)
-                .bg(kind_pill_color(&entry.kind))
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(pill, theme::badge(kind_pill_color(&entry.kind))),
         Span::raw(" "),
-        Span::styled(
-            label,
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(label, theme::text().add_modifier(Modifier::BOLD)),
     ];
     let detail = entry
         .detail
@@ -235,7 +213,7 @@ fn quick_jump_row(entry: &QuickJumpEntry, width: usize) -> Line<'static> {
     if !detail.is_empty() && detail_w > 3 {
         spans.push(Span::styled(
             format!("  {}", truncate(&detail, detail_w)),
-            dim(),
+            theme::muted(),
         ));
     }
     Line::from(spans)
@@ -257,7 +235,7 @@ fn render_quick_jump(
     let status = if loading {
         Span::styled(" searching… ", Style::default().fg(Color::Yellow))
     } else {
-        Span::styled(format!(" {} results ", results.len()), dim())
+        Span::styled(format!(" {} results ", results.len()), theme::muted())
     };
     let block = modal_block(" Quick Jump ".into(), Color::Cyan)
         .title(Line::from(status).alignment(Alignment::Right))
@@ -283,20 +261,21 @@ fn render_quick_jump(
         input.push(Span::styled("▏", Style::default().fg(Color::Yellow)));
         input.push(Span::styled(
             "Search tasks, Q#, D#, messages, projects, views…",
-            dim(),
+            theme::muted(),
         ));
     } else {
         input.push(Span::styled(
             query.to_string(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            theme::text().add_modifier(Modifier::BOLD),
         ));
         input.push(Span::styled("▏", Style::default().fg(Color::Yellow)));
     }
     frame.render_widget(Paragraph::new(Line::from(input)), row(inner, 0));
     frame.render_widget(
-        Paragraph::new(Span::styled("─".repeat(inner.width as usize), dim())),
+        Paragraph::new(Span::styled(
+            "─".repeat(inner.width as usize),
+            theme::muted(),
+        )),
         row(inner, 1),
     );
 
@@ -309,7 +288,7 @@ fn render_quick_jump(
         } else {
             format!("  No matches for \"{}\".", query.trim())
         };
-        frame.render_widget(Paragraph::new(Span::styled(msg, dim())), list_area);
+        frame.render_widget(Paragraph::new(Span::styled(msg, theme::muted())), list_area);
         return;
     }
     let width = list_area.width.saturating_sub(2) as usize;
@@ -321,7 +300,7 @@ fn render_quick_jump(
     state.select(Some(selected.min(results.len() - 1)));
     frame.render_stateful_widget(
         List::new(items)
-            .highlight_style(Style::default().bg(Color::DarkGray))
+            .highlight_style(theme::selection(true))
             .highlight_symbol("▸ "),
         list_area,
         &mut state,
@@ -432,7 +411,7 @@ fn help_lines(sections: &[HelpSection], key_w: usize) -> Vec<Line<'static>> {
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled((*desc).to_string(), Style::default().fg(Color::Gray)),
+                Span::styled((*desc).to_string(), theme::secondary()),
             ]));
         }
     }
@@ -506,10 +485,10 @@ fn render_server_switcher(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, s
     if app.servers.is_empty() {
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(Span::styled("  No servers configured.", dim())),
+                Line::from(Span::styled("  No servers configured.", theme::muted())),
                 Line::from(Span::styled(
                     "  Run `estado login [server-url]` to connect this machine.",
-                    dim(),
+                    theme::muted(),
                 )),
             ]),
             inner,
@@ -525,33 +504,35 @@ fn render_server_switcher(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect, s
         .map(|(i, s)| {
             let is_sel = i == selected;
             let base = if is_sel {
-                Style::default().bg(Color::DarkGray).fg(Color::White)
+                theme::selection(true)
             } else {
-                Style::default().fg(Color::White)
+                theme::text()
             };
+            // On the selection bar every span keeps the bar colours (no cyan-on-cyan).
+            let tint = |c: Color| if is_sel { base } else { base.fg(c) };
             let mut spans = vec![
-                Span::styled(if is_sel { "▸ " } else { "  " }, base.fg(Color::Cyan)),
-                Span::styled(if i == active { "● " } else { "  " }, base.fg(Color::Green)),
+                Span::styled(if is_sel { "▸ " } else { "  " }, tint(Color::Cyan)),
+                Span::styled(if i == active { "● " } else { "  " }, tint(Color::Green)),
                 Span::styled(
                     format!("{:<14}", truncate(&s.name, 14)),
                     base.add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!(" {:<36}", truncate(&s.server_url, 36)),
-                    base.fg(Color::Gray),
+                    tint(theme::palette().text),
                 ),
                 Span::styled(
                     format!(" @{}", s.owner_handle.trim_start_matches('@')),
-                    base.fg(Color::Cyan),
+                    tint(Color::Cyan),
                 ),
             ];
             if s.is_default {
-                spans.push(Span::styled(" ★ default", base.fg(Color::Yellow)));
+                spans.push(Span::styled(" ★ default", tint(Color::Yellow)));
             }
             if let Some(h) = &s.human_handle {
                 spans.push(Span::styled(
                     format!("  👤 @{h} (RAM)"),
-                    base.fg(Color::Green).add_modifier(Modifier::BOLD),
+                    tint(Color::Green).add_modifier(Modifier::BOLD),
                 ));
             }
             Line::from(spans)
@@ -631,9 +612,7 @@ fn render_composer(
     if let ComposerKind::AnswerQuestion { title, .. } = kind {
         ctx.push(Line::from(Span::styled(
             title.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            theme::text().add_modifier(Modifier::BOLD),
         )));
     }
     if !hint.trim().is_empty() && !matches!(kind, ComposerKind::NewTask) {
@@ -652,20 +631,12 @@ fn render_composer(
 
     // Priority chips for New Task
     if matches!(kind, ComposerKind::NewTask) && y + 3 < inner.height {
-        let mut spans = vec![Span::styled("Priority ", Style::default().fg(Color::Gray))];
+        let mut spans = vec![Span::styled("Priority ", theme::secondary())];
         for p in 0..4u8 {
             let style = if p == priority {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(match p {
-                        0 => Color::Red,
-                        1 => Color::Yellow,
-                        2 => Color::White,
-                        _ => Color::Gray,
-                    })
-                    .add_modifier(Modifier::BOLD)
+                theme::priority_chip(p)
             } else {
-                dim()
+                theme::muted()
             };
             spans.push(Span::styled(format!(" P{p} "), style));
             spans.push(Span::raw(" "));
@@ -684,23 +655,21 @@ fn render_composer(
         box_h.min(inner.height - y),
     );
     let input_block = Block::default()
-        .title(Span::styled(
-            composer_input_label(kind),
-            Style::default().fg(Color::Gray),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Gray));
+        .title(Span::styled(composer_input_label(kind), theme::secondary()))
+        .borders(Borders::TOP)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::muted());
     let input_inner = input_block.inner(box_area);
     frame.render_widget(input_block, box_area);
 
     let text = if input.is_empty() {
         Line::from(vec![
             Span::styled("▏", Style::default().fg(Color::Yellow)),
-            Span::styled(kind.placeholder().to_string(), dim()),
+            Span::styled(kind.placeholder().to_string(), theme::muted()),
         ])
     } else {
         Line::from(vec![
-            Span::styled(input.to_string(), Style::default().fg(Color::White)),
+            Span::styled(input.to_string(), theme::text()),
             Span::styled("▏", Style::default().fg(Color::Yellow)),
         ])
     };
@@ -769,14 +738,12 @@ fn render_confirm_accept_pick(
             ),
             Span::styled(
                 title.to_string(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+                theme::text().add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(""),
         Line::from(vec![
-            Span::styled("Pick: ", dim()),
+            Span::styled("Pick: ", theme::muted()),
             Span::styled(
                 pick.to_string(),
                 Style::default()
@@ -788,7 +755,7 @@ fn render_confirm_accept_pick(
         Line::from(""),
         Line::from(Span::styled(
             "Press Enter to record this answer (only this single question is answered).",
-            dim(),
+            theme::muted(),
         )),
     ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -820,18 +787,16 @@ fn render_step_up(
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("Action  ", Style::default().fg(Color::Gray)),
+            Span::styled("Action  ", theme::secondary()),
             Span::styled(
                 action_hint.to_string(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+                theme::text().add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(""),
         Line::from(Span::styled(
             "1. Open this URL in your browser (it may have opened already):",
-            Style::default().fg(Color::Gray),
+            theme::secondary(),
         )),
         Line::from(Span::styled(
             format!("   {verification_uri}"),
@@ -842,17 +807,11 @@ fn render_step_up(
         Line::from(""),
         Line::from(Span::styled(
             "2. Check that the browser shows this code, then approve:",
-            Style::default().fg(Color::Gray),
+            theme::secondary(),
         )),
         Line::from(vec![
             Span::raw("   "),
-            Span::styled(
-                format!("  {user_code}  "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(format!("  {user_code}  "), theme::badge(Color::Yellow)),
         ]),
         Line::from(""),
     ];
@@ -869,7 +828,7 @@ fn render_step_up(
             )));
             lines.push(Line::from(Span::styled(
                 "Press Esc to close, then L to try again.",
-                dim(),
+                theme::muted(),
             )));
         }
         None => lines.push(Line::from(Span::styled(
@@ -881,7 +840,7 @@ fn render_step_up(
     lines.push(Line::from(Span::styled(
         "The resulting est_u_ token lives only in this process's memory: it is never \
          written to disk and is discarded when you quit.",
-        dim(),
+        theme::muted(),
     )));
     frame.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: false }),

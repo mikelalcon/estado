@@ -22,6 +22,7 @@ use super::state::{
     TuiSnapshot, collapse_whitespace, format_duration_ms, format_event_summary,
     format_relative_time, is_mention_item,
 };
+use super::{charts, theme};
 use estado_core::domain::{
     Decision, DecisionStatus, EventEnvelope, Message, Question, QuestionState, SubscriptionState,
     Task, TaskStatus, TestStatus, Thread, ThreadStatus,
@@ -33,7 +34,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
 use std::collections::HashMap;
 
 const SIDEBAR_WIDTH: u16 = 28;
@@ -64,7 +65,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp) {
     let area = frame.area();
     if area.width < 24 || area.height < 6 {
         frame.render_widget(
-            Paragraph::new("estado tui: enlarge terminal").style(dim()),
+            Paragraph::new("estado tui: enlarge terminal").style(theme::muted()),
             area,
         );
         return;
@@ -208,13 +209,7 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     let mut left = vec![
         seg_click(
-            Span::styled(
-                format!(" ⇄ {server_name} "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Blue)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(format!(" ⇄ {server_name} "), theme::badge(Color::Blue)),
             ClickTarget::OpenServerSwitcher,
         ),
         seg(Span::raw(" ")),
@@ -227,13 +222,7 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         seg(Span::raw(" ")),
     ];
     if paused {
-        left.push(seg(Span::styled(
-            " PAUSED ",
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
-                .add_modifier(Modifier::BOLD),
-        )));
+        left.push(seg(Span::styled(" PAUSED ", theme::danger_badge())));
         left.push(seg(Span::raw(" ")));
     }
     left.push(seg(Span::styled(
@@ -242,17 +231,14 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     )));
     left.push(seg(Span::styled(
         format!("  › {}", app.active_view.label()),
-        Style::default().fg(Color::Gray),
+        theme::secondary(),
     )));
 
     let mut right = Vec::new();
     match app.active_human_handle() {
         Some(h) => right.push(seg(Span::styled(
             format!(" 👤 @{h} "),
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+            theme::badge(Color::Green),
         ))),
         None => right.push(seg_click(
             Span::styled(" [L] Human Login ", Style::default().fg(Color::Yellow)),
@@ -261,12 +247,12 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     }
     right.push(seg(Span::raw(" ")));
     right.push(seg_click(
-        Span::styled(" [Ctrl+K] Jump ", key_style()),
+        Span::styled(" [Ctrl+K] Jump ", theme::key()),
         ClickTarget::OpenQuickJump,
     ));
     right.push(seg(Span::raw(" ")));
     right.push(seg_click(
-        Span::styled(" [?] Help ", key_style()),
+        Span::styled(" [?] Help ", theme::key()),
         ClickTarget::OpenHelp,
     ));
 
@@ -291,10 +277,7 @@ fn banner_line(app: &TuiApp) -> Option<Line<'static>> {
     if let Some(err) = &app.last_error {
         return Some(Line::from(Span::styled(
             format!(" ⚠ {} ", collapse_whitespace(err)),
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
-                .add_modifier(Modifier::BOLD),
+            theme::danger_badge(),
         )));
     }
     if let Some((msg, ts)) = &app.status_banner
@@ -302,10 +285,7 @@ fn banner_line(app: &TuiApp) -> Option<Line<'static>> {
     {
         return Some(Line::from(Span::styled(
             format!(" ✓ {} ", collapse_whitespace(msg)),
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+            theme::badge(Color::Green),
         )));
     }
     if let Some(snap) = &app.snapshot
@@ -322,10 +302,7 @@ fn banner_line(app: &TuiApp) -> Option<Line<'static>> {
                 " ⏸ Project paused: {} (P to unpause) ",
                 collapse_whitespace(reason)
             ),
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            theme::badge(Color::Yellow),
         )));
     }
     None
@@ -417,13 +394,10 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     let mut spans = vec![Span::raw(" ")];
     for (i, (key, label)) in footer_hints(app).into_iter().enumerate() {
         if i > 0 {
-            spans.push(Span::styled("  ", dim()));
+            spans.push(Span::styled("  ", theme::muted()));
         }
-        spans.push(Span::styled(key, key_style()));
-        spans.push(Span::styled(
-            format!(" {label}"),
-            Style::default().fg(Color::Gray),
-        ));
+        spans.push(Span::styled(key, theme::key()));
+        spans.push(Span::styled(format!(" {label}"), theme::secondary()));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -441,17 +415,17 @@ fn render_loading(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     if let Some(srv) = app.active_server() {
         lines.push(Line::from(Span::styled(
             format!("  server: {} ({})", srv.name, srv.server_url),
-            dim(),
+            theme::muted(),
         )));
     }
     if app.projects.is_empty() {
         lines.push(Line::from(Span::styled(
             "  Waiting for project list… (S switches server, q quits)",
-            dim(),
+            theme::muted(),
         )));
     }
     frame.render_widget(
-        Paragraph::new(lines).block(panel_block(" Loading ".to_string(), false)),
+        Paragraph::new(lines).block(theme::panel(" Loading ".to_string(), false)),
         area,
     );
 }
@@ -461,16 +435,18 @@ fn render_loading(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+    // Same focus treatment as the main panes: accent divider + heading-coloured title (#157).
+    let focused = app.focus == FocusZone::SidebarProjects;
     let block = Block::default()
         .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border(focused));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height < 3 || inner.width < 8 {
         return;
     }
     let w = inner.width as usize;
-    let focused = app.focus == FocusZone::SidebarProjects;
 
     // Fixed blocks: server row (1) + spacer (1) + views header (1) + 7 views + footer (1).
     let views_h: u16 = 1 + ActiveView::ALL.len() as u16;
@@ -504,13 +480,10 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .saturating_sub(views_h)
         .saturating_sub(if compact { 1 } else { 2 });
     if projects_h >= 2 {
-        let header = Line::from(vec![
-            Span::styled(
-                format!(" PROJECTS ({})", app.projects.len()),
-                section_style(focused),
-            ),
-            Span::styled(if focused { "  ‹focus›" } else { "" }, dim()),
-        ]);
+        let header = Line::from(vec![Span::styled(
+            format!(" PROJECTS ({})", app.projects.len()),
+            section_style(focused),
+        )]);
         frame.render_widget(Paragraph::new(header), row_rect(inner, y));
         y += 1;
         let visible = (projects_h - 1) as usize;
@@ -536,39 +509,35 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::White)
+                    theme::text()
                 };
-                if focused && i == sel {
-                    style = style.bg(Color::DarkGray);
+                let selected = focused && i == sel;
+                let tint = |s: Style| if selected { theme::selection(true) } else { s };
+                if selected {
+                    style = theme::selection(true);
                 }
                 let marker = if is_active { " ● " } else { "   " };
                 let mut spans = vec![
                     Span::styled(
                         marker,
-                        style.fg(if is_active {
-                            Color::Green
+                        tint(if is_active {
+                            theme::fg(theme::palette().success)
                         } else {
-                            Color::DarkGray
+                            theme::muted()
                         }),
                     ),
                     Span::styled(pad_right(&truncate(&p.project.name, name_w), name_w), style),
-                    Span::styled(
-                        format!(" {badge}"),
-                        style.fg(Color::Gray).remove_modifier(Modifier::BOLD),
-                    ),
+                    Span::styled(format!(" {badge}"), tint(theme::muted())),
                 ];
                 if !q_badge.is_empty() {
-                    spans.push(Span::styled(
-                        q_badge,
-                        style.fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                    ));
+                    spans.push(Span::styled(q_badge, tint(theme::bold(Color::Yellow))));
                 }
                 (i, Line::from(spans))
             })
             .collect();
         if rows.is_empty() {
             frame.render_widget(
-                Paragraph::new(Span::styled("   (no projects)", dim())),
+                Paragraph::new(Span::styled("   (no projects)", theme::muted())),
                 row_rect(inner, y),
             );
         }
@@ -586,7 +555,7 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     // Views
     if y < inner.height {
         frame.render_widget(
-            Paragraph::new(Span::styled(" VIEWS", section_style(!focused))),
+            Paragraph::new(Span::styled(" VIEWS", section_style(false))),
             row_rect(inner, y),
         );
         y += 1;
@@ -601,42 +570,21 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         }
         let active = v == app.active_view;
         let base = if active {
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD)
+            theme::active_item()
         } else {
-            Style::default().fg(Color::Gray)
+            theme::secondary()
         };
         let (badge, badge_style) = match v {
-            ActiveView::Inbox if blocking > 0 => (
-                format!(" {blocking} "),
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Red)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            ActiveView::Inbox if mentions > 0 => (
-                format!(" @{mentions} "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::LightCyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            ActiveView::Rooms if unread > 0 => (
-                format!(" {unread} "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::LightBlue)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            ActiveView::Party if awaiting > 0 => (
-                format!(" ! {awaiting} "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            ActiveView::Inbox if blocking > 0 => (format!(" {blocking} "), theme::danger_badge()),
+            ActiveView::Inbox if mentions > 0 => {
+                (format!(" @{mentions} "), theme::badge(Color::LightCyan))
+            }
+            ActiveView::Rooms if unread > 0 => {
+                (format!(" {unread} "), theme::badge(Color::LightBlue))
+            }
+            ActiveView::Party if awaiting > 0 => {
+                (format!(" ! {awaiting} "), theme::badge(Color::Yellow))
+            }
             _ => (String::new(), Style::default()),
         };
         let label = format!(
@@ -660,8 +608,11 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let fy = inner.height - 1;
     if fy >= y {
         let segs = vec![
-            seg_click(Span::styled(" ‹ b hide", dim()), ClickTarget::ToggleSidebar),
-            seg(Span::styled("  [ ] focus", dim())),
+            seg_click(
+                Span::styled(" ‹ b hide", theme::muted()),
+                ClickTarget::ToggleSidebar,
+            ),
+            seg(Span::styled("  [ ] focus", theme::muted())),
         ];
         render_segments(frame, app, row_rect(inner, fy), segs);
     }
@@ -700,14 +651,14 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let scroll = clamp_top_scroll(app, &progress, content);
         frame.render_widget(
             Paragraph::new(progress)
-                .block(panel_block(" Milestones & Epics ".into(), true))
+                .block(theme::panel(" Milestones & Epics ".into(), true))
                 .scroll((scroll, 0)),
             left_area,
         );
         frame.render_widget(
             Paragraph::new(pace)
                 .wrap(Wrap { trim: false })
-                .block(panel_block(" Project & Pace ".into(), false)),
+                .block(theme::panel(" Project & Pace ".into(), false)),
             right,
         );
     } else {
@@ -717,7 +668,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let scroll = clamp_top_scroll(app, &all, content);
         frame.render_widget(
             Paragraph::new(all)
-                .block(panel_block(" Overview ".into(), true))
+                .block(theme::panel(" Overview ".into(), true))
                 .scroll((scroll, 0)),
             left_area,
         );
@@ -754,7 +705,10 @@ fn overview_progress_lines(snap: &TuiSnapshot, width: usize) -> Vec<Line<'static
 
     lines.push(section_line("MILESTONES"));
     if milestones.is_empty() {
-        lines.push(Line::from(Span::styled("  (no milestones yet)", dim())));
+        lines.push(Line::from(Span::styled(
+            "  (no milestones yet)",
+            theme::muted(),
+        )));
     }
     for ms in &milestones {
         let (pct, done, total) = ms_rollups
@@ -781,7 +735,7 @@ fn overview_progress_lines(snap: &TuiSnapshot, width: usize) -> Vec<Line<'static
         if let Some(target) = &ms.target_date {
             lines.push(Line::from(Span::styled(
                 format!("      target {target}"),
-                dim(),
+                theme::muted(),
             )));
         }
         let mut epics: Vec<_> = snap
@@ -833,7 +787,7 @@ struct ProgressRow<'a> {
 /// `code  title……………  ████░░░░  42% 3/7` with fixed columns so bars line up.
 fn progress_row(r: &ProgressRow<'_>, title_w: usize) -> Line<'static> {
     let tw = title_w.saturating_sub(r.indent.chars().count());
-    let mut title_style = Style::default().fg(Color::White);
+    let mut title_style = theme::text();
     if r.bold {
         title_style = title_style.add_modifier(Modifier::BOLD);
     }
@@ -849,11 +803,12 @@ fn progress_row(r: &ProgressRow<'_>, title_w: usize) -> Line<'static> {
     spans.extend(progress_spans(r.pct, BAR_WIDTH, r.color));
     spans.push(Span::styled(
         format!(" {:>3}%", r.pct),
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
+        theme::text().add_modifier(Modifier::BOLD),
     ));
-    spans.push(Span::styled(format!(" {}/{}", r.done, r.total), dim()));
+    spans.push(Span::styled(
+        format!(" {}/{}", r.done, r.total),
+        theme::muted(),
+    ));
     Line::from(spans)
 }
 
@@ -918,16 +873,16 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" ({})", p.slug), dim()),
+            Span::styled(format!(" ({})", p.slug), theme::muted()),
         ]),
     ];
     if !p.description.trim().is_empty() {
         lines.push(Line::from(format!("  {}", p.description.trim())));
     }
     lines.push(Line::from(vec![
-        Span::styled("  code ", dim()),
+        Span::styled("  code ", theme::muted()),
         Span::raw(p.code_mode.as_str()),
-        Span::styled(" · trust ", dim()),
+        Span::styled(" · trust ", theme::muted()),
         Span::raw(p.inbound_trust_policy.as_str()),
     ]));
     if p.paused {
@@ -947,20 +902,18 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
     lines.push(section_line("PACE"));
     let eta = match &m.eta_summary {
         Some(band) => eta_spans(band, snap),
-        None => vec![Span::styled("calculating…", dim())],
+        None => vec![Span::styled("calculating…", theme::muted())],
     };
-    let mut eta_line = vec![Span::styled("  ETA   ", dim())];
+    let mut eta_line = vec![Span::styled("  ETA   ", theme::muted())];
     eta_line.extend(eta);
     lines.push(Line::from(eta_line));
 
     if let Some(b) = &m.burnup {
         let mut spans = vec![
-            Span::styled("  Scope ", dim()),
+            Span::styled("  Scope ", theme::muted()),
             Span::styled(
                 format!("{}/{} pts", b.done_weight, b.total_weight),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+                theme::text().add_modifier(Modifier::BOLD),
             ),
         ];
         if b.scope_added_weight != 0 {
@@ -970,6 +923,7 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
             ));
         }
         lines.push(Line::from(spans));
+        lines.extend(burnup_lines(b, 24));
     }
 
     let live: Vec<&Task> = snap
@@ -983,20 +937,20 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
     let pending = count(&|t| t.status == TaskStatus::Defined);
     let done = count(&|t| t.status == TaskStatus::Done);
     lines.push(Line::from(vec![
-        Span::styled("  Tasks ", dim()),
+        Span::styled("  Tasks ", theme::muted()),
         Span::styled(format!("{active} active"), Style::default().fg(Color::Cyan)),
-        Span::styled(" · ", dim()),
+        Span::styled(" · ", theme::muted()),
         Span::styled(
             format!("{stalled} stalled"),
             Style::default().fg(if stalled > 0 {
                 Color::LightRed
             } else {
-                Color::Gray
+                theme::palette().text
             }),
         ),
-        Span::styled(" · ", dim()),
+        Span::styled(" · ", theme::muted()),
         Span::raw(format!("{pending} pending")),
-        Span::styled(" · ", dim()),
+        Span::styled(" · ", theme::muted()),
         Span::styled(format!("{done} done"), Style::default().fg(Color::Green)),
     ]));
     let open_qs: Vec<&Question> = snap
@@ -1006,12 +960,12 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
         .collect();
     let blocking_qs = open_qs.iter().filter(|q| q.is_blocking()).count();
     lines.push(Line::from(vec![
-        Span::styled("  Open Q ", dim()),
+        Span::styled("  Open Q ", theme::muted()),
         Span::styled(
             format!("{}", open_qs.len()),
             Style::default()
                 .fg(if open_qs.is_empty() {
-                    Color::Gray
+                    theme::palette().text
                 } else {
                     Color::Yellow
                 })
@@ -1032,11 +986,14 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
         .filter(|a| effective_presence(a, now_ms) != PresenceState::Offline)
         .count();
     lines.push(Line::from(vec![
-        Span::styled("  Agents ", dim()),
+        Span::styled("  Agents ", theme::muted()),
         Span::raw(format!("{online} online / {} joined", snap.agents.len())),
     ]));
     if snap.metrics.burnup.is_none() && snap.metrics.eta_summary.is_none() {
-        lines.push(Line::from(Span::styled("  (metrics unavailable)", dim())));
+        lines.push(Line::from(Span::styled(
+            "  (metrics unavailable)",
+            theme::muted(),
+        )));
     }
 
     if let Some(nd) = &m.next_deliverable {
@@ -1057,12 +1014,12 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
         if !nd.outcome.trim().is_empty() {
             lines.push(Line::from(Span::styled(
                 format!("  {}", collapse_whitespace(&nd.outcome)),
-                Style::default().fg(Color::Gray),
+                theme::secondary(),
             )));
         }
         lines.push(Line::from(Span::styled(
             format!("  {} task(s) left · {}%", nd.remaining_tasks, nd.pct),
-            dim(),
+            theme::muted(),
         )));
     }
 
@@ -1084,17 +1041,46 @@ fn overview_pace_lines(snap: &TuiSnapshot, now_ms: i64) -> Vec<Line<'static>> {
             && let Some(t) = snap.tasks.iter().find(|t| &t.id == head)
         {
             lines.push(Line::from(vec![
-                Span::styled("  Bottleneck ", dim()),
+                Span::styled("  Bottleneck ", theme::muted()),
                 Span::styled(
                     format!("#{} ", t.code),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(t.title.clone()),
-                Span::styled(format!(" · {}%", t.effective_pct()), dim()),
+                Span::styled(format!(" · {}%", t.effective_pct()), theme::muted()),
             ]));
         }
     }
     lines
+}
+
+/// Braille burn-up chart (`#157`): done work as a filled area under the total-scope line.
+fn burnup_lines(b: &estado_core::metrics::BurnupSeries, width: usize) -> Vec<Line<'static>> {
+    if b.points.len() < 2 {
+        return Vec::new();
+    }
+    let done: Vec<f64> = b.points.iter().map(|p| f64::from(p.done_weight)).collect();
+    let scope: Vec<f64> = b
+        .points
+        .iter()
+        .map(|p| f64::from(p.total_scope_weight))
+        .collect();
+    let max = scope.iter().chain(done.iter()).copied().fold(0.0, f64::max);
+    charts::braille_chart(&done, &scope, max, width, 3)
+        .into_iter()
+        .map(|row| {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(row.into_iter().map(|cell| {
+                let style = if cell.primary {
+                    theme::fg(theme::palette().success)
+                } else {
+                    theme::muted()
+                };
+                Span::styled(cell.ch.to_string(), style)
+            }));
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn eta_spans(band: &EtaBand, snap: &TuiSnapshot) -> Vec<Span<'static>> {
@@ -1110,7 +1096,7 @@ fn eta_spans(band: &EtaBand, snap: &TuiSnapshot) -> Vec<Span<'static>> {
             min_required,
         } => vec![Span::styled(
             format!("calibrating ({samples}/{min_required} samples)"),
-            Style::default().fg(Color::Gray),
+            theme::secondary(),
         )],
         EtaBand::Estimate {
             p50_ms,
@@ -1127,7 +1113,10 @@ fn eta_spans(band: &EtaBand, snap: &TuiSnapshot) -> Vec<Span<'static>> {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" (p50–p85 · {active_workers} worker(s))"), dim()),
+            Span::styled(
+                format!(" (p50–p85 · {active_workers} worker(s))"),
+                theme::muted(),
+            ),
         ],
         EtaBand::Blocked {
             blocking_questions,
@@ -1154,7 +1143,7 @@ fn eta_spans(band: &EtaBand, snap: &TuiSnapshot) -> Vec<Span<'static>> {
                         format_duration_ms(*a),
                         format_duration_ms(*b)
                     ),
-                    dim(),
+                    theme::muted(),
                 ));
             }
             spans
@@ -1204,17 +1193,17 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let filter = if app.show_all { "all" } else { "open" };
     let title = format!(" Board · {open_count} open / {total} [{filter}] ");
     let focused = app.focus == FocusZone::MainList;
-    let block = panel_block(title, focused);
+    let block = theme::panel(title, focused);
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(""),
-                Line::from(Span::styled("  No tasks here.", dim())),
+                Line::from(Span::styled("  No tasks here.", theme::muted())),
                 Line::from(Span::styled(
                     "  Press n to create one, or a to show done/cancelled.",
-                    dim(),
+                    theme::muted(),
                 )),
             ]),
             inner,
@@ -1222,7 +1211,7 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     } else {
         let len = items.len();
         let list = List::new(items)
-            .highlight_style(highlight_style(focused))
+            .highlight_style(theme::selection(focused))
             .highlight_symbol("▸ ");
         frame.render_stateful_widget(list, inner, &mut app.board_state);
         let offset = app.board_state.offset();
@@ -1244,7 +1233,7 @@ fn board_row_line(snap: &TuiSnapshot, row: &BoardRow, now_ms: i64) -> Line<'stat
         BoardRow::SectionHeader { label, count } => {
             let color = match label.as_str() {
                 "IN PROGRESS" => Color::Cyan,
-                "PENDING" => Color::Gray,
+                "PENDING" => theme::palette().text,
                 _ => Color::Green,
             };
             Line::from(vec![
@@ -1252,7 +1241,7 @@ fn board_row_line(snap: &TuiSnapshot, row: &BoardRow, now_ms: i64) -> Line<'stat
                     format!("── {label} "),
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("· {count}"), dim()),
+                Span::styled(format!("· {count}"), theme::muted()),
             ])
         }
         BoardRow::TaskRow {
@@ -1265,42 +1254,37 @@ fn board_row_line(snap: &TuiSnapshot, row: &BoardRow, now_ms: i64) -> Line<'stat
             let (badge, color) = task_status_badge(t.status);
             let mut spans = Vec::new();
             if *is_subtask {
-                spans.push(Span::styled("  └ ", dim()));
+                spans.push(Span::styled("  └ ", theme::muted()));
             }
             spans.push(Span::styled(
                 format!("{:<6}", t.code),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+                theme::text().add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(
                 format!("P{} ", t.priority),
-                Style::default().fg(priority_color(t.priority)),
+                priority_color(t.priority),
             ));
+            spans.push(Span::styled(format!("{badge:<7} "), color));
             spans.push(Span::styled(
-                format!("{badge:<7} "),
-                Style::default().fg(color),
+                format!("{:>3}% ", t.effective_pct()),
+                theme::muted(),
             ));
-            spans.push(Span::styled(format!("{:>3}% ", t.effective_pct()), dim()));
             if let Some(agent) = snap.active_working_agent_for_task(t) {
                 let awaiting = effective_presence(agent, now_ms) == PresenceState::AwaitingApproval;
                 spans.push(Span::styled(
                     format!(" @{} ", short_handle(&agent.agent.handle)),
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(if awaiting {
-                            Color::Yellow
-                        } else {
-                            Color::Green
-                        })
-                        .add_modifier(Modifier::BOLD),
+                    theme::badge(if awaiting {
+                        Color::Yellow
+                    } else {
+                        Color::Green
+                    }),
                 ));
                 spans.push(Span::raw(" "));
             }
             let title_style = if t.status.is_terminal() {
-                dim()
+                theme::muted()
             } else {
-                Style::default().fg(Color::White)
+                theme::text()
             };
             spans.push(Span::styled(t.title.clone(), title_style));
             if let Some(msg) = t
@@ -1310,7 +1294,7 @@ fn board_row_line(snap: &TuiSnapshot, row: &BoardRow, now_ms: i64) -> Line<'stat
                 .filter(|m| !m.is_empty())
                 && !t.status.is_terminal()
             {
-                spans.push(Span::styled(format!(" — {msg}"), dim()));
+                spans.push(Span::styled(format!(" — {msg}"), theme::muted()));
             }
             Line::from(spans)
         }
@@ -1323,9 +1307,9 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         Some(t) => (format!(" #{} Inspector ", t.code), Some(t.id.0.clone())),
         None => (" Inspector ".to_string(), None),
     };
-    let block = panel_block(title, focused).title_bottom(Line::from(Span::styled(
+    let block = theme::panel(title, focused).title_bottom(Line::from(Span::styled(
         " → focus · Tab switch · c chat ",
-        dim(),
+        theme::muted(),
     )));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1351,12 +1335,9 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             _ => format!(" {} ", tab.label()),
         };
         let style = if tab == app.board_inspector_tab {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+            theme::badge(Color::Cyan)
         } else {
-            Style::default().fg(Color::Gray)
+            theme::secondary()
         };
         segs.push(seg_click(
             Span::styled(label, style),
@@ -1372,7 +1353,10 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
     let Some(task) = app.selected_task() else {
         frame.render_widget(
-            Paragraph::new(Span::styled("  Select a task to inspect it.", dim())),
+            Paragraph::new(Span::styled(
+                "  Select a task to inspect it.",
+                theme::muted(),
+            )),
             content,
         );
         return;
@@ -1396,15 +1380,21 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 match &app.active_capsule {
                     Some(cap) => capsule_lines(snap, cap, now_ms),
                     None => vec![
-                        Line::from(Span::styled("  No Context Capsule recorded yet.", dim())),
+                        Line::from(Span::styled(
+                            "  No Context Capsule recorded yet.",
+                            theme::muted(),
+                        )),
                         Line::from(Span::styled(
                             "  Agents add one with `estado checkpoint <code> \"<note>\"`.",
-                            dim(),
+                            theme::muted(),
                         )),
                     ],
                 }
             } else {
-                vec![Line::from(Span::styled("  Loading capsule…", dim()))]
+                vec![Line::from(Span::styled(
+                    "  Loading capsule…",
+                    theme::muted(),
+                ))]
             };
             let scroll = clamp_top_scroll(app, &lines, content);
             frame.render_widget(
@@ -1426,13 +1416,13 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 if app.active_entity_messages.is_empty() {
                     vec![Line::from(Span::styled(
                         "  No messages yet — press c to start the conversation.",
-                        dim(),
+                        theme::muted(),
                     ))]
                 } else {
                     message_lines(Some(snap), &app.active_entity_messages, now_ms, width)
                 }
             } else {
-                vec![Line::from(Span::styled("  Loading chat…", dim()))]
+                vec![Line::from(Span::styled("  Loading chat…", theme::muted()))]
             };
             let scroll = clamp_bottom_scroll(app, lines.len(), msg_area.height);
             frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), msg_area);
@@ -1448,30 +1438,19 @@ fn task_detail_lines(snap: &TuiSnapshot, t: &Task, now_ms: i64) -> Vec<Line<'sta
     let mut lines = vec![
         Line::from(Span::styled(
             t.title.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            theme::text().add_modifier(Modifier::BOLD),
         )),
         Line::from(vec![
-            Span::styled(
-                format!("{badge} "),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{}% ", t.effective_pct()),
-                Style::default().fg(Color::White),
-            ),
-            Span::styled(
-                format!("· P{} ", t.priority),
-                Style::default().fg(priority_color(t.priority)),
-            ),
-            Span::styled(format!("· {} ", t.size.as_str()), dim()),
+            Span::styled(format!("{badge} "), color.add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{}% ", t.effective_pct()), theme::text()),
+            Span::styled(format!("· P{} ", t.priority), priority_color(t.priority)),
+            Span::styled(format!("· {} ", t.size.as_str()), theme::muted()),
             Span::styled(
                 format!(
                     "· updated {} ago",
                     format_relative_time(now_ms, t.updated_at_ms)
                 ),
-                dim(),
+                theme::muted(),
             ),
         ]),
         Line::from(""),
@@ -1515,7 +1494,7 @@ fn task_detail_lines(snap: &TuiSnapshot, t: &Task, now_ms: i64) -> Vec<Line<'sta
     if let Some(parent) = &t.parent_task_id
         && let Some(code) = task_code(snap, parent)
     {
-        lines.push(kv_line("Parent", format!("#{code}"), Color::White));
+        lines.push(kv_line("Parent", format!("#{code}"), theme::palette().text));
     }
     if let Some(b) = &t.branch {
         lines.push(kv_line("Branch", b.clone(), Color::Green));
@@ -1523,13 +1502,21 @@ fn task_detail_lines(snap: &TuiSnapshot, t: &Task, now_ms: i64) -> Vec<Line<'sta
     if let Some(sha) = &t.commit_sha {
         lines.push(kv_line("Commit", truncate(sha, 12), Color::Green));
     } else if t.no_commit {
-        lines.push(kv_line("Commit", "not required".to_string(), Color::Gray));
+        lines.push(kv_line(
+            "Commit",
+            "not required".to_string(),
+            theme::palette().text,
+        ));
     }
     if let Some(pr) = &t.pr_url {
         lines.push(kv_line("PR", pr.clone(), Color::LightBlue));
     }
     if !t.area_tags.is_empty() {
-        lines.push(kv_line("Areas", t.area_tags.join(", "), Color::Gray));
+        lines.push(kv_line(
+            "Areas",
+            t.area_tags.join(", "),
+            theme::palette().text,
+        ));
     }
     if t.active_ms_accum > 0 || t.blocked_ms_accum > 0 {
         lines.push(kv_line(
@@ -1539,7 +1526,7 @@ fn task_detail_lines(snap: &TuiSnapshot, t: &Task, now_ms: i64) -> Vec<Line<'sta
                 format_duration_ms(t.active_ms_accum),
                 format_duration_ms(t.blocked_ms_accum)
             ),
-            Color::Gray,
+            theme::palette().text,
         ));
     }
     if t.pace_drift_level > 0 {
@@ -1588,13 +1575,13 @@ fn task_detail_lines(snap: &TuiSnapshot, t: &Task, now_ms: i64) -> Vec<Line<'sta
                     } else {
                         "  ○ "
                     },
-                    Style::default().fg(c),
+                    c,
                 ),
                 Span::styled(
                     format!("{:<6}", s.code),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("{b:<7} "), Style::default().fg(c)),
+                Span::styled(format!("{b:<7} "), c),
                 Span::raw(s.title.clone()),
             ]));
         }
@@ -1631,10 +1618,10 @@ fn capsule_lines(
         if !by.is_empty() || !when.is_empty() {
             lines.push(Line::from(Span::styled(
                 format!("{by} {when}").trim().to_string(),
-                dim(),
+                theme::muted(),
             )));
         }
-        push_text(&mut lines, note, Style::default().fg(Color::White));
+        push_text(&mut lines, note, theme::text());
         lines.push(Line::from(""));
     }
     if !cap.goal.trim().is_empty() {
@@ -1651,15 +1638,10 @@ fn capsule_lines(
         TestStatus::Passing => ("passing", Color::Green),
         TestStatus::Failing => ("failing", Color::Red),
         TestStatus::Skipped => ("skipped", Color::Yellow),
-        TestStatus::Unknown => ("unknown", Color::Gray),
+        TestStatus::Unknown => ("unknown", theme::palette().text),
     };
     lines.push(Line::from(vec![
-        Span::styled(
-            "Tests: ",
-            Style::default()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("Tests: ", theme::secondary().add_modifier(Modifier::BOLD)),
         Span::styled(
             test_label,
             Style::default().fg(test_color).add_modifier(Modifier::BOLD),
@@ -1669,7 +1651,7 @@ fn capsule_lines(
                 .as_deref()
                 .map(|s| format!(" — {}", collapse_whitespace(s)))
                 .unwrap_or_default(),
-            dim(),
+            theme::muted(),
         ),
     ]));
     if let Some(b) = &cap.branch {
@@ -1696,7 +1678,12 @@ fn capsule_lines(
     };
     bullets(&mut lines, "REMAINING", &cap.remaining_steps, Color::Cyan);
     bullets(&mut lines, "PITFALLS", &cap.pitfalls, Color::LightRed);
-    bullets(&mut lines, "FILES TOUCHED", &cap.files_touched, Color::Gray);
+    bullets(
+        &mut lines,
+        "FILES TOUCHED",
+        &cap.files_touched,
+        theme::palette().text,
+    );
     let mut links: Vec<String> = cap.linked_questions.clone();
     links.extend(cap.linked_decisions.iter().cloned());
     bullets(&mut lines, "LINKED", &links, Color::Magenta);
@@ -1737,10 +1724,7 @@ fn render_inbox(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     ] {
         let active = tier == app.inbox_tier;
         let style = if active {
-            Style::default()
-                .fg(Color::Black)
-                .bg(color)
-                .add_modifier(Modifier::BOLD)
+            theme::badge(color)
         } else {
             Style::default().fg(color)
         };
@@ -1805,7 +1789,7 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     } else {
         format!(" Open Questions · {} ", items.len())
     };
-    let block = panel_block(title, focused);
+    let block = theme::panel(title, focused);
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
     if items.is_empty() {
@@ -1822,7 +1806,7 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     } else {
         let len = items.len();
         let list = List::new(items)
-            .highlight_style(highlight_style(focused))
+            .highlight_style(theme::selection(focused))
             .highlight_symbol("▸ ");
         frame.render_stateful_widget(list, inner, &mut app.inbox_state);
         let offset = app.inbox_state.offset();
@@ -1839,27 +1823,22 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     if let Some(ma) = mentions_area {
         let n = mention_lines.len();
         frame.render_widget(
-            Paragraph::new(mention_lines).block(
-                Block::default()
-                    .title(Span::styled(
-                        format!(" Alerts · {n} "),
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Red)),
-            ),
+            Paragraph::new(mention_lines).block(theme::callout(
+                format!(" Alerts · {n} "),
+                theme::palette().danger,
+            )),
             ma,
         );
     }
 
     // Question inspector
-    let block = panel_block(
+    let block = theme::panel(
         " Question ".to_string(),
         app.focus == FocusZone::MainSecondary,
     )
     .title_bottom(Line::from(Span::styled(
         " → focus · y accept pick · a answer · c discuss ",
-        dim(),
+        theme::muted(),
     )));
     let inner = block.inner(right);
     frame.render_widget(block, right);
@@ -1875,7 +1854,10 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let (body_area, dock_area) = split_with_inline_composer(inner, app, target.as_ref());
     let lines = match app.selected_question() {
         Some(q) => question_detail_lines(app, snap, q, body_area.width as usize),
-        None => vec![Line::from(Span::styled("  Select a question.", dim()))],
+        None => vec![Line::from(Span::styled(
+            "  Select a question.",
+            theme::muted(),
+        ))],
     };
     let scroll = clamp_top_scroll(app, &lines, body_area);
     frame.render_widget(
@@ -1893,13 +1875,16 @@ fn question_row(q: &Question, pending: bool) -> Line<'static> {
     let open = q.state == QuestionState::Open;
     let mut spans = vec![Span::styled(
         format!("{:<5}", q.code()),
-        Style::default()
-            .fg(if open { Color::Yellow } else { Color::DarkGray })
-            .add_modifier(Modifier::BOLD),
+        if open {
+            theme::fg(Color::Yellow)
+        } else {
+            theme::muted()
+        }
+        .add_modifier(Modifier::BOLD),
     )];
     spans.push(Span::styled(
         format!("P{} ", q.priority),
-        Style::default().fg(priority_color(q.priority)),
+        priority_color(q.priority),
     ));
     if pending {
         spans.push(Span::styled(
@@ -1924,11 +1909,7 @@ fn question_row(q: &Question, pending: bool) -> Line<'static> {
     }
     spans.push(Span::styled(
         q.title.clone(),
-        if open {
-            Style::default().fg(Color::White)
-        } else {
-            dim()
-        },
+        if open { theme::text() } else { theme::muted() },
     ));
     if open && let Some(pick) = &q.current_pick {
         let sure = q
@@ -1958,12 +1939,7 @@ fn question_detail_lines(
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            q.title.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(q.title.clone(), theme::text().add_modifier(Modifier::BOLD)),
     ])];
     let mut meta = vec![
         Span::styled(
@@ -1976,10 +1952,7 @@ fn question_detail_lines(
                 .fg(if open { Color::Yellow } else { Color::Green })
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(" · P{}", q.priority),
-            Style::default().fg(priority_color(q.priority)),
-        ),
+        Span::styled(format!(" · P{}", q.priority), priority_color(q.priority)),
     ];
     if q.is_blocking() {
         meta.push(Span::styled(
@@ -1990,17 +1963,17 @@ fn question_detail_lines(
     if let Some(by) = &q.asked_by {
         meta.push(Span::styled(
             format!(" · asked by {}", snap.resolve_handle(&by.0)),
-            dim(),
+            theme::muted(),
         ));
     }
     meta.push(Span::styled(
         format!(" · {} ago", format_relative_time(now_ms, q.created_at_ms)),
-        dim(),
+        theme::muted(),
     ));
     if let Some(tid) = &q.task_id
         && let Some(code) = task_code(snap, tid)
     {
-        meta.push(Span::styled(format!(" · task #{code}"), dim()));
+        meta.push(Span::styled(format!(" · task #{code}"), theme::muted()));
     }
     lines.push(Line::from(meta));
 
@@ -2037,15 +2010,12 @@ fn question_detail_lines(
             ),
         ];
         if let Some(s) = q.current_pick_sure {
-            spans.push(Span::styled(
-                format!(" ({s}% sure)"),
-                Style::default().fg(sure_color(s)),
-            ));
+            spans.push(Span::styled(format!(" ({s}% sure)"), sure_color(s)));
         }
         if let Some(by) = &q.current_pick_by {
             spans.push(Span::styled(
                 format!(" by {}", snap.resolve_handle(&by.0)),
-                dim(),
+                theme::muted(),
             ));
         }
         lines.push(Line::from(spans));
@@ -2070,14 +2040,14 @@ fn question_detail_lines(
         if let Some(by) = &q.answered_by {
             lines.push(Line::from(Span::styled(
                 format!("  — {}", snap.resolve_handle(&by.0)),
-                dim(),
+                theme::muted(),
             )));
         }
     }
     if let Some(reason) = q.retire_reason.as_deref().filter(|s| !s.trim().is_empty()) {
         lines.push(Line::from(""));
         lines.push(section_line("RETIRED"));
-        push_text(&mut lines, reason, dim());
+        push_text(&mut lines, reason, theme::muted());
     }
     append_entity_discussion(
         &mut lines,
@@ -2105,7 +2075,7 @@ fn append_entity_discussion(
         if app.active_entity_messages.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  No messages yet — press c to discuss.",
-                dim(),
+                theme::muted(),
             )));
         } else {
             lines.extend(message_lines(
@@ -2117,7 +2087,7 @@ fn append_entity_discussion(
         }
     } else {
         lines.push(section_line("DISCUSSION"));
-        lines.push(Line::from(Span::styled("  Loading…", dim())));
+        lines.push(Line::from(Span::styled("  Loading…", theme::muted())));
     }
 }
 
@@ -2139,7 +2109,7 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         (items, detail)
     };
 
-    let block = panel_block(
+    let block = theme::panel(
         format!(" {} · {} ", app.inbox_tier.label(), items.len()),
         focused,
     );
@@ -2160,7 +2130,7 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let len = items.len();
         frame.render_stateful_widget(
             List::new(items)
-                .highlight_style(highlight_style(focused))
+                .highlight_style(theme::selection(focused))
                 .highlight_symbol("▸ "),
             inner,
             &mut app.inbox_state,
@@ -2176,22 +2146,26 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         );
     }
 
-    let block = panel_block(" Item ".to_string(), app.focus == FocusZone::MainSecondary)
+    let block = theme::panel(" Item ".to_string(), app.focus == FocusZone::MainSecondary)
         .title_bottom(Line::from(Span::styled(
             if app.inbox_tier == InboxTierTab::Background {
                 " y acknowledge "
             } else {
                 " y acknowledge · c reply "
             },
-            dim(),
+            theme::muted(),
         )));
     let inner = block.inner(right);
     frame.render_widget(block, right);
     app.register_click(right, ClickTarget::SelectSecondaryRow(0));
     let target = app.active_inline_reply_target();
     let (body_area, dock_area) = split_with_inline_composer(inner, app, target.as_ref());
-    let lines =
-        detail.unwrap_or_else(|| vec![Line::from(Span::styled("  Select an item.", dim()))]);
+    let lines = detail.unwrap_or_else(|| {
+        vec![Line::from(Span::styled(
+            "  Select an item.",
+            theme::muted(),
+        ))]
+    });
     let scroll = clamp_top_scroll(app, &lines, body_area);
     frame.render_widget(
         Paragraph::new(lines)
@@ -2228,7 +2202,7 @@ fn inbox_item_row(item: &InboxItem, now_ms: i64) -> Line<'static> {
     let mut spans = vec![
         Span::styled(
             format!("{:>4} ", format_relative_time(now_ms, item.created_at_ms)),
-            dim(),
+            theme::muted(),
         ),
         Span::styled(
             format!("{label:<9}"),
@@ -2244,9 +2218,7 @@ fn inbox_item_row(item: &InboxItem, now_ms: i64) -> Line<'static> {
     if let Some(title) = payload_str(item, &["thread_title", "code", "title"]) {
         spans.push(Span::styled(
             format!("{} ", truncate(&collapse_whitespace(title), 40)),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            theme::text().add_modifier(Modifier::BOLD),
         ));
     }
     if let Some(author) = payload_str(item, &["author_handle", "asked_by_handle"]) {
@@ -2274,20 +2246,14 @@ fn inbox_item_detail(
     let (label, color) = inbox_kind_label(&item.kind);
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(
-                format!(" {label} "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(color)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(format!(" {label} "), theme::badge(color)),
             Span::styled(
                 format!(
                     "  {} · {} ago",
                     item.kind,
                     format_relative_time(now_ms, item.created_at_ms)
                 ),
-                dim(),
+                theme::muted(),
             ),
         ]),
         Line::from(""),
@@ -2296,7 +2262,7 @@ fn inbox_item_detail(
         lines.push(kv_line("Room", format!("#{room}"), Color::LightBlue));
     }
     if let Some(t) = payload_str(item, &["thread_title"]) {
-        lines.push(kv_line("Thread", t.to_string(), Color::White));
+        lines.push(kv_line("Thread", t.to_string(), theme::palette().text));
     }
     if let Some(code) = payload_str(item, &["code"]) {
         lines.push(kv_line("Item", code.to_string(), Color::Yellow));
@@ -2327,7 +2293,7 @@ fn inbox_item_detail(
         lines.push(Line::from(""));
         lines.push(section_line("PAYLOAD"));
         let pretty = serde_json::to_string_pretty(&item.payload).unwrap_or_default();
-        push_text(&mut lines, &pretty, dim());
+        push_text(&mut lines, &pretty, theme::muted());
     }
     lines
 }
@@ -2467,7 +2433,7 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
 
     // Rooms column
-    let block = panel_block(format!(" Rooms · {} ", entries.len()), false);
+    let block = theme::panel(format!(" Rooms · {} ", entries.len()), false);
     let inner = block.inner(rooms_area);
     frame.render_widget(block, rooms_area);
     let visible = inner.height as usize;
@@ -2486,16 +2452,11 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let active = i == room_idx;
         let unread = room_unread.get(rid).copied().unwrap_or(0);
         let base = if active {
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD)
+            theme::selection(true)
         } else if rid == ENTITY_THREADS_VIRTUAL_ID {
-            Style::default()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::ITALIC)
+            theme::secondary().add_modifier(Modifier::ITALIC)
         } else {
-            Style::default().fg(Color::White)
+            theme::text()
         };
         let badge = if unread > 0 {
             format!(" {unread} ")
@@ -2508,14 +2469,8 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let line = Line::from(vec![
             Span::styled(if active { "▸ " } else { "  " }, base),
             Span::styled(pad_right(&truncate(label, label_w), label_w), base),
-            Span::styled(watch, base.fg(Color::DarkGray)),
-            Span::styled(
-                badge,
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::LightBlue)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(watch, if active { base } else { theme::muted() }),
+            Span::styled(badge, theme::badge(Color::LightBlue)),
         ]);
         let r = row_rect(inner, row as u16);
         frame.render_widget(Paragraph::new(line), r);
@@ -2527,18 +2482,18 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .get(room_idx)
         .map_or_else(String::new, |(_, l, _)| l.clone());
     let focused = app.focus == FocusZone::MainList;
-    let block = panel_block(format!(" {room_label} · {thread_len} threads "), focused);
+    let block = theme::panel(format!(" {room_label} · {thread_len} threads "), focused);
     let inner = block.inner(threads_area);
     frame.render_widget(block, threads_area);
     if thread_rows.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled("  No threads yet.", dim())),
+            Paragraph::new(Span::styled("  No threads yet.", theme::muted())),
             inner,
         );
     } else {
         frame.render_stateful_widget(
             List::new(thread_rows)
-                .highlight_style(highlight_style(focused))
+                .highlight_style(theme::selection(focused))
                 .highlight_symbol("▸ "),
             inner,
             &mut app.thread_state,
@@ -2564,9 +2519,10 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             )
         },
     );
-    let block = panel_block(title, app.focus == FocusZone::MainSecondary).title_bottom(Line::from(
-        Span::styled(" → focus · k older · c reply ", dim()),
-    ));
+    let block =
+        theme::panel(title, app.focus == FocusZone::MainSecondary).title_bottom(Line::from(
+            Span::styled(" → focus · k older · c reply ", theme::muted()),
+        ));
     let inner = block.inner(messages_area);
     frame.render_widget(block, messages_area);
     app.register_click(messages_area, ClickTarget::SelectSecondaryRow(0));
@@ -2578,7 +2534,10 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
     let Some(thread) = app.selected_thread() else {
         frame.render_widget(
-            Paragraph::new(Span::styled("  Select a thread to read it.", dim())),
+            Paragraph::new(Span::styled(
+                "  Select a thread to read it.",
+                theme::muted(),
+            )),
             inner,
         );
         return;
@@ -2590,12 +2549,12 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
 
     // Subscribers strip
-    let mut strip = vec![Span::styled(" ", dim())];
+    let mut strip = vec![Span::styled(" ", theme::muted())];
     if loaded && !app.active_thread_subs.is_empty() {
-        strip.push(Span::styled("Subscribed: ", dim()));
+        strip.push(Span::styled("Subscribed: ", theme::muted()));
         for (i, sub) in app.active_thread_subs.iter().enumerate() {
             if i > 0 {
-                strip.push(Span::styled(" · ", dim()));
+                strip.push(Span::styled(" · ", theme::muted()));
             }
             let pid = &sub.principal_id.0;
             let muted = sub.state == SubscriptionState::Muted;
@@ -2607,25 +2566,31 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             strip.push(Span::styled(
                 format!("{icon}{}", snap.resolve_handle(pid)),
                 if muted {
-                    dim().add_modifier(Modifier::CROSSED_OUT)
+                    theme::muted().add_modifier(Modifier::CROSSED_OUT)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    theme::secondary()
                 },
             ));
         }
     } else if thread.status != ThreadStatus::Open {
-        strip.push(Span::styled(format!("[{}]", thread.status.as_str()), dim()));
+        strip.push(Span::styled(
+            format!("[{}]", thread.status.as_str()),
+            theme::muted(),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(strip)), row_rect(inner, 0));
 
     let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
     let (content, dock_area) = split_with_inline_composer(body, app, Some(&target));
     let lines = if !loaded {
-        vec![Line::from(Span::styled("  Loading messages…", dim()))]
+        vec![Line::from(Span::styled(
+            "  Loading messages…",
+            theme::muted(),
+        ))]
     } else if app.active_thread_messages.is_empty() {
         vec![Line::from(Span::styled(
             "  No messages yet — press c to post one.",
-            dim(),
+            theme::muted(),
         ))]
     } else {
         message_lines(
@@ -2688,22 +2653,19 @@ fn render_inline_composer(
         " [1-line] "
     };
     let mode_style = if multiline {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
+        theme::badge(Color::Yellow)
     } else if focused {
         Style::default().fg(Color::Cyan)
     } else {
-        dim()
+        theme::muted()
     };
 
-    let border_color = if focused {
-        Color::Cyan
+    let border_style = if focused {
+        theme::accent()
     } else if !draft.is_empty() {
-        Color::Yellow
+        theme::fg(theme::palette().warning)
     } else {
-        Color::DarkGray
+        theme::muted()
     };
     let title = if focused {
         format!(
@@ -2719,36 +2681,39 @@ fn render_inline_composer(
         " Reply (c · click) ".to_string()
     };
 
-    let mut block = Block::default()
+    let block = Block::default()
         .title(Span::styled(
             title,
             if focused {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
+                theme::bold(theme::palette().accent)
             } else {
-                dim()
+                theme::muted()
             },
         ))
         .title(Line::from(Span::styled(mode_label, mode_style)).alignment(Alignment::Right))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color));
-    if focused {
+        // #157: one separator line inside the host pane instead of a nested box.
+        .borders(Borders::TOP)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style);
+    let mut inner = block.inner(area);
+    frame.render_widget(block, area);
+    if focused && inner.height >= 2 {
         let hint = if multiline {
             " Ctrl+S send · Enter newline · Ctrl+E 1-line · Esc close "
         } else {
             " Enter send · Ctrl+E / Alt+Enter multiline · Esc close "
         };
-        block = block.title_bottom(Line::from(Span::styled(hint, dim())));
+        inner.height -= 1;
+        frame.render_widget(
+            Paragraph::new(Span::styled(hint, theme::muted())),
+            Rect::new(inner.x, inner.y + inner.height, inner.width, 1),
+        );
     }
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
     app.register_click(area, ClickTarget::FocusInlineComposer);
     let badge_w = mode_label.chars().count() as u16;
     if area.width > badge_w + 2 {
         let badge_rect = Rect::new(
-            area.x + area.width.saturating_sub(badge_w + 1),
+            area.x + area.width.saturating_sub(badge_w),
             area.y,
             badge_w,
             1,
@@ -2763,8 +2728,8 @@ fn render_inline_composer(
     if draft.is_empty() && !focused {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(" › ", dim()),
-                Span::styled("Write a reply… (@mentions supported)", dim()),
+                Span::styled(" › ", theme::muted()),
+                Span::styled("Write a reply… (@mentions supported)", theme::muted()),
             ])),
             inner,
         );
@@ -2793,13 +2758,12 @@ fn render_inline_composer(
         let slice: String = combined[start..end].iter().collect();
         let mut spans = vec![Span::styled(
             prefix,
-            Style::default()
-                .fg(if focused {
-                    Color::Cyan
-                } else {
-                    Color::DarkGray
-                })
-                .add_modifier(Modifier::BOLD),
+            if focused {
+                theme::accent()
+            } else {
+                theme::muted()
+            }
+            .add_modifier(Modifier::BOLD),
         )];
         if focused {
             let local_cur = cursor_char_idx.saturating_sub(start);
@@ -2808,16 +2772,16 @@ fn render_inline_composer(
             let cur_ch: String = chars.by_ref().take(1).collect();
             let post: String = chars.collect();
             if !pre.is_empty() {
-                spans.push(Span::styled(pre, Style::default().fg(Color::White)));
+                spans.push(Span::styled(pre, theme::text()));
             }
             if !cur_ch.is_empty() {
                 spans.push(Span::styled(cur_ch, Style::default().fg(Color::Yellow)));
             }
             if !post.is_empty() {
-                spans.push(Span::styled(post, Style::default().fg(Color::White)));
+                spans.push(Span::styled(post, theme::text()));
             }
         } else {
-            spans.push(Span::styled(slice, Style::default().fg(Color::Gray)));
+            spans.push(Span::styled(slice, theme::secondary()));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), inner);
     } else {
@@ -2841,14 +2805,18 @@ fn render_inline_composer(
                 }
                 if focused && let Some((pre, post)) = wline.split_once('▏') {
                     visual_lines.push(Line::from(vec![
-                        Span::styled(pre.to_string(), Style::default().fg(Color::White)),
+                        Span::styled(pre.to_string(), theme::text()),
                         Span::styled("▏", Style::default().fg(Color::Yellow)),
-                        Span::styled(post.to_string(), Style::default().fg(Color::White)),
+                        Span::styled(post.to_string(), theme::text()),
                     ]));
                 } else {
                     visual_lines.push(Line::from(Span::styled(
                         wline,
-                        Style::default().fg(if focused { Color::White } else { Color::Gray }),
+                        if focused {
+                            theme::text()
+                        } else {
+                            theme::secondary()
+                        },
                     )));
                 }
             }
@@ -2867,18 +2835,19 @@ fn thread_row(snap: &TuiSnapshot, th: &Thread, unread: usize, now_ms: i64) -> Li
     let ts = th.last_message_at_ms.unwrap_or(th.created_at_ms);
     let title = thread_display_title(snap, th);
     let style = match th.status {
-        ThreadStatus::Open if unread > 0 => Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-        ThreadStatus::Open => Style::default().fg(Color::White),
-        _ => dim(),
+        ThreadStatus::Open if unread > 0 => theme::text().add_modifier(Modifier::BOLD),
+        ThreadStatus::Open => theme::text(),
+        _ => theme::muted(),
     };
     let mut spans = vec![
         Span::styled(
             if unread > 0 { "● " } else { "  " },
             Style::default().fg(Color::LightBlue),
         ),
-        Span::styled(format!("{:>4} ", format_relative_time(now_ms, ts)), dim()),
+        Span::styled(
+            format!("{:>4} ", format_relative_time(now_ms, ts)),
+            theme::muted(),
+        ),
     ];
     if th.status == ThreadStatus::Resolved {
         spans.push(Span::styled("✓ ", Style::default().fg(Color::Green)));
@@ -2908,19 +2877,19 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .map(|d| ListItem::new(decision_row(d)))
         .collect();
     let filter = if app.show_all { "all" } else { "active" };
-    let block = panel_block(format!(" Decisions · {} [{filter}] ", items.len()), focused);
+    let block = theme::panel(format!(" Decisions · {} [{filter}] ", items.len()), focused);
     let inner = block.inner(left);
     frame.render_widget(block, left);
     if items.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled("  No decisions recorded yet.", dim())),
+            Paragraph::new(Span::styled("  No decisions recorded yet.", theme::muted())),
             inner,
         );
     } else {
         let len = items.len();
         frame.render_stateful_widget(
             List::new(items)
-                .highlight_style(highlight_style(focused))
+                .highlight_style(theme::selection(focused))
                 .highlight_symbol("▸ "),
             inner,
             &mut app.decision_state,
@@ -2936,13 +2905,13 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         );
     }
 
-    let block = panel_block(
+    let block = theme::panel(
         " Decision ".to_string(),
         app.focus == FocusZone::MainSecondary,
     )
     .title_bottom(Line::from(Span::styled(
         " → focus · j/k scroll · c discuss ",
-        dim(),
+        theme::muted(),
     )));
     let inner = block.inner(right);
     frame.render_widget(block, right);
@@ -2958,7 +2927,10 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let (body_area, dock_area) = split_with_inline_composer(inner, app, target.as_ref());
     let lines = match app.selected_decision() {
         Some(d) => decision_detail_lines(app, snap, d, body_area.width as usize),
-        None => vec![Line::from(Span::styled("  Select a decision.", dim()))],
+        None => vec![Line::from(Span::styled(
+            "  Select a decision.",
+            theme::muted(),
+        ))],
     };
     let scroll = clamp_top_scroll(app, &lines, body_area);
     frame.render_widget(
@@ -2981,25 +2953,17 @@ fn decision_row(d: &Decision) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             format!("{:<5}", d.code()),
-            Style::default()
-                .fg(if faded {
-                    Color::DarkGray
-                } else {
-                    Color::Magenta
-                })
-                .add_modifier(Modifier::BOLD),
+            if faded {
+                theme::muted()
+            } else {
+                theme::fg(theme::palette().special)
+            }
+            .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!("{:<11}", d.status.as_str()),
-            Style::default().fg(color),
-        ),
+        Span::styled(format!("{:<11}", d.status.as_str()), color),
         Span::styled(
             d.title.clone(),
-            if faded {
-                dim()
-            } else {
-                Style::default().fg(Color::White)
-            },
+            if faded { theme::muted() } else { theme::text() },
         ),
     ])
 }
@@ -3018,28 +2982,21 @@ fn decision_detail_lines(
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            d.title.clone(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(d.title.clone(), theme::text().add_modifier(Modifier::BOLD)),
     ])];
     let mut meta = vec![Span::styled(
         d.status.as_str().to_uppercase(),
-        Style::default()
-            .fg(decision_status_color(d.status))
-            .add_modifier(Modifier::BOLD),
+        decision_status_color(d.status).add_modifier(Modifier::BOLD),
     )];
     if let Some(by) = &d.decided_by {
         meta.push(Span::styled(
             format!(" · by {}", snap.resolve_handle(&by.0)),
-            dim(),
+            theme::muted(),
         ));
     }
     meta.push(Span::styled(
         format!(" · {} ago", format_relative_time(now_ms, d.created_at_ms)),
-        dim(),
+        theme::muted(),
     ));
     lines.push(Line::from(meta));
     if let Some(qid) = &d.question_id
@@ -3087,14 +3044,11 @@ fn decision_detail_lines(
                 None => (alt.trim().to_string(), None),
             };
             let mut spans = vec![
-                Span::styled("  ✗ ", Style::default().fg(Color::DarkGray)),
+                Span::styled("  ✗ ", theme::muted()),
                 Span::styled(opt, Style::default().add_modifier(Modifier::BOLD)),
             ];
             if let Some(w) = why {
-                spans.push(Span::styled(
-                    format!(" — {w}"),
-                    Style::default().fg(Color::Gray),
-                ));
+                spans.push(Span::styled(format!(" — {w}"), theme::secondary()));
             }
             lines.push(Line::from(spans));
         }
@@ -3142,7 +3096,7 @@ fn render_timeline(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .map(|ev| event_detail_lines(snap, ev, now_ms));
         (items, detail)
     };
-    let block = panel_block(
+    let block = theme::panel(
         format!(" Timeline · latest {} events ", items.len()),
         focused,
     );
@@ -3150,14 +3104,14 @@ fn render_timeline(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     frame.render_widget(block, list_area);
     if items.is_empty() {
         frame.render_widget(
-            Paragraph::new(Span::styled("  No activity yet.", dim())),
+            Paragraph::new(Span::styled("  No activity yet.", theme::muted())),
             inner,
         );
     } else {
         let len = items.len();
         frame.render_stateful_widget(
             List::new(items)
-                .highlight_style(highlight_style(focused))
+                .highlight_style(theme::selection(focused))
                 .highlight_symbol("▸ "),
             inner,
             &mut app.timeline_state,
@@ -3176,7 +3130,7 @@ fn render_timeline(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         frame.render_widget(
             Paragraph::new(detail.unwrap_or_default())
                 .wrap(Wrap { trim: false })
-                .block(panel_block(" Event ".to_string(), false)),
+                .block(theme::panel(" Event ".to_string(), false)),
             da,
         );
     }
@@ -3191,7 +3145,7 @@ fn event_kind_color(kind: &str) -> Color {
         "agent" | "presence" | "telemetry" => Color::LightBlue,
         "project" => Color::LightRed,
         "epic" | "milestone" => Color::LightMagenta,
-        _ => Color::Gray,
+        _ => theme::palette().text,
     }
 }
 
@@ -3201,7 +3155,7 @@ fn event_row(snap: &TuiSnapshot, ev: &EventEnvelope, now_ms: i64) -> Line<'stati
     Line::from(vec![
         Span::styled(
             format!("{:>4} ", format_relative_time(now_ms, ev.created_at_ms)),
-            dim(),
+            theme::muted(),
         ),
         Span::styled(
             format!("{:<20}", truncate(&ev.kind, 20)),
@@ -3209,9 +3163,7 @@ fn event_row(snap: &TuiSnapshot, ev: &EventEnvelope, now_ms: i64) -> Line<'stati
         ),
         Span::styled(
             format!("{}{} ", if is_agent { "🤖 " } else { "" }, actor),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            theme::text().add_modifier(Modifier::BOLD),
         ),
         Span::raw(format_event_summary(ev)),
     ])
@@ -3225,11 +3177,11 @@ fn event_detail_lines(snap: &TuiSnapshot, ev: &EventEnvelope, now_ms: i64) -> Ve
                 .fg(event_kind_color(&ev.kind))
                 .add_modifier(Modifier::BOLD),
         )),
-        kv_line("Seq", format!("#{}", ev.seq), Color::Gray),
+        kv_line("Seq", format!("#{}", ev.seq), theme::palette().text),
         kv_line(
             "When",
             format!("{} ago", format_relative_time(now_ms, ev.created_at_ms)),
-            Color::White,
+            theme::palette().text,
         ),
         kv_line(
             "Actor",
@@ -3248,7 +3200,7 @@ fn event_detail_lines(snap: &TuiSnapshot, ev: &EventEnvelope, now_ms: i64) -> Ve
     lines.push(section_line("PAYLOAD"));
     let pretty =
         serde_json::to_string_pretty(&ev.payload).unwrap_or_else(|_| ev.payload.to_string());
-    push_text(&mut lines, &pretty, Style::default().fg(Color::Gray));
+    push_text(&mut lines, &pretty, theme::secondary());
     lines
 }
 
@@ -3286,13 +3238,7 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                     .map(|ts| format!(" · {} ago", format_relative_time(now_ms, ts)))
                     .unwrap_or_default();
                 Line::from(vec![
-                    Span::styled(
-                        " ⚠ ",
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    Span::styled(" ⚠ ", theme::badge(Color::Yellow)),
                     Span::styled(
                         format!(" @{} ", a.agent.handle),
                         Style::default()
@@ -3300,7 +3246,7 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(collapse_whitespace(summary)),
-                    Span::styled(since, dim()),
+                    Span::styled(since, theme::muted()),
                 ])
             })
             .collect();
@@ -3325,17 +3271,10 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .constraints([Constraint::Length(h), Constraint::Min(3)])
             .split(area);
         frame.render_widget(
-            Paragraph::new(callouts).block(
-                Block::default()
-                    .title(Span::styled(
-                        " Awaiting approval — check the agent's terminal ",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Yellow)),
-            ),
+            Paragraph::new(callouts).block(theme::callout(
+                " Awaiting approval — check the agent's terminal ".to_string(),
+                theme::palette().warning,
+            )),
             parts[0],
         );
         rest = parts[1];
@@ -3353,16 +3292,16 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
 
     let focused = app.focus == FocusZone::MainList;
-    let block = panel_block(format!(" Party · {} agents ", items.len()), focused);
+    let block = theme::panel(format!(" Party · {} agents ", items.len()), focused);
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
     if items.is_empty() {
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(Span::styled("  No agents have joined yet.", dim())),
+                Line::from(Span::styled("  No agents have joined yet.", theme::muted())),
                 Line::from(Span::styled(
                     "  Run `estado join --tool <claude|codex|agy> --role worker` in an agent session.",
-                    dim(),
+                    theme::muted(),
                 )),
             ]),
             inner,
@@ -3371,7 +3310,7 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let len = items.len();
         frame.render_stateful_widget(
             List::new(items)
-                .highlight_style(highlight_style(focused))
+                .highlight_style(theme::selection(focused))
                 .highlight_symbol("▸ "),
             inner,
             &mut app.party_state,
@@ -3390,7 +3329,7 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         frame.render_widget(
             Paragraph::new(detail.unwrap_or_default())
                 .wrap(Wrap { trim: false })
-                .block(panel_block(" Agent ".to_string(), false)),
+                .block(theme::panel(" Agent ".to_string(), false)),
             da,
         );
     }
@@ -3402,12 +3341,12 @@ fn presence_indicator(state: PresenceState) -> (&'static str, Color) {
         PresenceState::Listening => ("●", Color::LightBlue),
         PresenceState::AwaitingApproval => ("◉", Color::Yellow),
         PresenceState::PullOnly => ("○", Color::Blue),
-        PresenceState::Offline => ("○", Color::DarkGray),
+        PresenceState::Offline => ("○", theme::palette().text),
     }
 }
 
 fn quota_spans(label: &str, pct: Option<u8>) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::styled(format!("{label} "), dim())];
+    let mut spans = vec![Span::styled(format!("{label} "), theme::muted())];
     match pct {
         Some(p) => {
             let color = if p <= 10 {
@@ -3420,7 +3359,7 @@ fn quota_spans(label: &str, pct: Option<u8>) -> Vec<Span<'static>> {
             spans.extend(progress_spans(p, 6, color));
             spans.push(Span::styled(format!("{p:>3}%"), Style::default().fg(color)));
         }
-        None => spans.push(Span::styled("  n/a    ", dim())),
+        None => spans.push(Span::styled("  n/a    ", theme::muted())),
     }
     spans
 }
@@ -3434,11 +3373,9 @@ fn agent_row(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> Line<'stat
         Span::styled(
             format!("@{:<24}", truncate(&a.agent.handle, 24)),
             if offline {
-                dim()
+                theme::muted()
             } else {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
+                theme::text().add_modifier(Modifier::BOLD)
             },
         ),
     ];
@@ -3455,7 +3392,10 @@ fn agent_row(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> Line<'stat
         format!("{:<18}", presence.as_str()),
         Style::default().fg(dot_color),
     ));
-    spans.push(Span::styled(format!("L{} ", a.active_lease_count), dim()));
+    spans.push(Span::styled(
+        format!("L{} ", a.active_lease_count),
+        theme::muted(),
+    ));
     let tel = a.telemetry.as_ref();
     spans.extend(quota_spans("5h", tel.and_then(|t| t.short_term_pct)));
     spans.push(Span::raw(" "));
@@ -3480,9 +3420,7 @@ fn agent_detail_lines(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> V
             Span::styled(format!("{dot} "), Style::default().fg(color)),
             Span::styled(
                 format!("@{}", ag.handle),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+                theme::text().add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 if ag.is_coordinator {
@@ -3512,32 +3450,32 @@ fn agent_detail_lines(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> V
         kv_line(
             "Tool",
             ag.tool.clone().unwrap_or_else(|| "-".into()),
-            Color::White,
+            theme::palette().text,
         ),
         kv_line(
             "Pool / delivery",
             format!("{} · {}", ag.pool_mode.as_str(), ag.delivery_mode.as_str()),
-            Color::Gray,
+            theme::palette().text,
         ),
         kv_line(
             "Leases",
             format!("{} / {} max", a.active_lease_count, ag.max_concurrent_tasks),
-            Color::Gray,
+            theme::palette().text,
         ),
         kv_line(
             "Joined",
             format!("{} ago", format_relative_time(now_ms, ag.joined_at_ms)),
-            Color::Gray,
+            theme::palette().text,
         ),
     ];
     if let Some(wt) = &ag.worktree_path {
-        lines.push(kv_line("Worktree", wt.clone(), Color::Gray));
+        lines.push(kv_line("Worktree", wt.clone(), theme::palette().text));
     }
     if !ag.capabilities.is_empty() {
         lines.push(kv_line(
             "Capabilities",
             ag.capabilities.join(", "),
-            Color::Gray,
+            theme::palette().text,
         ));
     }
     if let Some(t) = &a.telemetry {
@@ -3559,7 +3497,7 @@ fn agent_detail_lines(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> V
             QuotaState::Ok => ("ok", Color::Green),
             QuotaState::Low => ("low", Color::Yellow),
             QuotaState::Exhausted => ("exhausted", Color::Red),
-            QuotaState::Unknown => ("unknown", Color::Gray),
+            QuotaState::Unknown => ("unknown", theme::palette().text),
         };
         lines.push(kv_line("State", qs.to_string(), qc));
         if let Some(tid) = &t.current_task_id
@@ -3575,7 +3513,7 @@ fn agent_detail_lines(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> V
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(task.title.clone()),
-                Span::styled(format!(" · {}%", task.effective_pct()), dim()),
+                Span::styled(format!(" · {}%", task.effective_pct()), theme::muted()),
             ]));
         }
         append_approval(&mut lines, t, now_ms);
@@ -3600,7 +3538,7 @@ fn append_approval(lines: &mut Vec<Line<'static>>, t: &AgentTelemetry, now_ms: i
     if let Some(ts) = t.approval_since_ms {
         lines.push(Line::from(Span::styled(
             format!("since {} ago", format_relative_time(now_ms, ts)),
-            dim(),
+            theme::muted(),
         )));
     }
 }
@@ -3613,9 +3551,7 @@ fn quota_detail_line(
 ) -> Line<'static> {
     let mut spans = vec![Span::styled(
         format!("{label:<11}"),
-        Style::default()
-            .fg(Color::Gray)
-            .add_modifier(Modifier::BOLD),
+        theme::secondary().add_modifier(Modifier::BOLD),
     )];
     spans.extend(quota_spans("", pct).into_iter().skip(1));
     if let Some(r) = resets
@@ -3623,7 +3559,7 @@ fn quota_detail_line(
     {
         spans.push(Span::styled(
             format!(" resets in {}", format_duration_ms(r - now_ms)),
-            dim(),
+            theme::muted(),
         ));
     }
     Line::from(spans)
@@ -3672,16 +3608,16 @@ fn message_lines(
         ));
         header.push(Span::styled(
             format!(" · {}", format_relative_time(now_ms, m.created_at_ms)),
-            dim(),
+            theme::muted(),
         ));
         if m.edited_at_ms.is_some() {
-            header.push(Span::styled(" · edited", dim()));
+            header.push(Span::styled(" · edited", theme::muted()));
         }
         lines.push(Line::from(header));
         if m.deleted_at_ms.is_some() {
             lines.push(Line::from(Span::styled(
                 "  (message deleted)",
-                dim().add_modifier(Modifier::ITALIC),
+                theme::muted().add_modifier(Modifier::ITALIC),
             )));
             continue;
         }
@@ -3815,53 +3751,22 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 // Shared styling & formatting helpers
 // ---------------------------------------------------------------------------
 
-fn dim() -> Style {
-    Style::default().fg(Color::DarkGray)
-}
-
-fn key_style() -> Style {
-    Style::default()
-        .fg(Color::Yellow)
-        .add_modifier(Modifier::BOLD)
-}
-
 fn action_key_style(bg: Color) -> Style {
-    Style::default()
-        .fg(Color::Black)
-        .bg(bg)
-        .add_modifier(Modifier::BOLD)
+    theme::badge(bg)
 }
 
 fn section_style(active: bool) -> Style {
-    if active {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(Color::Gray)
-            .add_modifier(Modifier::BOLD)
-    }
+    theme::title(active).add_modifier(Modifier::BOLD)
 }
 
 fn section_line(title: &str) -> Line<'static> {
-    Line::from(Span::styled(
-        title.to_string(),
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    ))
+    Line::from(Span::styled(title.to_string(), theme::heading()))
 }
 
-fn kv_line(label: &str, value: String, color: Color) -> Line<'static> {
+fn kv_line(label: &str, value: String, style: impl Into<Style>) -> Line<'static> {
     Line::from(vec![
-        Span::styled(
-            format!("{label}: "),
-            Style::default()
-                .fg(Color::Gray)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(value, Style::default().fg(color)),
+        Span::styled(format!("{label}: "), theme::label()),
+        Span::styled(value, style.into()),
     ])
 }
 
@@ -3871,84 +3776,29 @@ fn push_text(lines: &mut Vec<Line<'static>>, text: &str, style: Style) {
     }
 }
 
-fn panel_block(title: String, focused: bool) -> Block<'static> {
-    let (border, title_style) = if focused {
-        (
-            Color::Cyan,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        (Color::DarkGray, Style::default().fg(Color::Gray))
-    };
-    Block::default()
-        .title(Span::styled(title, title_style))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border))
-}
-
-fn highlight_style(focused: bool) -> Style {
-    if focused {
-        Style::default()
-            .bg(Color::DarkGray)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::BOLD)
-    }
-}
-
+/// Smooth eighth-block meter (`#157`): sub-cell precision, numeric % is drawn by the caller.
 fn progress_spans(pct: u8, width: usize, color: Color) -> Vec<Span<'static>> {
-    let pct = usize::from(pct.min(100));
-    let filled = (pct * width + 50) / 100;
+    let (filled, track) = charts::meter(pct, width);
     vec![
-        Span::styled("█".repeat(filled), Style::default().fg(color)),
-        Span::styled(
-            "░".repeat(width - filled),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(filled, theme::fg(color)),
+        Span::styled(track, theme::bar_track()),
     ]
 }
 
-fn task_status_badge(status: TaskStatus) -> (&'static str, Color) {
-    match status {
-        TaskStatus::InProgress => ("ACTIVE", Color::Cyan),
-        TaskStatus::Stalled => ("STALLED", Color::LightRed),
-        TaskStatus::InReview => ("REVIEW", Color::Yellow),
-        TaskStatus::Failed => ("FAILED", Color::Red),
-        TaskStatus::Defined => ("TODO", Color::Gray),
-        TaskStatus::Done => ("DONE", Color::Green),
-        TaskStatus::Cancelled => ("CANCEL", Color::DarkGray),
-    }
+fn task_status_badge(status: TaskStatus) -> (&'static str, Style) {
+    theme::task_status(status)
 }
 
-fn priority_color(priority: u8) -> Color {
-    match priority {
-        0 => Color::Red,
-        1 => Color::Yellow,
-        2 => Color::White,
-        _ => Color::DarkGray,
-    }
+fn priority_color(priority: u8) -> Style {
+    theme::priority(priority)
 }
 
-fn sure_color(sure: u8) -> Color {
-    if sure >= 80 {
-        Color::Green
-    } else if sure >= 50 {
-        Color::Yellow
-    } else {
-        Color::LightRed
-    }
+fn sure_color(sure: u8) -> Style {
+    theme::sure(sure)
 }
 
-fn decision_status_color(status: DecisionStatus) -> Color {
-    match status {
-        DecisionStatus::Accepted => Color::Green,
-        DecisionStatus::Proposed => Color::Yellow,
-        DecisionStatus::Superseded => Color::DarkGray,
-        DecisionStatus::Rejected => Color::Red,
-    }
+fn decision_status_color(status: DecisionStatus) -> Style {
+    theme::decision_status(status)
 }
 
 fn task_code(snap: &TuiSnapshot, id: &TaskId) -> Option<String> {
@@ -5079,5 +4929,199 @@ mod tests {
         assert!(s.contains("first line"), "first draft line:\n{s}");
         assert!(s.contains("second line"), "second draft line:\n{s}");
         assert!(s.contains("Ctrl+S send"), "multiline send hint:\n{s}");
+    }
+
+    #[test]
+    fn overview_draws_braille_burnup_and_smooth_meters() {
+        let mut app = app();
+        app.active_view = ActiveView::Overview;
+        let s = screen(&draw(&mut app, 140, 40));
+        let has_braille = s.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c));
+        let burnup_points = app
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.metrics.burnup.as_ref())
+            .map_or(0, |b| b.points.len());
+        assert!(burnup_points < 2 || has_braille, "burn-up chart:\n{s}");
+        assert!(
+            !s.contains('░'),
+            "flat track replaced by smooth meter:\n{s}"
+        );
+    }
+
+    // -- #157 theme: light/dark contrast, rounded borders, single composer frame -------------
+
+    use super::super::state::{FocusZone, JumpTarget, OverlayState, QuickJumpEntry};
+    use ratatui::buffer::Buffer;
+    use ratatui::style::{Color, Modifier};
+
+    /// Effective (fg, bg) of a cell as the terminal shows it: `Reset` means the terminal's own
+    /// default fg/bg (which differ from each other), and `REVERSED` swaps the two.
+    fn effective_colors(buf: &Buffer, x: u16, y: u16) -> (String, String) {
+        let cell = &buf[(x, y)];
+        let name = |c: Color, default: &str| {
+            if c == Color::Reset {
+                default.to_string()
+            } else {
+                format!("{c:?}")
+            }
+        };
+        let fg = name(cell.fg, "default-fg");
+        let bg = name(cell.bg, "default-bg");
+        if cell.modifier.contains(Modifier::REVERSED) {
+            (bg, fg)
+        } else {
+            (fg, bg)
+        }
+    }
+
+    /// Every non-blank cell of the row containing `needle` must have fg != bg and must not be
+    /// `DarkGray` text (unreadable on dark terminals and on the old `DarkGray` selection bar).
+    fn assert_row_readable(buf: &Buffer, needle: &str) {
+        let (_, y) = find(buf, needle).unwrap_or_else(|| panic!("{needle} not on screen"));
+        for x in 0..buf.area.width {
+            let cell = &buf[(x, y)];
+            if cell.symbol().trim().is_empty() {
+                continue;
+            }
+            let (fg, bg) = effective_colors(buf, x, y);
+            assert_ne!(fg, bg, "cell ({x},{y}) {:?} invisible", cell.symbol());
+            assert_ne!(
+                cell.fg,
+                Color::DarkGray,
+                "cell ({x},{y}) uses DarkGray text"
+            );
+        }
+    }
+
+    fn selected_row_y(buf: &Buffer) -> u16 {
+        find(buf, "▸ ").expect("selection marker").1
+    }
+
+    #[test]
+    fn selected_rows_keep_metadata_readable_in_every_list() {
+        let mut app = app();
+        app.focus = FocusZone::MainList;
+        for view in [
+            ActiveView::Board,
+            ActiveView::Rooms,
+            ActiveView::Inbox,
+            ActiveView::Decisions,
+            ActiveView::Timeline,
+            ActiveView::Party,
+        ] {
+            app.active_view = view;
+            let buf = draw(&mut app, 140, 34);
+            // The first "▸ " marker is the sidebar's active view; the list selection follows.
+            let s = screen(&buf);
+            let rows: Vec<&str> = s.lines().collect();
+            let y = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.contains("▸ "))
+                .map(|(y, _)| y)
+                .next_back()
+                .unwrap_or_else(|| panic!("{view:?}: no selected row\n{s}"));
+            let row: String = rows[y].chars().skip(30).take(20).collect();
+            assert_row_readable(&buf, row.trim());
+        }
+    }
+
+    #[test]
+    fn selected_board_row_metadata_is_not_dark_gray_on_dark_gray() {
+        let mut app = app();
+        app.active_view = ActiveView::Board;
+        app.focus = FocusZone::MainList;
+        let buf = draw(&mut app, 140, 34);
+        let y = selected_row_y(&buf);
+        let mut checked = 0;
+        for x in 30..buf.area.width {
+            let cell = &buf[(x, y)];
+            if cell.symbol() == "%" {
+                // The `NN%` progress cell is metadata; it must contrast with the selection bar.
+                let (fg, bg) = effective_colors(&buf, x, y);
+                assert_ne!(fg, bg);
+                assert_ne!((cell.fg, cell.bg), (Color::DarkGray, Color::DarkGray));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "no % metadata on the selected row");
+    }
+
+    #[test]
+    fn sidebar_and_quick_jump_selection_stay_readable() {
+        let mut app = app();
+        app.focus = FocusZone::SidebarProjects;
+        let buf = draw(&mut app, 140, 34);
+        assert!(
+            !screen(&buf).contains("‹focus›"),
+            "ad-hoc focus text removed"
+        );
+        assert_row_readable(&buf, "Estado");
+
+        app.overlay = OverlayState::QuickJump {
+            query: String::new(),
+            results: vec![QuickJumpEntry {
+                kind: "task".into(),
+                label: "Theme the TUI".into(),
+                detail: "#157 in progress metadata".into(),
+                target: JumpTarget::Task("tsk_157".into()),
+            }],
+            selected: 0,
+            loading: false,
+        };
+        let buf = draw(&mut app, 140, 34);
+        assert_row_readable(&buf, "Theme the TUI");
+    }
+
+    #[test]
+    fn panels_and_modals_use_rounded_borders() {
+        let mut app = app();
+        for view in ActiveView::ALL {
+            app.active_view = view;
+            let s = screen(&draw(&mut app, 140, 34));
+            assert!(s.contains('╭'), "{view:?} rounded:\n{s}");
+            assert!(
+                !s.contains('┌') && !s.contains('┘'),
+                "{view:?} square:\n{s}"
+            );
+        }
+        app.overlay = OverlayState::Help;
+        let s = screen(&draw(&mut app, 140, 34));
+        assert!(!s.contains('┌'), "help modal square:\n{s}");
+    }
+
+    #[test]
+    fn sidebar_focus_uses_accent_border_like_main_panes() {
+        let mut app = app();
+        app.focus = FocusZone::MainList;
+        let buf = draw(&mut app, 140, 34);
+        let border_x = 27;
+        assert_ne!(buf[(border_x, 5)].fg, super::theme::palette().accent);
+        app.focus = FocusZone::SidebarProjects;
+        let buf = draw(&mut app, 140, 34);
+        assert_eq!(buf[(border_x, 5)].symbol(), "│");
+        assert_eq!(buf[(border_x, 5)].fg, super::theme::palette().accent);
+    }
+
+    #[test]
+    fn docked_reply_bar_has_no_nested_frame() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        for focused in [false, true] {
+            app.inline_composer.focused = focused;
+            let buf = draw(&mut app, 140, 34);
+            let needle = if focused { "Reply to" } else { "Reply (c" };
+            let (x, y) = find(&buf, needle).expect("reply bar title");
+            // The dock row only carries a separator: no nested box corners around it.
+            for cx in 0..buf.area.width {
+                let sym = buf[(cx, y)].symbol();
+                assert!(
+                    !["┌", "┐", "╭", "╮"].contains(&sym),
+                    "nested composer frame at ({cx},{y}) near {x}:\n{}",
+                    screen(&buf)
+                );
+            }
+        }
     }
 }

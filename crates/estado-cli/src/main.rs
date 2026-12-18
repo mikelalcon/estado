@@ -2288,13 +2288,14 @@ fn run(cli: Cli) -> CliResult<()> {
                         .find(|r| r.slug == slug)
                         .ok_or_else(|| CliError::msg(format!("room #{slug} not found")))?;
 
-                    // Reuse an existing open thread with the same title instead of duplicating it.
+                    // Reuse an existing open thread with the same title in this room instead of duplicating it.
                     let existing_threads = api_request(
                         &resolved,
                         "GET",
                         &format!(
-                            "/v1/projects/{}/rooms/{}/threads",
-                            resolved.project_id, rm.id.0
+                            "/v1/projects/{}/threads?room_id={}",
+                            resolved.project_id,
+                            url_encode_query(&rm.id.0)
                         ),
                         &auth.token,
                         None,
@@ -2308,8 +2309,9 @@ fn run(cli: Cli) -> CliResult<()> {
                     let want_title = thread_title.trim();
                     if let Some(found_id) = existing_threads.iter().find_map(|t| {
                         let is_open = t["status"].as_str().unwrap_or("open") == "open";
+                        let same_room = t["room_id"].as_str() == Some(rm.id.0.as_str());
                         let title = t["title"].as_str().unwrap_or("").trim();
-                        if is_open && title.eq_ignore_ascii_case(want_title) {
+                        if is_open && same_room && title.eq_ignore_ascii_case(want_title) {
                             t["id"].as_str().map(String::from)
                         } else {
                             None

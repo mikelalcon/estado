@@ -6,9 +6,11 @@
 //! RAM-only human step-up (`est_u_` never written to disk).
 
 pub mod actions;
+pub mod charts;
 pub mod engine;
 pub mod overlays;
 pub mod state;
+pub mod theme;
 pub mod views;
 
 use crate::session::{CliError, CliResult, GlobalOpts};
