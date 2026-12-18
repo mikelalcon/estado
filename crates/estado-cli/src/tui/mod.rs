@@ -10,15 +10,17 @@ pub mod charts;
 pub mod engine;
 pub mod overlays;
 pub mod state;
+pub mod text_input;
 pub mod theme;
 pub mod views;
 
 use crate::session::{CliError, CliResult, GlobalOpts};
+use actions::ActionId;
 use actions::TuiAction;
 use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -30,34 +32,79 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::{
     ActiveView, BoardInspectorTab, BoardRow, ClickTarget, ComposerKind, ENTITY_THREADS_VIRTUAL_ID,
-    FocusZone, InboxTierTab, InlineReplyTarget, JumpTarget, OverlayState, TuiApp,
+    FocusZone, InboxTierTab, InlineReplyTarget, JumpTarget, OverlayState, PendingSend, SendOrigin,
+    TuiApp,
 };
 use std::io::{self, IsTerminal};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
+use text_input::{Edit, TextInput};
 
 const UI_TICK_MS: u64 = 60;
 
+/// Set while the TUI owns the terminal, so the guard and the panic hook restore it exactly once.
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Owns raw mode, the alternate screen, mouse capture and bracketed paste for the TUI's
+/// lifetime. Dropping it (normal quit or an error return) restores the terminal; a panic on the
+/// UI thread restores it from the panic hook before the message prints.
 struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> CliResult<Self> {
         enable_raw_mode().map_err(|e| CliError::msg(format!("enable raw mode: {e}")))?;
-        let mut stdout = io::stdout();
-        if let Err(e) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
-            let _ = disable_raw_mode();
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+        if let Err(e) = write_enter_sequence(&mut io::stdout()) {
+            restore_terminal();
             return Err(CliError::msg(format!("enter alternate screen: {e}")));
         }
+        install_panic_hook();
         Ok(Self)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen, Show);
+        restore_terminal();
+    }
+}
+
+/// Hand the terminal to the TUI. Bracketed paste makes a paste one `Event::Paste` instead of
+/// keystrokes, so pasted newlines can never press Enter (#158). It is best effort: a terminal
+/// without it (legacy Windows console) still starts, with pastes arriving as keys.
+fn write_enter_sequence(out: &mut impl io::Write) -> io::Result<()> {
+    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
+    let _ = execute!(out, EnableBracketedPaste);
+    Ok(())
+}
+
+/// Give the terminal back: the reverse of [`write_enter_sequence`], cursor shown. Bracketed
+/// paste goes first and on its own, so a terminal rejecting it can't skip the rest.
+fn write_restore_sequence(out: &mut impl io::Write) -> io::Result<()> {
+    let _ = execute!(out, DisableBracketedPaste);
+    execute!(out, DisableMouseCapture, LeaveAlternateScreen, Show)
+}
+
+/// Undo everything [`TerminalGuard::enter`] set up. Runs once, whichever exit path comes first.
+fn restore_terminal() {
+    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = write_restore_sequence(&mut io::stdout());
         let _ = disable_raw_mode();
     }
+}
+
+/// Restore the terminal before a UI-thread panic prints, so the message lands on the normal
+/// screen in cooked mode instead of vanishing with the alternate screen.
+fn install_panic_hook() {
+    let ui_thread = std::thread::current().id();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == ui_thread {
+            restore_terminal();
+        }
+        previous(info);
+    }));
 }
 
 /// Launch the interactive Mission Control TUI from any directory.
@@ -82,11 +129,7 @@ pub fn run_tui(opts: &GlobalOpts, refresh_secs: u64, show_all: bool) -> CliResul
         }
 
         terminal
-            .draw(|frame| {
-                app.click_regions.clear();
-                views::render(frame, &mut app);
-                overlays::render_overlays(frame, &mut app);
-            })
+            .draw(|frame| draw_frame(frame, &mut app))
             .map_err(|e| CliError::msg(e.to_string()))?;
 
         if event::poll(Duration::from_millis(UI_TICK_MS))
@@ -99,6 +142,7 @@ pub fn run_tui(opts: &GlobalOpts, refresh_secs: u64, show_all: bool) -> CliResul
                 Event::Mouse(mouse) => {
                     handle_mouse(&mut app, mouse, &engine.cmd_tx);
                 }
+                Event::Paste(text) => handle_paste(&mut app, &text, &engine.cmd_tx),
                 Event::Resize(width, height) => app.set_viewport(width, height),
                 _ => {}
             }
@@ -107,6 +151,18 @@ pub fn run_tui(opts: &GlobalOpts, refresh_secs: u64, show_all: bool) -> CliResul
 
     let _ = engine.cmd_tx.send(EngineCmd::Stop);
     Ok(())
+}
+
+/// Draw one frame: the active view, any overlay on top, then the terminal cursor at the focused
+/// text input's caret. With no input focused no cursor is set, so ratatui hides it (#158).
+pub(crate) fn draw_frame(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
+    app.click_regions.clear();
+    app.text_cursor = None;
+    views::render(frame, app);
+    overlays::render_overlays(frame, app);
+    if let Some((x, y)) = app.text_cursor {
+        frame.set_cursor_position((x, y));
+    }
 }
 
 fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineCmd>) {
@@ -210,28 +266,32 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
                 ref mut loading,
                 ..
             } = app.overlay
-                && cur_q.trim() == query.trim()
+                && cur_q.as_str().trim() == query.trim()
             {
                 *loading = false;
                 app.last_search_hits = hits;
                 app.rebuild_quick_jump_results();
             }
         }
-        EngineEvent::ActionSucceeded { message } => {
+        EngineEvent::ActionSucceeded { message, action_id } => {
             app.set_status(message);
+            send_succeeded(app, action_id);
         }
         EngineEvent::Created(created) => {
             app.pending_select = Some(created);
         }
-        EngineEvent::ActionFailed { message } => {
+        EngineEvent::ActionFailed { message, action_id } => {
             app.pending_question_ids.clear();
+            send_failed(app, action_id, &message);
             app.last_error = Some(message);
         }
         EngineEvent::HumanStepUpStarted {
             action_hint,
             user_code,
             verification_uri,
+            action_id,
         } => {
+            step_up_started(app, action_id);
             app.overlay = OverlayState::HumanStepUp {
                 action_hint,
                 user_code,
@@ -247,9 +307,16 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
                 app.overlay = OverlayState::None;
             }
             app.set_status(format!("Human session active in RAM as @{handle}"));
+            step_up_completed(app);
         }
-        EngineEvent::HumanStepUpFailed { error } => {
-            if let OverlayState::HumanStepUp {
+        EngineEvent::HumanStepUpFailed { error, action_id } => {
+            // Nothing was answered: let the question be answered again (#163), and hand a send
+            // waiting on this approval its text back with the error (#158).
+            app.pending_question_ids.clear();
+            let message = format!("Approval failed: {error}");
+            if fail_step_up_sends(app, action_id, &message) {
+                app.last_error = Some(message);
+            } else if let OverlayState::HumanStepUp {
                 error: ref mut slot,
                 ..
             } = app.overlay
@@ -457,20 +524,14 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
             open_new_thread_composer(app);
         }
         KeyCode::Char('N') if app.active_view == ActiveView::Rooms => {
-            app.overlay = OverlayState::Composer {
-                kind: ComposerKind::NewRoom,
-                input: String::new(),
-                priority: 0,
-                hint: room_slug_hint(""),
-            };
+            app.overlay = OverlayState::composer(ComposerKind::NewRoom, 0, room_slug_hint(""));
         }
         KeyCode::Char('n') => {
-            app.overlay = OverlayState::Composer {
-                kind: ComposerKind::NewTask,
-                input: String::new(),
-                priority: 2,
-                hint: "Priority: P2 (press Tab to cycle P0..P3)".into(),
-            };
+            app.overlay = OverlayState::composer(
+                ComposerKind::NewTask,
+                2,
+                "Priority: P2 (press Tab to cycle P0..P3)",
+            );
         }
         KeyCode::Char('s') if app.active_view == ActiveView::Board => {
             if let Some(t) = app.selected_task() {
@@ -491,15 +552,14 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         }
         KeyCode::Char('x') if app.active_view == ActiveView::Board => {
             if let Some(t) = app.selected_task() {
-                app.overlay = OverlayState::Composer {
-                    kind: ComposerKind::StallTask {
+                app.overlay = OverlayState::composer(
+                    ComposerKind::StallTask {
                         task_id: t.id.0.clone(),
                         code: t.code.clone(),
                     },
-                    input: String::new(),
-                    priority: 1,
-                    hint: format!("Stalling task #{}", t.code),
-                };
+                    1,
+                    format!("Stalling task #{}", t.code),
+                );
             }
         }
         KeyCode::PageDown => scroll_inspector(app, 5),
@@ -535,12 +595,11 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
                     reason: None,
                 }));
             } else {
-                app.overlay = OverlayState::Composer {
-                    kind: ComposerKind::PauseProject,
-                    input: String::new(),
-                    priority: 0,
-                    hint: "Emergency Brake: pauses dispatches, patrols & runners".into(),
-                };
+                app.overlay = OverlayState::composer(
+                    ComposerKind::PauseProject,
+                    0,
+                    "Emergency Brake: pauses dispatches, patrols & runners",
+                );
             }
         }
         _ => {}
@@ -752,15 +811,14 @@ fn open_new_thread_composer(app: &mut TuiApp) {
         return;
     }
     let hint = format!("Starts a thread in {room_label}; you type its first message next.");
-    app.overlay = OverlayState::Composer {
-        kind: ComposerKind::NewThread {
+    app.overlay = OverlayState::composer(
+        ComposerKind::NewThread {
             room_id,
             room_label,
         },
-        input: String::new(),
-        priority: 0,
+        0,
         hint,
-    };
+    );
 }
 
 /// Live slug preview for the new-room composer (#164).
@@ -797,22 +855,21 @@ fn answer_selected_question(app: &mut TuiApp) {
         .as_deref()
         .map(|p| format!("Pick ({}%): {p}", q.current_pick_sure.unwrap_or(50)))
         .unwrap_or_default();
-    app.overlay = OverlayState::Composer {
-        kind: ComposerKind::AnswerQuestion {
+    app.overlay = OverlayState::composer(
+        ComposerKind::AnswerQuestion {
             question_id: q.id.0.clone(),
             code,
             title: q.title.clone(),
         },
-        input: String::new(),
-        priority: 1,
+        1,
         hint,
-    };
+    );
 }
 
 fn open_quick_jump(app: &mut TuiApp) {
     app.last_search_hits.clear();
     app.overlay = OverlayState::QuickJump {
-        query: String::new(),
+        query: TextInput::default(),
         results: Vec::new(),
         selected: 0,
         loading: false,
@@ -831,16 +888,22 @@ fn focus_inline_reply_composer(app: &mut TuiApp) {
     }
 }
 
+/// Send the reply box draft. The text stays (read-only, "Sending…") until the engine reports
+/// back: success clears it, failure hands it back focused with the error (#158).
 fn submit_inline_composer(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
     let Some(target) = app.active_inline_reply_target() else {
         app.inline_composer.focused = false;
         return;
     };
     let key = target.key();
-    let Some(body) = app.inline_composer.take_trimmed(&key) else {
+    if app.reply_sending(&key) {
+        app.set_status(STILL_SENDING_NOTICE);
         return;
-    };
-    app.inline_composer.focused = false;
+    }
+    let body = app.inline_composer.draft(&key).trim().to_string();
+    if body.is_empty() {
+        return;
+    }
     let action = match target {
         InlineReplyTarget::Thread { thread_id, .. } => {
             TuiAction::PostThreadMessage { thread_id, body }
@@ -855,9 +918,63 @@ fn submit_inline_composer(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
             body,
         },
     };
+    clear_reply_error(app, &key);
+    track_send(app, &action, SendOrigin::Reply { draft_key: key });
+    app.inline_composer.focused = false;
     let _ = cmd_tx.send(EngineCmd::ExecuteAction(action));
 }
 
+const STILL_SENDING_NOTICE: &str = "Sending… the text unlocks if the send fails.";
+
+fn clear_reply_error(app: &mut TuiApp, draft_key: &str) {
+    if app.inline_composer.error_for(draft_key).is_some() {
+        app.inline_composer.error = None;
+    }
+}
+
+/// Insert typed or pasted text into the reply draft; a newline switches to multiline. Refused
+/// while that draft is being sent.
+fn insert_reply_text(app: &mut TuiApp, draft_key: &str, text: &str) {
+    if app.reply_sending(draft_key) {
+        app.set_status(STILL_SENDING_NOTICE);
+        return;
+    }
+    app.inline_composer.input_mut(draft_key).insert_str(text);
+    if text.contains('\n') {
+        app.inline_composer.multiline = true;
+    }
+    clear_reply_error(app, draft_key);
+}
+
+/// Editing keys for the reply draft (#158). While it's being sent only cursor moves apply.
+fn edit_reply(app: &mut TuiApp, draft_key: &str, key: &KeyEvent) {
+    let multiline = app.inline_composer.multiline;
+    if app.reply_sending(draft_key) {
+        let mut probe = app
+            .inline_composer
+            .input(draft_key)
+            .cloned()
+            .unwrap_or_default();
+        match probe.handle_key(key, multiline) {
+            Edit::Moved => *app.inline_composer.input_mut(draft_key) = probe,
+            Edit::Edited => app.set_status(STILL_SENDING_NOTICE),
+            Edit::Unhandled => {}
+        }
+        return;
+    }
+    if app
+        .inline_composer
+        .input_mut(draft_key)
+        .handle_key(key, multiline)
+        == Edit::Edited
+    {
+        clear_reply_error(app, draft_key);
+    }
+}
+
+/// Docked reply box keys (#149, #158). One-line: Enter sends, Alt+Enter / Ctrl+J add a line.
+/// Multiline (Ctrl+O toggles): Enter adds a line, Ctrl+S sends. Readline editing everywhere,
+/// so Ctrl+E is end-of-line and Ctrl+K deletes to the line end here.
 fn handle_inline_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
     let Some(target) = app.active_inline_reply_target() else {
         app.inline_composer.focused = false;
@@ -867,6 +984,7 @@ fn handle_inline_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<E
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let multiline = app.inline_composer.multiline;
 
     match key.code {
         KeyCode::Esc => {
@@ -875,64 +993,266 @@ fn handle_inline_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<E
         // Scroll the thread messages above while continuing to type.
         KeyCode::PageDown => scroll_inspector(app, 5),
         KeyCode::PageUp => scroll_inspector(app, -5),
-        // Toggle single-line <-> multiline mode (#149).
-        KeyCode::Char('e') if ctrl => {
-            app.inline_composer.multiline = !app.inline_composer.multiline;
+        KeyCode::Char('o') if ctrl => {
+            app.inline_composer.multiline = !multiline;
         }
-        // Send from either single-line or multiline mode.
-        KeyCode::Char('s') | KeyCode::Char('d') if ctrl => {
-            submit_inline_composer(app, cmd_tx);
+        KeyCode::Char('s') if ctrl => submit_inline_composer(app, cmd_tx),
+        KeyCode::Enter if ctrl => submit_inline_composer(app, cmd_tx),
+        KeyCode::Char('j') if ctrl => insert_reply_text(app, &tkey, "\n"),
+        KeyCode::Enter if alt || shift || multiline => insert_reply_text(app, &tkey, "\n"),
+        KeyCode::Enter => submit_inline_composer(app, cmd_tx),
+        // One-line reply: ↑/↓ scroll the chat above, like a chat app (#159).
+        KeyCode::Up if !multiline => scroll_inspector(app, -1),
+        KeyCode::Down if !multiline => scroll_inspector(app, 1),
+        KeyCode::Tab => insert_reply_text(app, &tkey, "  "),
+        _ => edit_reply(app, &tkey, &key),
+    }
+}
+
+/// Bracketed paste (#158): the text goes in at the cursor of the focused input and never sends.
+/// The reply box and multi-line composers keep newlines (the reply box switches to multiline);
+/// Quick Jump, titles, names and reasons get them as spaces.
+pub fn handle_paste(app: &mut TuiApp, text: &str, cmd_tx: &Sender<EngineCmd>) {
+    let text = text_input::normalize_paste(text);
+    if text.is_empty() {
+        return;
+    }
+    match &mut app.overlay {
+        OverlayState::QuickJump { query, .. } => {
+            query.insert_str(&text_input::flatten_newlines(&text));
+            quick_jump_query_changed(app, cmd_tx);
         }
-        KeyCode::Enter if ctrl => {
-            submit_inline_composer(app, cmd_tx);
-        }
-        // Insert newline & auto-expand into multiline mode.
-        KeyCode::Char('j') if ctrl => {
-            app.inline_composer.insert_char(&tkey, '\n');
-        }
-        KeyCode::Enter if alt || shift => {
-            app.inline_composer.insert_char(&tkey, '\n');
-        }
-        KeyCode::Enter => {
-            if app.inline_composer.multiline {
-                app.inline_composer.insert_char(&tkey, '\n');
+        OverlayState::Composer {
+            kind,
+            input,
+            hint,
+            pending: None,
+            error,
+            ..
+        } => {
+            if kind.allows_newlines() {
+                input.insert_str(&text);
             } else {
-                submit_inline_composer(app, cmd_tx);
+                input.insert_str(&text_input::flatten_newlines(&text));
+            }
+            *error = None;
+            if *kind == ComposerKind::NewRoom {
+                *hint = room_slug_hint(input.as_str());
             }
         }
-        KeyCode::Char('u') if ctrl => {
-            app.inline_composer.clear(&tkey);
-        }
-        KeyCode::Char('w') if ctrl => {
-            app.inline_composer.delete_prev_word(&tkey);
-        }
-        KeyCode::Backspace => app.inline_composer.backspace(&tkey),
-        KeyCode::Delete => app.inline_composer.delete(&tkey),
-        KeyCode::Left => app.inline_composer.move_left(&tkey),
-        KeyCode::Right => app.inline_composer.move_right(&tkey),
-        KeyCode::Home => app.inline_composer.move_home(&tkey),
-        KeyCode::End => app.inline_composer.move_end(&tkey),
-        KeyCode::Up if app.inline_composer.multiline => {
-            app.inline_composer.move_vertical(&tkey, false);
-        }
-        KeyCode::Down if app.inline_composer.multiline => {
-            app.inline_composer.move_vertical(&tkey, true);
-        }
-        // One-line reply: ↑/↓ scroll the chat above, like a chat app (#159).
-        KeyCode::Up => scroll_inspector(app, -1),
-        KeyCode::Down => scroll_inspector(app, 1),
-        KeyCode::Tab => {
-            app.inline_composer.insert_char(&tkey, ' ');
-            app.inline_composer.insert_char(&tkey, ' ');
-        }
-        KeyCode::Char(c) if !ctrl && !alt => {
-            app.inline_composer.insert_char(&tkey, c);
+        OverlayState::None if app.inline_composer.focused => {
+            if let Some(target) = app.active_inline_reply_target() {
+                insert_reply_text(app, &target.key(), &text);
+            }
         }
         _ => {}
     }
 }
 
+// ---------------------------------------------------------------------------
+// Safe draft send (#158): a submitted draft stays until the engine reports on it
+// ---------------------------------------------------------------------------
+
+/// Remember a send so its result (matched by [`TuiAction::id`]) can clear or restore its text.
+fn track_send(app: &mut TuiApp, action: &TuiAction, origin: SendOrigin) -> ActionId {
+    let action_id = action.id();
+    app.pending_sends.push(PendingSend {
+        action_id,
+        origin,
+        awaiting_step_up: false,
+    });
+    action_id
+}
+
+fn take_send(app: &mut TuiApp, action_id: ActionId) -> Option<PendingSend> {
+    let idx = app
+        .pending_sends
+        .iter()
+        .position(|p| p.action_id == action_id)?;
+    Some(app.pending_sends.remove(idx))
+}
+
+/// The engine confirmed a send: drop its draft / close its composer.
+fn send_succeeded(app: &mut TuiApp, action_id: ActionId) {
+    let Some(sent) = take_send(app, action_id) else {
+        return;
+    };
+    match sent.origin {
+        SendOrigin::Reply { draft_key } => {
+            app.inline_composer.drafts.remove(&draft_key);
+            clear_reply_error(app, &draft_key);
+            if app
+                .active_inline_reply_target()
+                .is_some_and(|t| t.key() == draft_key)
+            {
+                app.inline_composer.multiline = false;
+            }
+        }
+        SendOrigin::Composer(_) => {
+            if matches!(app.overlay, OverlayState::Composer { pending: Some(id), .. } if id == action_id)
+            {
+                app.overlay = OverlayState::None;
+            }
+        }
+    }
+}
+
+/// The send failed: put its text back where it was typed, focused, with a one-line error.
+/// Returns false when the action wasn't a tracked send.
+fn send_failed(app: &mut TuiApp, action_id: ActionId, message: &str) -> bool {
+    let Some(sent) = take_send(app, action_id) else {
+        return false;
+    };
+    let error = state::collapse_whitespace(message);
+    match sent.origin {
+        SendOrigin::Reply { draft_key } => {
+            if matches!(app.overlay, OverlayState::None)
+                && app
+                    .active_inline_reply_target()
+                    .is_some_and(|t| t.key() == draft_key)
+            {
+                focus_inline_reply_composer(app);
+            }
+            app.inline_composer.error = Some((draft_key, error));
+        }
+        SendOrigin::Composer(stashed) => {
+            restore_failed_composer(app, action_id, *stashed, error);
+        }
+    }
+    true
+}
+
+/// Show a failed composer send again with its text and error, unless another modal with its
+/// own input is up (the banner carries the error then).
+fn restore_failed_composer(
+    app: &mut TuiApp,
+    action_id: ActionId,
+    stashed: OverlayState,
+    error: String,
+) {
+    if let OverlayState::Composer {
+        kind: ComposerKind::AnswerQuestion { question_id, .. },
+        ..
+    } = &stashed
+    {
+        // Not answered after all: allow answering it again (#163).
+        app.pending_question_ids.remove(question_id);
+    }
+    match &mut app.overlay {
+        OverlayState::Composer {
+            pending,
+            error: slot,
+            ..
+        } if *pending == Some(action_id) => {
+            *pending = None;
+            *slot = Some(error);
+        }
+        OverlayState::None
+        | OverlayState::Help
+        | OverlayState::QuickJump { .. }
+        | OverlayState::ServerSwitcher { .. } => {
+            let mut restored = stashed;
+            if let OverlayState::Composer {
+                pending,
+                error: slot,
+                ..
+            } = &mut restored
+            {
+                *pending = None;
+                *slot = Some(error);
+            }
+            app.overlay = restored;
+        }
+        _ => {}
+    }
+}
+
+/// One browser step-up runs at a time: a newer one drops the action an older one would have
+/// replayed, so that send fails here. The new one's own send is marked as waiting on it.
+fn step_up_started(app: &mut TuiApp, action_id: Option<ActionId>) {
+    let superseded: Vec<ActionId> = app
+        .pending_sends
+        .iter()
+        .filter(|p| p.awaiting_step_up && Some(p.action_id) != action_id)
+        .map(|p| p.action_id)
+        .collect();
+    for id in superseded {
+        send_failed(
+            app,
+            id,
+            "Approval was replaced by a newer request: send it again.",
+        );
+    }
+    for p in &mut app.pending_sends {
+        if Some(p.action_id) == action_id {
+            p.awaiting_step_up = true;
+        }
+    }
+}
+
+/// Approved: the engine now replays the action. Show its composer again as "Sending…" until
+/// the replay's result arrives.
+fn step_up_completed(app: &mut TuiApp) {
+    let mut resumed = None;
+    for p in &mut app.pending_sends {
+        if std::mem::take(&mut p.awaiting_step_up)
+            && let SendOrigin::Composer(stashed) = &p.origin
+        {
+            resumed = Some((p.action_id, stashed.clone()));
+        }
+    }
+    if let Some((id, stashed)) = resumed
+        && matches!(app.overlay, OverlayState::None)
+    {
+        let mut restored = *stashed;
+        if let OverlayState::Composer { pending, .. } = &mut restored {
+            *pending = Some(id);
+        }
+        app.overlay = restored;
+    }
+}
+
+/// A step-up failed or was cancelled: every send waiting on it (or, before it started, the one
+/// that asked for it) gets its text back. False when no tracked send was involved (`L` login).
+fn fail_step_up_sends(app: &mut TuiApp, action_id: Option<ActionId>, message: &str) -> bool {
+    let ids: Vec<ActionId> = app
+        .pending_sends
+        .iter()
+        .filter(|p| p.awaiting_step_up || Some(p.action_id) == action_id)
+        .map(|p| p.action_id)
+        .collect();
+    if ids.is_empty() {
+        return false;
+    }
+    // The step-up is over: its modal makes way for the restored text.
+    if matches!(app.overlay, OverlayState::HumanStepUp { .. }) {
+        app.overlay = OverlayState::None;
+    }
+    for id in ids {
+        send_failed(app, id, message);
+    }
+    true
+}
+
+/// Esc / click away from the step-up modal: stop polling and hand back any waiting draft.
+fn cancel_step_up(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
+    let _ = cmd_tx.send(EngineCmd::CancelHumanStepUp);
+    app.pending_question_ids.clear();
+    app.overlay = OverlayState::None;
+    fail_step_up_sends(
+        app,
+        None,
+        "Approval cancelled: your text is kept, send it again when ready.",
+    );
+}
+
 fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
+    // Text fields own their keys (#158).
+    match app.overlay {
+        OverlayState::QuickJump { .. } => return handle_quick_jump_key(app, key, cmd_tx),
+        OverlayState::Composer { .. } => return handle_composer_key(app, key, cmd_tx),
+        _ => {}
+    }
     match app.overlay.clone() {
         OverlayState::None => {}
         OverlayState::Help => match key.code {
@@ -943,9 +1263,7 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
         },
         OverlayState::HumanStepUp { .. } => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-                let _ = cmd_tx.send(EngineCmd::CancelHumanStepUp);
-                app.pending_question_ids.clear();
-                app.overlay = OverlayState::None;
+                cancel_step_up(app, cmd_tx);
             }
         }
         OverlayState::ConfirmAcceptPick {
@@ -997,183 +1315,186 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
             }
             _ => {}
         },
-        OverlayState::QuickJump {
-            mut query,
-            results,
-            mut selected,
-            ..
-        } => match key.code {
-            KeyCode::Esc => app.overlay = OverlayState::None,
-            KeyCode::Down => {
-                if !results.is_empty() {
-                    selected = (selected + 1) % results.len();
-                    if let OverlayState::QuickJump {
-                        selected: ref mut s,
-                        ..
-                    } = app.overlay
-                    {
-                        *s = selected;
-                    }
-                }
-            }
-            KeyCode::Up => {
-                if !results.is_empty() {
-                    selected = (selected + results.len() - 1) % results.len();
-                    if let OverlayState::QuickJump {
-                        selected: ref mut s,
-                        ..
-                    } = app.overlay
-                    {
-                        *s = selected;
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                query.pop();
-                let should_search = query.trim().len() >= 2;
-                if let OverlayState::QuickJump {
-                    query: ref mut q,
-                    ref mut loading,
-                    ..
-                } = app.overlay
-                {
-                    *q = query.clone();
-                    *loading = should_search;
-                }
-                if should_search {
-                    let _ = cmd_tx.send(EngineCmd::Search { query });
-                } else {
-                    app.last_search_hits.clear();
-                }
-                app.rebuild_quick_jump_results();
-            }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                query.push(c);
-                let should_search = query.trim().len() >= 2;
-                if let OverlayState::QuickJump {
-                    query: ref mut q,
-                    ref mut loading,
-                    ..
-                } = app.overlay
-                {
-                    *q = query.clone();
-                    *loading = should_search;
-                }
-                if should_search {
-                    let _ = cmd_tx.send(EngineCmd::Search { query });
-                }
-                app.rebuild_quick_jump_results();
-            }
-            KeyCode::Enter => {
-                if let Some(entry) = results.get(selected).cloned() {
-                    app.overlay = OverlayState::None;
-                    apply_jump_target(app, entry.target, cmd_tx);
-                }
-            }
-            _ => {}
-        },
-        OverlayState::Composer {
-            kind,
-            mut input,
-            mut priority,
-            mut hint,
-        } => match key.code {
-            KeyCode::Esc => app.overlay = OverlayState::None,
-            KeyCode::Tab if matches!(kind, ComposerKind::NewTask) => {
-                priority = (priority + 1) % 4;
-                hint = format!("Priority: P{priority} (press Tab to cycle P0..P3)");
-                app.overlay = OverlayState::Composer {
-                    kind,
-                    input,
-                    priority,
-                    hint,
-                };
-            }
-            KeyCode::Backspace => {
-                input.pop();
-                if kind == ComposerKind::NewRoom {
-                    hint = room_slug_hint(&input);
-                }
-                app.overlay = OverlayState::Composer {
-                    kind,
-                    input,
-                    priority,
-                    hint,
-                };
-            }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                input.push(c);
-                if kind == ComposerKind::NewRoom {
-                    hint = room_slug_hint(&input);
-                }
-                app.overlay = OverlayState::Composer {
-                    kind,
-                    input,
-                    priority,
-                    hint,
-                };
-            }
-            KeyCode::Enter => {
-                let trimmed = input.trim().to_string();
-                let allow_empty = matches!(kind, ComposerKind::PauseProject);
-                if trimmed.is_empty() && !allow_empty {
-                    return;
-                }
-                app.overlay = OverlayState::None;
-                let action = match kind {
-                    ComposerKind::RoomReply { thread_id, .. } => TuiAction::PostThreadMessage {
-                        thread_id,
-                        body: trimmed,
-                    },
-                    ComposerKind::EntityReply {
-                        entity_kind,
-                        entity_id,
-                        ..
-                    } => TuiAction::PostEntityMessage {
-                        entity_kind,
-                        entity_id,
-                        body: trimmed,
-                    },
-                    ComposerKind::AnswerQuestion {
-                        question_id, code, ..
-                    } => {
-                        if !app.pending_question_ids.insert(question_id.clone()) {
-                            return;
-                        }
-                        app.set_status(format!("Answering {code}…"));
-                        TuiAction::AnswerQuestion {
-                            question_id,
-                            code,
-                            summary: trimmed,
-                        }
-                    }
-                    ComposerKind::NewTask => TuiAction::CreateTask {
-                        title: trimmed,
-                        priority,
-                    },
-                    ComposerKind::StallTask { task_id, .. } => TuiAction::TransitionTask {
-                        task_id,
-                        status: TaskStatus::Stalled,
-                        reason: Some(trimmed),
-                    },
-                    ComposerKind::PauseProject => TuiAction::SetProjectPaused {
-                        paused: true,
-                        reason: (!trimmed.is_empty()).then_some(trimmed),
-                    },
-                    ComposerKind::NewThread { room_id, .. } => TuiAction::CreateThread {
-                        room_id,
-                        title: trimmed,
-                    },
-                    ComposerKind::NewRoom => TuiAction::CreateRoom {
-                        slug: state::room_slug(&trimmed),
-                        name: trimmed,
-                    },
-                };
-                let _ = cmd_tx.send(EngineCmd::ExecuteAction(action));
-            }
-            _ => {}
-        },
+        OverlayState::QuickJump { .. } | OverlayState::Composer { .. } => {}
     }
+}
+
+fn handle_quick_jump_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
+    let OverlayState::QuickJump {
+        query,
+        results,
+        selected,
+        ..
+    } = &mut app.overlay
+    else {
+        return;
+    };
+    match key.code {
+        KeyCode::Esc => app.overlay = OverlayState::None,
+        KeyCode::Down if !results.is_empty() => *selected = (*selected + 1) % results.len(),
+        KeyCode::Up if !results.is_empty() => {
+            *selected = (*selected + results.len() - 1) % results.len();
+        }
+        KeyCode::Enter => {
+            if let Some(entry) = results.get(*selected).cloned() {
+                app.overlay = OverlayState::None;
+                apply_jump_target(app, entry.target, cmd_tx);
+            }
+        }
+        _ => {
+            if query.handle_key(&key, false) == Edit::Edited {
+                quick_jump_query_changed(app, cmd_tx);
+            }
+        }
+    }
+}
+
+/// Re-run the local filter and, from two characters on, the server search.
+fn quick_jump_query_changed(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
+    let OverlayState::QuickJump { query, loading, .. } = &mut app.overlay else {
+        return;
+    };
+    let query = query.as_str().to_string();
+    let should_search = query.trim().len() >= 2;
+    *loading = should_search;
+    if should_search {
+        let _ = cmd_tx.send(EngineCmd::Search { query });
+    } else {
+        app.last_search_hits.clear();
+    }
+    app.rebuild_quick_jump_results();
+}
+
+/// Composer modal keys (#158): readline editing; Enter (or Ctrl+S) submits; messages and answers
+/// take Alt+Enter / Ctrl+J for a new line. While sending the text is locked and Esc only hides
+/// the modal.
+fn handle_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let OverlayState::Composer {
+        kind,
+        input,
+        priority,
+        hint,
+        pending,
+        error,
+    } = &mut app.overlay
+    else {
+        return;
+    };
+    if pending.is_some() {
+        if key.code == KeyCode::Esc {
+            app.overlay = OverlayState::None;
+            app.set_status("Still sending in the background; the text comes back if it fails.");
+        }
+        return;
+    }
+    let multiline = kind.allows_newlines();
+    match key.code {
+        KeyCode::Esc => app.overlay = OverlayState::None,
+        KeyCode::Tab if matches!(kind, ComposerKind::NewTask) => {
+            *priority = (*priority + 1) % 4;
+            *hint = format!("Priority: P{priority} (press Tab to cycle P0..P3)");
+        }
+        KeyCode::Char('j') if ctrl && multiline => {
+            input.insert_char('\n');
+            *error = None;
+        }
+        KeyCode::Enter if (alt || shift) && multiline => {
+            input.insert_char('\n');
+            *error = None;
+        }
+        KeyCode::Enter => submit_composer(app, cmd_tx),
+        KeyCode::Char('s') if ctrl => submit_composer(app, cmd_tx),
+        _ => {
+            if input.handle_key(&key, multiline) == Edit::Edited {
+                *error = None;
+                if *kind == ComposerKind::NewRoom {
+                    *hint = room_slug_hint(input.as_str());
+                }
+            }
+        }
+    }
+}
+
+fn submit_composer(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
+    let OverlayState::Composer {
+        kind,
+        input,
+        priority,
+        pending: None,
+        ..
+    } = &app.overlay
+    else {
+        return;
+    };
+    let (kind, priority) = (kind.clone(), *priority);
+    let trimmed = input.as_str().trim().to_string();
+    let allow_empty = matches!(kind, ComposerKind::PauseProject);
+    if trimmed.is_empty() && !allow_empty {
+        return;
+    }
+    let action = match kind {
+        ComposerKind::RoomReply { thread_id, .. } => TuiAction::PostThreadMessage {
+            thread_id,
+            body: trimmed,
+        },
+        ComposerKind::EntityReply {
+            entity_kind,
+            entity_id,
+            ..
+        } => TuiAction::PostEntityMessage {
+            entity_kind,
+            entity_id,
+            body: trimmed,
+        },
+        ComposerKind::AnswerQuestion {
+            question_id, code, ..
+        } => {
+            if !app.pending_question_ids.insert(question_id.clone()) {
+                return;
+            }
+            app.set_status(format!("Answering {code}…"));
+            TuiAction::AnswerQuestion {
+                question_id,
+                code,
+                summary: trimmed,
+            }
+        }
+        ComposerKind::NewTask => TuiAction::CreateTask {
+            title: trimmed,
+            priority,
+        },
+        ComposerKind::StallTask { task_id, .. } => TuiAction::TransitionTask {
+            task_id,
+            status: TaskStatus::Stalled,
+            reason: Some(trimmed),
+        },
+        ComposerKind::PauseProject => TuiAction::SetProjectPaused {
+            paused: true,
+            reason: (!trimmed.is_empty()).then_some(trimmed),
+        },
+        ComposerKind::NewThread { room_id, .. } => TuiAction::CreateThread {
+            room_id,
+            title: trimmed,
+        },
+        ComposerKind::NewRoom => TuiAction::CreateRoom {
+            slug: state::room_slug(&trimmed),
+            name: trimmed,
+        },
+    };
+    // Keep the modal up ("Sending…") with the text until the engine reports back.
+    let mut stashed = app.overlay.clone();
+    if let OverlayState::Composer { error, .. } = &mut stashed {
+        *error = None;
+    }
+    let id = track_send(app, &action, SendOrigin::Composer(Box::new(stashed)));
+    if let OverlayState::Composer { pending, error, .. } = &mut app.overlay {
+        *pending = Some(id);
+        *error = None;
+    }
+    let _ = cmd_tx.send(EngineCmd::ExecuteAction(action));
 }
 
 fn apply_jump_target(app: &mut TuiApp, target: JumpTarget, cmd_tx: &Sender<EngineCmd>) {
@@ -1529,8 +1850,7 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                 }
                 ClickTarget::CloseOverlay => {
                     if matches!(app.overlay, OverlayState::HumanStepUp { .. }) {
-                        let _ = cmd_tx.send(EngineCmd::CancelHumanStepUp);
-                        app.pending_question_ids.clear();
+                        cancel_step_up(app, cmd_tx);
                     }
                     app.overlay = OverlayState::None;
                 }
@@ -1612,16 +1932,38 @@ mod mod_tests {
             handle_key(&mut app, press(KeyCode::Char(c)), &tx);
         }
         handle_key(&mut app, press(KeyCode::Enter), &tx);
-        assert_eq!(app.overlay, OverlayState::None);
-        let mut saw_create = false;
+        let mut created = None;
         while let Ok(cmd) = rx.try_recv() {
-            if let EngineCmd::ExecuteAction(TuiAction::CreateTask { title, priority }) = cmd {
+            if let EngineCmd::ExecuteAction(
+                ref action @ TuiAction::CreateTask {
+                    ref title,
+                    priority,
+                },
+            ) = cmd
+            {
                 assert_eq!(title, "Ship TUI");
                 assert_eq!(priority, 3);
-                saw_create = true;
+                created = Some(action.id());
             }
         }
-        assert!(saw_create);
+        let created = created.expect("CreateTask sent");
+        // The composer stays up ("Sending…") until the engine confirms (#158).
+        assert!(matches!(
+            app.overlay,
+            OverlayState::Composer {
+                pending: Some(_),
+                ..
+            }
+        ));
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionSucceeded {
+                message: "Created task #9".into(),
+                action_id: created,
+            },
+            &tx,
+        );
+        assert_eq!(app.overlay, OverlayState::None);
 
         // 'L' triggers RAM-only human step-up
         handle_key(&mut app, press(KeyCode::Char('L')), &tx);
@@ -1828,19 +2170,39 @@ mod mod_tests {
         assert!(!app.inline_composer.focused);
         let mut sent = None;
         while let Ok(cmd) = rx.try_recv() {
-            if let EngineCmd::ExecuteAction(TuiAction::PostThreadMessage { thread_id, body }) = cmd
+            if let EngineCmd::ExecuteAction(
+                ref action @ TuiAction::PostThreadMessage {
+                    ref thread_id,
+                    ref body,
+                },
+            ) = cmd
             {
-                sent = Some((thread_id, body));
+                sent = Some((thread_id.clone(), body.clone(), action.id()));
             }
         }
+        let (thread_id, body, sent_id) = sent.expect("reply sent");
         assert_eq!(
-            sent,
-            Some(("thr_planning".to_string(), "Hello room".to_string()))
+            (thread_id.as_str(), body.as_str()),
+            ("thr_planning", "Hello room")
         );
+        // The draft stays until the engine confirms it (#158).
+        assert_eq!(
+            app.inline_composer.draft("thread:thr_planning"),
+            "Hello room"
+        );
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionSucceeded {
+                message: "Message sent".into(),
+                action_id: sent_id,
+            },
+            &tx,
+        );
+        assert_eq!(app.inline_composer.draft("thread:thr_planning"), "");
 
-        // Toggle multiline with Ctrl+E: Enter inserts newline, Ctrl+S sends.
+        // Toggle multiline with Ctrl+O (#158): Enter inserts newline, Ctrl+S sends.
         handle_key(&mut app, press(KeyCode::Char('c')), &tx);
-        handle_key(&mut app, ctrl('e'), &tx);
+        handle_key(&mut app, ctrl('o'), &tx);
         assert!(app.inline_composer.multiline);
         for ch in "line 1".chars() {
             handle_key(&mut app, press(KeyCode::Char(ch)), &tx);
@@ -2435,6 +2797,18 @@ mod mod_tests {
         }
     }
 
+    /// The engine reports `action` done (composers close only then, #158).
+    fn succeed(app: &mut TuiApp, action: &TuiAction, tx: &Sender<EngineCmd>) {
+        apply_engine_event(
+            app,
+            EngineEvent::ActionSucceeded {
+                message: "ok".into(),
+                action_id: action.id(),
+            },
+            tx,
+        );
+    }
+
     fn executed(cmds: Vec<EngineCmd>) -> Vec<TuiAction> {
         cmds.into_iter()
             .filter_map(|c| match c {
@@ -2465,7 +2839,6 @@ mod mod_tests {
         );
         type_text(&mut app, "Kickoff", &tx);
         handle_key(&mut app, press(KeyCode::Enter), &tx);
-        assert_eq!(app.overlay, OverlayState::None);
         let actions = executed(drain(&rx));
         assert!(
             matches!(
@@ -2475,6 +2848,8 @@ mod mod_tests {
             ),
             "{actions:?}"
         );
+        succeed(&mut app, &actions[0], &tx);
+        assert_eq!(app.overlay, OverlayState::None);
 
         // From the Rooms column, n targets whichever room is selected; Esc sends nothing.
         handle_key(&mut app, press(KeyCode::Left), &tx);
@@ -2538,7 +2913,6 @@ mod mod_tests {
         };
         assert!(hint.contains("#release-planning"), "slug preview: {hint}");
         handle_key(&mut app, press(KeyCode::Enter), &tx);
-        assert_eq!(app.overlay, OverlayState::None);
         let actions = executed(drain(&rx));
         assert!(
             matches!(
@@ -2548,6 +2922,8 @@ mod mod_tests {
             ),
             "{actions:?}"
         );
+        succeed(&mut app, &actions[0], &tx);
+        assert_eq!(app.overlay, OverlayState::None);
 
         // N is a Rooms key only.
         handle_key(&mut app, press(KeyCode::Char('2')), &tx);
@@ -2705,5 +3081,416 @@ mod mod_tests {
         app.inspector_scroll = 7;
         handle_key(&mut app, press(KeyCode::Down), &tx);
         assert_eq!(app.inspector_scroll, 7);
+    }
+
+    // -- #158 text entry: paste, readline keys, safe draft send ------------------------------
+
+    const REPLY_KEY: &str = "thread:thr_planning";
+
+    fn alt_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
+    /// Fixture in Rooms with the reply box of `thr_planning` focused and the command queue empty.
+    fn focused_reply_box() -> (TuiApp, Sender<EngineCmd>, mpsc::Receiver<EngineCmd>) {
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('c')), &tx);
+        assert!(app.inline_composer.focused);
+        drain(&rx);
+        (app, tx, rx)
+    }
+
+    fn reply_cursor(app: &TuiApp) -> usize {
+        app.inline_composer
+            .input(REPLY_KEY)
+            .map_or(0, text_input::TextInput::cursor)
+    }
+
+    fn the_one_action(rx: &mpsc::Receiver<EngineCmd>) -> TuiAction {
+        let mut actions = executed(drain(rx));
+        assert_eq!(actions.len(), 1, "exactly one action sent: {actions:?}");
+        actions.remove(0)
+    }
+
+    #[test]
+    fn paste_into_reply_box_inserts_at_cursor_switches_to_multiline_and_never_sends() {
+        let (mut app, tx, rx) = focused_reply_box();
+        type_text(&mut app, "ab", &tx);
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+
+        handle_paste(&mut app, "one line", &tx);
+        assert_eq!(app.inline_composer.draft(REPLY_KEY), "aone lineb");
+        assert!(!app.inline_composer.multiline, "no newline: stays 1-line");
+
+        handle_paste(&mut app, "x\r\ny\rz\n", &tx);
+        assert_eq!(app.inline_composer.draft(REPLY_KEY), "aone linex\ny\nz\nb");
+        assert_eq!(reply_cursor(&app), "aone linex\ny\nz\n".chars().count());
+        assert!(app.inline_composer.multiline, "pasted newline: multiline");
+        assert!(app.inline_composer.focused);
+        assert!(executed(drain(&rx)).is_empty(), "a paste never sends");
+    }
+
+    #[test]
+    fn paste_into_quick_jump_and_title_fields_flattens_newlines() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, ctrl('k'), &tx);
+        handle_paste(&mut app, "ship\r\nthe tui", &tx);
+        let OverlayState::QuickJump { ref query, .. } = app.overlay else {
+            panic!("quick jump closed");
+        };
+        assert_eq!(query.as_str(), "ship the tui");
+        assert!(
+            drain(&rx)
+                .iter()
+                .any(|c| matches!(c, EngineCmd::Search { query } if query == "ship the tui"))
+        );
+
+        // Titles are one line; answers keep their lines. Nothing is sent either way.
+        app.overlay = OverlayState::None;
+        handle_key(&mut app, press(KeyCode::Char('2')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('n')), &tx);
+        handle_paste(&mut app, "Fix\nthe\tbug", &tx);
+        let OverlayState::Composer { ref input, .. } = app.overlay else {
+            panic!("composer closed");
+        };
+        assert_eq!(input.as_str(), "Fix the    bug");
+
+        app.overlay = OverlayState::None;
+        handle_key(&mut app, press(KeyCode::Char('3')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('a')), &tx);
+        handle_paste(&mut app, "Yes.\r\nShip it.", &tx);
+        let OverlayState::Composer { ref input, .. } = app.overlay else {
+            panic!("composer closed");
+        };
+        assert_eq!(input.as_str(), "Yes.\nShip it.");
+        assert!(executed(drain(&rx)).is_empty(), "a paste never sends");
+    }
+
+    #[test]
+    fn ctrl_e_is_end_of_line_and_ctrl_o_toggles_multiline() {
+        let (mut app, tx, rx) = focused_reply_box();
+        type_text(&mut app, "hello world", &tx);
+        handle_key(&mut app, ctrl('a'), &tx);
+        assert_eq!(reply_cursor(&app), 0);
+        handle_key(&mut app, ctrl('e'), &tx);
+        assert_eq!(reply_cursor(&app), 11, "Ctrl+E moves to the line end");
+        assert!(!app.inline_composer.multiline, "Ctrl+E no longer toggles");
+
+        // Word keys, and Ctrl+K deletes to the end inside the box (not Quick Jump).
+        handle_key(&mut app, alt_key(KeyCode::Left), &tx);
+        assert_eq!(reply_cursor(&app), 6);
+        handle_key(&mut app, ctrl('k'), &tx);
+        assert_eq!(app.inline_composer.draft(REPLY_KEY), "hello ");
+        assert_eq!(app.overlay, OverlayState::None);
+        handle_key(&mut app, ctrl('w'), &tx);
+        assert_eq!(app.inline_composer.draft(REPLY_KEY), "");
+
+        handle_key(&mut app, ctrl('o'), &tx);
+        assert!(app.inline_composer.multiline, "Ctrl+O toggles multiline");
+        handle_key(&mut app, ctrl('o'), &tx);
+        assert!(!app.inline_composer.multiline);
+
+        // Alt+Enter adds a line and switches; Enter then adds lines and Ctrl+S sends.
+        type_text(&mut app, "one", &tx);
+        handle_key(&mut app, alt_key(KeyCode::Enter), &tx);
+        assert!(app.inline_composer.multiline);
+        type_text(&mut app, "two", &tx);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        type_text(&mut app, "three", &tx);
+        assert!(executed(drain(&rx)).is_empty());
+        handle_key(&mut app, ctrl('s'), &tx);
+        assert!(matches!(
+            the_one_action(&rx),
+            TuiAction::PostThreadMessage { body, .. } if body == "one\ntwo\nthree"
+        ));
+    }
+
+    #[test]
+    fn reply_draft_is_kept_until_success_and_restored_focused_on_failure() {
+        let (mut app, tx, rx) = focused_reply_box();
+        type_text(&mut app, "hello", &tx);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let action = the_one_action(&rx);
+        assert_eq!(
+            app.inline_composer.draft(REPLY_KEY),
+            "hello",
+            "kept while sending"
+        );
+        assert!(app.reply_sending(REPLY_KEY));
+
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionFailed {
+                message: "HTTP 500\n  boom".into(),
+                action_id: action.id(),
+            },
+            &tx,
+        );
+        assert!(!app.reply_sending(REPLY_KEY));
+        assert_eq!(
+            app.inline_composer.draft(REPLY_KEY),
+            "hello",
+            "draft intact"
+        );
+        assert!(app.inline_composer.focused, "draft focused again");
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        assert_eq!(
+            app.inline_composer.error_for(REPLY_KEY),
+            Some("HTTP 500 boom"),
+            "one-line error"
+        );
+
+        // Fixing the text clears the error; a resend that succeeds clears the draft.
+        type_text(&mut app, "!", &tx);
+        assert_eq!(app.inline_composer.error_for(REPLY_KEY), None);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let action = the_one_action(&rx);
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionSucceeded {
+                message: "Message sent".into(),
+                action_id: action.id(),
+            },
+            &tx,
+        );
+        assert!(!app.reply_sending(REPLY_KEY));
+        assert_eq!(app.inline_composer.draft(REPLY_KEY), "");
+    }
+
+    #[test]
+    fn reply_double_submit_is_blocked_while_sending() {
+        let (mut app, tx, rx) = focused_reply_box();
+        type_text(&mut app, "once", &tx);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let action = the_one_action(&rx);
+
+        // Back in the box: Enter, Ctrl+S and typing do nothing until the server answers.
+        handle_key(&mut app, press(KeyCode::Char('c')), &tx);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        handle_key(&mut app, ctrl('s'), &tx);
+        type_text(&mut app, "x", &tx);
+        handle_paste(&mut app, "pasted", &tx);
+        assert!(executed(drain(&rx)).is_empty(), "no second send");
+        assert_eq!(app.inline_composer.draft(REPLY_KEY), "once");
+
+        // An unrelated result doesn't unlock it; its own does.
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionSucceeded {
+                message: "Task started".into(),
+                action_id: action.id().wrapping_add(1),
+            },
+            &tx,
+        );
+        assert!(app.reply_sending(REPLY_KEY));
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionSucceeded {
+                message: "Message sent".into(),
+                action_id: action.id(),
+            },
+            &tx,
+        );
+        assert!(!app.reply_sending(REPLY_KEY));
+    }
+
+    #[test]
+    fn composer_stays_open_while_sending_and_keeps_text_on_failure() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('2')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('n')), &tx);
+        type_text(&mut app, "Ship it", &tx);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let action = the_one_action(&rx);
+        assert!(matches!(
+            app.overlay,
+            OverlayState::Composer { pending: Some(id), ref input, .. }
+                if id == action.id() && input.as_str() == "Ship it"
+        ));
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        type_text(&mut app, "x", &tx);
+        assert!(executed(drain(&rx)).is_empty(), "locked while sending");
+
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionFailed {
+                message: "HTTP 422 title too long".into(),
+                action_id: action.id(),
+            },
+            &tx,
+        );
+        let OverlayState::Composer {
+            ref input,
+            pending,
+            ref error,
+            ..
+        } = app.overlay
+        else {
+            panic!("composer closed on failure");
+        };
+        assert_eq!(input.as_str(), "Ship it");
+        assert_eq!(pending, None);
+        assert_eq!(error.as_deref(), Some("HTTP 422 title too long"));
+
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let action = the_one_action(&rx);
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionSucceeded {
+                message: "Created task #9".into(),
+                action_id: action.id(),
+            },
+            &tx,
+        );
+        assert_eq!(app.overlay, OverlayState::None, "closed on success");
+        assert!(app.pending_sends.is_empty());
+    }
+
+    #[test]
+    fn answer_survives_a_cancelled_or_failed_step_up_and_replays_after_approval() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('3')), &tx);
+        handle_key(&mut app, press(KeyCode::Char('a')), &tx);
+        type_text(&mut app, "Yes", &tx);
+        let started = |app: &mut TuiApp, id| {
+            apply_engine_event(
+                app,
+                EngineEvent::HumanStepUpStarted {
+                    action_hint: "answer Q71".into(),
+                    user_code: "ABCD-EFGH".into(),
+                    verification_uri: "http://127.0.0.1:7421/device".into(),
+                    action_id: Some(id),
+                },
+                &tx,
+            );
+        };
+        let answer_text = |app: &TuiApp| match &app.overlay {
+            OverlayState::Composer {
+                input,
+                pending: None,
+                error: Some(_),
+                ..
+            } => input.as_str().to_string(),
+            other => panic!("expected the answer back with an error, got {other:?}"),
+        };
+
+        // Cancelled in the step-up modal: the answer comes back with the error.
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let id = the_one_action(&rx).id();
+        started(&mut app, id);
+        assert!(matches!(app.overlay, OverlayState::HumanStepUp { .. }));
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert!(
+            drain(&rx)
+                .iter()
+                .any(|c| matches!(c, EngineCmd::CancelHumanStepUp))
+        );
+        assert_eq!(answer_text(&app), "Yes");
+        assert!(app.pending_sends.is_empty());
+
+        // Approval failed in the browser: same.
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let id = the_one_action(&rx).id();
+        started(&mut app, id);
+        apply_engine_event(
+            &mut app,
+            EngineEvent::HumanStepUpFailed {
+                error: "Human step-up denied in browser".into(),
+                action_id: None,
+            },
+            &tx,
+        );
+        assert_eq!(answer_text(&app), "Yes");
+
+        // Step-up couldn't even start: same.
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let id = the_one_action(&rx).id();
+        apply_engine_event(
+            &mut app,
+            EngineEvent::HumanStepUpFailed {
+                error: "connection refused".into(),
+                action_id: Some(id),
+            },
+            &tx,
+        );
+        assert_eq!(answer_text(&app), "Yes");
+
+        // Approved: the composer shows "Sending…" until the replayed answer succeeds.
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let id = the_one_action(&rx).id();
+        started(&mut app, id);
+        apply_engine_event(
+            &mut app,
+            EngineEvent::HumanStepUpCompleted {
+                server_idx: 0,
+                handle: "maya".into(),
+            },
+            &tx,
+        );
+        assert!(matches!(
+            app.overlay,
+            OverlayState::Composer { pending: Some(p), .. } if p == id
+        ));
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ActionSucceeded {
+                message: "Answered Q71".into(),
+                action_id: id,
+            },
+            &tx,
+        );
+        assert_eq!(app.overlay, OverlayState::None);
+        assert!(app.pending_sends.is_empty());
+    }
+
+    #[test]
+    fn reply_comes_back_focused_when_its_step_up_is_cancelled() {
+        let (mut app, tx, rx) = focused_reply_box();
+        type_text(&mut app, "as a human", &tx);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        let id = the_one_action(&rx).id();
+        apply_engine_event(
+            &mut app,
+            EngineEvent::HumanStepUpStarted {
+                action_hint: "chat as human".into(),
+                user_code: "ABCD-EFGH".into(),
+                verification_uri: "http://127.0.0.1:7421/device".into(),
+                action_id: Some(id),
+            },
+            &tx,
+        );
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+        assert!(!app.reply_sending(REPLY_KEY));
+        assert_eq!(app.inline_composer.draft(REPLY_KEY), "as a human");
+        assert!(app.inline_composer.focused);
+        assert!(app.inline_composer.error_for(REPLY_KEY).is_some());
+    }
+
+    #[test]
+    fn terminal_setup_enables_and_restore_disables_bracketed_paste() {
+        let mut enter = Vec::new();
+        write_enter_sequence(&mut enter).expect("enter sequence");
+        let enter = String::from_utf8_lossy(&enter);
+        assert!(
+            enter.contains("\x1b[?2004h"),
+            "bracketed paste on: {enter:?}"
+        );
+        assert!(enter.contains("\x1b[?1049h"), "alternate screen: {enter:?}");
+
+        let mut restore = Vec::new();
+        write_restore_sequence(&mut restore).expect("restore sequence");
+        let restore = String::from_utf8_lossy(&restore);
+        assert!(
+            restore.contains("\x1b[?2004l"),
+            "bracketed paste off: {restore:?}"
+        );
+        assert!(restore.contains("\x1b[?1049l"), "main screen: {restore:?}");
+        assert!(restore.contains("\x1b[?25h"), "cursor shown: {restore:?}");
     }
 }

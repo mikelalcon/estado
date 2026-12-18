@@ -212,11 +212,12 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .active_server()
         .map_or_else(|| "no server".to_string(), |s| s.name.clone());
     let paused = app.snapshot.as_ref().is_some_and(|s| s.project.paused);
-    let (sse_label, sse_color) = match &app.sse_status {
-        SseStatus::Connected => ("● LIVE", Color::Green),
-        SseStatus::Connecting => ("◌ CONNECTING", Color::Yellow),
-        SseStatus::Reconnecting(_) => ("◌ RECONNECTING", Color::LightRed),
-    };
+    // Not live: say how old the data on screen is (#160).
+    let data_age_ms = app
+        .snapshot
+        .as_ref()
+        .map(|s| app.now_ms() - s.fetched_at_ms);
+    let (sse_label, sse_color) = SseStatus::header_label(&app.sse_status, data_age_ms);
 
     let mut left = vec![
         seg_click(
@@ -332,18 +333,22 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
         ];
     }
     if app.inline_composer.focused {
+        // #158: Ctrl+E is end-of-line now; Ctrl+O toggles, Alt+Enter / Ctrl+J add a line.
         return if app.inline_composer.multiline {
             vec![
                 ("Ctrl+S", "send"),
                 ("Enter", "newline"),
-                ("Ctrl+E", "1-line"),
+                ("Ctrl+O", "1-line"),
+                ("Ctrl+A/E", "line start/end"),
                 ("PgUp/Dn", "scroll"),
                 ("Esc", "close"),
             ]
         } else {
             vec![
                 ("Enter", "send"),
-                ("Ctrl+E / Alt+Enter", "multiline"),
+                ("Alt+Enter", "newline"),
+                ("Ctrl+O", "multiline"),
+                ("Ctrl+A/E", "line start/end"),
                 ("PgUp/Dn", "scroll"),
                 ("Esc", "close"),
             ]
@@ -2688,7 +2693,8 @@ fn split_with_inline_composer(
     (parts[0], Some(parts[1]))
 }
 
-/// Render the docked reply box at the bottom of a thread/discussion pane (#149).
+/// Render the docked reply box at the bottom of a thread/discussion pane (#149). While focused it
+/// asks for the real terminal cursor at the caret (#158); while sending it is read-only.
 fn render_inline_composer(
     frame: &mut Frame<'_>,
     app: &mut TuiApp,
@@ -2699,8 +2705,10 @@ fn render_inline_composer(
     let key = target.key();
     let focused = app.inline_composer.focused;
     let multiline = app.inline_composer.multiline;
-    let draft = app.inline_composer.draft(&key).to_string();
-    let cursor = app.inline_composer.clamped_cursor(&key);
+    let input = app.inline_composer.input(&key).cloned().unwrap_or_default();
+    let sending = app.reply_sending(&key);
+    let error = app.inline_composer.error_for(&key).map(str::to_string);
+    let editing = focused && !sending;
 
     let mode_label = if multiline {
         " [Multiline] "
@@ -2715,36 +2723,42 @@ fn render_inline_composer(
         theme::muted()
     };
 
-    let border_style = if focused {
+    let border_style = if error.is_some() && !sending {
+        theme::fg(theme::palette().danger)
+    } else if focused {
         theme::accent()
-    } else if !draft.is_empty() {
+    } else if !input.is_empty() {
         theme::fg(theme::palette().warning)
     } else {
         theme::muted()
     };
-    let title = if focused {
-        format!(
-            " Reply to {} ",
-            truncate(
-                target.label(),
-                (area.width as usize).saturating_sub(mode_label.len() + 14)
-            )
+    let title_w = (area.width as usize).saturating_sub(mode_label.len() + 6);
+    let (title, title_style) = if sending {
+        (
+            " Sending… ".to_string(),
+            theme::bold(theme::palette().warning),
         )
-    } else if !draft.is_empty() {
-        " Draft (c · click) ".to_string()
+    } else if let Some(err) = &error {
+        (
+            format!(" ⚠ {} ", truncate(err, title_w.saturating_sub(4))),
+            theme::bold(theme::palette().danger),
+        )
+    } else if focused {
+        (
+            format!(
+                " Reply to {} ",
+                truncate(target.label(), title_w.saturating_sub(10))
+            ),
+            theme::bold(theme::palette().accent),
+        )
+    } else if !input.is_empty() {
+        (" Draft (c · click) ".to_string(), theme::muted())
     } else {
-        " Reply (c · click) ".to_string()
+        (" Reply (c · click) ".to_string(), theme::muted())
     };
 
     let block = Block::default()
-        .title(Span::styled(
-            title,
-            if focused {
-                theme::bold(theme::palette().accent)
-            } else {
-                theme::muted()
-            },
-        ))
+        .title(Span::styled(title, title_style))
         .title(Line::from(Span::styled(mode_label, mode_style)).alignment(Alignment::Right))
         // #157: one separator line inside the host pane instead of a nested box.
         .borders(Borders::TOP)
@@ -2754,9 +2768,9 @@ fn render_inline_composer(
     frame.render_widget(block, area);
     if focused && inner.height >= 2 {
         let hint = if multiline {
-            " Ctrl+S send · Enter newline · Ctrl+E 1-line · Esc close "
+            " Ctrl+S send · Enter newline · Ctrl+O 1-line · Esc close "
         } else {
-            " Enter send · Ctrl+E / Alt+Enter multiline · Esc close "
+            " Enter send · Alt+Enter newline · Ctrl+O multiline · Esc close "
         };
         inner.height -= 1;
         frame.render_widget(
@@ -2780,7 +2794,7 @@ fn render_inline_composer(
         return;
     }
 
-    if draft.is_empty() && !focused {
+    if input.is_empty() && !focused {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(" › ", theme::muted()),
@@ -2791,98 +2805,51 @@ fn render_inline_composer(
         return;
     }
 
-    if !multiline {
-        // Single-line view with horizontal scroll around the cursor.
-        let prefix = " › ";
-        let prefix_w = prefix.chars().count();
-        let avail = (inner.width as usize).saturating_sub(prefix_w).max(1);
-        let before = draft[..cursor].replace('\n', "↵");
-        let after = draft[cursor..].replace('\n', "↵");
-        let mut combined: Vec<char> = before.chars().collect();
-        let cursor_char_idx = combined.len();
-        if focused {
-            combined.push('▏');
-        }
-        combined.extend(after.chars());
-        let start = if cursor_char_idx + 1 > avail {
-            (cursor_char_idx + 1).saturating_sub(avail)
-        } else {
-            0
-        };
-        let end = (start + avail).min(combined.len());
-        let slice: String = combined[start..end].iter().collect();
-        let mut spans = vec![Span::styled(
-            prefix,
-            if focused {
-                theme::accent()
-            } else {
-                theme::muted()
-            }
-            .add_modifier(Modifier::BOLD),
-        )];
-        if focused {
-            let local_cur = cursor_char_idx.saturating_sub(start);
-            let mut chars = slice.chars();
-            let pre: String = chars.by_ref().take(local_cur).collect();
-            let cur_ch: String = chars.by_ref().take(1).collect();
-            let post: String = chars.collect();
-            if !pre.is_empty() {
-                spans.push(Span::styled(pre, theme::text()));
-            }
-            if !cur_ch.is_empty() {
-                spans.push(Span::styled(cur_ch, Style::default().fg(Color::Yellow)));
-            }
-            if !post.is_empty() {
-                spans.push(Span::styled(post, theme::text()));
-            }
-        } else {
-            spans.push(Span::styled(slice, theme::secondary()));
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    let text_style = if editing {
+        theme::text()
     } else {
-        // Multiline view: split lines around cursor and keep cursor line scrolled into view.
-        let width = (inner.width as usize).saturating_sub(1).max(1);
-        let before = &draft[..cursor];
-        let after = &draft[cursor..];
-        let full = if focused {
-            format!("{before}▏{after}")
-        } else {
-            draft.clone()
-        };
-        let mut visual_lines: Vec<Line<'static>> = Vec::new();
-        let mut cursor_visual_row: usize = 0;
-        let cursor_raw_line = before.bytes().filter(|&b| b == b'\n').count();
-        for (raw_idx, raw_line) in full.split('\n').enumerate() {
-            let wrapped = wrap_text(raw_line, width);
-            for (sub_idx, wline) in wrapped.into_iter().enumerate() {
-                if raw_idx == cursor_raw_line && (wline.contains('▏') || sub_idx == 0) {
-                    cursor_visual_row = visual_lines.len();
-                }
-                if focused && let Some((pre, post)) = wline.split_once('▏') {
-                    visual_lines.push(Line::from(vec![
-                        Span::styled(pre.to_string(), theme::text()),
-                        Span::styled("▏", Style::default().fg(Color::Yellow)),
-                        Span::styled(post.to_string(), theme::text()),
-                    ]));
-                } else {
-                    visual_lines.push(Line::from(Span::styled(
-                        wline,
-                        if focused {
-                            theme::text()
-                        } else {
-                            theme::secondary()
-                        },
-                    )));
-                }
-            }
-        }
-        let view_h = inner.height as usize;
-        let scroll = if cursor_visual_row >= view_h {
-            (cursor_visual_row + 1 - view_h) as u16
-        } else {
-            0
-        };
-        frame.render_widget(Paragraph::new(visual_lines).scroll((scroll, 0)), inner);
+        theme::secondary()
+    };
+    let caret = if !multiline {
+        // One row, scrolled horizontally around the cursor.
+        let prefix = " › ";
+        let prefix_w = prefix.chars().count() as u16;
+        let view = input.single_line_view(inner.width.saturating_sub(prefix_w).max(1));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    prefix,
+                    if focused {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    }
+                    .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(view.text, text_style),
+            ])),
+            inner,
+        );
+        (inner.x + prefix_w + view.cursor_col, inner.y)
+    } else {
+        // Wrapped rows, scrolled so the cursor's row stays in view.
+        let view = input.wrapped_view(inner.width);
+        let scroll = (view.cursor_row + 1).saturating_sub(inner.height as usize);
+        let lines: Vec<Line<'static>> = view
+            .rows
+            .into_iter()
+            .skip(scroll)
+            .map(|row| Line::from(Span::styled(row, text_style)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), inner);
+        let row = u16::try_from(view.cursor_row - scroll).unwrap_or(0);
+        (inner.x + view.cursor_col, inner.y + row)
+    };
+    if editing {
+        // Keep the caret inside the box even on degenerate sizes.
+        let x = caret.0.min(inner.x + inner.width.saturating_sub(1));
+        let y = caret.1.min(inner.y + inner.height.saturating_sub(1));
+        app.text_cursor = Some((x, y));
     }
 }
 
@@ -3900,7 +3867,6 @@ pub(crate) mod test_support {
         AgentRosterWire, CalmInboxWire, InboxCountsWire, TuiApp, TuiOverviewMetrics,
         TuiProjectSummary, TuiServerInfo, TuiSnapshot,
     };
-    use super::super::{overlays, views};
     use estado_core::domain::{
         CapsuleEntityKind, CodeMode, ContextCapsule, Decision, DecisionStatus, EntityKind, Epic,
         EpicStatus, EventEnvelope, InboundTrustPolicy, Message, Milestone, MilestoneStatus,
@@ -4504,17 +4470,27 @@ pub(crate) mod test_support {
         app
     }
 
-    /// Draw exactly like `tui::run_tui` does (clear regions → views → overlays).
+    /// Draw exactly like `tui::run_tui` does (clear regions → views → overlays → cursor).
     pub fn draw(app: &mut TuiApp, width: u16, height: u16) -> Buffer {
+        draw_with_cursor(app, width, height).0
+    }
+
+    /// [`draw`], plus where the terminal cursor was placed (`None`: hidden, no input focused).
+    pub fn draw_with_cursor(
+        app: &mut TuiApp,
+        width: u16,
+        height: u16,
+    ) -> (Buffer, Option<(u16, u16)>) {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal
-            .draw(|f| {
-                app.click_regions.clear();
-                views::render(f, app);
-                overlays::render_overlays(f, app);
-            })
+            .draw(|f| super::super::draw_frame(f, app))
             .expect("draw");
-        terminal.backend().buffer().clone()
+        let cursor = app.text_cursor;
+        if let Some((x, y)) = cursor {
+            let pos = terminal.get_cursor_position().expect("cursor position");
+            assert_eq!((pos.x, pos.y), (x, y), "the frame put the cursor there");
+        }
+        (terminal.backend().buffer().clone(), cursor)
     }
 
     pub fn screen(buf: &Buffer) -> String {
@@ -4549,6 +4525,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::super::state::{ActiveView, BoardInspectorTab, BoardRow, ClickTarget, InboxTierTab};
+    use super::super::text_input::TextInput;
     use super::test_support::{NOW, app, capsule, draw, find, message, question, screen, snapshot};
     use super::{bottom_anchored_scroll, question_detail_lines, question_row, truncate, wrap_text};
     use estado_core::domain::{Question, QuestionState};
@@ -4976,9 +4953,8 @@ mod tests {
         app.inline_composer.multiline = true;
         app.inline_composer.drafts.insert(
             "thread:thr_planning".into(),
-            "first line\nsecond line".into(),
+            TextInput::new("first line\nsecond line"),
         );
-        app.inline_composer.cursor = "first line\nsecond line".len();
         let s = screen(&draw(&mut app, 140, 34));
         assert!(s.contains("[Multiline]"), "multiline badge:\n{s}");
         assert!(s.contains("first line"), "first draft line:\n{s}");
@@ -5115,7 +5091,7 @@ mod tests {
         assert_row_readable(&buf, "Estado");
 
         app.overlay = OverlayState::QuickJump {
-            query: String::new(),
+            query: TextInput::default(),
             results: vec![QuickJumpEntry {
                 kind: "task".into(),
                 label: "Theme the TUI".into(),
@@ -5261,5 +5237,130 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -- #158 real terminal cursor ----------------------------------------------------------
+
+    fn focused_reply(app: &mut super::TuiApp, text: &str, multiline: bool) {
+        app.active_view = ActiveView::Rooms;
+        app.focus = FocusZone::MainSecondary;
+        app.inline_composer.focused = true;
+        app.inline_composer.multiline = multiline;
+        app.inline_composer
+            .drafts
+            .insert("thread:thr_planning".into(), TextInput::new(text));
+    }
+
+    #[test]
+    fn focused_reply_box_puts_the_real_cursor_at_the_caret() {
+        use super::test_support::draw_with_cursor;
+        let mut app = app();
+        focused_reply(&mut app, "héllo wörld", false);
+        let (buf, cursor) = draw_with_cursor(&mut app, 140, 34);
+        let s = screen(&buf);
+        assert!(!s.contains('▏'), "no fake caret glyph:\n{s}");
+        let (x, y) = find(&buf, "héllo wörld").expect("draft drawn");
+        assert_eq!(cursor, Some((x + 11, y)), "after the last char:\n{s}");
+        app.inline_composer
+            .input_mut("thread:thr_planning")
+            .set_cursor(6);
+        assert_eq!(draw_with_cursor(&mut app, 140, 34).1, Some((x + 6, y)));
+
+        // Unfocused, or covered by a modal: no cursor.
+        app.inline_composer.focused = false;
+        assert_eq!(draw_with_cursor(&mut app, 140, 34).1, None);
+        app.inline_composer.focused = true;
+        app.overlay = OverlayState::Help;
+        assert_eq!(draw_with_cursor(&mut app, 140, 34).1, None);
+    }
+
+    #[test]
+    fn long_one_line_reply_scrolls_and_keeps_the_cursor_inside_the_box() {
+        use super::test_support::draw_with_cursor;
+        let mut app = app();
+        let long = format!("{}END", "a".repeat(300));
+        focused_reply(&mut app, &long, false);
+        let (buf, cursor) = draw_with_cursor(&mut app, 140, 34);
+        let (x, y) = find(&buf, "aEND").expect("tail of the draft visible");
+        assert_eq!(cursor, Some((x + 4, y)), "{}", screen(&buf));
+        assert!(x + 4 < 140);
+    }
+
+    #[test]
+    fn multiline_reply_cursor_follows_lines() {
+        use super::test_support::draw_with_cursor;
+        let mut app = app();
+        focused_reply(&mut app, "first line\nsecond line", true);
+        let (buf, cursor) = draw_with_cursor(&mut app, 140, 34);
+        let (x1, y1) = find(&buf, "first line").expect("line 1");
+        let (x2, y2) = find(&buf, "second line").expect("line 2");
+        assert_eq!((x1, y1 + 1), (x2, y2), "{}", screen(&buf));
+        assert_eq!(cursor, Some((x2 + 11, y2)));
+        app.inline_composer
+            .input_mut("thread:thr_planning")
+            .set_cursor(3);
+        assert_eq!(draw_with_cursor(&mut app, 140, 34).1, Some((x1 + 3, y1)));
+    }
+
+    #[test]
+    fn sending_reply_says_so_and_hides_the_cursor() {
+        use super::super::state::{PendingSend, SendOrigin};
+        use super::test_support::draw_with_cursor;
+        let mut app = app();
+        focused_reply(&mut app, "on its way", false);
+        app.pending_sends.push(PendingSend {
+            action_id: 7,
+            origin: SendOrigin::Reply {
+                draft_key: "thread:thr_planning".into(),
+            },
+            awaiting_step_up: false,
+        });
+        let (buf, cursor) = draw_with_cursor(&mut app, 140, 34);
+        let s = screen(&buf);
+        assert!(s.contains("Sending…"), "pending indicator:\n{s}");
+        assert!(s.contains("on its way"), "text stays visible:\n{s}");
+        assert_eq!(cursor, None, "read-only while sending");
+
+        // A failed send shows its error on the box, on one line.
+        app.pending_sends.clear();
+        app.inline_composer.error = Some(("thread:thr_planning".into(), "HTTP 500 boom".into()));
+        let s = screen(&draw(&mut app, 140, 34));
+        assert!(s.contains("⚠ HTTP 500 boom"), "error on the box:\n{s}");
+    }
+
+    #[test]
+    fn composer_and_quick_jump_put_the_cursor_in_their_input() {
+        use super::super::state::ComposerKind;
+        use super::test_support::draw_with_cursor;
+        let mut app = app();
+        app.overlay = OverlayState::composer(ComposerKind::NewTask, 2, "");
+        if let OverlayState::Composer { ref mut input, .. } = app.overlay {
+            input.insert_str("Ship it");
+        }
+        let (buf, cursor) = draw_with_cursor(&mut app, 120, 40);
+        let (x, y) = find(&buf, "Ship it").expect("composer text");
+        assert_eq!(cursor, Some((x + 7, y)), "{}", screen(&buf));
+
+        // Sending: locked, titled, no cursor.
+        if let OverlayState::Composer {
+            ref mut pending, ..
+        } = app.overlay
+        {
+            *pending = Some(1);
+        }
+        let (buf, cursor) = draw_with_cursor(&mut app, 120, 40);
+        assert!(screen(&buf).contains("Sending…"), "{}", screen(&buf));
+        assert_eq!(cursor, None);
+
+        app.overlay = OverlayState::QuickJump {
+            query: TextInput::new("zqx"),
+            results: Vec::new(),
+            selected: 0,
+            loading: false,
+        };
+        let (buf, cursor) = draw_with_cursor(&mut app, 120, 40);
+        let (x, y) = find(&buf, "zqx").expect("query drawn");
+        assert_eq!(cursor, Some((x + 3, y)), "{}", screen(&buf));
+        assert!(!screen(&buf).contains('▏'));
     }
 }

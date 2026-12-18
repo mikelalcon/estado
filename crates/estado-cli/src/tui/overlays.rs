@@ -15,6 +15,7 @@
 //! click cannot discard typed text or cancel an in-flight browser approval.
 
 use super::state::{ClickTarget, ComposerKind, OverlayState, QuickJumpEntry, TuiApp};
+use super::text_input::TextInput;
 use super::theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
@@ -30,8 +31,10 @@ pub fn render_overlays(frame: &mut Frame<'_>, app: &mut TuiApp) {
         return;
     }
     let area = frame.area();
-    // Modal: background regions must not receive clicks while a popup is open.
+    // Modal: background regions must not receive clicks while a popup is open, and the view's
+    // text cursor is covered; a modal with its own input sets the cursor again (#158).
     app.click_regions.clear();
+    app.text_cursor = None;
     dim_backdrop(frame, area);
 
     match app.overlay.clone() {
@@ -51,7 +54,21 @@ pub fn render_overlays(frame: &mut Frame<'_>, app: &mut TuiApp) {
             input,
             priority,
             hint,
-        } => render_composer(frame, area, &kind, &input, priority, &hint),
+            pending,
+            error,
+        } => {
+            let sending = pending.is_some();
+            app.text_cursor = render_composer(
+                frame,
+                area,
+                &kind,
+                &input,
+                priority,
+                &hint,
+                sending,
+                error.as_deref(),
+            );
+        }
         OverlayState::ConfirmAcceptPick {
             code,
             title,
@@ -223,7 +240,7 @@ fn render_quick_jump(
     frame: &mut Frame<'_>,
     app: &mut TuiApp,
     area: Rect,
-    query: &str,
+    query: &TextInput,
     results: &[QuickJumpEntry],
     selected: usize,
     loading: bool,
@@ -250,27 +267,33 @@ fn render_quick_jump(
         return;
     }
 
-    // Search input
+    // Search input: one row scrolled around the cursor.
+    let prefix = " › ";
+    let prefix_w = prefix.chars().count() as u16;
+    let view = query.single_line_view(inner.width.saturating_sub(prefix_w).max(1));
     let mut input = vec![Span::styled(
-        " › ",
+        prefix,
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     )];
     if query.is_empty() {
-        input.push(Span::styled("▏", Style::default().fg(Color::Yellow)));
         input.push(Span::styled(
             "Search tasks, Q#, D#, messages, projects, views…",
             theme::muted(),
         ));
     } else {
         input.push(Span::styled(
-            query.to_string(),
+            view.text,
             theme::text().add_modifier(Modifier::BOLD),
         ));
-        input.push(Span::styled("▏", Style::default().fg(Color::Yellow)));
     }
     frame.render_widget(Paragraph::new(Line::from(input)), row(inner, 0));
+    app.text_cursor = Some((
+        (inner.x + prefix_w + view.cursor_col).min(inner.x + inner.width.saturating_sub(1)),
+        inner.y,
+    ));
+    let query = query.as_str();
     frame.render_widget(
         Paragraph::new(Span::styled(
             "─".repeat(inner.width as usize),
@@ -356,6 +379,18 @@ const HELP_LEFT: &[HelpSection] = &[
             ("7", "Party · agents & quotas"),
         ],
     ),
+    (
+        "TEXT FIELDS",
+        &[
+            ("Ctrl+A/E", "line start / end (Home/End)"),
+            ("Alt+←/→", "word left / right (Alt+b/f)"),
+            ("Ctrl+W/U/K", "delete word / to start / to end"),
+            ("Alt+Enter", "new line (Ctrl+J) → multiline"),
+            ("Ctrl+O", "reply box 1-line ⇄ multiline"),
+            ("Ctrl+S", "send (multiline: Enter = line)"),
+            ("paste", "inserted as text, never sends"),
+        ],
+    ),
 ];
 
 const HELP_RIGHT: &[HelpSection] = &[
@@ -363,8 +398,6 @@ const HELP_RIGHT: &[HelpSection] = &[
         "ACTIONS",
         &[
             ("c", "focus docked reply bar (Enter sends)"),
-            ("Ctrl+E", "toggle single-line / multiline reply"),
-            ("Ctrl+S", "send multiline reply (Alt+Enter newline)"),
             ("n", "new task (Tab cycles P0..P3)"),
             ("s", "start task (Board)"),
             ("d", "mark task done (Board)"),
@@ -586,14 +619,18 @@ fn needs_step_up(kind: &ComposerKind) -> bool {
     )
 }
 
+/// Draw the composer modal; returns where the terminal cursor goes (none while sending).
+#[allow(clippy::too_many_arguments)]
 fn render_composer(
     frame: &mut Frame<'_>,
     area: Rect,
     kind: &ComposerKind,
-    input: &str,
+    input: &TextInput,
     priority: u8,
     hint: &str,
-) {
+    sending: bool,
+    error: Option<&str>,
+) -> Option<(u16, u16)> {
     let popup = popup_rect(area, 84, 14);
     frame.render_widget(Clear, popup);
 
@@ -604,8 +641,15 @@ fn render_composer(
         ComposerKind::StallTask { .. } => "stall",
         _ => "send",
     };
-    let mut footer = vec![("Enter", send_label), ("Esc", "cancel")];
-    if matches!(kind, ComposerKind::NewTask) {
+    let mut footer = if sending {
+        vec![("Esc", "hide (keeps sending)")]
+    } else {
+        vec![("Enter", send_label), ("Esc", "cancel")]
+    };
+    if !sending && kind.allows_newlines() {
+        footer.push(("Alt+Enter", "new line"));
+    }
+    if !sending && matches!(kind, ComposerKind::NewTask) {
         footer.push(("Tab", "priority"));
     }
     let color = if matches!(kind, ComposerKind::PauseProject) {
@@ -613,17 +657,29 @@ fn render_composer(
     } else {
         Color::Yellow
     };
-    let block =
-        modal_block(format!(" {} ", kind.title()), color).title_bottom(footer_line(&footer));
+    let title = if sending {
+        format!(" {} · Sending… ", kind.title())
+    } else {
+        format!(" {} ", kind.title())
+    };
+    let block = modal_block(title, color).title_bottom(footer_line(&footer));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.height < 4 {
-        return;
+        return None;
     }
 
     let mut y = 0u16;
-    // Context line: question title / hint
+    // Context lines: last error, question title, hint.
     let mut ctx: Vec<Line<'static>> = Vec::new();
+    if let Some(err) = error {
+        ctx.push(Line::from(Span::styled(
+            truncate(&format!("⚠ {err}"), usize::from(inner.width)),
+            Style::default()
+                .fg(theme::palette().danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
     if let ComposerKind::AnswerQuestion { title, .. } = kind {
         ctx.push(Line::from(Span::styled(
             title.clone(),
@@ -669,35 +725,48 @@ fn render_composer(
         inner.width,
         box_h.min(inner.height - y),
     );
+    let label = if sending {
+        " Sending… "
+    } else {
+        composer_input_label(kind)
+    };
     let input_block = Block::default()
-        .title(Span::styled(composer_input_label(kind), theme::secondary()))
+        .title(Span::styled(label, theme::secondary()))
         .borders(Borders::TOP)
         .border_type(BorderType::Rounded)
         .border_style(theme::muted());
     let input_inner = input_block.inner(box_area);
     frame.render_widget(input_block, box_area);
 
-    let text = if input.is_empty() {
-        Line::from(vec![
-            Span::styled("▏", Style::default().fg(Color::Yellow)),
-            Span::styled(kind.placeholder().to_string(), theme::muted()),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(input.to_string(), theme::text()),
-            Span::styled("▏", Style::default().fg(Color::Yellow)),
-        ])
-    };
-    // Keep the cursor visible: estimate wrapped rows and scroll to the end.
-    let w = usize::from(input_inner.width.max(1));
-    let rows = (input.chars().count() + 1).div_ceil(w);
-    let scroll = u16::try_from(rows.saturating_sub(usize::from(input_inner.height))).unwrap_or(0);
-    frame.render_widget(
-        Paragraph::new(text)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        input_inner,
-    );
+    let mut caret = None;
+    if input_inner.width > 0 && input_inner.height > 0 {
+        if input.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(kind.placeholder().to_string(), theme::muted()))
+                    .wrap(Wrap { trim: false }),
+                input_inner,
+            );
+            caret = Some((input_inner.x, input_inner.y));
+        } else {
+            // Wrapped rows, scrolled so the cursor's row stays in view.
+            let view = input.wrapped_view(input_inner.width);
+            let scroll = (view.cursor_row + 1).saturating_sub(usize::from(input_inner.height));
+            let style = if sending {
+                theme::secondary()
+            } else {
+                theme::text()
+            };
+            let lines: Vec<Line<'static>> = view
+                .rows
+                .into_iter()
+                .skip(scroll)
+                .map(|r| Line::from(Span::styled(r, style)))
+                .collect();
+            frame.render_widget(Paragraph::new(lines), input_inner);
+            let cursor_row = u16::try_from(view.cursor_row - scroll).unwrap_or(0);
+            caret = Some((input_inner.x + view.cursor_col, input_inner.y + cursor_row));
+        }
+    }
 
     if notice_h > 0 {
         let ny = inner.y + inner.height - 1;
@@ -709,6 +778,7 @@ fn render_composer(
             Rect::new(inner.x, ny, inner.width, 1),
         );
     }
+    if sending { None } else { caret }
 }
 
 // ---------------------------------------------------------------------------
@@ -871,6 +941,7 @@ fn render_step_up(
 #[cfg(test)]
 mod tests {
     use super::super::state::{ActiveView, ClickTarget, ComposerKind, OverlayState};
+    use super::super::text_input::TextInput;
     use super::super::views::test_support::{app, draw, find, screen};
     use super::popup_rect;
     use ratatui::layout::Rect;
@@ -949,9 +1020,18 @@ mod tests {
             "HUMAN STEP-UP",
             "Ctrl+K",
             "pause / unpause",
+            // #158 text editing keys; Ctrl+E is no longer the multiline toggle.
+            "TEXT FIELDS",
+            "Ctrl+A/E",
+            "Ctrl+O",
+            "never sends",
         ] {
             assert!(s.contains(needle), "help missing {needle}:\n{s}");
         }
+        assert!(
+            !s.contains("toggle single-line"),
+            "stale Ctrl+E toggle:\n{s}"
+        );
         let (x, y) = find(&buf, "NAVIGATION").expect("help body");
         assert_eq!(app.hit_test(x, y), Some(ClickTarget::CloseOverlay));
         assert_eq!(app.hit_test(0, 0), Some(ClickTarget::CloseOverlay));
@@ -985,9 +1065,11 @@ mod tests {
         let mut app = app();
         app.overlay = OverlayState::Composer {
             kind: ComposerKind::NewTask,
-            input: String::new(),
+            input: TextInput::default(),
             priority: 1,
             hint: String::new(),
+            pending: None,
+            error: None,
         };
         let buf = draw(&mut app, 120, 34);
         let s = screen(&buf);
@@ -1010,6 +1092,8 @@ mod tests {
             input: "Yes, ship it".into(),
             priority: 1,
             hint: "Pick (80%): Yes".into(),
+            pending: None,
+            error: None,
         };
         let s = screen(&draw(&mut app, 120, 34));
         assert!(s.contains("Answer Q71"));
@@ -1027,9 +1111,11 @@ mod tests {
                 room_id: "rm_general".into(),
                 room_label: "#general".into(),
             },
-            input: String::new(),
+            input: TextInput::default(),
             priority: 0,
             hint: "Starts a thread in #general; you type its first message next.".into(),
+            pending: None,
+            error: None,
         };
         let s = screen(&draw(&mut app, 120, 34));
         for needle in [
@@ -1050,6 +1136,8 @@ mod tests {
             input: "Release Planning".into(),
             priority: 0,
             hint: "Slug: #release-planning".into(),
+            pending: None,
+            error: None,
         };
         let s = screen(&draw(&mut app, 120, 34));
         for needle in [
@@ -1117,16 +1205,18 @@ mod tests {
             OverlayState::Help,
             OverlayState::ServerSwitcher { selected: 0 },
             OverlayState::QuickJump {
-                query: String::new(),
+                query: TextInput::default(),
                 results: Vec::new(),
                 selected: 0,
                 loading: false,
             },
             OverlayState::Composer {
                 kind: ComposerKind::PauseProject,
-                input: "x".repeat(500),
+                input: TextInput::new(&"x".repeat(500)),
                 priority: 0,
                 hint: String::new(),
+                pending: None,
+                error: None,
             },
             OverlayState::HumanStepUp {
                 action_hint: "pause".into(),

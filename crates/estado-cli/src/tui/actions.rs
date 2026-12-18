@@ -11,6 +11,7 @@ use crate::session::{
 use estado_client::v2::{V2Client, V2ClientError};
 use estado_core::domain::{EntityKind, TaskStatus};
 use serde_json::json;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -87,7 +88,19 @@ impl From<&str> for ActionOutcome {
     }
 }
 
+/// Identity of an action, echoed on its result events so the UI can match a result to the
+/// draft that sent it (#158). Derived from the action's content, so it survives the engine's
+/// step-up and 401 replays unchanged; identical sends share it, which is why the UI refuses a
+/// second identical send while the first is pending.
+pub type ActionId = u64;
+
 impl TuiAction {
+    pub fn id(&self) -> ActionId {
+        let mut hasher = DefaultHasher::new();
+        format!("{self:?}").hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// True when the server enforces human-only RBAC (`est_u_` required).
     pub fn requires_human_step_up(&self) -> bool {
         matches!(

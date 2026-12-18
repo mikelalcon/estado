@@ -10,6 +10,8 @@
 //! - `tui/overlays.rs` (Ctrl+K Quick Jump, ? Help, Composer/Step-Up modals, mouse helpers)
 //! - `tui/mod.rs` (event loop, keyboard/mouse dispatch, terminal lifecycle)
 
+use super::actions::ActionId;
+use super::text_input::TextInput;
 use estado_core::clock;
 use estado_core::domain::{
     ContextCapsule, Decision, DecisionStatus, EntityKind, Epic, EventEnvelope, Message, Milestone,
@@ -214,6 +216,89 @@ pub enum SseStatus {
     Connecting,
     Connected,
     Reconnecting(String),
+    /// The server refused the credential for the live stream (e.g. `HTTP 401`); the engine
+    /// has stopped retrying (#160).
+    AuthRejected(String),
+}
+
+impl SseStatus {
+    /// Header badge text and colour. Whenever the stream isn't live, it also says how old the
+    /// data on screen is (`data_age_ms`, from the snapshot's fetch time), e.g.
+    /// `◌ reconnecting · data 2m old` (#160).
+    pub fn header_label(&self, data_age_ms: Option<i64>) -> (String, ratatui::style::Color) {
+        use ratatui::style::Color;
+        let age = data_age_ms
+            .map(|ms| format!(" · data {} old", format_duration_ms(ms)))
+            .unwrap_or_default();
+        match self {
+            Self::Connected => ("● LIVE".to_string(), Color::Green),
+            Self::Connecting => (format!("◌ connecting{age}"), Color::Yellow),
+            Self::Reconnecting(_) => (format!("◌ reconnecting{age}"), Color::LightRed),
+            Self::AuthRejected(reason) => (
+                format!("✖ auth rejected ({reason}) · relaunch or run `estado login`{age}"),
+                Color::Red,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_status_tests {
+    use super::SseStatus;
+    use crate::tui::views::test_support::{NOW, app, draw, screen};
+    use ratatui::style::Color;
+
+    #[test]
+    fn header_label_adds_data_age_only_when_not_live() {
+        let age = Some(125_000);
+        assert_eq!(
+            SseStatus::Connected.header_label(age),
+            ("● LIVE".to_string(), Color::Green)
+        );
+        assert_eq!(
+            SseStatus::Reconnecting("refused".into())
+                .header_label(age)
+                .0,
+            "◌ reconnecting · data 2m old"
+        );
+        assert_eq!(
+            SseStatus::Reconnecting("refused".into())
+                .header_label(None)
+                .0,
+            "◌ reconnecting",
+            "no snapshot yet: no age to show"
+        );
+        assert_eq!(
+            SseStatus::Connecting.header_label(Some(4_000)).0,
+            "◌ connecting · data 4s old"
+        );
+        let (label, color) = SseStatus::AuthRejected("HTTP 401".into()).header_label(age);
+        assert_eq!(
+            label,
+            "✖ auth rejected (HTTP 401) · relaunch or run `estado login` · data 2m old"
+        );
+        assert_eq!(color, Color::Red);
+    }
+
+    /// #160: when the stream is down the header says how old the data on screen is.
+    #[test]
+    fn header_shows_data_age_when_not_live() {
+        let mut app = app();
+        if let Some(snap) = app.snapshot.as_mut() {
+            snap.fetched_at_ms = NOW - 125_000;
+        }
+        app.sse_status = SseStatus::Connected;
+        let live = screen(&draw(&mut app, 170, 46));
+        assert!(live.contains("● LIVE"), "{live}");
+        assert!(
+            !live.contains("data 2m old"),
+            "live data needs no age:\n{live}"
+        );
+
+        app.sse_status = SseStatus::Reconnecting("connection refused".into());
+        let s = screen(&draw(&mut app, 170, 46));
+        assert!(s.contains("◌ reconnecting · data 2m old"), "{s}");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -452,6 +537,15 @@ impl ComposerKind {
         }
     }
 
+    /// Messages and answers may span lines (Alt+Enter / Ctrl+J, pastes); titles, names and
+    /// reasons are one line, so pasted newlines become spaces (#158).
+    pub fn allows_newlines(&self) -> bool {
+        matches!(
+            self,
+            Self::RoomReply { .. } | Self::EntityReply { .. } | Self::AnswerQuestion { .. }
+        )
+    }
+
     pub fn placeholder(&self) -> &'static str {
         match self {
             Self::RoomReply { .. } | Self::EntityReply { .. } => {
@@ -472,7 +566,7 @@ pub enum OverlayState {
     #[default]
     None,
     QuickJump {
-        query: String,
+        query: TextInput,
         results: Vec<QuickJumpEntry>,
         selected: usize,
         loading: bool,
@@ -483,9 +577,14 @@ pub enum OverlayState {
     },
     Composer {
         kind: ComposerKind,
-        input: String,
+        input: TextInput,
         priority: u8,
         hint: String,
+        /// The submitted action while the engine works on it ("Sending…"); the text is locked
+        /// and Enter can't send twice (#158).
+        pending: Option<ActionId>,
+        /// One-line reason the last send failed; the typed text is kept (#158).
+        error: Option<String>,
     },
     /// Explicit confirmation modal before accepting a question's recommended pick (#163).
     /// Only `Enter` confirms (never `y`), preventing double-tap / key-repeat cascades.
@@ -502,6 +601,38 @@ pub enum OverlayState {
         verification_uri: String,
         error: Option<String>,
     },
+}
+
+impl OverlayState {
+    /// A fresh, empty composer modal.
+    pub fn composer(kind: ComposerKind, priority: u8, hint: impl Into<String>) -> Self {
+        Self::Composer {
+            kind,
+            input: TextInput::default(),
+            priority,
+            hint: hint.into(),
+            pending: None,
+            error: None,
+        }
+    }
+}
+
+/// Where a submitted draft lives until the engine reports on it (#158).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendOrigin {
+    /// Docked reply box draft (`InlineReplyTarget::key`); cleared only on success.
+    Reply { draft_key: String },
+    /// Composer modal as it was submitted, restored with the error if the send fails.
+    Composer(Box<OverlayState>),
+}
+
+/// A reply / composer send the engine hasn't answered yet (#158).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSend {
+    pub action_id: ActionId,
+    pub origin: SendOrigin,
+    /// The engine routed it to a browser step-up that hasn't finished.
+    pub awaiting_step_up: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -537,195 +668,43 @@ impl InlineReplyTarget {
 }
 
 /// Docked reply box state rendered at the bottom of thread/discussion panes (#149).
-/// Single-line by default (`Enter` sends); toggleable multiline (`Ctrl+E` / `Alt+Enter`, `Ctrl+S` sends).
+/// Single-line by default (`Enter` sends); multiline via `Ctrl+O` / `Alt+Enter` / `Ctrl+J`, where
+/// `Enter` adds a line and `Ctrl+S` sends (#158).
 #[derive(Clone, Debug, Default)]
 pub struct InlineComposer {
     pub focused: bool,
     pub multiline: bool,
-    pub drafts: HashMap<String, String>,
-    /// Byte offset cursor into the active target's draft (kept on a valid UTF-8 char boundary).
-    pub cursor: usize,
+    /// One draft per reply target key, each with its own cursor.
+    pub drafts: HashMap<String, TextInput>,
+    /// `(draft key, one-line message)` of the last failed send, shown on that reply box.
+    pub error: Option<(String, String)>,
 }
 
 impl InlineComposer {
     pub fn draft(&self, key: &str) -> &str {
-        self.drafts.get(key).map(String::as_str).unwrap_or("")
+        self.drafts.get(key).map_or("", TextInput::as_str)
     }
 
-    pub fn clamped_cursor(&self, key: &str) -> usize {
-        let s = self.draft(key);
-        let mut c = self.cursor.min(s.len());
-        while c > 0 && !s.is_char_boundary(c) {
-            c -= 1;
-        }
-        c
+    pub fn input(&self, key: &str) -> Option<&TextInput> {
+        self.drafts.get(key)
+    }
+
+    pub fn input_mut(&mut self, key: &str) -> &mut TextInput {
+        self.drafts.entry(key.to_string()).or_default()
     }
 
     pub fn focus_for(&mut self, key: &str) {
         self.focused = true;
-        let len = self.draft(key).len();
-        self.cursor = self.cursor.min(len);
-        if self.cursor == 0 && len > 0 {
-            self.cursor = len;
-        }
-        self.cursor = self.clamped_cursor(key);
         if self.draft(key).contains('\n') {
             self.multiline = true;
         }
     }
 
-    pub fn insert_char(&mut self, key: &str, ch: char) {
-        let pos = self.clamped_cursor(key);
-        let buf = self.drafts.entry(key.to_string()).or_default();
-        buf.insert(pos, ch);
-        self.cursor = pos + ch.len_utf8();
-        if ch == '\n' {
-            self.multiline = true;
-        }
-    }
-
-    pub fn backspace(&mut self, key: &str) {
-        let pos = self.clamped_cursor(key);
-        if pos == 0 {
-            return;
-        }
-        let Some(buf) = self.drafts.get_mut(key) else {
-            return;
-        };
-        let prev = buf[..pos]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        buf.drain(prev..pos);
-        self.cursor = prev;
-    }
-
-    pub fn delete(&mut self, key: &str) {
-        let pos = self.clamped_cursor(key);
-        let Some(buf) = self.drafts.get_mut(key) else {
-            return;
-        };
-        if pos >= buf.len() {
-            return;
-        }
-        let next = pos + buf[pos..].chars().next().map(char::len_utf8).unwrap_or(0);
-        buf.drain(pos..next);
-    }
-
-    pub fn move_left(&mut self, key: &str) {
-        let pos = self.clamped_cursor(key);
-        if pos == 0 {
-            return;
-        }
-        let s = self.draft(key);
-        self.cursor = s[..pos]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-    }
-
-    pub fn move_right(&mut self, key: &str) {
-        let pos = self.clamped_cursor(key);
-        let s = self.draft(key);
-        if pos >= s.len() {
-            return;
-        }
-        self.cursor = pos + s[pos..].chars().next().map(char::len_utf8).unwrap_or(0);
-    }
-
-    pub fn move_home(&mut self, key: &str) {
-        let pos = self.clamped_cursor(key);
-        let s = self.draft(key);
-        self.cursor = s[..pos].rfind('\n').map_or(0, |idx| idx + 1);
-    }
-
-    pub fn move_end(&mut self, key: &str) {
-        let pos = self.clamped_cursor(key);
-        let s = self.draft(key);
-        self.cursor = s[pos..].find('\n').map_or(s.len(), |rel| pos + rel);
-    }
-
-    pub fn move_vertical(&mut self, key: &str, down: bool) {
-        let pos = self.clamped_cursor(key);
-        let s = self.draft(key);
-        let line_start = s[..pos].rfind('\n').map_or(0, |i| i + 1);
-        let col_chars = s[line_start..pos].chars().count();
-        if !down {
-            if line_start == 0 {
-                self.cursor = 0;
-                return;
-            }
-            let prev_end = line_start - 1;
-            let prev_start = s[..prev_end].rfind('\n').map_or(0, |i| i + 1);
-            let target_rel = s[prev_start..prev_end]
-                .char_indices()
-                .nth(col_chars)
-                .map_or(prev_end - prev_start, |(i, _)| i);
-            self.cursor = prev_start + target_rel;
-        } else {
-            let Some(next_nl_rel) = s[pos..].find('\n') else {
-                self.cursor = s.len();
-                return;
-            };
-            let next_start = pos + next_nl_rel + 1;
-            let next_end = s[next_start..]
-                .find('\n')
-                .map_or(s.len(), |r| next_start + r);
-            let target_rel = s[next_start..next_end]
-                .char_indices()
-                .nth(col_chars)
-                .map_or(next_end - next_start, |(i, _)| i);
-            self.cursor = next_start + target_rel;
-        }
-    }
-
-    pub fn delete_prev_word(&mut self, key: &str) {
-        let pos = self.clamped_cursor(key);
-        if pos == 0 {
-            return;
-        }
-        let Some(buf) = self.drafts.get_mut(key) else {
-            return;
-        };
-        let mut cut = pos;
-        while cut > 0 {
-            let Some((i, ch)) = buf[..cut].char_indices().next_back() else {
-                break;
-            };
-            if !ch.is_whitespace() {
-                break;
-            }
-            cut = i;
-        }
-        while cut > 0 {
-            let Some((i, ch)) = buf[..cut].char_indices().next_back() else {
-                break;
-            };
-            if ch.is_whitespace() {
-                break;
-            }
-            cut = i;
-        }
-        buf.drain(cut..pos);
-        self.cursor = cut;
-    }
-
-    pub fn clear(&mut self, key: &str) {
-        self.drafts.remove(key);
-        self.cursor = 0;
-    }
-
-    pub fn take_trimmed(&mut self, key: &str) -> Option<String> {
-        let trimmed = self.draft(key).trim().to_string();
-        if trimmed.is_empty() {
-            return None;
-        }
-        self.drafts.remove(key);
-        self.cursor = 0;
-        self.multiline = false;
-        Some(trimmed)
+    pub fn error_for(&self, key: &str) -> Option<&str> {
+        self.error
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, msg)| msg.as_str())
     }
 }
 
@@ -815,6 +794,10 @@ pub struct TuiApp {
     pub inline_composer: InlineComposer,
     /// Question IDs whose `AnswerQuestion` request is currently in flight (#163).
     pub pending_question_ids: HashSet<String>,
+    /// Reply / composer sends awaiting the engine's verdict; drafts stay until success (#158).
+    pub pending_sends: Vec<PendingSend>,
+    /// Where the focused text input wants the terminal cursor this frame (#158).
+    pub text_cursor: Option<(u16, u16)>,
     /// Room / thread created by this TUI, selected when the next snapshot contains it (#164).
     pub pending_select: Option<CreatedEntity>,
     pub click_regions: Vec<ClickRegion>,
@@ -862,6 +845,8 @@ impl TuiApp {
             overlay: OverlayState::None,
             inline_composer: InlineComposer::default(),
             pending_question_ids: HashSet::new(),
+            pending_sends: Vec::new(),
+            text_cursor: None,
             pending_select: None,
             click_regions: Vec::new(),
             now_ms_override: None,
@@ -895,6 +880,13 @@ impl TuiApp {
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status_banner = Some((msg.into(), self.now_ms()));
+    }
+
+    /// True while the reply drafted under `draft_key` is being sent (#158).
+    pub fn reply_sending(&self, draft_key: &str) -> bool {
+        self.pending_sends
+            .iter()
+            .any(|p| matches!(&p.origin, SendOrigin::Reply { draft_key: k } if k == draft_key))
     }
 
     pub fn register_click(&mut self, area: Rect, target: ClickTarget) {
@@ -1540,7 +1532,7 @@ impl TuiApp {
     /// merged with any server-side FTS5 search hits.
     pub fn rebuild_quick_jump_results(&mut self) {
         let query = match &self.overlay {
-            OverlayState::QuickJump { query, .. } => query.trim().to_ascii_lowercase(),
+            OverlayState::QuickJump { query, .. } => query.as_str().trim().to_ascii_lowercase(),
             _ => return,
         };
         let mut results: Vec<QuickJumpEntry> = Vec::new();
