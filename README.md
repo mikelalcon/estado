@@ -94,15 +94,15 @@ Multiple parallel agents in the same directory stay isolated automatically via 6
 
 For Desktop & Android build instructions (Tauri 2), see [clients/desktop/README.md](clients/desktop/README.md).
 
-### 6. Optional: Terminal TUI viewer
+### 6. Optional: Terminal app (`estado tui`)
 
-Prefer staying in the terminal? Launch the read-only HTTP/SSE TUI for the current project:
+Prefer staying in the terminal? Launch the interactive Mission Control app from any folder. It uses every server you've logged into and streams live updates over SSE:
 
 ```bash
-estado tui                    # add --all to show done/cancelled tasks initially
+estado tui                    # --project <slug>, --server <alias>, --all (show done/cancelled)
 ```
 
-Keys: `1`–`4` / `Tab` switch panes · `j`/`k` navigate · `Enter` inspect detail (`Esc` back) · `a` toggle completed · `r` refresh · `q` quit.
+Keys: `1`–`7` views (Overview, Board, Needs You, Rooms, Decisions, Timeline, Party) · `j`/`k` move · `Tab` inspector tab / inbox category / next room · `Ctrl+K` or `/` quick jump · `S` switch server · `[` focus projects · `b` hide sidebar · `c` chat/reply · `n` new task · `s`/`d`/`x` start/done/stall · `a`/`y` answer / accept pick · `P` pause · `?` help · `q` quit. Mouse clicks and scrolling work. Answering questions and pausing ask for a one-time browser approval (`L` logs in up front); that session stays in memory only.
 
 ---
 

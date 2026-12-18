@@ -562,6 +562,33 @@ fn open_chat_composer_for_current_view(app: &mut TuiApp) {
                 };
             }
         }
+        ActiveView::Inbox if app.inbox_tier != InboxTierTab::Blocking => {
+            // Mentions / FYI items: reply in the item's thread (#147).
+            let target = app.inbox_state.selected().and_then(|idx| {
+                app.inbox_items_for_active_tier().get(idx).and_then(|item| {
+                    let tid = item.thread_id.as_ref()?.0.clone();
+                    let title = item
+                        .payload
+                        .get("thread_title")
+                        .and_then(|v| v.as_str())
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or("Thread")
+                        .to_string();
+                    Some((tid, title))
+                })
+            });
+            if let Some((thread_id, thread_title)) = target {
+                app.overlay = OverlayState::Composer {
+                    kind: ComposerKind::RoomReply {
+                        thread_id,
+                        thread_title,
+                    },
+                    input: String::new(),
+                    priority: 2,
+                    hint: "Enter replies in the thread · Esc cancels".into(),
+                };
+            }
+        }
         ActiveView::Inbox => {
             if let Some(q) = app.selected_question() {
                 app.overlay = OverlayState::Composer {
@@ -878,16 +905,7 @@ fn move_selection(app: &mut TuiApp, delta: isize, cmd_tx: &Sender<EngineCmd>) {
         ActiveView::Inbox => {
             let len = match app.inbox_tier {
                 InboxTierTab::Blocking => app.open_questions().len(),
-                InboxTierTab::ReadyFyi => app
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.inbox.ready_fyi.len())
-                    .unwrap_or(0),
-                InboxTierTab::Background => app
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.inbox.background.len())
-                    .unwrap_or(0),
+                _ => app.inbox_items_for_active_tier().len(),
             };
             step_list(&mut app.inbox_state, len, delta);
             request_active_lazy_details(app, cmd_tx);
@@ -937,16 +955,7 @@ fn move_selection_extreme(app: &mut TuiApp, to_end: bool, cmd_tx: &Sender<Engine
         ActiveView::Inbox => {
             let len = match app.inbox_tier {
                 InboxTierTab::Blocking => app.open_questions().len(),
-                InboxTierTab::ReadyFyi => app
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.inbox.ready_fyi.len())
-                    .unwrap_or(0),
-                InboxTierTab::Background => app
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.inbox.background.len())
-                    .unwrap_or(0),
+                _ => app.inbox_items_for_active_tier().len(),
             };
             if len > 0 {
                 app.inbox_state
@@ -1183,6 +1192,42 @@ mod mod_tests {
         assert_eq!(app.overlay, OverlayState::Help);
         handle_key(&mut app, press(KeyCode::Esc), &tx);
         assert_eq!(app.overlay, OverlayState::None);
+    }
+
+    #[test]
+    fn mentions_tab_navigation_ack_and_reply() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        app.active_view = ActiveView::Inbox;
+        // Tab from Blocking lands on Mentions (mentions are their own category, #147).
+        handle_key(&mut app, press(KeyCode::Tab), &tx);
+        assert_eq!(app.inbox_tier, InboxTierTab::Mentions);
+        assert_eq!(app.inbox_state.selected(), Some(0));
+        // j stays in bounds of the single mention.
+        handle_key(&mut app, press(KeyCode::Char('j')), &tx);
+        assert_eq!(app.inbox_state.selected(), Some(0));
+        // c replies in the mention's thread.
+        handle_key(&mut app, press(KeyCode::Char('c')), &tx);
+        assert!(
+            matches!(
+                &app.overlay,
+                OverlayState::Composer { kind: ComposerKind::RoomReply { thread_id, .. }, .. }
+                    if thread_id == "thr_planning"
+            ),
+            "got {:?}",
+            app.overlay
+        );
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        // y acknowledges the selected mention.
+        while rx.try_recv().is_ok() {}
+        handle_key(&mut app, press(KeyCode::Char('y')), &tx);
+        let mut acked = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let EngineCmd::ExecuteAction(TuiAction::AckInboxItem { item_id }) = cmd {
+                acked = Some(item_id);
+            }
+        }
+        assert_eq!(acked.as_deref(), Some("ibx_1"));
     }
 
     #[test]

@@ -500,7 +500,7 @@ enum Cmd {
         #[arg(long)]
         log_file: Option<PathBuf>,
     },
-    /// Launch interactive read-only Terminal TUI viewer (HTTP/SSE).
+    /// Launch the interactive Mission Control terminal app (7 views, live SSE, any folder).
     Tui {
         /// Background refresh interval in seconds.
         #[arg(long, default_value_t = 5)]

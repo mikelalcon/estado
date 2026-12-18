@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  AtSign,
   Bell,
   Check,
   CheckCheck,
@@ -23,6 +24,7 @@ import {
   isBrowserNotificationPromptable,
   requestBrowserNotificationPermission,
 } from "../lib/notify";
+import { categorizeInbox } from "../lib/inboxCategories";
 import { formatRelativeTime } from "../lib/workflow";
 import type { EstadoTransport } from "../transport/types";
 import { EntityChatPanel } from "./EntityChatPanel";
@@ -596,10 +598,16 @@ export function InboxView({
     const code = payloadStr(item, "code");
     const author = payloadStr(item, "author_handle");
     const isMention = item.kind === "message.mention";
+    const mentionWhere = [
+      payloadStr(item, "room_slug") ? `#${payloadStr(item, "room_slug")}` : null,
+      payloadStr(item, "thread_title"),
+    ]
+      .filter(Boolean)
+      .join(" › ");
     const title = isMention
       ? author
-        ? `@${author} mentioned you`
-        : "Mentioned you"
+        ? `@${author}${mentionWhere ? ` in ${mentionWhere}` : " mentioned you"}`
+        : mentionWhere || "Mentioned you"
       : payloadStr(item, "title") ??
         payloadStr(item, "summary") ??
         payloadStr(item, "thread_title") ??
@@ -670,6 +678,12 @@ export function InboxView({
     );
   };
 
+  // @mentions are their own category (#147); tiers below exclude them.
+  const cats = categorizeInbox(inbox);
+  const ackItems = async (items: InboxItem[]) => {
+    await Promise.all(items.map((i) => transport.ackInboxItem(i.id, i.server_id)));
+  };
+
   const blockingQuestionIds = new Set(
     inbox.blocking
       .filter((i) => i.kind === "question.asked" || i.entity_kind === "question")
@@ -698,13 +712,16 @@ export function InboxView({
         </div>
         <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
           <span className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-300">
-            {inbox.blocking.length} blocking
+            {cats.blocking.length} blocking
+          </span>
+          <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-sky-300">
+            {cats.mentions.length} mentions
           </span>
           <span className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-zinc-300">
-            {inbox.ready_fyi.length} ready &amp; FYI
+            {cats.readyFyi.length} ready &amp; FYI
           </span>
           <span className="rounded-md border border-zinc-800/80 bg-zinc-950 px-2 py-0.5 text-zinc-500">
-            {inbox.background.length} background
+            {cats.background.length} background
           </span>
           {canPromptNotif && (
             <button
@@ -876,7 +893,7 @@ export function InboxView({
             <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
             Tier 1 · Blocking Now
             <span className="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300 tabular-nums">
-              {inbox.blocking.length}
+              {cats.blocking.length}
             </span>
           </div>
           <span className="text-[11px] text-zinc-500">
@@ -884,14 +901,14 @@ export function InboxView({
           </span>
         </div>
 
-        {inbox.blocking.length === 0 ? (
+        {cats.blocking.length === 0 ? (
           <div className="flex items-center gap-2 px-4 py-6 text-xs text-zinc-500">
             <Check className="h-4 w-4 text-emerald-500" />
             All clear — no agents are blocked waiting on you.
           </div>
         ) : (
           <div className="divide-y divide-zinc-800/80">
-            {[...inbox.blocking]
+            {[...cats.blocking]
               .sort((a, b) => {
                 const isQA =
                   a.kind === "question.asked" || a.entity_kind === "question";
@@ -988,6 +1005,40 @@ export function InboxView({
         </div>
 
         <div className="space-y-4 lg:col-span-5 xl:col-span-4">
+      {/* MENTIONS: their own category, not a tier (#147) */}
+      <section className="overflow-hidden rounded-lg border border-sky-500/25 bg-zinc-900/20">
+        <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-2">
+          <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+            <AtSign className="h-3.5 w-3.5 text-sky-400" />
+            Mentions
+            <span className="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
+              {cats.mentions.length}
+            </span>
+          </div>
+          {cats.mentions.length > 0 && (
+            <button
+              type="button"
+              disabled={busyId === "ack_all_mentions"}
+              onClick={() =>
+                void runAction("ack_all_mentions", () => ackItems(cats.mentions))
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
+            >
+              <CheckCheck className="h-3 w-3 text-sky-400" />
+              Mark all read
+            </button>
+          )}
+        </div>
+
+        {cats.mentions.length === 0 ? (
+          <div className="px-4 py-4 text-xs text-zinc-500">No unread mentions.</div>
+        ) : (
+          <div className="divide-y divide-zinc-800/70">
+            {cats.mentions.map(renderQuietRow)}
+          </div>
+        )}
+      </section>
+
       {/* TIER 2: READY & FYI */}
       <section className="overflow-hidden rounded-lg border border-zinc-800/90 bg-zinc-900/20">
         <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/50 px-4 py-2">
@@ -995,17 +1046,16 @@ export function InboxView({
             <Bell className="h-3.5 w-3.5 text-emerald-400" />
             Tier 2 · Ready &amp; FYI
             <span className="rounded-full bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
-              {inbox.ready_fyi.length}
+              {cats.readyFyi.length}
             </span>
           </div>
-          {inbox.ready_fyi.length > 0 && (
+          {cats.readyFyi.length > 0 && (
             <button
               type="button"
               disabled={busyId === "ack_all_ready"}
               onClick={() =>
-                void runAction("ack_all_ready", () =>
-                  transport.ackAllInbox(projectId, "ready_fyi"),
-                )
+                // Per-item acks: a tier-wide ack would also clear unread mentions.
+                void runAction("ack_all_ready", () => ackItems(cats.readyFyi))
               }
               className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:text-zinc-100"
             >
@@ -1015,13 +1065,13 @@ export function InboxView({
           )}
         </div>
 
-        {inbox.ready_fyi.length === 0 ? (
+        {cats.readyFyi.length === 0 ? (
           <div className="px-4 py-4 text-xs text-zinc-500">
             No unread deliverables or review updates.
           </div>
         ) : (
           <div className="divide-y divide-zinc-800/70">
-            {inbox.ready_fyi.map(renderQuietRow)}
+            {cats.readyFyi.map(renderQuietRow)}
           </div>
         )}
       </section>
@@ -1041,7 +1091,7 @@ export function InboxView({
             )}
             <span>Tier 3 · Background</span>
             <span className="rounded-full bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500 tabular-nums">
-              {inbox.background.length}
+              {cats.background.length}
             </span>
           </div>
           <span className="text-[11px] text-zinc-600">
@@ -1051,13 +1101,13 @@ export function InboxView({
 
         {backgroundOpen && (
           <div className="border-t border-zinc-800/70">
-            {inbox.background.length === 0 ? (
+            {cats.background.length === 0 ? (
               <div className="px-4 py-4 text-xs text-zinc-600">
                 No background activity.
               </div>
             ) : (
               <div className="divide-y divide-zinc-900">
-                {inbox.background.map(renderQuietRow)}
+                {cats.background.map(renderQuietRow)}
               </div>
             )}
           </div>

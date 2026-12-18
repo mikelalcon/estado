@@ -20,6 +20,7 @@ use super::state::{
     ActiveView, AgentRosterWire, BoardInspectorTab, BoardRow, ClickTarget,
     ENTITY_THREADS_VIRTUAL_ID, FocusZone, InboxTierTab, SseStatus, TuiApp, TuiSnapshot,
     collapse_whitespace, format_duration_ms, format_event_summary, format_relative_time,
+    is_mention_item,
 };
 use estado_core::domain::{
     Decision, DecisionStatus, EventEnvelope, Message, Question, QuestionState, SubscriptionState,
@@ -360,7 +361,7 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("Tab", "tier"),
             ("y", "accept/ack"),
             ("a", "answer"),
-            ("c", "discuss"),
+            ("c", "reply/discuss"),
         ],
         ActiveView::Rooms => vec![
             ("j/k", "thread"),
@@ -561,6 +562,7 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         y += 1;
     }
     let blocking = app.blocking_badge_count();
+    let mentions = app.mention_count();
     let unread = app.snapshot.as_ref().map_or(0, total_unread);
     let awaiting = app.awaiting_approval_count();
     for v in ActiveView::ALL {
@@ -582,6 +584,13 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 Style::default()
                     .fg(Color::White)
                     .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            ActiveView::Inbox if mentions > 0 => (
+                format!(" @{mentions} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::LightCyan)
                     .add_modifier(Modifier::BOLD),
             ),
             ActiveView::Rooms if unread > 0 => (
@@ -1660,17 +1669,21 @@ fn render_inbox(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         return;
     }
     // Tier tab bar
-    let (blocking, ready, background) = {
+    let (blocking, mentions, ready, background) = {
         let snap = app.snapshot.as_ref();
+        let non_mention =
+            |items: &[InboxItem]| items.iter().filter(|i| !is_mention_item(i)).count();
         (
             app.blocking_badge_count(),
-            snap.map_or(0, |s| s.inbox.ready_fyi.len()),
-            snap.map_or(0, |s| s.inbox.background.len()),
+            app.mention_count(),
+            snap.map_or(0, |s| non_mention(&s.inbox.ready_fyi)),
+            snap.map_or(0, |s| non_mention(&s.inbox.background)),
         )
     };
     let mut segs = vec![seg(Span::raw(" "))];
     for (tier, n, color) in [
         (InboxTierTab::Blocking, blocking, Color::Red),
+        (InboxTierTab::Mentions, mentions, Color::LightCyan),
         (InboxTierTab::ReadyFyi, ready, Color::LightBlue),
         (InboxTierTab::Background, background, Color::Gray),
     ] {
@@ -1694,7 +1707,7 @@ fn render_inbox(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     match app.inbox_tier {
         InboxTierTab::Blocking => render_inbox_blocking(frame, app, body),
-        InboxTierTab::ReadyFyi | InboxTierTab::Background => {
+        InboxTierTab::Mentions | InboxTierTab::ReadyFyi | InboxTierTab::Background => {
             render_inbox_items(frame, app, body);
         }
     }
@@ -1715,7 +1728,7 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 s.inbox
                     .blocking
                     .iter()
-                    .filter(|i| i.kind != "question.asked")
+                    .filter(|i| i.kind != "question.asked" && !is_mention_item(i))
                     .map(|i| inbox_item_row(i, now_ms))
                     .collect()
             })
@@ -1776,7 +1789,7 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             Paragraph::new(mention_lines).block(
                 Block::default()
                     .title(Span::styled(
-                        format!(" Mentions & alerts · {n} "),
+                        format!(" Alerts · {n} "),
                         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                     ))
                     .borders(Borders::ALL)
@@ -2094,7 +2107,14 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     }
 
     let block = panel_block(" Item ".to_string(), app.focus == FocusZone::MainSecondary)
-        .title_bottom(Line::from(Span::styled(" y acknowledge ", dim())));
+        .title_bottom(Line::from(Span::styled(
+            if app.inbox_tier == InboxTierTab::Background {
+                " y acknowledge "
+            } else {
+                " y acknowledge · c reply "
+            },
+            dim(),
+        )));
     let inner = block.inner(right);
     frame.render_widget(block, right);
     frame.render_widget(
@@ -4313,7 +4333,7 @@ mod tests {
                     "BLOCKING",
                     "RECOMMENDED PICK",
                     "Accept pick",
-                    "Mentions & alerts",
+                    "Mentions 1",
                 ],
             ),
             (
@@ -4491,6 +4511,38 @@ mod tests {
         app.clamp_all_selections();
         let s = screen(&draw(&mut app, 150, 40));
         assert!(s.contains("patrol"));
+    }
+
+    #[test]
+    fn mentions_have_their_own_inbox_tab() {
+        let mut app = app();
+        app.active_view = ActiveView::Inbox;
+        let buf = draw(&mut app, 150, 40);
+        let s = screen(&buf);
+        assert!(
+            !s.contains("Mentions & alerts"),
+            "mentions no longer mixed into Blocking:\n{s}"
+        );
+        let (x, y) = find(&buf, "Mentions 1").expect("mentions tab with count");
+        assert_eq!(
+            app.hit_test(x + 1, y),
+            Some(ClickTarget::SelectInboxTier(InboxTierTab::Mentions))
+        );
+
+        app.inbox_tier = InboxTierTab::Mentions;
+        app.clamp_all_selections();
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(s.contains("can you take #143?"), "mention listed:\n{s}");
+        assert!(s.contains("c reply"), "reply hint:\n{s}");
+
+        app.inbox_tier = InboxTierTab::ReadyFyi;
+        app.clamp_all_selections();
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(
+            !s.contains("can you take #143?"),
+            "mention excluded from Ready & FYI"
+        );
+        assert!(s.contains("Scaffold is green"));
     }
 
     #[test]

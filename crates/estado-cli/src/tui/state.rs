@@ -314,6 +314,8 @@ impl BoardInspectorTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxTierTab {
     Blocking,
+    /// `message.mention` items from every delivery tier: a mention is its own category (#147).
+    Mentions,
     ReadyFyi,
     Background,
 }
@@ -321,7 +323,8 @@ pub enum InboxTierTab {
 impl InboxTierTab {
     pub fn next(self) -> Self {
         match self {
-            Self::Blocking => Self::ReadyFyi,
+            Self::Blocking => Self::Mentions,
+            Self::Mentions => Self::ReadyFyi,
             Self::ReadyFyi => Self::Background,
             Self::Background => Self::Blocking,
         }
@@ -330,6 +333,7 @@ impl InboxTierTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Blocking => "Blocking",
+            Self::Mentions => "Mentions",
             Self::ReadyFyi => "Ready & FYI",
             Self::Background => "Background",
         }
@@ -629,7 +633,26 @@ impl TuiApp {
             .iter()
             .filter(|q| q.state == QuestionState::Open)
             .count();
-        snap.inbox.blocking.len().max(open_qs)
+        let blocking_items = snap
+            .inbox
+            .blocking
+            .iter()
+            .filter(|i| !is_mention_item(i))
+            .count();
+        blocking_items.max(open_qs)
+    }
+
+    /// Unacked `message.mention` items across all delivery tiers.
+    pub fn mention_count(&self) -> usize {
+        self.snapshot.as_ref().map_or(0, |snap| {
+            snap.inbox
+                .blocking
+                .iter()
+                .chain(&snap.inbox.ready_fyi)
+                .chain(&snap.inbox.background)
+                .filter(|i| is_mention_item(i))
+                .count()
+        })
     }
 
     pub fn awaiting_approval_count(&self) -> usize {
@@ -814,10 +837,25 @@ impl TuiApp {
         let Some(ref snap) = self.snapshot else {
             return Vec::new();
         };
+        fn without_mentions(items: &[InboxItem]) -> Vec<&InboxItem> {
+            items.iter().filter(|i| !is_mention_item(i)).collect()
+        }
         match self.inbox_tier {
-            InboxTierTab::Blocking => snap.inbox.blocking.iter().collect(),
-            InboxTierTab::ReadyFyi => snap.inbox.ready_fyi.iter().collect(),
-            InboxTierTab::Background => snap.inbox.background.iter().collect(),
+            InboxTierTab::Blocking => without_mentions(&snap.inbox.blocking),
+            InboxTierTab::Mentions => {
+                let mut out: Vec<&InboxItem> = snap
+                    .inbox
+                    .blocking
+                    .iter()
+                    .chain(&snap.inbox.ready_fyi)
+                    .chain(&snap.inbox.background)
+                    .filter(|i| is_mention_item(i))
+                    .collect();
+                out.sort_by_key(|i| std::cmp::Reverse(i.created_at_ms));
+                out
+            }
+            InboxTierTab::ReadyFyi => without_mentions(&snap.inbox.ready_fyi),
+            InboxTierTab::Background => without_mentions(&snap.inbox.background),
         }
     }
 
@@ -921,16 +959,7 @@ impl TuiApp {
 
         let inbox_len = match self.inbox_tier {
             InboxTierTab::Blocking => self.open_questions().len(),
-            InboxTierTab::ReadyFyi => self
-                .snapshot
-                .as_ref()
-                .map(|s| s.inbox.ready_fyi.len())
-                .unwrap_or(0),
-            InboxTierTab::Background => self
-                .snapshot
-                .as_ref()
-                .map(|s| s.inbox.background.len())
-                .unwrap_or(0),
+            _ => self.inbox_items_for_active_tier().len(),
         };
         clamp_list_state(&mut self.inbox_state, inbox_len);
 
@@ -1064,6 +1093,11 @@ impl TuiApp {
     }
 }
 
+/// A chat `@mention` is its own inbox category, never a tier item (#147).
+pub fn is_mention_item(item: &InboxItem) -> bool {
+    item.kind == "message.mention"
+}
+
 pub fn clamp_list_state(state: &mut ListState, len: usize) {
     if len == 0 {
         state.select(None);
@@ -1161,6 +1195,43 @@ pub fn collapse_whitespace(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mentions_tier_collects_mentions_from_every_tier_and_excludes_them_elsewhere() {
+        let mut app = crate::tui::views::test_support::app();
+        // Fixture: blocking has a (pre-#145) mention; add a ready_fyi mention as well.
+        let mut fresh = app.snapshot.as_ref().unwrap().inbox.blocking[0].clone();
+        fresh.id = "ibx_fresh".into();
+        fresh.tier = estado_core::identity::InboxTier::ReadyFyi;
+        fresh.created_at_ms += 10_000;
+        app.snapshot.as_mut().unwrap().inbox.ready_fyi.push(fresh);
+
+        let ids = |app: &TuiApp| -> Vec<String> {
+            app.inbox_items_for_active_tier()
+                .iter()
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        app.inbox_tier = InboxTierTab::Mentions;
+        assert_eq!(
+            ids(&app),
+            vec!["ibx_fresh", "ibx_1"],
+            "newest first, from all tiers"
+        );
+        app.inbox_tier = InboxTierTab::ReadyFyi;
+        assert_eq!(
+            ids(&app),
+            vec!["ibx_2"],
+            "mentions excluded from Ready & FYI"
+        );
+        app.inbox_tier = InboxTierTab::Background;
+        assert_eq!(ids(&app), vec!["ibx_3"]);
+
+        assert_eq!(InboxTierTab::Blocking.next(), InboxTierTab::Mentions);
+        assert_eq!(InboxTierTab::Mentions.next(), InboxTierTab::ReadyFyi);
+        assert_eq!(InboxTierTab::Background.next(), InboxTierTab::Blocking);
+        assert_eq!(InboxTierTab::Mentions.label(), "Mentions");
+    }
 
     #[test]
     fn active_view_cycles_all_seven_views() {
