@@ -54,6 +54,9 @@ pub enum EngineCmd {
     LoadThread {
         thread_id: String,
     },
+    AckInboxItems {
+        item_ids: Vec<String>,
+    },
     Search {
         query: String,
     },
@@ -364,6 +367,31 @@ pub fn spawn_engine(opts: GlobalOpts, refresh_secs: u64) -> CliResult<TuiEngineH
                                 messages,
                                 subscriptions,
                             });
+                        }
+                    }
+                }
+                Ok(InternalMsg::Cmd(EngineCmd::AckInboxItems { item_ids })) => {
+                    if !item_ids.is_empty()
+                        && let Some(tok) = slots[active_server_idx].read_token()
+                    {
+                        let client = &slots[active_server_idx].resolved.client;
+                        let mut any_ok = false;
+                        for id in item_ids {
+                            if client
+                                .request_json(
+                                    "POST",
+                                    &format!("/v1/inbox/{id}/ack"),
+                                    Some(tok),
+                                    None,
+                                    None,
+                                )
+                                .is_ok()
+                            {
+                                any_ok = true;
+                            }
+                        }
+                        if any_ok && let Some(ref pid) = active_project_id {
+                            refresh_active_snapshot(&slots[active_server_idx], pid, &event_tx);
                         }
                     }
                 }
@@ -826,6 +854,18 @@ fn fetch_snapshot(client: &V2Client, token: &str, pid: &str) -> CliResult<TuiSna
         .unwrap_or_default();
 
     let mut member_handles: HashMap<String, String> = HashMap::new();
+    // Resolve the logged-in principal's own @handle via /v1/auth/me so human handles
+    // never show as raw `prn_...` IDs in Rooms `Subscribed:` strips or messages (#149).
+    if let Ok((_, me_val)) = client.request_json("GET", "/v1/auth/me", Some(token), None, None)
+        && let Some(prn) = me_val.get("principal")
+        && let (Some(pid_str), Some(handle)) = (
+            prn.get("id").and_then(|v| v.as_str()),
+            prn.get("handle").and_then(|v| v.as_str()),
+        )
+        && !handle.trim().is_empty()
+    {
+        member_handles.insert(pid_str.to_string(), handle.to_string());
+    }
     if let Ok((_, mv)) = client.request_json(
         "GET",
         &format!("/v1/projects/{pid}/members"),
@@ -837,6 +877,28 @@ fn fetch_snapshot(client: &V2Client, token: &str, pid: &str) -> CliResult<TuiSna
         for m in members {
             if let Some(h) = m.handle {
                 member_handles.insert(m.principal_id, h);
+            }
+        }
+    }
+    // Harvest any additional principal_id -> handle pairs carried in inbox payloads.
+    for item in inbox
+        .blocking
+        .iter()
+        .chain(inbox.ready_fyi.iter())
+        .chain(inbox.background.iter())
+    {
+        for (id_key, handle_key) in [
+            ("author_principal_id", "author_handle"),
+            ("asked_by", "asked_by_handle"),
+        ] {
+            if let (Some(id), Some(h)) = (
+                item.payload.get(id_key).and_then(|v| v.as_str()),
+                item.payload.get(handle_key).and_then(|v| v.as_str()),
+            ) && !h.trim().is_empty()
+            {
+                member_handles
+                    .entry(id.to_string())
+                    .or_insert_with(|| h.trim_start_matches('@').to_string());
             }
         }
     }

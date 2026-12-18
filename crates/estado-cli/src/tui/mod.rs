@@ -27,8 +27,8 @@ use estado_core::domain::{EntityKind, QuestionState, TaskStatus};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::{
-    ActiveView, BoardRow, ClickTarget, ComposerKind, FocusZone, InboxTierTab, JumpTarget,
-    OverlayState, TuiApp,
+    ActiveView, BoardInspectorTab, BoardRow, ClickTarget, ComposerKind, FocusZone, InboxTierTab,
+    InlineReplyTarget, JumpTarget, OverlayState, TuiApp,
 };
 use std::io::{self, IsTerminal};
 use std::sync::mpsc::Sender;
@@ -138,7 +138,28 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
             app.active_entity_messages.clear();
         }
         EngineEvent::Snapshot(snap) => {
+            // Track whether the open Rooms thread got a newer message so we live-reload it.
+            let prev_thread_ts = app
+                .active_thread_id
+                .as_deref()
+                .and_then(|tid| {
+                    app.snapshot
+                        .as_ref()?
+                        .threads
+                        .iter()
+                        .find(|t| t.id.0 == tid)
+                })
+                .and_then(|t| t.last_message_at_ms);
             app.apply_snapshot(*snap);
+            if app.active_view == ActiveView::Rooms
+                && let Some(th) = app.selected_thread()
+                && app.active_thread_id.as_deref() == Some(th.id.0.as_str())
+                && th.last_message_at_ms != prev_thread_ts
+            {
+                let _ = cmd_tx.send(EngineCmd::LoadThread {
+                    thread_id: th.id.0.clone(),
+                });
+            }
             request_active_lazy_details(app, cmd_tx);
         }
         EngineEvent::SseState(st) => {
@@ -153,9 +174,12 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
             messages,
             subscriptions,
         } => {
-            app.active_thread_id = Some(thread_id);
+            app.active_thread_id = Some(thread_id.clone());
             app.active_thread_messages = messages;
             app.active_thread_subs = subscriptions;
+            if app.active_view == ActiveView::Rooms {
+                mark_thread_read(app, &thread_id, cmd_tx);
+            }
         }
         EngineEvent::EntityChatLoaded {
             entity_key,
@@ -163,8 +187,14 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
             messages,
         } => {
             app.active_entity_key = Some(entity_key);
-            app.active_entity_thread_id = Some(thread_id);
+            app.active_entity_thread_id = Some(thread_id.clone());
             app.active_entity_messages = messages;
+            if matches!(app.active_view, ActiveView::Inbox | ActiveView::Decisions)
+                || (app.active_view == ActiveView::Board
+                    && app.board_inspector_tab == BoardInspectorTab::Chat)
+            {
+                mark_thread_read(app, &thread_id, cmd_tx);
+            }
         }
         EngineEvent::SearchResults { query, hits } => {
             if let OverlayState::QuickJump {
@@ -223,45 +253,64 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
     }
 }
 
-fn request_active_lazy_details(app: &TuiApp, cmd_tx: &Sender<EngineCmd>) {
+fn mark_thread_read(app: &mut TuiApp, thread_id: &str, cmd_tx: &Sender<EngineCmd>) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let item_ids = app.clear_unread_for_thread_locally(thread_id);
+    if !item_ids.is_empty() {
+        let _ = cmd_tx.send(EngineCmd::AckInboxItems { item_ids });
+    }
+}
+
+fn request_active_lazy_details(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
     match app.active_view {
         ActiveView::Board => {
-            if let Some(t) = app.selected_task()
-                && app.active_capsule_task_id.as_deref() != Some(t.id.0.as_str())
-            {
-                let _ = cmd_tx.send(EngineCmd::LoadTaskDetails {
-                    task_id: t.id.0.clone(),
-                });
+            if let Some(t) = app.selected_task() {
+                let tid = t.id.0.clone();
+                if app.active_capsule_task_id.as_deref() != Some(tid.as_str()) {
+                    let _ = cmd_tx.send(EngineCmd::LoadTaskDetails { task_id: tid });
+                } else if app.board_inspector_tab == BoardInspectorTab::Chat
+                    && let Some(eth) = app.active_entity_thread_id.clone()
+                {
+                    mark_thread_read(app, &eth, cmd_tx);
+                }
             }
         }
         ActiveView::Rooms => {
-            if let Some(th) = app.selected_thread()
-                && app.active_thread_id.as_deref() != Some(th.id.0.as_str())
-            {
-                let _ = cmd_tx.send(EngineCmd::LoadThread {
-                    thread_id: th.id.0.clone(),
-                });
+            if let Some(th) = app.selected_thread() {
+                let tid = th.id.0.clone();
+                mark_thread_read(app, &tid, cmd_tx);
+                if app.active_thread_id.as_deref() != Some(tid.as_str()) {
+                    let _ = cmd_tx.send(EngineCmd::LoadThread { thread_id: tid });
+                }
             }
         }
         ActiveView::Inbox => {
             if let Some(q) = app.selected_question() {
-                let key = format!("question:{}", q.id.0);
+                let qid = q.id.0.clone();
+                let key = format!("question:{qid}");
                 if app.active_entity_key.as_deref() != Some(key.as_str()) {
                     let _ = cmd_tx.send(EngineCmd::LoadEntityChat {
                         entity_kind: EntityKind::Question,
-                        entity_id: q.id.0.clone(),
+                        entity_id: qid,
                     });
+                } else if let Some(eth) = app.active_entity_thread_id.clone() {
+                    mark_thread_read(app, &eth, cmd_tx);
                 }
             }
         }
         ActiveView::Decisions => {
             if let Some(d) = app.selected_decision() {
-                let key = format!("decision:{}", d.id.0);
+                let did = d.id.0.clone();
+                let key = format!("decision:{did}");
                 if app.active_entity_key.as_deref() != Some(key.as_str()) {
                     let _ = cmd_tx.send(EngineCmd::LoadEntityChat {
                         entity_kind: EntityKind::Decision,
-                        entity_id: d.id.0.clone(),
+                        entity_id: did,
                     });
+                } else if let Some(eth) = app.active_entity_thread_id.clone() {
+                    mark_thread_read(app, &eth, cmd_tx);
                 }
             }
         }
@@ -279,6 +328,12 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
     // Active overlay captures all input first.
     if !matches!(app.overlay, OverlayState::None) {
         handle_overlay_key(app, key, cmd_tx);
+        return;
+    }
+
+    // Docked inline reply composer captures typing while focused (#149).
+    if app.inline_composer.focused {
+        handle_inline_composer_key(app, key, cmd_tx);
         return;
     }
 
@@ -372,6 +427,7 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
                     ActiveView::Board => {
                         app.board_inspector_tab = app.board_inspector_tab.next();
                         app.inspector_scroll = 0;
+                        request_active_lazy_details(app, cmd_tx);
                     }
                     ActiveView::Inbox => {
                         app.inbox_tier = app.inbox_tier.next();
@@ -421,9 +477,9 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
                 request_active_lazy_details(app, cmd_tx);
             }
         }
-        // Interactive actions (#140)
+        // Interactive actions (#140, #149)
         KeyCode::Char('c') => {
-            open_chat_composer_for_current_view(app);
+            focus_inline_reply_composer(app);
         }
         KeyCode::Char('n') => {
             app.overlay = OverlayState::Composer {
@@ -586,93 +642,110 @@ fn open_quick_jump(app: &mut TuiApp) {
     app.rebuild_quick_jump_results();
 }
 
-fn open_chat_composer_for_current_view(app: &mut TuiApp) {
-    match app.active_view {
-        ActiveView::Rooms => {
-            if let Some(th) = app.selected_thread() {
-                app.overlay = OverlayState::Composer {
-                    kind: ComposerKind::RoomReply {
-                        thread_id: th.id.0.clone(),
-                        thread_title: if th.title.trim().is_empty() {
-                            "Thread".into()
-                        } else {
-                            th.title.clone()
-                        },
-                    },
-                    input: String::new(),
-                    priority: 2,
-                    hint: "Enter sends reply · Esc cancels".into(),
-                };
+fn focus_inline_reply_composer(app: &mut TuiApp) {
+    if app.active_view == ActiveView::Board && app.selected_task().is_some() {
+        app.board_inspector_tab = BoardInspectorTab::Chat;
+    }
+    if let Some(target) = app.active_inline_reply_target() {
+        let key = target.key();
+        app.focus = FocusZone::MainSecondary;
+        app.inline_composer.focus_for(&key);
+    }
+}
+
+fn submit_inline_composer(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
+    let Some(target) = app.active_inline_reply_target() else {
+        app.inline_composer.focused = false;
+        return;
+    };
+    let key = target.key();
+    let Some(body) = app.inline_composer.take_trimmed(&key) else {
+        return;
+    };
+    app.inline_composer.focused = false;
+    let action = match target {
+        InlineReplyTarget::Thread { thread_id, .. } => {
+            TuiAction::PostThreadMessage { thread_id, body }
+        }
+        InlineReplyTarget::Entity {
+            entity_kind,
+            entity_id,
+            ..
+        } => TuiAction::PostEntityMessage {
+            entity_kind,
+            entity_id,
+            body,
+        },
+    };
+    let _ = cmd_tx.send(EngineCmd::ExecuteAction(action));
+}
+
+fn handle_inline_composer_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
+    let Some(target) = app.active_inline_reply_target() else {
+        app.inline_composer.focused = false;
+        return;
+    };
+    let tkey = target.key();
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    match key.code {
+        KeyCode::Esc => {
+            app.inline_composer.focused = false;
+        }
+        // Scroll the thread messages above while continuing to type.
+        KeyCode::PageDown => scroll_inspector(app, 5),
+        KeyCode::PageUp => scroll_inspector(app, -5),
+        // Toggle single-line <-> multiline mode (#149).
+        KeyCode::Char('e') if ctrl => {
+            app.inline_composer.multiline = !app.inline_composer.multiline;
+        }
+        // Send from either single-line or multiline mode.
+        KeyCode::Char('s') | KeyCode::Char('d') if ctrl => {
+            submit_inline_composer(app, cmd_tx);
+        }
+        KeyCode::Enter if ctrl => {
+            submit_inline_composer(app, cmd_tx);
+        }
+        // Insert newline & auto-expand into multiline mode.
+        KeyCode::Char('j') if ctrl => {
+            app.inline_composer.insert_char(&tkey, '\n');
+        }
+        KeyCode::Enter if alt || shift => {
+            app.inline_composer.insert_char(&tkey, '\n');
+        }
+        KeyCode::Enter => {
+            if app.inline_composer.multiline {
+                app.inline_composer.insert_char(&tkey, '\n');
+            } else {
+                submit_inline_composer(app, cmd_tx);
             }
         }
-        ActiveView::Board => {
-            if let Some(t) = app.selected_task() {
-                app.overlay = OverlayState::Composer {
-                    kind: ComposerKind::EntityReply {
-                        entity_kind: EntityKind::Task,
-                        entity_id: t.id.0.clone(),
-                        label: format!("Task #{}", t.code),
-                    },
-                    input: String::new(),
-                    priority: 2,
-                    hint: "Enter sends message to task chat · Esc cancels".into(),
-                };
-            }
+        KeyCode::Char('u') if ctrl => {
+            app.inline_composer.clear(&tkey);
         }
-        ActiveView::Inbox if app.inbox_tier != InboxTierTab::Blocking => {
-            // Mentions / FYI items: reply in the item's thread (#147).
-            let target = app.inbox_state.selected().and_then(|idx| {
-                app.inbox_items_for_active_tier().get(idx).and_then(|item| {
-                    let tid = item.thread_id.as_ref()?.0.clone();
-                    let title = item
-                        .payload
-                        .get("thread_title")
-                        .and_then(|v| v.as_str())
-                        .filter(|t| !t.trim().is_empty())
-                        .unwrap_or("Thread")
-                        .to_string();
-                    Some((tid, title))
-                })
-            });
-            if let Some((thread_id, thread_title)) = target {
-                app.overlay = OverlayState::Composer {
-                    kind: ComposerKind::RoomReply {
-                        thread_id,
-                        thread_title,
-                    },
-                    input: String::new(),
-                    priority: 2,
-                    hint: "Enter replies in the thread · Esc cancels".into(),
-                };
-            }
+        KeyCode::Char('w') if ctrl => {
+            app.inline_composer.delete_prev_word(&tkey);
         }
-        ActiveView::Inbox => {
-            if let Some(q) = app.selected_question() {
-                app.overlay = OverlayState::Composer {
-                    kind: ComposerKind::EntityReply {
-                        entity_kind: EntityKind::Question,
-                        entity_id: q.id.0.clone(),
-                        label: format!("Q{}", q.num),
-                    },
-                    input: String::new(),
-                    priority: 2,
-                    hint: "Enter sends message to question discussion · Esc cancels".into(),
-                };
-            }
+        KeyCode::Backspace => app.inline_composer.backspace(&tkey),
+        KeyCode::Delete => app.inline_composer.delete(&tkey),
+        KeyCode::Left => app.inline_composer.move_left(&tkey),
+        KeyCode::Right => app.inline_composer.move_right(&tkey),
+        KeyCode::Home => app.inline_composer.move_home(&tkey),
+        KeyCode::End => app.inline_composer.move_end(&tkey),
+        KeyCode::Up if app.inline_composer.multiline => {
+            app.inline_composer.move_vertical(&tkey, false);
         }
-        ActiveView::Decisions => {
-            if let Some(d) = app.selected_decision() {
-                app.overlay = OverlayState::Composer {
-                    kind: ComposerKind::EntityReply {
-                        entity_kind: EntityKind::Decision,
-                        entity_id: d.id.0.clone(),
-                        label: format!("D{}", d.num),
-                    },
-                    input: String::new(),
-                    priority: 2,
-                    hint: "Enter sends message to decision chat · Esc cancels".into(),
-                };
-            }
+        KeyCode::Down if app.inline_composer.multiline => {
+            app.inline_composer.move_vertical(&tkey, true);
+        }
+        KeyCode::Tab => {
+            app.inline_composer.insert_char(&tkey, ' ');
+            app.inline_composer.insert_char(&tkey, ' ');
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            app.inline_composer.insert_char(&tkey, c);
         }
         _ => {}
     }
@@ -926,6 +999,7 @@ fn apply_jump_target(app: &mut TuiApp, target: JumpTarget, cmd_tx: &Sender<Engin
 fn switch_view(app: &mut TuiApp, view: ActiveView, cmd_tx: &Sender<EngineCmd>) {
     app.active_view = view;
     app.focus = FocusZone::MainList;
+    app.inline_composer.focused = false;
     app.inspector_scroll = 0;
     app.clamp_all_selections();
     request_active_lazy_details(app, cmd_tx);
@@ -1070,21 +1144,43 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
     match mouse.kind {
         MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
             let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
+            let hit = app.hit_test(mouse.column, mouse.row);
             let over_inspector = matches!(
-                app.hit_test(mouse.column, mouse.row),
-                Some(ClickTarget::SelectSecondaryRow(_))
-            );
+                hit,
+                Some(
+                    ClickTarget::SelectSecondaryRow(_)
+                        | ClickTarget::FocusInlineComposer
+                        | ClickTarget::ToggleInlineMultiline
+                        | ClickTarget::SelectBoardInspectorTab(_)
+                )
+            ) || (hit.is_none() && app.focus == FocusZone::MainSecondary);
             if over_inspector {
                 scroll_inspector(app, if down { 3 } else { -3 });
-            } else {
+            } else if !matches!(hit, Some(ClickTarget::SelectRoom(_))) {
                 move_selection(app, if down { 1 } else { -1 }, cmd_tx);
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
             let Some(target) = app.hit_test(mouse.column, mouse.row) else {
+                app.inline_composer.focused = false;
                 return;
             };
+            if !matches!(
+                target,
+                ClickTarget::FocusInlineComposer | ClickTarget::ToggleInlineMultiline
+            ) {
+                app.inline_composer.focused = false;
+            }
             match target {
+                ClickTarget::FocusInlineComposer => {
+                    focus_inline_reply_composer(app);
+                }
+                ClickTarget::ToggleInlineMultiline => {
+                    if !app.inline_composer.focused {
+                        focus_inline_reply_composer(app);
+                    }
+                    app.inline_composer.multiline = !app.inline_composer.multiline;
+                }
                 ClickTarget::SelectServer(idx) => {
                     app.overlay = OverlayState::None;
                     let _ = cmd_tx.send(EngineCmd::SwitchServer {
@@ -1120,6 +1216,7 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                 ClickTarget::SelectBoardInspectorTab(tab) => {
                     app.board_inspector_tab = tab;
                     app.inspector_scroll = 0;
+                    request_active_lazy_details(app, cmd_tx);
                 }
                 ClickTarget::SelectInboxTier(tier) => {
                     app.inbox_tier = tier;
@@ -1274,18 +1371,16 @@ mod mod_tests {
         // j stays in bounds of the single mention.
         handle_key(&mut app, press(KeyCode::Char('j')), &tx);
         assert_eq!(app.inbox_state.selected(), Some(0));
-        // c replies in the mention's thread.
+        // c focuses the docked inline reply bar for the mention's thread (no floating modal, #149).
         handle_key(&mut app, press(KeyCode::Char('c')), &tx);
-        assert!(
-            matches!(
-                &app.overlay,
-                OverlayState::Composer { kind: ComposerKind::RoomReply { thread_id, .. }, .. }
-                    if thread_id == "thr_planning"
-            ),
-            "got {:?}",
-            app.overlay
-        );
+        assert_eq!(app.overlay, OverlayState::None);
+        assert!(app.inline_composer.focused);
+        assert!(matches!(
+            app.active_inline_reply_target(),
+            Some(InlineReplyTarget::Thread { ref thread_id, .. }) if thread_id == "thr_planning"
+        ));
         handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert!(!app.inline_composer.focused);
         // y acknowledges the selected mention.
         while rx.try_recv().is_ok() {}
         handle_key(&mut app, press(KeyCode::Char('y')), &tx);
@@ -1433,5 +1528,112 @@ mod mod_tests {
             }
             .requires_human_step_up()
         );
+    }
+
+    #[test]
+    fn inline_reply_bar_single_line_and_multiline_toggle() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        assert_eq!(app.active_view, ActiveView::Rooms);
+        while rx.try_recv().is_ok() {}
+
+        // Default is single-line: typing + Enter sends immediately.
+        handle_key(&mut app, press(KeyCode::Char('c')), &tx);
+        assert!(app.inline_composer.focused);
+        assert!(!app.inline_composer.multiline);
+        assert_eq!(app.overlay, OverlayState::None);
+        for ch in "Hello room".chars() {
+            handle_key(&mut app, press(KeyCode::Char(ch)), &tx);
+        }
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert!(!app.inline_composer.focused);
+        let mut sent = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let EngineCmd::ExecuteAction(TuiAction::PostThreadMessage { thread_id, body }) = cmd
+            {
+                sent = Some((thread_id, body));
+            }
+        }
+        assert_eq!(
+            sent,
+            Some(("thr_planning".to_string(), "Hello room".to_string()))
+        );
+
+        // Toggle multiline with Ctrl+E: Enter inserts newline, Ctrl+S sends.
+        handle_key(&mut app, press(KeyCode::Char('c')), &tx);
+        handle_key(&mut app, ctrl('e'), &tx);
+        assert!(app.inline_composer.multiline);
+        for ch in "line 1".chars() {
+            handle_key(&mut app, press(KeyCode::Char(ch)), &tx);
+        }
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        for ch in "line 2".chars() {
+            handle_key(&mut app, press(KeyCode::Char(ch)), &tx);
+        }
+        // Esc blurs but preserves draft.
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert!(!app.inline_composer.focused);
+        assert_eq!(
+            app.inline_composer.draft("thread:thr_planning"),
+            "line 1\nline 2"
+        );
+        // Re-focusing restores multiline draft; Ctrl+S sends it.
+        handle_key(&mut app, press(KeyCode::Char('c')), &tx);
+        assert!(app.inline_composer.multiline);
+        handle_key(&mut app, ctrl('s'), &tx);
+        let mut sent_multi = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let EngineCmd::ExecuteAction(TuiAction::PostThreadMessage { body, .. }) = cmd {
+                sent_multi = Some(body);
+            }
+        }
+        assert_eq!(sent_multi.as_deref(), Some("line 1\nline 2"));
+    }
+
+    #[test]
+    fn opening_unread_thread_in_rooms_clears_unread_and_acks_on_server() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        // Fixture starts with unacked mention ibx_1 on thr_planning.
+        assert_eq!(app.mention_count(), 1);
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        assert_eq!(app.active_view, ActiveView::Rooms);
+        assert_eq!(
+            app.mention_count(),
+            0,
+            "unread thread inbox item cleared locally immediately"
+        );
+        let mut acked_ids = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let EngineCmd::AckInboxItems { item_ids } = cmd {
+                acked_ids.extend(item_ids);
+            }
+        }
+        assert!(
+            acked_ids.contains(&"ibx_1".to_string()),
+            "server ack command sent for ibx_1, got {acked_ids:?}"
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_over_composer_or_focused_thread_never_jumps_threads() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        app.focus = FocusZone::MainSecondary;
+        app.register_click(Rect::new(70, 20, 40, 3), ClickTarget::FocusInlineComposer);
+        let wheel_up_composer = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 75,
+            row: 21,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, wheel_up_composer, &tx);
+        assert_eq!(
+            app.inspector_scroll, 3,
+            "scrolling over docked reply bar scrolls the thread messages"
+        );
+        assert_eq!(app.thread_state.selected(), Some(0));
     }
 }

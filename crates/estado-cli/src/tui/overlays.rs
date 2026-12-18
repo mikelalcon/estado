@@ -374,7 +374,9 @@ const HELP_RIGHT: &[HelpSection] = &[
     (
         "ACTIONS",
         &[
-            ("c", "chat / reply on selection"),
+            ("c", "focus docked reply bar (Enter sends)"),
+            ("Ctrl+E", "toggle single-line / multiline reply"),
+            ("Ctrl+S", "send multiline reply (Alt+Enter newline)"),
             ("n", "new task (Tab cycles P0..P3)"),
             ("s", "start task (Board)"),
             ("d", "mark task done (Board)"),
@@ -388,8 +390,8 @@ const HELP_RIGHT: &[HelpSection] = &[
     (
         "MOUSE",
         &[
-            ("click", "tabs, rows, sidebar, header buttons"),
-            ("wheel", "move selection"),
+            ("click", "tabs, rows, reply bar, [1-line]/[Multiline]"),
+            ("wheel", "scroll pane under pointer (never jumps threads)"),
             ("outside", "click outside a picker to close it"),
         ],
     ),

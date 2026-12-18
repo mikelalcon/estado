@@ -18,9 +18,9 @@
 
 use super::state::{
     ActiveView, AgentRosterWire, BoardInspectorTab, BoardRow, ClickTarget,
-    ENTITY_THREADS_VIRTUAL_ID, FocusZone, InboxTierTab, SseStatus, TuiApp, TuiSnapshot,
-    collapse_whitespace, format_duration_ms, format_event_summary, format_relative_time,
-    is_mention_item,
+    ENTITY_THREADS_VIRTUAL_ID, FocusZone, InboxTierTab, InlineReplyTarget, SseStatus, TuiApp,
+    TuiSnapshot, collapse_whitespace, format_duration_ms, format_event_summary,
+    format_relative_time, is_mention_item,
 };
 use estado_core::domain::{
     Decision, DecisionStatus, EventEnvelope, Message, Question, QuestionState, SubscriptionState,
@@ -30,7 +30,7 @@ use estado_core::identity::{AgentTelemetry, InboxItem, PresenceState, QuotaState
 use estado_core::ids::TaskId;
 use estado_core::metrics::EtaBand;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
@@ -342,6 +342,24 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("?", "help"),
             ("q", "quit"),
         ];
+    }
+    if app.inline_composer.focused {
+        return if app.inline_composer.multiline {
+            vec![
+                ("Ctrl+S", "send"),
+                ("Enter", "newline"),
+                ("Ctrl+E", "1-line"),
+                ("PgUp/Dn", "scroll"),
+                ("Esc", "close"),
+            ]
+        } else {
+            vec![
+                ("Enter", "send"),
+                ("Ctrl+E / Alt+Enter", "multiline"),
+                ("PgUp/Dn", "scroll"),
+                ("Esc", "close"),
+            ]
+        };
     }
     let inspector = matches!(
         app.active_view,
@@ -1311,7 +1329,7 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     )));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    app.register_click(inner, ClickTarget::SelectSecondaryRow(0));
+    app.register_click(area, ClickTarget::SelectSecondaryRow(0));
     if inner.height < 3 {
         return;
     }
@@ -1398,6 +1416,12 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         }
         BoardInspectorTab::Chat => {
             let key = format!("task:{}", task.id.0);
+            let target = InlineReplyTarget::Entity {
+                entity_kind: estado_core::domain::EntityKind::Task,
+                entity_id: task.id.0.clone(),
+                label: format!("Task #{}", task.code),
+            };
+            let (msg_area, dock_area) = split_with_inline_composer(content, app, Some(&target));
             let lines = if app.active_entity_key.as_deref() == Some(key.as_str()) {
                 if app.active_entity_messages.is_empty() {
                     vec![Line::from(Span::styled(
@@ -1410,8 +1434,11 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             } else {
                 vec![Line::from(Span::styled("  Loading chat…", dim()))]
             };
-            let scroll = clamp_bottom_scroll(app, lines.len(), content.height);
-            frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content);
+            let scroll = clamp_bottom_scroll(app, lines.len(), msg_area.height);
+            frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), msg_area);
+            if let Some(dock) = dock_area {
+                render_inline_composer(frame, app, dock, &target);
+            }
         }
     }
 }
@@ -1831,21 +1858,30 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     )));
     let inner = block.inner(right);
     frame.render_widget(block, right);
-    app.register_click(inner, ClickTarget::SelectSecondaryRow(0));
+    app.register_click(right, ClickTarget::SelectSecondaryRow(0));
     let Some(snap) = app.snapshot.as_ref() else {
         return;
     };
+    let target = app.selected_question().map(|q| InlineReplyTarget::Entity {
+        entity_kind: estado_core::domain::EntityKind::Question,
+        entity_id: q.id.0.clone(),
+        label: format!("Q{}", q.num),
+    });
+    let (body_area, dock_area) = split_with_inline_composer(inner, app, target.as_ref());
     let lines = match app.selected_question() {
-        Some(q) => question_detail_lines(app, snap, q, inner.width as usize),
+        Some(q) => question_detail_lines(app, snap, q, body_area.width as usize),
         None => vec![Line::from(Span::styled("  Select a question.", dim()))],
     };
-    let scroll = clamp_top_scroll(app, &lines, inner);
+    let scroll = clamp_top_scroll(app, &lines, body_area);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
-        inner,
+        body_area,
     );
+    if let (Some(dock), Some(t)) = (dock_area, target.as_ref()) {
+        render_inline_composer(frame, app, dock, t);
+    }
 }
 
 fn question_row(q: &Question) -> Line<'static> {
@@ -2139,16 +2175,21 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         )));
     let inner = block.inner(right);
     frame.render_widget(block, right);
-    app.register_click(inner, ClickTarget::SelectSecondaryRow(0));
+    app.register_click(right, ClickTarget::SelectSecondaryRow(0));
+    let target = app.active_inline_reply_target();
+    let (body_area, dock_area) = split_with_inline_composer(inner, app, target.as_ref());
     let lines =
         detail.unwrap_or_else(|| vec![Line::from(Span::styled("  Select an item.", dim()))]);
-    let scroll = clamp_top_scroll(app, &lines, inner);
+    let scroll = clamp_top_scroll(app, &lines, body_area);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
-        inner,
+        body_area,
     );
+    if let (Some(dock), Some(t)) = (dock_area, target.as_ref()) {
+        render_inline_composer(frame, app, dock, t);
+    }
 }
 
 fn inbox_kind_label(kind: &str) -> (&'static str, Color) {
@@ -2283,7 +2324,7 @@ fn inbox_item_detail(
 // 4. Rooms & Threads
 // ---------------------------------------------------------------------------
 
-/// Unacked inbox items per thread id (all tiers) — mirrors the Web UI unread badges.
+/// Unacked chat inbox items (`thread.reply` / `message.mention`) per thread id — mirrors Web UI.
 fn unread_by_thread(snap: &TuiSnapshot) -> HashMap<String, usize> {
     let mut out: HashMap<String, usize> = HashMap::new();
     for item in snap
@@ -2293,7 +2334,9 @@ fn unread_by_thread(snap: &TuiSnapshot) -> HashMap<String, usize> {
         .chain(snap.inbox.ready_fyi.iter())
         .chain(snap.inbox.background.iter())
     {
-        if item.acked_at_ms.is_some() {
+        if item.acked_at_ms.is_some()
+            || !matches!(item.kind.as_str(), "thread.reply" | "message.mention")
+        {
             continue;
         }
         if let Some(tid) = &item.thread_id {
@@ -2514,7 +2557,7 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     ));
     let inner = block.inner(messages_area);
     frame.render_widget(block, messages_area);
-    app.register_click(inner, ClickTarget::SelectSecondaryRow(0));
+    app.register_click(messages_area, ClickTarget::SelectSecondaryRow(0));
     if inner.height < 2 {
         return;
     }
@@ -2529,6 +2572,10 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         return;
     };
     let loaded = app.active_thread_id.as_deref() == Some(thread.id.0.as_str());
+    let target = InlineReplyTarget::Thread {
+        thread_id: thread.id.0.clone(),
+        label: thread_display_title(snap, thread),
+    };
 
     // Subscribers strip
     let mut strip = vec![Span::styled(" ", dim())];
@@ -2559,7 +2606,8 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     }
     frame.render_widget(Paragraph::new(Line::from(strip)), row_rect(inner, 0));
 
-    let content = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    let (content, dock_area) = split_with_inline_composer(body, app, Some(&target));
     let lines = if !loaded {
         vec![Line::from(Span::styled("  Loading messages…", dim()))]
     } else if app.active_thread_messages.is_empty() {
@@ -2577,6 +2625,230 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
     let scroll = clamp_bottom_scroll(app, lines.len(), content.height);
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content);
+    if let Some(dock) = dock_area {
+        render_inline_composer(frame, app, dock, &target);
+    }
+}
+
+/// Split a thread/inspector content area into `(messages_area, Some(composer_dock))` (#149).
+/// Single-line by default (3 rows); expands cleanly when multiline mode is active.
+fn split_with_inline_composer(
+    area: Rect,
+    app: &TuiApp,
+    target: Option<&InlineReplyTarget>,
+) -> (Rect, Option<Rect>) {
+    let Some(t) = target else {
+        return (area, None);
+    };
+    if area.height < 6 || area.width < 12 {
+        return (area, None);
+    }
+    let dock_h = if app.inline_composer.focused && app.inline_composer.multiline {
+        let draft = app.inline_composer.draft(&t.key());
+        let line_count = draft.split('\n').count().max(2) as u16;
+        (line_count + 2).clamp(5, 8).min(area.height / 2).max(4)
+    } else {
+        3
+    };
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(2), Constraint::Length(dock_h)])
+        .split(area);
+    (parts[0], Some(parts[1]))
+}
+
+/// Render the docked reply box at the bottom of a thread/discussion pane (#149).
+fn render_inline_composer(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    area: Rect,
+    target: &InlineReplyTarget,
+) {
+    let key = target.key();
+    let focused = app.inline_composer.focused;
+    let multiline = app.inline_composer.multiline;
+    let draft = app.inline_composer.draft(&key).to_string();
+    let cursor = app.inline_composer.clamped_cursor(&key);
+
+    let mode_label = if multiline {
+        " [Multiline] "
+    } else {
+        " [1-line] "
+    };
+    let mode_style = if multiline {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        dim()
+    };
+
+    let border_color = if focused {
+        Color::Cyan
+    } else if !draft.is_empty() {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
+    let title = if focused {
+        format!(
+            " Reply to {} ",
+            truncate(
+                target.label(),
+                (area.width as usize).saturating_sub(mode_label.len() + 14)
+            )
+        )
+    } else if !draft.is_empty() {
+        " Draft (c · click) ".to_string()
+    } else {
+        " Reply (c · click) ".to_string()
+    };
+
+    let mut block = Block::default()
+        .title(Span::styled(
+            title,
+            if focused {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                dim()
+            },
+        ))
+        .title(Line::from(Span::styled(mode_label, mode_style)).alignment(Alignment::Right))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+    if focused {
+        let hint = if multiline {
+            " Ctrl+S send · Enter newline · Ctrl+E 1-line · Esc close "
+        } else {
+            " Enter send · Ctrl+E / Alt+Enter multiline · Esc close "
+        };
+        block = block.title_bottom(Line::from(Span::styled(hint, dim())));
+    }
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    app.register_click(area, ClickTarget::FocusInlineComposer);
+    let badge_w = mode_label.chars().count() as u16;
+    if area.width > badge_w + 2 {
+        let badge_rect = Rect::new(
+            area.x + area.width.saturating_sub(badge_w + 1),
+            area.y,
+            badge_w,
+            1,
+        );
+        app.register_click(badge_rect, ClickTarget::ToggleInlineMultiline);
+    }
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if draft.is_empty() && !focused {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" › ", dim()),
+                Span::styled("Write a reply… (@mentions supported)", dim()),
+            ])),
+            inner,
+        );
+        return;
+    }
+
+    if !multiline {
+        // Single-line view with horizontal scroll around the cursor.
+        let prefix = " › ";
+        let prefix_w = prefix.chars().count();
+        let avail = (inner.width as usize).saturating_sub(prefix_w).max(1);
+        let before = draft[..cursor].replace('\n', "↵");
+        let after = draft[cursor..].replace('\n', "↵");
+        let mut combined: Vec<char> = before.chars().collect();
+        let cursor_char_idx = combined.len();
+        if focused {
+            combined.push('▏');
+        }
+        combined.extend(after.chars());
+        let start = if cursor_char_idx + 1 > avail {
+            (cursor_char_idx + 1).saturating_sub(avail)
+        } else {
+            0
+        };
+        let end = (start + avail).min(combined.len());
+        let slice: String = combined[start..end].iter().collect();
+        let mut spans = vec![Span::styled(
+            prefix,
+            Style::default()
+                .fg(if focused {
+                    Color::Cyan
+                } else {
+                    Color::DarkGray
+                })
+                .add_modifier(Modifier::BOLD),
+        )];
+        if focused {
+            let local_cur = cursor_char_idx.saturating_sub(start);
+            let mut chars = slice.chars();
+            let pre: String = chars.by_ref().take(local_cur).collect();
+            let cur_ch: String = chars.by_ref().take(1).collect();
+            let post: String = chars.collect();
+            if !pre.is_empty() {
+                spans.push(Span::styled(pre, Style::default().fg(Color::White)));
+            }
+            if !cur_ch.is_empty() {
+                spans.push(Span::styled(cur_ch, Style::default().fg(Color::Yellow)));
+            }
+            if !post.is_empty() {
+                spans.push(Span::styled(post, Style::default().fg(Color::White)));
+            }
+        } else {
+            spans.push(Span::styled(slice, Style::default().fg(Color::Gray)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    } else {
+        // Multiline view: split lines around cursor and keep cursor line scrolled into view.
+        let width = (inner.width as usize).saturating_sub(1).max(1);
+        let before = &draft[..cursor];
+        let after = &draft[cursor..];
+        let full = if focused {
+            format!("{before}▏{after}")
+        } else {
+            draft.clone()
+        };
+        let mut visual_lines: Vec<Line<'static>> = Vec::new();
+        let mut cursor_visual_row: usize = 0;
+        let cursor_raw_line = before.bytes().filter(|&b| b == b'\n').count();
+        for (raw_idx, raw_line) in full.split('\n').enumerate() {
+            let wrapped = wrap_text(raw_line, width);
+            for (sub_idx, wline) in wrapped.into_iter().enumerate() {
+                if raw_idx == cursor_raw_line && (wline.contains('▏') || sub_idx == 0) {
+                    cursor_visual_row = visual_lines.len();
+                }
+                if focused && let Some((pre, post)) = wline.split_once('▏') {
+                    visual_lines.push(Line::from(vec![
+                        Span::styled(pre.to_string(), Style::default().fg(Color::White)),
+                        Span::styled("▏", Style::default().fg(Color::Yellow)),
+                        Span::styled(post.to_string(), Style::default().fg(Color::White)),
+                    ]));
+                } else {
+                    visual_lines.push(Line::from(Span::styled(
+                        wline,
+                        Style::default().fg(if focused { Color::White } else { Color::Gray }),
+                    )));
+                }
+            }
+        }
+        let view_h = inner.height as usize;
+        let scroll = if cursor_visual_row >= view_h {
+            (cursor_visual_row + 1 - view_h) as u16
+        } else {
+            0
+        };
+        frame.render_widget(Paragraph::new(visual_lines).scroll((scroll, 0)), inner);
+    }
 }
 
 fn thread_row(snap: &TuiSnapshot, th: &Thread, unread: usize, now_ms: i64) -> Line<'static> {
@@ -2662,21 +2934,30 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     )));
     let inner = block.inner(right);
     frame.render_widget(block, right);
-    app.register_click(inner, ClickTarget::SelectSecondaryRow(0));
+    app.register_click(right, ClickTarget::SelectSecondaryRow(0));
     let Some(snap) = app.snapshot.as_ref() else {
         return;
     };
+    let target = app.selected_decision().map(|d| InlineReplyTarget::Entity {
+        entity_kind: estado_core::domain::EntityKind::Decision,
+        entity_id: d.id.0.clone(),
+        label: format!("D{}", d.num),
+    });
+    let (body_area, dock_area) = split_with_inline_composer(inner, app, target.as_ref());
     let lines = match app.selected_decision() {
-        Some(d) => decision_detail_lines(app, snap, d, inner.width as usize),
+        Some(d) => decision_detail_lines(app, snap, d, body_area.width as usize),
         None => vec![Line::from(Span::styled("  Select a decision.", dim()))],
     };
-    let scroll = clamp_top_scroll(app, &lines, inner);
+    let scroll = clamp_top_scroll(app, &lines, body_area);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
-        inner,
+        body_area,
     );
+    if let (Some(dock), Some(t)) = (dock_area, target.as_ref()) {
+        render_inline_composer(frame, app, dock, t);
+    }
 }
 
 fn decision_row(d: &Decision) -> Line<'static> {
@@ -4721,5 +5002,38 @@ mod tests {
         assert_eq!(bottom_anchored_scroll(30, 10, 5), 15);
         assert_eq!(bottom_anchored_scroll(5, 10, 0), 0);
         assert_eq!(bottom_anchored_scroll(30, 10, 99), 0);
+    }
+
+    #[test]
+    fn rooms_renders_docked_reply_bar_with_multiline_toggle() {
+        let mut app = app();
+        app.active_view = ActiveView::Rooms;
+        let buf = draw(&mut app, 140, 34);
+        let s = screen(&buf);
+        assert!(s.contains("Reply (c · click)"), "docked reply bar:\n{s}");
+        assert!(s.contains("[1-line]"), "single-line default badge:\n{s}");
+        let (bx, by) = find(&buf, "[1-line]").expect("mode badge found");
+        assert_eq!(
+            app.hit_test(bx + 1, by),
+            Some(ClickTarget::ToggleInlineMultiline)
+        );
+        let (rx, ry) = find(&buf, "Write a reply").expect("composer input found");
+        assert_eq!(
+            app.hit_test(rx + 1, ry),
+            Some(ClickTarget::FocusInlineComposer)
+        );
+
+        app.inline_composer.focused = true;
+        app.inline_composer.multiline = true;
+        app.inline_composer.drafts.insert(
+            "thread:thr_planning".into(),
+            "first line\nsecond line".into(),
+        );
+        app.inline_composer.cursor = "first line\nsecond line".len();
+        let s = screen(&draw(&mut app, 140, 34));
+        assert!(s.contains("[Multiline]"), "multiline badge:\n{s}");
+        assert!(s.contains("first line"), "first draft line:\n{s}");
+        assert!(s.contains("second line"), "second draft line:\n{s}");
+        assert!(s.contains("Ctrl+S send"), "multiline send hint:\n{s}");
     }
 }

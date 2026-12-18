@@ -443,6 +443,231 @@ pub enum OverlayState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineReplyTarget {
+    Thread {
+        thread_id: String,
+        label: String,
+    },
+    Entity {
+        entity_kind: EntityKind,
+        entity_id: String,
+        label: String,
+    },
+}
+
+impl InlineReplyTarget {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Thread { thread_id, .. } => format!("thread:{thread_id}"),
+            Self::Entity {
+                entity_kind,
+                entity_id,
+                ..
+            } => format!("{}:{entity_id}", entity_kind.as_str()),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Thread { label, .. } | Self::Entity { label, .. } => label,
+        }
+    }
+}
+
+/// Docked reply box state rendered at the bottom of thread/discussion panes (#149).
+/// Single-line by default (`Enter` sends); toggleable multiline (`Ctrl+E` / `Alt+Enter`, `Ctrl+S` sends).
+#[derive(Clone, Debug, Default)]
+pub struct InlineComposer {
+    pub focused: bool,
+    pub multiline: bool,
+    pub drafts: HashMap<String, String>,
+    /// Byte offset cursor into the active target's draft (kept on a valid UTF-8 char boundary).
+    pub cursor: usize,
+}
+
+impl InlineComposer {
+    pub fn draft(&self, key: &str) -> &str {
+        self.drafts.get(key).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn clamped_cursor(&self, key: &str) -> usize {
+        let s = self.draft(key);
+        let mut c = self.cursor.min(s.len());
+        while c > 0 && !s.is_char_boundary(c) {
+            c -= 1;
+        }
+        c
+    }
+
+    pub fn focus_for(&mut self, key: &str) {
+        self.focused = true;
+        let len = self.draft(key).len();
+        self.cursor = self.cursor.min(len);
+        if self.cursor == 0 && len > 0 {
+            self.cursor = len;
+        }
+        self.cursor = self.clamped_cursor(key);
+        if self.draft(key).contains('\n') {
+            self.multiline = true;
+        }
+    }
+
+    pub fn insert_char(&mut self, key: &str, ch: char) {
+        let pos = self.clamped_cursor(key);
+        let buf = self.drafts.entry(key.to_string()).or_default();
+        buf.insert(pos, ch);
+        self.cursor = pos + ch.len_utf8();
+        if ch == '\n' {
+            self.multiline = true;
+        }
+    }
+
+    pub fn backspace(&mut self, key: &str) {
+        let pos = self.clamped_cursor(key);
+        if pos == 0 {
+            return;
+        }
+        let Some(buf) = self.drafts.get_mut(key) else {
+            return;
+        };
+        let prev = buf[..pos]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        buf.drain(prev..pos);
+        self.cursor = prev;
+    }
+
+    pub fn delete(&mut self, key: &str) {
+        let pos = self.clamped_cursor(key);
+        let Some(buf) = self.drafts.get_mut(key) else {
+            return;
+        };
+        if pos >= buf.len() {
+            return;
+        }
+        let next = pos + buf[pos..].chars().next().map(char::len_utf8).unwrap_or(0);
+        buf.drain(pos..next);
+    }
+
+    pub fn move_left(&mut self, key: &str) {
+        let pos = self.clamped_cursor(key);
+        if pos == 0 {
+            return;
+        }
+        let s = self.draft(key);
+        self.cursor = s[..pos]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+    }
+
+    pub fn move_right(&mut self, key: &str) {
+        let pos = self.clamped_cursor(key);
+        let s = self.draft(key);
+        if pos >= s.len() {
+            return;
+        }
+        self.cursor = pos + s[pos..].chars().next().map(char::len_utf8).unwrap_or(0);
+    }
+
+    pub fn move_home(&mut self, key: &str) {
+        let pos = self.clamped_cursor(key);
+        let s = self.draft(key);
+        self.cursor = s[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+    }
+
+    pub fn move_end(&mut self, key: &str) {
+        let pos = self.clamped_cursor(key);
+        let s = self.draft(key);
+        self.cursor = s[pos..].find('\n').map_or(s.len(), |rel| pos + rel);
+    }
+
+    pub fn move_vertical(&mut self, key: &str, down: bool) {
+        let pos = self.clamped_cursor(key);
+        let s = self.draft(key);
+        let line_start = s[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let col_chars = s[line_start..pos].chars().count();
+        if !down {
+            if line_start == 0 {
+                self.cursor = 0;
+                return;
+            }
+            let prev_end = line_start - 1;
+            let prev_start = s[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+            let target_rel = s[prev_start..prev_end]
+                .char_indices()
+                .nth(col_chars)
+                .map_or(prev_end - prev_start, |(i, _)| i);
+            self.cursor = prev_start + target_rel;
+        } else {
+            let Some(next_nl_rel) = s[pos..].find('\n') else {
+                self.cursor = s.len();
+                return;
+            };
+            let next_start = pos + next_nl_rel + 1;
+            let next_end = s[next_start..]
+                .find('\n')
+                .map_or(s.len(), |r| next_start + r);
+            let target_rel = s[next_start..next_end]
+                .char_indices()
+                .nth(col_chars)
+                .map_or(next_end - next_start, |(i, _)| i);
+            self.cursor = next_start + target_rel;
+        }
+    }
+
+    pub fn delete_prev_word(&mut self, key: &str) {
+        let pos = self.clamped_cursor(key);
+        if pos == 0 {
+            return;
+        }
+        let Some(buf) = self.drafts.get_mut(key) else {
+            return;
+        };
+        let mut cut = pos;
+        while cut > 0 {
+            let Some((i, ch)) = buf[..cut].char_indices().next_back() else {
+                break;
+            };
+            if !ch.is_whitespace() {
+                break;
+            }
+            cut = i;
+        }
+        while cut > 0 {
+            let Some((i, ch)) = buf[..cut].char_indices().next_back() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                break;
+            }
+            cut = i;
+        }
+        buf.drain(cut..pos);
+        self.cursor = cut;
+    }
+
+    pub fn clear(&mut self, key: &str) {
+        self.drafts.remove(key);
+        self.cursor = 0;
+    }
+
+    pub fn take_trimmed(&mut self, key: &str) -> Option<String> {
+        let trimmed = self.draft(key).trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.drafts.remove(key);
+        self.cursor = 0;
+        self.multiline = false;
+        Some(trimmed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClickTarget {
     SelectServer(usize),
     SelectProject(usize),
@@ -453,6 +678,8 @@ pub enum ClickTarget {
     SelectInboxTier(InboxTierTab),
     SelectRoom(usize),
     SelectThread(usize),
+    FocusInlineComposer,
+    ToggleInlineMultiline,
     ToggleSidebar,
     OpenQuickJump,
     OpenServerSwitcher,
@@ -515,6 +742,7 @@ pub struct TuiApp {
     pub last_search_hits: Vec<SearchHit>,
 
     pub overlay: OverlayState,
+    pub inline_composer: InlineComposer,
     pub click_regions: Vec<ClickRegion>,
     pub now_ms_override: Option<i64>,
     pub should_quit: bool,
@@ -556,6 +784,7 @@ impl TuiApp {
             active_entity_messages: Vec::new(),
             last_search_hits: Vec::new(),
             overlay: OverlayState::None,
+            inline_composer: InlineComposer::default(),
             click_regions: Vec::new(),
             now_ms_override: None,
             should_quit: false,
@@ -941,6 +1170,91 @@ impl TuiApp {
         let list = self.visible_threads();
         let idx = self.thread_state.selected()?;
         list.get(idx).copied()
+    }
+
+    /// The thread/entity targeted by the docked inline reply bar in the current view (#149).
+    pub fn active_inline_reply_target(&self) -> Option<InlineReplyTarget> {
+        match self.active_view {
+            ActiveView::Rooms => self.selected_thread().map(|th| {
+                let label = if th.title.trim().is_empty() {
+                    "Thread".to_string()
+                } else {
+                    th.title.clone()
+                };
+                InlineReplyTarget::Thread {
+                    thread_id: th.id.0.clone(),
+                    label,
+                }
+            }),
+            ActiveView::Board => self.selected_task().map(|t| InlineReplyTarget::Entity {
+                entity_kind: EntityKind::Task,
+                entity_id: t.id.0.clone(),
+                label: format!("Task #{}", t.code),
+            }),
+            ActiveView::Inbox if self.inbox_tier == InboxTierTab::Blocking => {
+                self.selected_question().map(|q| InlineReplyTarget::Entity {
+                    entity_kind: EntityKind::Question,
+                    entity_id: q.id.0.clone(),
+                    label: format!("Q{}", q.num),
+                })
+            }
+            ActiveView::Inbox if self.inbox_tier != InboxTierTab::Background => {
+                let idx = self.inbox_state.selected()?;
+                let item = self.inbox_items_for_active_tier().get(idx).copied()?;
+                let thread_id = item.thread_id.as_ref()?.0.clone();
+                let label = item
+                    .payload
+                    .get("thread_title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Thread")
+                    .to_string();
+                Some(InlineReplyTarget::Thread { thread_id, label })
+            }
+            ActiveView::Decisions => self.selected_decision().map(|d| InlineReplyTarget::Entity {
+                entity_kind: EntityKind::Decision,
+                entity_id: d.id.0.clone(),
+                label: format!("D{}", d.num),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Optimistically clear unacked `thread.reply` and `message.mention` inbox items for
+    /// `thread_id` so unread badges vanish immediately; returns their IDs for server acking (#149).
+    pub fn clear_unread_for_thread_locally(&mut self, thread_id: &str) -> Vec<String> {
+        let Some(snap) = self.snapshot.as_mut() else {
+            return Vec::new();
+        };
+        let is_match = |item: &InboxItem| {
+            item.acked_at_ms.is_none()
+                && item.thread_id.as_ref().is_some_and(|t| t.0 == thread_id)
+                && matches!(item.kind.as_str(), "thread.reply" | "message.mention")
+        };
+        let mut ids = Vec::new();
+        for list in [
+            &mut snap.inbox.blocking,
+            &mut snap.inbox.ready_fyi,
+            &mut snap.inbox.background,
+        ] {
+            list.retain(|item| {
+                if is_match(item) {
+                    ids.push(item.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !ids.is_empty() {
+            snap.inbox.counts.blocking = snap.inbox.blocking.len();
+            snap.inbox.counts.ready_fyi = snap.inbox.ready_fyi.len();
+            snap.inbox.counts.background = snap.inbox.background.len();
+            snap.inbox.counts.total = snap.inbox.counts.blocking
+                + snap.inbox.counts.ready_fyi
+                + snap.inbox.counts.background;
+        }
+        ids
     }
 
     pub fn clamp_all_selections(&mut self) {
