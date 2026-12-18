@@ -367,6 +367,10 @@ export function App() {
             : projList[0]?.id ?? null);
 
         if (targetId !== activeProjectId) {
+          if (activeProjectId !== null) {
+            setFocusRoomSlug(null);
+            setFocusThreadId(null);
+          }
           setActiveProjectId(targetId);
         }
 
@@ -1658,6 +1662,7 @@ export function App() {
 
             {activeTab === "rooms" && activeProjectId && (
               <RoomsView
+                key={activeProjectId}
                 transport={transport}
                 projectId={activeProjectId}
                 currentPrincipal={auth.principal}

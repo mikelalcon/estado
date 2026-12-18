@@ -93,6 +93,7 @@ export function RoomsView({
   const [messages, setMessages] = useState<Message[]>([]);
   const [subscriptions, setSubscriptions] = useState<ThreadSubscription[]>([]);
   const threadLoadSeqRef = useRef(0);
+  const detailLoadSeqRef = useRef(0);
 
   // Composer + @mention autocomplete
   const [draft, setDraft] = useState("");
@@ -187,24 +188,46 @@ export function RoomsView({
   };
 
   const loadThreadDetails = async (threadId: string) => {
+    const seq = ++detailLoadSeqRef.current;
     try {
       const [msgs, subs] = await Promise.all([
         transport.listMessages(projectId, threadId),
         transport.listThreadSubscriptions(projectId, threadId),
       ]);
+      if (seq !== detailLoadSeqRef.current) return;
       setMessages(msgs);
       setSubscriptions(subs);
+      setError(null);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load thread messages",
-      );
+      if (seq !== detailLoadSeqRef.current) return;
+      const msg =
+        err instanceof Error ? err.message : "Failed to load thread messages";
+      if (/not found:\s*thread\b/i.test(msg)) {
+        // Stale or deleted thread ID (e.g. from another project or deleted tab) — recover cleanly.
+        setSelectedThreadId((cur) => {
+          if (cur !== threadId) return cur;
+          const fallback = threads.find((t) => t.id !== threadId)?.id ?? null;
+          return fallback;
+        });
+        setMessages([]);
+        setSubscriptions([]);
+        setError(null);
+        return;
+      }
+      setError(msg);
     }
   };
 
   useEffect(() => {
+    threadLoadSeqRef.current += 1;
+    detailLoadSeqRef.current += 1;
     setRoomsLoaded(false);
     setSelectedRoomId(null);
+    setSelectedThreadId(null);
     setThreads([]);
+    setMessages([]);
+    setSubscriptions([]);
+    setError(null);
     void loadRooms();
   }, [projectId, transport]);
 
@@ -258,13 +281,15 @@ export function RoomsView({
     : 0;
 
   useEffect(() => {
-    if (!selectedThreadId) {
-      setMessages([]);
-      setSubscriptions([]);
+    if (!roomsLoaded || !selectedThreadId) {
+      if (!selectedThreadId) {
+        setMessages([]);
+        setSubscriptions([]);
+      }
       return;
     }
     void loadThreadDetails(selectedThreadId);
-  }, [projectId, selectedThreadId, transport, liveTick]);
+  }, [projectId, roomsLoaded, selectedThreadId, transport, liveTick]);
 
   // Clear unread count immediately whenever the active thread has unread items (including live SSE arrivals)
   useEffect(() => {
