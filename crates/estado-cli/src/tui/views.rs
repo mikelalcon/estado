@@ -1767,8 +1767,13 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     let (items, mention_lines) = {
         let qs = app.open_questions();
-        let items: Vec<ListItem<'static>> =
-            qs.iter().map(|q| ListItem::new(question_row(q))).collect();
+        let items: Vec<ListItem<'static>> = qs
+            .iter()
+            .map(|q| {
+                let pending = app.pending_question_ids.contains(&q.id.0);
+                ListItem::new(question_row(q, pending))
+            })
+            .collect();
         let snap = app.snapshot.as_ref();
         let now_ms = app.now_ms();
         let mentions: Vec<Line<'static>> = snap
@@ -1884,7 +1889,7 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     }
 }
 
-fn question_row(q: &Question) -> Line<'static> {
+fn question_row(q: &Question, pending: bool) -> Line<'static> {
     let open = q.state == QuestionState::Open;
     let mut spans = vec![Span::styled(
         format!("{:<5}", q.code()),
@@ -1896,7 +1901,14 @@ fn question_row(q: &Question) -> Line<'static> {
         format!("P{} ", q.priority),
         Style::default().fg(priority_color(q.priority)),
     ));
-    if !open {
+    if pending {
+        spans.push(Span::styled(
+            "answering… ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if !open {
         spans.push(Span::styled(
             match q.state {
                 QuestionState::Answered => "✓ resolved ",
@@ -4649,8 +4661,9 @@ mod tests {
             blocking: true,
             ..question(72, QuestionState::Open, 2, "Rename later?")
         };
-        assert!(line_text(&question_row(&p0)).contains("BLOCKING"));
-        assert!(!line_text(&question_row(&p2)).contains("BLOCKING"));
+        assert!(line_text(&question_row(&p0, false)).contains("BLOCKING"));
+        assert!(!line_text(&question_row(&p2, false)).contains("BLOCKING"));
+        assert!(line_text(&question_row(&p0, true)).contains("answering…"));
 
         let app = app();
         let snap = snapshot(false);

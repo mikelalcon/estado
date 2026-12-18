@@ -213,6 +213,7 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
             app.set_status(message);
         }
         EngineEvent::ActionFailed { message } => {
+            app.pending_question_ids.clear();
             app.last_error = Some(message);
         }
         EngineEvent::HumanStepUpStarted {
@@ -382,6 +383,7 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         KeyCode::Char('a') if app.active_view == ActiveView::Inbox => {
             if let Some(q) = app.selected_question()
                 && q.state == QuestionState::Open
+                && !app.pending_question_ids.contains(&q.id.0)
             {
                 let code = format!("Q{}", q.num);
                 let hint = q
@@ -522,16 +524,19 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         KeyCode::PageDown => scroll_inspector(app, 5),
         KeyCode::PageUp => scroll_inspector(app, -5),
         KeyCode::Char('y') if app.active_view == ActiveView::Inbox => {
-            // Quick-accept recommended pick on selected open question!
+            // Require explicit confirmation modal before accepting a question's recommended pick (#163).
             if let Some(q) = app.selected_question()
                 && q.state == QuestionState::Open
+                && !app.pending_question_ids.contains(&q.id.0)
                 && let Some(pick) = q.current_pick.clone()
             {
-                let _ = cmd_tx.send(EngineCmd::ExecuteAction(TuiAction::AnswerQuestion {
+                app.overlay = OverlayState::ConfirmAcceptPick {
                     question_id: q.id.0.clone(),
                     code: format!("Q{}", q.num),
-                    summary: pick,
-                }));
+                    title: q.title.clone(),
+                    pick,
+                    sure: q.current_pick_sure,
+                };
             } else if app.inbox_tier != InboxTierTab::Blocking
                 && let Some(idx) = app.inbox_state.selected()
                 && let Some(item) = app.inbox_items_for_active_tier().get(idx)
@@ -763,9 +768,34 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
         OverlayState::HumanStepUp { .. } => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 let _ = cmd_tx.send(EngineCmd::CancelHumanStepUp);
+                app.pending_question_ids.clear();
                 app.overlay = OverlayState::None;
             }
         }
+        OverlayState::ConfirmAcceptPick {
+            question_id,
+            code,
+            pick,
+            ..
+        } => match key.code {
+            // Only an explicit Enter confirms — pressing `y` again NEVER confirms so double-taps
+            // or key repeats can never cascade onto the next open question (#163).
+            KeyCode::Enter => {
+                app.overlay = OverlayState::None;
+                if app.pending_question_ids.insert(question_id.clone()) {
+                    app.set_status(format!("Answering {code}…"));
+                    let _ = cmd_tx.send(EngineCmd::ExecuteAction(TuiAction::AnswerQuestion {
+                        question_id,
+                        code,
+                        summary: pick,
+                    }));
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => {
+                app.overlay = OverlayState::None;
+            }
+            _ => {}
+        },
         OverlayState::ServerSwitcher { mut selected } => match key.code {
             KeyCode::Esc => app.overlay = OverlayState::None,
             KeyCode::Down | KeyCode::Char('j') => {
@@ -924,11 +954,17 @@ fn handle_overlay_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd
                     },
                     ComposerKind::AnswerQuestion {
                         question_id, code, ..
-                    } => TuiAction::AnswerQuestion {
-                        question_id,
-                        code,
-                        summary: trimmed,
-                    },
+                    } => {
+                        if !app.pending_question_ids.insert(question_id.clone()) {
+                            return;
+                        }
+                        app.set_status(format!("Answering {code}…"));
+                        TuiAction::AnswerQuestion {
+                            question_id,
+                            code,
+                            summary: trimmed,
+                        }
+                    }
                     ComposerKind::NewTask => TuiAction::CreateTask {
                         title: trimmed,
                         priority,
@@ -1255,6 +1291,7 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                 ClickTarget::CloseOverlay => {
                     if matches!(app.overlay, OverlayState::HumanStepUp { .. }) {
                         let _ = cmd_tx.send(EngineCmd::CancelHumanStepUp);
+                        app.pending_question_ids.clear();
                     }
                     app.overlay = OverlayState::None;
                 }
@@ -1635,5 +1672,55 @@ mod mod_tests {
             "scrolling over docked reply bar scrolls the thread messages"
         );
         assert_eq!(app.thread_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn accept_pick_requires_enter_confirmation_and_blocks_double_submit() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('3')), &tx);
+        assert_eq!(app.active_view, ActiveView::Inbox);
+        while rx.try_recv().is_ok() {}
+
+        // Bare 'y' opens confirmation modal; does NOT send AnswerQuestion yet.
+        handle_key(&mut app, press(KeyCode::Char('y')), &tx);
+        assert!(matches!(
+            app.overlay,
+            OverlayState::ConfirmAcceptPick { .. }
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "bare 'y' must not answer immediately"
+        );
+
+        // Pressing 'y', 'e', 's' inside the modal does NOT accidentally confirm.
+        for ch in ['y', 'e', 's'] {
+            handle_key(&mut app, press(KeyCode::Char(ch)), &tx);
+        }
+        assert!(matches!(
+            app.overlay,
+            OverlayState::ConfirmAcceptPick { .. }
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "repeating y/typing yes must not confirm"
+        );
+
+        // Only explicit Enter confirms and marks question in-flight.
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+        let mut answers = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let EngineCmd::ExecuteAction(TuiAction::AnswerQuestion { question_id, .. }) = cmd {
+                answers.push(question_id);
+            }
+        }
+        assert_eq!(answers.len(), 1, "exactly one AnswerQuestion dispatched");
+        assert!(app.pending_question_ids.contains(&answers[0]));
+
+        // Pressing 'y' again while in-flight is ignored.
+        handle_key(&mut app, press(KeyCode::Char('y')), &tx);
+        assert_eq!(app.overlay, OverlayState::None);
+        assert!(rx.try_recv().is_err());
     }
 }

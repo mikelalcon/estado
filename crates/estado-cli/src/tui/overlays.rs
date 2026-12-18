@@ -49,6 +49,13 @@ pub fn render_overlays(frame: &mut Frame<'_>, app: &mut TuiApp) {
             priority,
             hint,
         } => render_composer(frame, area, &kind, &input, priority, &hint),
+        OverlayState::ConfirmAcceptPick {
+            code,
+            title,
+            pick,
+            sure,
+            ..
+        } => render_confirm_accept_pick(frame, app, area, &code, &title, &pick, sure),
         OverlayState::HumanStepUp {
             action_hint,
             user_code,
@@ -718,6 +725,73 @@ fn render_composer(
             Rect::new(inner.x, ny, inner.width, 1),
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Confirm Accept Pick (#163)
+// ---------------------------------------------------------------------------
+
+fn render_confirm_accept_pick(
+    frame: &mut Frame<'_>,
+    app: &mut TuiApp,
+    area: Rect,
+    code: &str,
+    title: &str,
+    pick: &str,
+    sure: Option<u8>,
+) {
+    let popup = popup_rect(area, 82, 13);
+    frame.render_widget(Clear, popup);
+    register_backdrop(app, area, popup);
+
+    let block = modal_block(
+        format!(" Accept Recommended Pick for {code}? "),
+        Color::Green,
+    )
+    .title_bottom(footer_line(&[
+        ("Enter", "confirm & answer"),
+        ("Esc / n", "cancel"),
+    ]));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.height < 3 {
+        return;
+    }
+
+    let sure_str = sure.map(|s| format!(" ({s}% sure)")).unwrap_or_default();
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!("{code} "),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                title.to_string(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Pick: ", dim()),
+            Span::styled(
+                pick.to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(sure_str, Style::default().fg(Color::Green)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press Enter to record this answer (only this single question is answered).",
+            dim(),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 // ---------------------------------------------------------------------------

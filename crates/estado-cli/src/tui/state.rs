@@ -23,7 +23,7 @@ use estado_core::metrics::{
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
 // Wire Types (HTTP JSON)
@@ -434,6 +434,15 @@ pub enum OverlayState {
         priority: u8,
         hint: String,
     },
+    /// Explicit confirmation modal before accepting a question's recommended pick (#163).
+    /// Only `Enter` confirms (never `y`), preventing double-tap / key-repeat cascades.
+    ConfirmAcceptPick {
+        question_id: String,
+        code: String,
+        title: String,
+        pick: String,
+        sure: Option<u8>,
+    },
     HumanStepUp {
         action_hint: String,
         user_code: String,
@@ -743,6 +752,8 @@ pub struct TuiApp {
 
     pub overlay: OverlayState,
     pub inline_composer: InlineComposer,
+    /// Question IDs whose `AnswerQuestion` request is currently in flight (#163).
+    pub pending_question_ids: HashSet<String>,
     pub click_regions: Vec<ClickRegion>,
     pub now_ms_override: Option<i64>,
     pub should_quit: bool,
@@ -785,6 +796,7 @@ impl TuiApp {
             last_search_hits: Vec::new(),
             overlay: OverlayState::None,
             inline_composer: InlineComposer::default(),
+            pending_question_ids: HashSet::new(),
             click_regions: Vec::new(),
             now_ms_override: None,
             should_quit: false,
@@ -848,6 +860,11 @@ impl TuiApp {
         {
             self.sidebar_project_idx = idx;
         }
+        self.pending_question_ids.retain(|qid| {
+            snap.questions
+                .iter()
+                .any(|q| q.id.0 == *qid && q.state == QuestionState::Open)
+        });
         self.snapshot = Some(snap);
         self.last_error = None;
         self.clamp_all_selections();
