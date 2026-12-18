@@ -507,9 +507,14 @@ enum Cmd {
         /// Background refresh interval in seconds.
         #[arg(long, default_value_t = 5)]
         refresh_secs: u64,
-        /// Show done and cancelled tasks initially (toggleable with `a`).
+        /// Show done and cancelled tasks initially (toggleable with `A`).
         #[arg(long)]
         all: bool,
+        /// Colour theme: default, light, dracula, tokyo-night, catppuccin, nord or
+        /// high-contrast. `T` cycles themes; the last choice is remembered in
+        /// ~/.estado/v2/tui.json.
+        #[arg(long, value_name = "NAME", value_parser = tui::theme::Preset::parse_arg)]
+        theme: Option<tui::theme::Preset>,
     },
 }
 
@@ -3319,7 +3324,11 @@ fn run(cli: Cli) -> CliResult<()> {
             result
         }
 
-        Cmd::Tui { refresh_secs, all } => tui::run_tui(&opts, refresh_secs, all),
+        Cmd::Tui {
+            refresh_secs,
+            all,
+            theme,
+        } => tui::run_tui(&opts, refresh_secs, all, theme),
     }
 }
 
@@ -3678,6 +3687,38 @@ mod cli_tests {
         let err = resolve_ask_priority(Some("P2"), true).unwrap_err().message;
         assert!(err.contains("--blocking"), "{err}");
         assert!(err.contains("P0"), "{err}");
+    }
+
+    #[test]
+    fn tui_theme_flag_parses_presets_and_lists_valid_names_on_error() {
+        let cli = Cli::try_parse_from(["estado", "tui", "--theme", "Tokyo-Night", "--all"])
+            .expect("--theme parses");
+        match cli.cmd {
+            Cmd::Tui { theme, all, .. } => {
+                assert_eq!(theme, Some(tui::theme::Preset::TokyoNight));
+                assert!(all);
+            }
+            _ => panic!("expected tui"),
+        }
+        let cli = Cli::try_parse_from(["estado", "tui"]).expect("no flag");
+        assert!(matches!(cli.cmd, Cmd::Tui { theme: None, .. }));
+
+        let err = Cli::try_parse_from(["estado", "tui", "--theme", "solarized"])
+            .err()
+            .expect("unknown theme rejected")
+            .to_string();
+        assert!(err.contains("solarized"), "{err}");
+        for name in [
+            "default",
+            "light",
+            "dracula",
+            "tokyo-night",
+            "catppuccin",
+            "nord",
+            "high-contrast",
+        ] {
+            assert!(err.contains(name), "{err} lacks {name}");
+        }
     }
 
     #[test]

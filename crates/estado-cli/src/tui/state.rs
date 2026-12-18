@@ -745,6 +745,31 @@ pub const ENTITY_THREADS_VIRTUAL_ID: &str = "__entities__";
 /// Narrowest terminal that still draws the project sidebar next to the view.
 pub const SIDEBAR_MIN_TOTAL_WIDTH: u16 = 72;
 
+/// A list whose selection stays on the same item, by id, when its rows change (#172).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectableList {
+    Board,
+    Inbox,
+    Rooms,
+    Threads,
+    Decisions,
+    Timeline,
+    Party,
+}
+
+impl SelectableList {
+    /// In re-selection order: a room before its threads.
+    const ALL: [Self; 7] = [
+        Self::Board,
+        Self::Inbox,
+        Self::Rooms,
+        Self::Threads,
+        Self::Decisions,
+        Self::Timeline,
+        Self::Party,
+    ];
+}
+
 pub struct TuiApp {
     pub servers: Vec<TuiServerInfo>,
     pub active_server_idx: usize,
@@ -756,6 +781,8 @@ pub struct TuiApp {
     pub active_view: ActiveView,
     pub focus: FocusZone,
     pub show_all: bool,
+    /// Active colour preset (#165); `T` cycles it and the renderer applies it each frame.
+    pub theme: super::theme::Preset,
 
     pub snapshot: Option<TuiSnapshot>,
     pub sse_status: SseStatus,
@@ -817,6 +844,7 @@ impl TuiApp {
             active_view: ActiveView::Board,
             focus: FocusZone::MainList,
             show_all,
+            theme: super::theme::Preset::TerminalDefault,
             snapshot: None,
             sse_status: SseStatus::Connecting,
             last_error: None,
@@ -984,11 +1012,18 @@ impl TuiApp {
     }
 
     pub fn apply_snapshot(&mut self, snap: TuiSnapshot) {
+        // The sidebar cursor moves to the active project only when that changes: a refresh of
+        // the same project leaves it on the project the user moved it to (#172).
+        let project_changed = self
+            .snapshot
+            .as_ref()
+            .is_none_or(|prev| prev.project.id != snap.project.id);
         self.active_project_id = Some(snap.project.id.0.clone());
-        if let Some(idx) = self
-            .projects
-            .iter()
-            .position(|p| p.project.id == snap.project.id)
+        if project_changed
+            && let Some(idx) = self
+                .projects
+                .iter()
+                .position(|p| p.project.id == snap.project.id)
         {
             self.sidebar_project_idx = idx;
         }
@@ -997,19 +1032,132 @@ impl TuiApp {
                 .iter()
                 .any(|q| q.id.0 == *qid && q.state == QuestionState::Open)
         });
-        // Rooms/threads are selected by list index, but the thread list is sorted by latest
-        // message, so a new message elsewhere re-orders it. Remember the open room and thread
-        // by id and re-select them, or the pane (and the reply bar's target) silently switches
-        // to whichever thread just got a message (#168).
-        let prev_room = self.snapshot.as_ref().and_then(|_| self.active_room_id());
-        let prev_thread = self.selected_thread().map(|t| t.id.0.clone());
+        // Lists are selected by index, but a snapshot can list a new item above the selected one
+        // (a newer question or task, a thread re-sorted by its latest message). Remember each
+        // selection by id and re-select it, or the pane and what `c` / `y` / `a` act on silently
+        // switch to another item (#168, #172).
+        let prev_ids = self.selected_ids(&SelectableList::ALL);
         let prev_item = self.selected_item_key();
         self.snapshot = Some(snap);
         self.last_error = None;
-        self.reselect_room_and_thread(prev_room.as_deref(), prev_thread.as_deref());
+        self.reselect_by_id(&prev_ids);
         self.apply_pending_select();
         self.clamp_all_selections();
         self.reset_scroll_if_selection_changed(prev_item.as_deref());
+    }
+
+    /// Stable ids of `list`'s rows in display order; `None` marks a row that can't be selected
+    /// (a Board section header). Empty until the first snapshot (#172).
+    fn list_row_ids(&self, list: SelectableList) -> Vec<Option<String>> {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        match list {
+            SelectableList::Board => self
+                .board_rows()
+                .iter()
+                .map(|row| match row {
+                    BoardRow::TaskRow { task_idx, .. } => {
+                        snap.tasks.get(*task_idx).map(|t| t.id.0.clone())
+                    }
+                    BoardRow::SectionHeader { .. } => None,
+                })
+                .collect(),
+            // Blocking lists the open questions (`selected_question`); the other tiers list
+            // inbox items (`inbox_items_for_active_tier`).
+            SelectableList::Inbox if self.inbox_tier == InboxTierTab::Blocking => self
+                .open_questions()
+                .iter()
+                .map(|q| Some(q.id.0.clone()))
+                .collect(),
+            SelectableList::Inbox => self
+                .inbox_items_for_active_tier()
+                .iter()
+                .map(|i| Some(i.id.clone()))
+                .collect(),
+            SelectableList::Rooms => self
+                .room_entries()
+                .into_iter()
+                .map(|(id, _, _)| Some(id))
+                .collect(),
+            SelectableList::Threads => self
+                .visible_threads()
+                .iter()
+                .map(|t| Some(t.id.0.clone()))
+                .collect(),
+            SelectableList::Decisions => self
+                .visible_decisions()
+                .iter()
+                .map(|d| Some(d.id.0.clone()))
+                .collect(),
+            SelectableList::Timeline => snap.events.iter().map(|e| Some(e.id.0.clone())).collect(),
+            SelectableList::Party => snap
+                .agents
+                .iter()
+                .map(|a| Some(a.agent.principal_id.0.clone()))
+                .collect(),
+        }
+    }
+
+    fn list_cursor(&self, list: SelectableList) -> Option<usize> {
+        match list {
+            SelectableList::Board => self.board_state.selected(),
+            SelectableList::Inbox => self.inbox_state.selected(),
+            SelectableList::Rooms => Some(self.room_idx),
+            SelectableList::Threads => self.thread_state.selected(),
+            SelectableList::Decisions => self.decision_state.selected(),
+            SelectableList::Timeline => self.timeline_state.selected(),
+            SelectableList::Party => self.party_state.selected(),
+        }
+    }
+
+    fn set_list_cursor(&mut self, list: SelectableList, idx: usize) {
+        match list {
+            SelectableList::Board => self.board_state.select(Some(idx)),
+            SelectableList::Inbox => self.inbox_state.select(Some(idx)),
+            SelectableList::Rooms => self.room_idx = idx,
+            SelectableList::Threads => self.thread_state.select(Some(idx)),
+            SelectableList::Decisions => self.decision_state.select(Some(idx)),
+            SelectableList::Timeline => self.timeline_state.select(Some(idx)),
+            SelectableList::Party => self.party_state.select(Some(idx)),
+        }
+    }
+
+    /// Flip show-all (`A`) keeping every list on the item it had selected: revealing done
+    /// tasks can insert rows above the selection (#172).
+    pub fn toggle_show_all(&mut self) {
+        let before = self.selected_item_key();
+        let ids = self.selected_ids(&SelectableList::ALL);
+        self.show_all = !self.show_all;
+        self.reselect_by_id(&ids);
+        self.clamp_all_selections();
+        self.reset_scroll_if_selection_changed(before.as_deref());
+    }
+
+    /// The id of the selected item of each of `lists`, taken before the lists change (#172).
+    fn selected_ids(&self, lists: &[SelectableList]) -> Vec<(SelectableList, String)> {
+        lists
+            .iter()
+            .filter_map(|&list| {
+                let idx = self.list_cursor(list)?;
+                let id = self.list_row_ids(list).into_iter().nth(idx)??;
+                Some((list, id))
+            })
+            .collect()
+    }
+
+    /// Point each list back at its remembered item, wherever that is listed now. A list whose
+    /// item is gone keeps its index, which `clamp_all_selections` brings back in range (#172).
+    fn reselect_by_id(&mut self, ids: &[(SelectableList, String)]) {
+        for (list, id) in ids {
+            if let Some(idx) = self
+                .list_row_ids(*list)
+                .iter()
+                .position(|row| row.as_deref() == Some(id.as_str()))
+            {
+                self.set_list_cursor(*list, idx);
+            }
+        }
     }
 
     /// Select the room / thread this TUI just created once the snapshot contains it (#164):
@@ -1070,19 +1218,6 @@ impl TuiApp {
                 self.focus = FocusZone::MainSecondary;
                 self.inline_composer.focus_for(&format!("thread:{tid}"));
             }
-        }
-    }
-
-    fn reselect_room_and_thread(&mut self, room_id: Option<&str>, thread_id: Option<&str>) {
-        if let Some(rid) = room_id
-            && let Some(idx) = self.room_entries().iter().position(|(id, _, _)| id == rid)
-        {
-            self.room_idx = idx;
-        }
-        if let Some(tid) = thread_id
-            && let Some(idx) = self.visible_threads().iter().position(|t| t.id.0 == tid)
-        {
-            self.thread_state.select(Some(idx));
         }
     }
 
@@ -1455,6 +1590,7 @@ impl TuiApp {
     /// Optimistically clear unacked `thread.reply` and `message.mention` inbox items for
     /// `thread_id` so unread badges vanish immediately; returns their IDs for server acking (#149).
     pub fn clear_unread_for_thread_locally(&mut self, thread_id: &str) -> Vec<String> {
+        let prev_inbox = self.selected_ids(&[SelectableList::Inbox]);
         let Some(snap) = self.snapshot.as_mut() else {
             return Vec::new();
         };
@@ -1478,14 +1614,17 @@ impl TuiApp {
                 }
             });
         }
-        if !ids.is_empty() {
-            snap.inbox.counts.blocking = snap.inbox.blocking.len();
-            snap.inbox.counts.ready_fyi = snap.inbox.ready_fyi.len();
-            snap.inbox.counts.background = snap.inbox.background.len();
-            snap.inbox.counts.total = snap.inbox.counts.blocking
-                + snap.inbox.counts.ready_fyi
-                + snap.inbox.counts.background;
+        if ids.is_empty() {
+            return ids;
         }
+        snap.inbox.counts.blocking = snap.inbox.blocking.len();
+        snap.inbox.counts.ready_fyi = snap.inbox.ready_fyi.len();
+        snap.inbox.counts.background = snap.inbox.background.len();
+        snap.inbox.counts.total =
+            snap.inbox.counts.blocking + snap.inbox.counts.ready_fyi + snap.inbox.counts.background;
+        // Items removed above the selected one must not move the Inbox selection (#172).
+        self.reselect_by_id(&prev_inbox);
+        self.clamp_all_selections();
         ids
     }
 
@@ -1839,5 +1978,438 @@ mod tests {
         assert_eq!(format_relative_time(400_000, 100_000), "5m");
         assert_eq!(format_relative_time(7_300_000, 100_000), "2h");
         assert_eq!(format_relative_time(200_000_000, 1_000_000), "2d");
+    }
+}
+
+/// #172: a snapshot that lists a new item above the selected one must not move the selection,
+/// nor what `c` / `y` / `a` act on, to a different item; re-selecting the same item is no change.
+#[cfg(test)]
+mod selection_by_id_tests {
+    use super::*;
+    use crate::tui::actions::TuiAction;
+    use crate::tui::engine::{EngineCmd, EngineEvent};
+    use crate::tui::views::test_support::{AGENT_B, NOW, app, question, task};
+    use crate::tui::{apply_engine_event, handle_key};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use estado_core::identity::InboxTier;
+    use estado_core::ids::{DecisionId, EventId, PrincipalId, ProjectId, RoomId, ThreadId};
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    fn press(app: &mut TuiApp, code: KeyCode, tx: &Sender<EngineCmd>) {
+        handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), tx);
+    }
+
+    fn drain(rx: &Receiver<EngineCmd>) -> Vec<EngineCmd> {
+        rx.try_iter().collect()
+    }
+
+    /// Deliver the current snapshot with `edit` applied, as the engine would after a change.
+    fn refresh(app: &mut TuiApp, tx: &Sender<EngineCmd>, edit: impl FnOnce(&mut TuiSnapshot)) {
+        let mut snap = app.snapshot.clone().expect("snapshot");
+        edit(&mut snap);
+        apply_engine_event(app, EngineEvent::Snapshot(Box::new(snap)), tx);
+    }
+
+    /// Ids of the task / entity chat / thread detail loads among `cmds`.
+    fn detail_loads(cmds: &[EngineCmd]) -> Vec<String> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                EngineCmd::LoadTaskDetails { task_id } => Some(task_id.clone()),
+                EngineCmd::LoadEntityChat { entity_id, .. } => Some(entity_id.clone()),
+                EngineCmd::LoadThread { thread_id } => Some(thread_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Entity or thread id the docked reply box (`c`) would post to.
+    fn reply_target_id(app: &TuiApp) -> Option<String> {
+        match app.active_inline_reply_target()? {
+            InlineReplyTarget::Entity { entity_id, .. } => Some(entity_id),
+            InlineReplyTarget::Thread { thread_id, .. } => Some(thread_id),
+        }
+    }
+
+    /// `c` focuses the reply box; returns its target and unfocuses it again.
+    fn c_target(app: &mut TuiApp, tx: &Sender<EngineCmd>) -> Option<String> {
+        press(app, KeyCode::Char('c'), tx);
+        assert!(app.inline_composer.focused, "c focuses the reply box");
+        let target = reply_target_id(app);
+        press(app, KeyCode::Esc, tx);
+        target
+    }
+
+    fn board_row_of(app: &TuiApp, task_id: &str) -> usize {
+        let snap = app.snapshot.as_ref().expect("snapshot");
+        app.board_rows()
+            .iter()
+            .position(|r| {
+                matches!(r, BoardRow::TaskRow { task_idx, .. } if snap.tasks[*task_idx].id.0 == task_id)
+            })
+            .expect("task row")
+    }
+
+    #[test]
+    fn new_question_above_keeps_the_selected_question_and_its_c_y_a_targets() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app();
+        press(&mut app, KeyCode::Char('3'), &tx);
+        let selected = |app: &TuiApp| app.selected_question().map(|q| q.id.0.clone());
+        assert_eq!(selected(&app).as_deref(), Some("qst_71"));
+        apply_engine_event(
+            &mut app,
+            EngineEvent::EntityChatLoaded {
+                entity_key: "question:qst_71".into(),
+                thread_id: "thr_q71".into(),
+                messages: Vec::new(),
+            },
+            &tx,
+        );
+        app.inspector_scroll = 7;
+        drain(&rx);
+
+        // A newer open P0 question sorts above Q71.
+        refresh(&mut app, &tx, |s| {
+            let mut q = question(72, QuestionState::Open, 0, "Newer blocker");
+            q.created_at_ms = NOW - 1_000;
+            s.questions.push(q);
+        });
+        assert_eq!(app.open_questions()[0].num, 72, "fixture: Q72 listed first");
+        assert_eq!(selected(&app).as_deref(), Some("qst_71"));
+        assert!(
+            detail_loads(&drain(&rx)).is_empty(),
+            "same question: nothing to reload"
+        );
+        assert_eq!(app.inspector_scroll, 7, "same question: scroll kept");
+
+        assert_eq!(c_target(&mut app, &tx).as_deref(), Some("qst_71"));
+        press(&mut app, KeyCode::Char('a'), &tx);
+        assert!(
+            matches!(
+                &app.overlay,
+                OverlayState::Composer { kind: ComposerKind::AnswerQuestion { question_id, .. }, .. }
+                    if question_id == "qst_71"
+            ),
+            "a answers Q71"
+        );
+        app.overlay = OverlayState::None;
+        press(&mut app, KeyCode::Char('y'), &tx);
+        assert!(
+            matches!(
+                &app.overlay,
+                OverlayState::ConfirmAcceptPick { question_id, .. } if question_id == "qst_71"
+            ),
+            "y accepts Q71's pick"
+        );
+    }
+
+    #[test]
+    fn new_inbox_item_above_keeps_the_selected_item_and_its_c_y_targets() {
+        for tier in [
+            InboxTierTab::Mentions,
+            InboxTierTab::ReadyFyi,
+            InboxTierTab::Background,
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut app = app();
+            press(&mut app, KeyCode::Char('3'), &tx);
+            app.inbox_tier = tier;
+            app.clamp_all_selections();
+            let original = (*app.inbox_items_for_active_tier()[0]).clone();
+            app.inspector_scroll = 7;
+
+            refresh(&mut app, &tx, |s| {
+                let mut newer = original.clone();
+                newer.id = "ibx_new".into();
+                newer.thread_id = Some(ThreadId("thr_other".into()));
+                newer.created_at_ms += 10_000;
+                let list = match original.tier {
+                    InboxTier::Blocking => &mut s.inbox.blocking,
+                    InboxTier::ReadyFyi => &mut s.inbox.ready_fyi,
+                    InboxTier::Background => &mut s.inbox.background,
+                };
+                list.insert(0, newer);
+            });
+            let ids: Vec<&str> = app
+                .inbox_items_for_active_tier()
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["ibx_new", original.id.as_str()], "{tier:?}");
+            assert_eq!(
+                app.selected_item_key(),
+                Some(format!("Needs You:{}", original.id)),
+                "{tier:?}"
+            );
+            assert_eq!(app.inspector_scroll, 7, "{tier:?}: same item, scroll kept");
+
+            if tier != InboxTierTab::Background {
+                assert_eq!(
+                    c_target(&mut app, &tx).as_deref(),
+                    Some("thr_planning"),
+                    "{tier:?}: c replies in the selected item's thread"
+                );
+            }
+            drain(&rx);
+            press(&mut app, KeyCode::Char('y'), &tx);
+            let acked: Vec<String> = drain(&rx)
+                .into_iter()
+                .filter_map(|c| match c {
+                    EngineCmd::ExecuteAction(TuiAction::AckInboxItem { item_id }) => Some(item_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(acked, vec![original.id.clone()], "{tier:?}: y acks it");
+        }
+    }
+
+    #[test]
+    fn new_task_above_keeps_the_selected_task_without_reloading_it() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app();
+        assert_eq!(app.active_view, ActiveView::Board);
+        let row = board_row_of(&app, "tsk_140");
+        app.board_state.select(Some(row));
+        apply_engine_event(
+            &mut app,
+            EngineEvent::TaskCapsule {
+                task_id: "tsk_140".into(),
+                capsule: None,
+            },
+            &tx,
+        );
+        app.inspector_scroll = 7;
+        drain(&rx);
+
+        // A P0 task jumps to the top of IN PROGRESS.
+        refresh(&mut app, &tx, |s| {
+            s.tasks
+                .push(task(141, None, TaskStatus::InProgress, 0, "Hotfix"));
+        });
+        assert!(board_row_of(&app, "tsk_141") < board_row_of(&app, "tsk_140"));
+        assert_eq!(
+            app.selected_task().map(|t| t.id.0.as_str()),
+            Some("tsk_140")
+        );
+        assert!(detail_loads(&drain(&rx)).is_empty(), "same task: no reload");
+        assert_eq!(app.inspector_scroll, 7, "same task: scroll kept");
+        assert_eq!(c_target(&mut app, &tx).as_deref(), Some("tsk_140"));
+    }
+
+    #[test]
+    fn toggling_show_all_keeps_the_selected_task() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app();
+        // Hidden done subtasks of the first board task: show-all reveals them above tsk_140.
+        let first = {
+            let snap = app.snapshot.as_ref().expect("snapshot");
+            app.board_rows()
+                .iter()
+                .find_map(|r| match r {
+                    BoardRow::TaskRow { task_idx, .. } => Some(snap.tasks[*task_idx].task_num),
+                    _ => None,
+                })
+                .expect("a task row")
+        };
+        refresh(&mut app, &tx, |s| {
+            for n in 1..=5 {
+                s.tasks.push(task(
+                    first,
+                    Some(90 + n),
+                    TaskStatus::Done,
+                    0,
+                    "Old subtask",
+                ));
+            }
+        });
+        let row = board_row_of(&app, "tsk_140");
+        app.board_state.select(Some(row));
+        drain(&rx);
+
+        press(&mut app, KeyCode::Char('A'), &tx);
+        assert!(app.show_all);
+        assert_ne!(
+            board_row_of(&app, "tsk_140"),
+            row,
+            "show-all should move the row, or this test proves nothing"
+        );
+        assert_eq!(
+            app.selected_task().map(|t| t.id.0.as_str()),
+            Some("tsk_140")
+        );
+
+        press(&mut app, KeyCode::Char('A'), &tx);
+        assert_eq!(
+            app.selected_task().map(|t| t.id.0.as_str()),
+            Some("tsk_140")
+        );
+    }
+
+    #[test]
+    fn new_decision_above_keeps_the_selected_decision() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app();
+        press(&mut app, KeyCode::Char('5'), &tx);
+        let selected = |app: &TuiApp| app.selected_decision().map(|d| d.id.0.clone());
+        assert_eq!(selected(&app).as_deref(), Some("dec_44"));
+        apply_engine_event(
+            &mut app,
+            EngineEvent::EntityChatLoaded {
+                entity_key: "decision:dec_44".into(),
+                thread_id: "thr_d44".into(),
+                messages: Vec::new(),
+            },
+            &tx,
+        );
+        app.inspector_scroll = 7;
+        drain(&rx);
+
+        refresh(&mut app, &tx, |s| {
+            let mut d = s.decisions[0].clone();
+            d.id = DecisionId("dec_45".into());
+            d.num = 45;
+            d.status = DecisionStatus::Proposed;
+            s.decisions.push(d);
+        });
+        assert_eq!(
+            app.visible_decisions()[0].num,
+            45,
+            "fixture: D45 listed first"
+        );
+        assert_eq!(selected(&app).as_deref(), Some("dec_44"));
+        assert!(
+            detail_loads(&drain(&rx)).is_empty(),
+            "same decision: no reload"
+        );
+        assert_eq!(app.inspector_scroll, 7);
+        assert_eq!(c_target(&mut app, &tx).as_deref(), Some("dec_44"));
+    }
+
+    #[test]
+    fn new_event_above_keeps_the_selected_timeline_event() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = app();
+        press(&mut app, KeyCode::Char('6'), &tx);
+        press(&mut app, KeyCode::Char('j'), &tx);
+        assert_eq!(app.selected_item_key().as_deref(), Some("Timeline:evt_1"));
+
+        refresh(&mut app, &tx, |s| {
+            let mut ev = s.events[0].clone();
+            ev.id = EventId("evt_3".into());
+            ev.seq = 3;
+            s.events.insert(0, ev);
+        });
+        assert_eq!(app.selected_item_key().as_deref(), Some("Timeline:evt_1"));
+    }
+
+    #[test]
+    fn new_agent_above_keeps_the_selected_party_member() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = app();
+        press(&mut app, KeyCode::Char('7'), &tx);
+        press(&mut app, KeyCode::Char('j'), &tx);
+        let key = format!("Party:{AGENT_B}");
+        assert_eq!(app.selected_item_key(), Some(key.clone()));
+
+        refresh(&mut app, &tx, |s| {
+            let mut a = s.agents[0].clone();
+            a.agent.principal_id = PrincipalId("prn_new".into());
+            a.agent.handle = "maya/new-owl".into();
+            s.agents.insert(0, a);
+        });
+        assert_eq!(app.selected_item_key(), Some(key));
+    }
+
+    /// Folded into the same helper as the other lists; #168 already kept these by id.
+    #[test]
+    fn new_room_above_keeps_the_open_room_and_thread() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = app();
+        press(&mut app, KeyCode::Char('4'), &tx);
+        press(&mut app, KeyCode::Left, &tx);
+        press(&mut app, KeyCode::Down, &tx);
+        assert_eq!(
+            app.active_room_id().as_deref(),
+            Some(ENTITY_THREADS_VIRTUAL_ID)
+        );
+        let thread = |app: &TuiApp| app.selected_thread().map(|t| t.id.0.clone());
+        assert_eq!(thread(&app).as_deref(), Some("thr_task138"));
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ThreadLoaded {
+                thread_id: "thr_task138".into(),
+                messages: Vec::new(),
+                subscriptions: Vec::new(),
+            },
+            &tx,
+        );
+        drain(&rx);
+
+        refresh(&mut app, &tx, |s| {
+            let mut room = s.rooms[0].clone();
+            room.id = RoomId("rm_new".into());
+            room.slug = "new".into();
+            s.rooms.insert(0, room);
+        });
+        assert_eq!(
+            app.active_room_id().as_deref(),
+            Some(ENTITY_THREADS_VIRTUAL_ID)
+        );
+        assert_eq!(thread(&app).as_deref(), Some("thr_task138"));
+        assert!(
+            detail_loads(&drain(&rx)).is_empty(),
+            "same thread: no reload"
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_the_sidebar_cursor_and_a_project_switch_moves_it() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = app();
+        let cursor = |app: &TuiApp| app.projects[app.sidebar_project_idx].project.id.0.clone();
+        press(&mut app, KeyCode::Char('['), &tx);
+        assert_eq!(app.focus, FocusZone::SidebarProjects);
+        press(&mut app, KeyCode::Char('j'), &tx);
+        assert_eq!(cursor(&app), "prj_voxel");
+
+        // A live refresh of the active project must not yank the cursor back to it.
+        refresh(&mut app, &tx, |_| {});
+        assert_eq!(
+            cursor(&app),
+            "prj_voxel",
+            "Enter would open the wrong project"
+        );
+
+        // Once another project's snapshot arrives, the cursor follows the active project.
+        press(&mut app, KeyCode::Char('k'), &tx);
+        assert_eq!(cursor(&app), "prj_estado");
+        refresh(&mut app, &tx, |s| {
+            s.project.id = ProjectId("prj_voxel".into())
+        });
+        assert_eq!(cursor(&app), "prj_voxel");
+    }
+
+    #[test]
+    fn clearing_unread_above_keeps_the_selected_inbox_item() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = app();
+        press(&mut app, KeyCode::Char('3'), &tx);
+        app.inbox_tier = InboxTierTab::Mentions;
+        refresh(&mut app, &tx, |s| {
+            let mut newer = s.inbox.blocking[0].clone();
+            newer.id = "ibx_new".into();
+            newer.thread_id = Some(ThreadId("thr_other".into()));
+            newer.created_at_ms += 10_000;
+            s.inbox.ready_fyi.push(newer);
+        });
+        press(&mut app, KeyCode::Char('j'), &tx);
+        assert_eq!(app.selected_item_key().as_deref(), Some("Needs You:ibx_1"));
+
+        // Reading thr_other elsewhere clears its mention, which was listed above.
+        assert_eq!(
+            app.clear_unread_for_thread_locally("thr_other"),
+            vec!["ibx_new"]
+        );
+        assert_eq!(app.selected_item_key().as_deref(), Some("Needs You:ibx_1"));
     }
 }

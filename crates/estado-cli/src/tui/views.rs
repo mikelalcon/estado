@@ -102,15 +102,17 @@ fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         (rows[1], rows[2])
     };
 
-    let main = if app.sidebar_visible() {
+    // The sidebar's divider doubles as the main view's left wall (#167).
+    let (main, sidebar_wall) = if app.sidebar_visible() {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(40)])
             .split(body);
         render_sidebar(frame, app, cols[0]);
-        cols[1]
+        let main = share_wall(cols[1]);
+        (main, Some(capture_wall(frame, main, true)))
     } else {
-        body
+        (body, None)
     };
 
     if app.snapshot.is_none() {
@@ -126,8 +128,57 @@ fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             ActiveView::Party => render_party(frame, app, main),
         }
     }
+    if let Some(wall) = sidebar_wall {
+        // Accent while the sidebar has focus; otherwise each main pane keeps its own colour.
+        let style = (app.focus == FocusZone::SidebarProjects).then(|| theme::border(true));
+        wall.join(frame.buffer_mut(), style);
+    }
 
     render_footer(frame, app, footer);
+}
+
+// ---------------------------------------------------------------------------
+// Shared walls (#167): side-by-side panes draw one divider, not `││`
+// ---------------------------------------------------------------------------
+
+/// `right` moved one column left so its left border lands on its neighbour's right border.
+fn share_wall(right: Rect) -> Rect {
+    if right.x == 0 {
+        return right;
+    }
+    Rect {
+        x: right.x - 1,
+        width: right.width + 1,
+        ..right
+    }
+}
+
+/// `below` moved one row up so its top border lands on the bottom border of the pane above.
+fn share_row(below: Rect) -> Rect {
+    if below.y == 0 {
+        return below;
+    }
+    Rect {
+        y: below.y - 1,
+        height: below.height + 1,
+        ..below
+    }
+}
+
+/// Remember the wall the pane at `second` is about to draw its border over: its left column
+/// when it sits beside its neighbour, its top row when it sits below it.
+fn capture_wall(frame: &mut Frame<'_>, second: Rect, side_by_side: bool) -> theme::SharedWall {
+    let buf = frame.buffer_mut();
+    if side_by_side {
+        theme::SharedWall::column(buf, second.x, second.y, second.height)
+    } else {
+        theme::SharedWall::row(buf, second.x, second.y, second.width)
+    }
+}
+
+/// Merge a captured wall with what the second pane drew; accent when either side has focus.
+fn join_wall(frame: &mut Frame<'_>, wall: theme::SharedWall, focused: bool) {
+    wall.join(frame.buffer_mut(), Some(theme::border(focused)));
 }
 
 // ---------------------------------------------------------------------------
@@ -268,8 +319,19 @@ fn render_header(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         ClickTarget::OpenHelp,
     ));
 
-    let right_w = segs_width(&right);
+    // Active colour preset (#165), shown only when it fits beside everything else.
+    let theme_segs = vec![
+        seg(Span::styled(" T ", theme::key())),
+        seg(Span::styled(
+            format!("{} ", app.theme.name()),
+            theme::muted(),
+        )),
+    ];
     let left_w = segs_width(&left);
+    if left_w + segs_width(&right) + segs_width(&theme_segs) < area.width {
+        right.splice(0..0, theme_segs);
+    }
+    let right_w = segs_width(&right);
     if left_w.saturating_add(right_w).saturating_add(1) <= area.width {
         render_segments(frame, app, area, left);
         let rx = area.x + area.width - right_w;
@@ -661,7 +723,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
             .split(area);
-        (cols[0], Some(cols[1]))
+        (cols[0], Some(share_wall(cols[1])))
     } else {
         (area, None)
     };
@@ -684,12 +746,14 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 .scroll((scroll, 0)),
             left_area,
         );
+        let wall = capture_wall(frame, right, true);
         frame.render_widget(
             Paragraph::new(pace)
                 .wrap(Wrap { trim: false })
                 .block(theme::panel(" Project & Pace ".into(), false)),
             right,
         );
+        join_wall(frame, wall, true);
     } else {
         let mut all = pace;
         all.push(Line::from(""));
@@ -829,7 +893,11 @@ fn progress_row(r: &ProgressRow<'_>, title_w: usize) -> Line<'static> {
         Span::styled(pad_right(&truncate(r.title, tw), tw), title_style),
         Span::raw(" "),
     ];
-    spans.extend(progress_spans(r.pct, BAR_WIDTH, r.color));
+    spans.extend(progress_spans(
+        r.pct,
+        BAR_WIDTH,
+        &theme::palette().progress_ramp,
+    ));
     spans.push(Span::styled(
         format!(" {:>3}%", r.pct),
         theme::text().add_modifier(Modifier::BOLD),
@@ -1184,24 +1252,31 @@ fn eta_spans(band: &EtaBand, snap: &TuiSnapshot) -> Vec<Span<'static>> {
 // 2. Board + Task Inspector
 // ---------------------------------------------------------------------------
 
-fn split_main(area: Rect, left_pct: u16) -> (Rect, Rect) {
-    let dir = if area.width >= WIDE_SPLIT_MIN_WIDTH {
-        Direction::Horizontal
-    } else {
-        Direction::Vertical
-    };
+/// Split a view into list + detail: side by side on wide terminals, stacked on narrow ones.
+/// Either way the detail pane starts on the list's border so they share one wall (#167). The
+/// flag says whether they sit side by side.
+fn split_main(area: Rect, left_pct: u16) -> (Rect, Rect, bool) {
+    let wide = area.width >= WIDE_SPLIT_MIN_WIDTH;
     let parts = Layout::default()
-        .direction(dir)
+        .direction(if wide {
+            Direction::Horizontal
+        } else {
+            Direction::Vertical
+        })
         .constraints([
             Constraint::Percentage(left_pct),
             Constraint::Percentage(100 - left_pct),
         ])
         .split(area);
-    (parts[0], parts[1])
+    if wide {
+        (parts[0], share_wall(parts[1]), true)
+    } else {
+        (parts[0], share_row(parts[1]), false)
+    }
 }
 
 fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
-    let (list_area, inspector_area) = split_main(area, 55);
+    let (list_area, inspector_area, side_by_side) = split_main(area, 55);
     let rows = app.board_rows();
     let now_ms = app.now_ms();
 
@@ -1220,9 +1295,13 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     };
 
     let filter = if app.show_all { "all" } else { "open" };
-    let title = format!(" Board · {open_count} open / {total} [{filter}] ");
     let focused = app.focus == FocusZone::MainList;
-    let block = theme::panel(title, focused);
+    let block = theme::panel_with_meta(
+        " Board ".into(),
+        format!(" {open_count} open / {total} [{filter}] "),
+        focused,
+        list_area.width,
+    );
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
     if items.is_empty() {
@@ -1254,7 +1333,10 @@ fn render_board(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         );
     }
 
+    let wall = capture_wall(frame, inspector_area, side_by_side);
     render_board_inspector(frame, app, inspector_area);
+    let detail_focused = app.focus == FocusZone::MainSecondary;
+    join_wall(frame, wall, focused || detail_focused);
 }
 
 fn board_row_line(snap: &TuiSnapshot, row: &BoardRow, now_ms: i64) -> Line<'static> {
@@ -1336,10 +1418,10 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         Some(t) => (format!(" #{} Inspector ", t.code), Some(t.id.0.clone())),
         None => (" Inspector ".to_string(), None),
     };
-    let block = theme::panel(title, focused).title_bottom(Line::from(Span::styled(
-        " → focus · Tab switch · c chat ",
-        theme::muted(),
-    )));
+    let block = theme::panel(title, focused).title_bottom(theme::hints_line(
+        &[("→", "focus"), ("Tab", "switch"), ("c", "chat")],
+        focused,
+    ));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     app.register_click(area, ClickTarget::SelectSecondaryRow(0));
@@ -1775,7 +1857,7 @@ fn render_inbox(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 }
 
 fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
-    let (left, right) = split_main(area, 48);
+    let (left, right, side_by_side) = split_main(area, 48);
     let focused = app.focus == FocusZone::MainList;
 
     let (items, mention_lines) = {
@@ -1813,12 +1895,12 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         (parts[0], Some(parts[1]))
     };
 
-    let title = if app.show_all {
-        format!(" Questions · {} [all] ", items.len())
+    let (title, meta) = if app.show_all {
+        (" Questions ", format!(" {} [all] ", items.len()))
     } else {
-        format!(" Open Questions · {} ", items.len())
+        (" Open Questions ", format!(" {} ", items.len()))
     };
-    let block = theme::panel(title, focused);
+    let block = theme::panel_with_meta(title.into(), meta, focused, list_area.width);
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
     if items.is_empty() {
@@ -1851,26 +1933,31 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     if let Some(ma) = mentions_area {
         let n = mention_lines.len();
+        let danger = theme::palette().danger;
         frame.render_widget(
-            Paragraph::new(mention_lines).block(theme::callout(
-                format!(" Alerts · {n} "),
-                theme::palette().danger,
+            Paragraph::new(mention_lines).block(theme::callout(" Alerts ".into(), danger).title(
+                Line::from(Span::styled(format!(" {n} "), theme::bold(danger))).right_aligned(),
             )),
             ma,
         );
     }
 
     // Question inspector
-    let block = theme::panel(
-        " Question ".to_string(),
-        app.focus == FocusZone::MainSecondary,
-    )
-    .title_bottom(Line::from(Span::styled(
-        " → focus · y accept pick · a answer · c discuss ",
-        theme::muted(),
-    )));
+    let detail_focused = app.focus == FocusZone::MainSecondary;
+    let block =
+        theme::panel(" Question ".to_string(), detail_focused).title_bottom(theme::hints_line(
+            &[
+                ("→", "focus"),
+                ("y", "accept pick"),
+                ("a", "answer"),
+                ("c", "discuss"),
+            ],
+            detail_focused,
+        ));
     let inner = block.inner(right);
+    let wall = capture_wall(frame, right, side_by_side);
     frame.render_widget(block, right);
+    join_wall(frame, wall, focused || detail_focused);
     app.register_click(right, ClickTarget::SelectSecondaryRow(0));
     let Some(snap) = app.snapshot.as_ref() else {
         return;
@@ -2121,7 +2208,7 @@ fn append_entity_discussion(
 }
 
 fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
-    let (left, right) = split_main(area, 55);
+    let (left, right, side_by_side) = split_main(area, 55);
     let focused = app.focus == FocusZone::MainList;
     let now_ms = app.now_ms();
     let (items, detail) = {
@@ -2138,9 +2225,11 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         (items, detail)
     };
 
-    let block = theme::panel(
-        format!(" {} · {} ", app.inbox_tier.label(), items.len()),
+    let block = theme::panel_with_meta(
+        format!(" {} ", app.inbox_tier.label()),
+        format!(" {} ", items.len()),
         focused,
+        left.width,
     );
     let inner = block.inner(left);
     frame.render_widget(block, left);
@@ -2175,17 +2264,18 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         );
     }
 
-    let block = theme::panel(" Item ".to_string(), app.focus == FocusZone::MainSecondary)
-        .title_bottom(Line::from(Span::styled(
-            if app.inbox_tier == InboxTierTab::Background {
-                " y acknowledge "
-            } else {
-                " y acknowledge · c reply "
-            },
-            theme::muted(),
-        )));
+    let detail_focused = app.focus == FocusZone::MainSecondary;
+    let hints: &[(&str, &str)] = if app.inbox_tier == InboxTierTab::Background {
+        &[("y", "acknowledge")]
+    } else {
+        &[("y", "acknowledge"), ("c", "reply")]
+    };
+    let block = theme::panel(" Item ".to_string(), detail_focused)
+        .title_bottom(theme::hints_line(hints, detail_focused));
     let inner = block.inner(right);
+    let wall = capture_wall(frame, right, side_by_side);
     frame.render_widget(block, right);
+    join_wall(frame, wall, focused || detail_focused);
     app.register_click(right, ClickTarget::SelectSecondaryRow(0));
     let target = app.active_inline_reply_target();
     let (body_area, dock_area) = split_with_inline_composer(inner, app, target.as_ref());
@@ -2425,7 +2515,7 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 Constraint::Min(30),
             ])
             .split(area);
-        (cols[0], cols[1], cols[2])
+        (cols[0], share_wall(cols[1]), share_wall(cols[2]))
     } else {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -2435,7 +2525,7 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
             .split(cols[0]);
-        (left[0], left[1], cols[1])
+        (left[0], share_row(left[1]), share_wall(cols[1]))
     };
 
     let now_ms = app.now_ms();
@@ -2463,8 +2553,19 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
 
     // Rooms column: real rooms, then a divider, then the virtual "Tasks & Items" room (#164).
     let rooms_focused = app.focus == FocusZone::RoomsList;
-    let block = theme::panel(format!(" Rooms · {} ", entries.len()), rooms_focused)
-        .title_bottom(Line::from(Span::styled(" N new room ", theme::muted())));
+    let block = theme::panel_with_meta(
+        " Rooms ".into(),
+        format!(" {} ", entries.len()),
+        rooms_focused,
+        rooms_area.width,
+    );
+    // Stacked over Threads (2 columns) the bottom border is Threads' titled top: the footer
+    // still lists `N`.
+    let block = if three_col {
+        block.title_bottom(theme::hints_line(&[("N", "new room")], rooms_focused))
+    } else {
+        block
+    };
     let inner = block.inner(rooms_area);
     frame.render_widget(block, rooms_area);
     // Display rows: `Some(entry index)` for a room, `None` for the divider line.
@@ -2532,12 +2633,20 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let virtual_room = entries
         .get(room_idx)
         .is_some_and(|(id, _, _)| id == ENTITY_THREADS_VIRTUAL_ID);
-    let mut block = theme::panel(format!(" {room_label} · {thread_len} threads "), focused);
+    let mut block = theme::panel_with_meta(
+        format!(" {room_label} "),
+        format!(" {thread_len} threads "),
+        focused,
+        threads_area.width,
+    );
     if !virtual_room {
-        block = block.title_bottom(Line::from(Span::styled(" n new thread ", theme::muted())));
+        block = block.title_bottom(theme::hints_line(&[("n", "new thread")], focused));
     }
     let inner = block.inner(threads_area);
+    // Rooms and Threads share a wall: a column side by side, a row when stacked.
+    let rooms_wall = capture_wall(frame, threads_area, three_col);
     frame.render_widget(block, threads_area);
+    join_wall(frame, rooms_wall, rooms_focused || focused);
     if thread_rows.is_empty() {
         let empty = if virtual_room {
             "  No task or question discussions yet."
@@ -2575,15 +2684,32 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         },
     );
     let messages_focused = app.focus == FocusZone::MainSecondary;
-    let keys = if messages_focused {
-        " ↑/↓ scroll · Enter reply · Esc back "
+    let keys: &[(&str, &str)] = if messages_focused {
+        &[("↑/↓", "scroll"), ("Enter", "reply"), ("Esc", "back")]
     } else {
-        " Enter open · c reply "
+        &[("Enter", "open"), ("c", "reply")]
     };
     let block = theme::panel(title, messages_focused)
-        .title_bottom(Line::from(Span::styled(keys, theme::muted())));
+        .title_bottom(theme::hints_line(keys, messages_focused));
     let inner = block.inner(messages_area);
+    // Messages share the wall with Threads (3 columns) or with the Rooms/Threads stack.
+    let walls: Vec<(theme::SharedWall, bool)> = if three_col {
+        vec![(capture_wall(frame, messages_area, true), focused)]
+    } else {
+        let column = |r: Rect| Rect {
+            x: messages_area.x,
+            width: 1,
+            ..r
+        };
+        vec![
+            (capture_wall(frame, column(rooms_area), true), rooms_focused),
+            (capture_wall(frame, column(threads_area), true), focused),
+        ]
+    };
     frame.render_widget(block, messages_area);
+    for (wall, left_focused) in walls {
+        join_wall(frame, wall, left_focused || messages_focused);
+    }
     app.register_click(messages_area, ClickTarget::SelectSecondaryRow(0));
     if inner.height < 2 {
         return;
@@ -2891,7 +3017,7 @@ fn thread_row(snap: &TuiSnapshot, th: &Thread, unread: usize, now_ms: i64) -> Li
 // ---------------------------------------------------------------------------
 
 fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
-    let (left, right) = split_main(area, 45);
+    let (left, right, side_by_side) = split_main(area, 45);
     let focused = app.focus == FocusZone::MainList;
     let items: Vec<ListItem<'static>> = app
         .visible_decisions()
@@ -2899,7 +3025,12 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .map(|d| ListItem::new(decision_row(d)))
         .collect();
     let filter = if app.show_all { "all" } else { "active" };
-    let block = theme::panel(format!(" Decisions · {} [{filter}] ", items.len()), focused);
+    let block = theme::panel_with_meta(
+        " Decisions ".into(),
+        format!(" {} [{filter}] ", items.len()),
+        focused,
+        left.width,
+    );
     let inner = block.inner(left);
     frame.render_widget(block, left);
     if items.is_empty() {
@@ -2927,16 +3058,16 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         );
     }
 
-    let block = theme::panel(
-        " Decision ".to_string(),
-        app.focus == FocusZone::MainSecondary,
-    )
-    .title_bottom(Line::from(Span::styled(
-        " → focus · j/k scroll · c discuss ",
-        theme::muted(),
-    )));
+    let detail_focused = app.focus == FocusZone::MainSecondary;
+    let block =
+        theme::panel(" Decision ".to_string(), detail_focused).title_bottom(theme::hints_line(
+            &[("→", "focus"), ("j/k", "scroll"), ("c", "discuss")],
+            detail_focused,
+        ));
     let inner = block.inner(right);
+    let wall = capture_wall(frame, right, side_by_side);
     frame.render_widget(block, right);
+    join_wall(frame, wall, focused || detail_focused);
     app.register_click(right, ClickTarget::SelectSecondaryRow(0));
     let Some(snap) = app.snapshot.as_ref() else {
         return;
@@ -3096,7 +3227,7 @@ fn render_timeline(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
             .split(area);
-        (cols[0], Some(cols[1]))
+        (cols[0], Some(share_wall(cols[1])))
     } else {
         (area, None)
     };
@@ -3118,9 +3249,11 @@ fn render_timeline(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .map(|ev| event_detail_lines(snap, ev, now_ms));
         (items, detail)
     };
-    let block = theme::panel(
-        format!(" Timeline · latest {} events ", items.len()),
+    let block = theme::panel_with_meta(
+        " Timeline ".into(),
+        format!(" latest {} events ", items.len()),
         focused,
+        list_area.width,
     );
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
@@ -3149,12 +3282,14 @@ fn render_timeline(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         );
     }
     if let Some(da) = detail_area {
+        let wall = capture_wall(frame, da, true);
         frame.render_widget(
             Paragraph::new(detail.unwrap_or_default())
                 .wrap(Wrap { trim: false })
                 .block(theme::panel(" Event ".to_string(), false)),
             da,
         );
+        join_wall(frame, wall, focused);
     }
 }
 
@@ -3272,10 +3407,18 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 ])
             })
             .collect();
+        // One shared scale so rows compare: a taller sparkline means more events (#167).
+        let activity: Vec<Vec<f64>> = snap
+            .agents
+            .iter()
+            .map(|a| activity_series(snap, &a.agent.principal_id.0, now_ms, SPARK_CELLS * 2))
+            .collect();
+        let peak = activity.iter().flatten().copied().fold(0.0, f64::max);
         let items: Vec<ListItem<'static>> = snap
             .agents
             .iter()
-            .map(|a| ListItem::new(agent_row(snap, a, now_ms)))
+            .zip(&activity)
+            .map(|(a, series)| ListItem::new(agent_row(snap, a, now_ms, series, peak)))
             .collect();
         let detail = app
             .party_state
@@ -3308,13 +3451,18 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
             .split(rest);
-        (cols[0], Some(cols[1]))
+        (cols[0], Some(share_wall(cols[1])))
     } else {
         (rest, None)
     };
 
     let focused = app.focus == FocusZone::MainList;
-    let block = theme::panel(format!(" Party · {} agents ", items.len()), focused);
+    let block = theme::panel_with_meta(
+        " Party ".into(),
+        format!(" {} agents ", items.len()),
+        focused,
+        list_area.width,
+    );
     let inner = block.inner(list_area);
     frame.render_widget(block, list_area);
     if items.is_empty() {
@@ -3348,12 +3496,14 @@ fn render_party(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         );
     }
     if let Some(da) = detail_area {
+        let wall = capture_wall(frame, da, true);
         frame.render_widget(
             Paragraph::new(detail.unwrap_or_default())
                 .wrap(Wrap { trim: false })
                 .block(theme::panel(" Agent ".to_string(), false)),
             da,
         );
+        join_wall(frame, wall, focused);
     }
 }
 
@@ -3378,7 +3528,9 @@ fn quota_spans(label: &str, pct: Option<u8>) -> Vec<Span<'static>> {
             } else {
                 Color::Green
             };
-            spans.extend(progress_spans(p, 6, color));
+            // Remaining quota: the bar runs critical → calm, so a full bar ends calm (#167).
+            let [calm, warn, critical] = theme::palette().heat_ramp;
+            spans.extend(progress_spans(p, 6, &[critical, warn, calm]));
             spans.push(Span::styled(format!("{p:>3}%"), Style::default().fg(color)));
         }
         None => spans.push(Span::styled("  n/a    ", theme::muted())),
@@ -3386,14 +3538,72 @@ fn quota_spans(label: &str, pct: Option<u8>) -> Vec<Span<'static>> {
     spans
 }
 
-fn agent_row(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> Line<'static> {
+/// Cells in a Party row's activity sparkline (two time buckets per braille cell).
+const SPARK_CELLS: usize = 8;
+
+/// Per-agent activity over time (#167). The snapshot carries no quota history (telemetry is one
+/// latest sample per agent), so this counts the agent's own events among the snapshot's recent
+/// project events, in `buckets` equal slices from the oldest of those events to now.
+fn activity_series(
+    snap: &TuiSnapshot,
+    principal_id: &str,
+    now_ms: i64,
+    buckets: usize,
+) -> Vec<f64> {
+    let mut series = vec![0.0; buckets];
+    let Some(start) = snap.events.iter().map(|e| e.created_at_ms).min() else {
+        return series;
+    };
+    if buckets == 0 {
+        return series;
+    }
+    let span = i128::from(now_ms.saturating_sub(start).max(1));
+    for ev in snap
+        .events
+        .iter()
+        .filter(|e| e.actor_principal_id.0 == principal_id)
+    {
+        let offset = i128::from(ev.created_at_ms.saturating_sub(start)).clamp(0, span);
+        let idx = usize::try_from(offset * buckets as i128 / (span + 1)).unwrap_or(0);
+        series[idx.min(buckets - 1)] += 1.0;
+    }
+    series
+}
+
+/// Braille sparkline rows for `series` scaled to `peak`: active cells in the accent colour,
+/// empty ones blank.
+fn sparkline_rows(series: &[f64], peak: f64, cells: usize, rows: usize) -> Vec<Vec<Span<'static>>> {
+    charts::braille_chart(series, &[], peak, cells, rows)
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| {
+                    let style = if cell.primary {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    };
+                    Span::styled(cell.ch.to_string(), style)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn agent_row(
+    snap: &TuiSnapshot,
+    a: &AgentRosterWire,
+    now_ms: i64,
+    activity: &[f64],
+    peak: f64,
+) -> Line<'static> {
     let presence = effective_presence(a, now_ms);
     let (dot, dot_color) = presence_indicator(presence);
     let offline = presence == PresenceState::Offline;
     let mut spans = vec![
         Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
         Span::styled(
-            format!("@{:<24}", truncate(&a.agent.handle, 24)),
+            format!("@{:<20}", truncate(&a.agent.handle, 20)),
             if offline {
                 theme::muted()
             } else {
@@ -3407,7 +3617,8 @@ fn agent_row(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> Line<'stat
         spans.push(Span::raw("  "));
     }
     spans.push(Span::styled(
-        format!("{:<11}", a.agent.role_profile.as_str()),
+        // 12 wide: "coordinator" (11) still gets a space before the presence column.
+        format!("{:<12}", a.agent.role_profile.as_str()),
         Style::default().fg(Color::Magenta),
     ));
     spans.push(Span::styled(
@@ -3418,6 +3629,10 @@ fn agent_row(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> Line<'stat
         format!("L{} ", a.active_lease_count),
         theme::muted(),
     ));
+    if let Some(row) = sparkline_rows(activity, peak, SPARK_CELLS, 1).pop() {
+        spans.extend(row);
+        spans.push(Span::raw(" "));
+    }
     let tel = a.telemetry.as_ref();
     spans.extend(quota_spans("5h", tel.and_then(|t| t.short_term_pct)));
     spans.push(Span::raw(" "));
@@ -3540,7 +3755,43 @@ fn agent_detail_lines(snap: &TuiSnapshot, a: &AgentRosterWire, now_ms: i64) -> V
         }
         append_approval(&mut lines, t, now_ms);
     }
+    append_activity(&mut lines, snap, a, now_ms);
     lines
+}
+
+/// `ACTIVITY` chart in the agent inspector (#167): the agent's events over the snapshot's
+/// recent-events window (the only per-agent time series the snapshot has).
+fn append_activity(
+    lines: &mut Vec<Line<'static>>,
+    snap: &TuiSnapshot,
+    a: &AgentRosterWire,
+    now_ms: i64,
+) {
+    const CELLS: usize = 24;
+    let series = activity_series(snap, &a.agent.principal_id.0, now_ms, CELLS * 2);
+    let mine: f64 = series.iter().sum();
+    let peak = series.iter().copied().fold(0.0, f64::max);
+    lines.push(Line::from(""));
+    lines.push(section_line("ACTIVITY"));
+    lines.extend(
+        sparkline_rows(&series, peak, CELLS, 2)
+            .into_iter()
+            .map(Line::from),
+    );
+    let window = snap
+        .events
+        .iter()
+        .map(|e| e.created_at_ms)
+        .min()
+        .map(|start| format!(" over {}", format_duration_ms(now_ms.saturating_sub(start))))
+        .unwrap_or_default();
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{mine} of the last {} project events{window}",
+            snap.events.len()
+        ),
+        theme::muted(),
+    )));
 }
 
 fn append_approval(lines: &mut Vec<Line<'static>>, t: &AgentTelemetry, now_ms: i64) {
@@ -3798,13 +4049,24 @@ fn push_text(lines: &mut Vec<Line<'static>>, text: &str, style: Style) {
     }
 }
 
-/// Smooth eighth-block meter (`#157`): sub-cell precision, numeric % is drawn by the caller.
-fn progress_spans(pct: u8, width: usize, color: Color) -> Vec<Span<'static>> {
+/// Smooth eighth-block meter (`#157`) coloured as a gradient (#167): each filled cell takes the
+/// `ramp` colour at its position across the whole bar, so fuller bars reach further along it.
+/// The numeric % is drawn by the caller.
+fn progress_spans(pct: u8, width: usize, ramp: &[Color; 3]) -> Vec<Span<'static>> {
     let (filled, track) = charts::meter(pct, width);
-    vec![
-        Span::styled(filled, theme::fg(color)),
-        Span::styled(track, theme::bar_track()),
-    ]
+    let last = width.saturating_sub(1).max(1) as f64;
+    let mut spans: Vec<Span<'static>> = filled
+        .chars()
+        .enumerate()
+        .map(|(i, ch)| {
+            Span::styled(
+                ch.to_string(),
+                theme::fg(theme::ramp(ramp, i as f64 / last)),
+            )
+        })
+        .collect();
+    spans.push(Span::styled(track, theme::bar_track()));
+    spans
 }
 
 fn task_status_badge(status: TaskStatus) -> (&'static str, Style) {
@@ -4485,6 +4747,8 @@ pub(crate) mod test_support {
         terminal
             .draw(|f| super::super::draw_frame(f, app))
             .expect("draw");
+        // The frame set this thread's preset from `app.theme`; don't leak it into later tests.
+        super::super::theme::clear_test_preset();
         let cursor = app.text_cursor;
         if let Some((x, y)) = cursor {
             let pos = terminal.get_cursor_position().expect("cursor position");
@@ -5111,7 +5375,8 @@ mod tests {
         for view in ActiveView::ALL {
             app.active_view = view;
             let s = screen(&draw(&mut app, 140, 34));
-            assert!(s.contains('╭'), "{view:?} rounded:\n{s}");
+            // A pane meeting the sidebar wall below the Inbox tabs gets `├`, not `╭` (#167).
+            assert!(s.contains('╭') || s.contains('╮'), "{view:?} rounded:\n{s}");
             assert!(
                 !s.contains('┌') && !s.contains('┘'),
                 "{view:?} square:\n{s}"
@@ -5125,7 +5390,9 @@ mod tests {
     #[test]
     fn sidebar_focus_uses_accent_border_like_main_panes() {
         let mut app = app();
-        app.focus = FocusZone::MainList;
+        // The sidebar divider is also the Board list's left wall (#167), so look while neither
+        // the sidebar nor the list has focus.
+        app.focus = FocusZone::MainSecondary;
         let buf = draw(&mut app, 140, 34);
         let border_x = 27;
         assert_ne!(buf[(border_x, 5)].fg, super::theme::palette().accent);
@@ -5143,13 +5410,13 @@ mod tests {
         app.active_view = ActiveView::Rooms;
         app.focus = FocusZone::MainList;
         let buf = draw(&mut app, 150, 40);
-        let (x, y) = find(&buf, "Rooms · 2").expect("rooms column title");
-        let left_border = |buf: &Buffer| buf[(x.saturating_sub(3), y + 2)].fg;
+        let (x, y) = find(&buf, "─ Rooms ").expect("rooms column title");
+        let left_border = |buf: &Buffer| buf[(x.saturating_sub(1), y + 2)].fg;
         assert_ne!(left_border(&buf), super::theme::palette().border_focus);
 
         app.focus = FocusZone::RoomsList;
         let buf = draw(&mut app, 150, 40);
-        assert_eq!(buf[(x.saturating_sub(3), y + 2)].symbol(), "│");
+        assert_eq!(buf[(x.saturating_sub(1), y + 2)].symbol(), "│");
         assert_eq!(left_border(&buf), super::theme::palette().border_focus);
         let s = screen(&buf);
         for hint in [
@@ -5237,6 +5504,243 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -- #165 theme presets ------------------------------------------------------------------
+
+    #[test]
+    fn header_names_the_active_theme_preset() {
+        use super::super::theme::Preset;
+        let mut app = app();
+        let s = screen(&draw(&mut app, 150, 40));
+        let header = s.lines().next().unwrap_or_default().to_string();
+        assert!(header.contains("Terminal Default"), "{header}");
+        app.theme = Preset::TokyoNight;
+        let s = screen(&draw(&mut app, 150, 40));
+        let header = s.lines().next().unwrap_or_default().to_string();
+        assert!(header.contains("Tokyo Night"), "{header}");
+        assert!(!header.contains("Terminal Default"), "{header}");
+    }
+
+    #[test]
+    fn true_colour_preset_repaints_the_whole_frame() {
+        use super::super::theme::Preset;
+        let mut app = app();
+        app.theme = Preset::Dracula;
+        let p = Preset::Dracula.palette();
+        let buf = draw(&mut app, 140, 34);
+        for cell in &buf.content {
+            assert!(
+                matches!(cell.fg, Color::Rgb(..)) && matches!(cell.bg, Color::Rgb(..)),
+                "cell {:?} kept a terminal colour: {:?}/{:?}",
+                cell.symbol(),
+                cell.fg,
+                cell.bg
+            );
+        }
+        let painted = buf.content.iter().filter(|c| c.bg == p.bg).count();
+        assert!(painted > buf.content.len() / 2, "background painted");
+        // The focused selection bar uses the preset's colours.
+        let y = selected_row_y(&buf);
+        assert!(
+            (0..buf.area.width).any(|cx| buf[(cx, y)].bg == p.selection_bg),
+            "selection bar in Dracula purple"
+        );
+        // Terminal Default keeps the terminal's own colours.
+        app.theme = Preset::TerminalDefault;
+        let buf = draw(&mut app, 140, 34);
+        assert!(buf.content.iter().any(|c| c.bg == Color::Reset));
+    }
+
+    // -- #167 abtop polish: shared walls, border metadata, gradients, sparklines --------------
+
+    fn row_text(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+    }
+
+    /// Column of `needle` (matched cell by cell) on row `y`.
+    fn find_in_row(buf: &Buffer, y: u16, needle: &str) -> (u16, u16) {
+        let chars: Vec<String> = needle.chars().map(String::from).collect();
+        let x = (0..buf.area.width)
+            .find(|&x| {
+                chars.iter().enumerate().all(|(i, c)| {
+                    let cx = x as usize + i;
+                    cx < buf.area.width as usize && buf[(cx as u16, y)].symbol() == c
+                })
+            })
+            .unwrap_or_else(|| panic!("{needle:?} not on row {y}"));
+        (x, y)
+    }
+
+    #[test]
+    fn side_by_side_panes_share_a_single_wall() {
+        for view in ActiveView::ALL {
+            let mut app = app();
+            app.active_view = view;
+            let buf = draw(&mut app, 170, 46);
+            let s = screen(&buf);
+            for (y, row) in s.lines().enumerate() {
+                for double in ["││", "╮╭", "╯╰", "┤├"] {
+                    assert!(
+                        !row.contains(double),
+                        "{view:?} row {y} has a double wall {double:?}:\n{s}"
+                    );
+                }
+            }
+        }
+        // Board: the list and inspector meet on one T-junctioned wall.
+        let mut app = app();
+        app.active_view = ActiveView::Board;
+        let buf = draw(&mut app, 150, 40);
+        let (_, y) = find(&buf, "─ Board ").expect("board title");
+        let top = row_text(&buf, y);
+        assert!(top.contains('┬'), "top junction:\n{top}");
+        let bottom = row_text(&buf, buf.area.height - 2);
+        assert!(bottom.contains('┴'), "bottom junction:\n{bottom}");
+        // The sidebar's divider is the main pane's left wall.
+        let wall_x = top
+            .chars()
+            .position(|c| c == '╭')
+            .expect("main pane corner") as u16;
+        assert_eq!(buf[(wall_x, y + 3)].symbol(), "│");
+        assert_ne!(buf[(wall_x - 1, y + 3)].symbol(), "│", "no second wall");
+
+        // Narrow terminals stack list over detail: one titled row wall, not `╯` over `╭`.
+        for (view, title) in [
+            (ActiveView::Board, "─ #138 Inspector "),
+            (ActiveView::Decisions, "─ Decision "),
+            (ActiveView::Rooms, "─ #general "),
+        ] {
+            app.active_view = view;
+            let buf = draw(&mut app, 84, 30);
+            let (x, y) = find(&buf, title).unwrap_or_else(|| panic!("{title}"));
+            let wall = row_text(&buf, y);
+            let above = row_text(&buf, y - 1);
+            assert!(
+                wall.contains('┤') && !above.contains('╯') && !above.contains('╰'),
+                "{view:?} stacked wall at {x},{y}:\n{}",
+                screen(&buf)
+            );
+            assert_eq!(
+                buf[(x - 1, y)].symbol(),
+                "├",
+                "{view:?} joins the left wall"
+            );
+        }
+    }
+
+    #[test]
+    fn counts_and_filters_sit_right_aligned_in_the_top_border() {
+        let mut app = app();
+        app.active_view = ActiveView::Board;
+        let buf = draw(&mut app, 150, 40);
+        let (_, y) = find(&buf, "─ Board ").expect("board title");
+        let top = row_text(&buf, y);
+        assert!(
+            !top.contains("Board ·"),
+            "count moved out of the title:\n{top}"
+        );
+        let meta = top.find("open / ").expect("open count in the border");
+        assert!(meta > top.find("─ Board ").unwrap_or(0) + 10, "{top}");
+        assert!(
+            top.contains("[open] ─┬"),
+            "flush right against the wall:\n{top}"
+        );
+
+        // Key hints sit right-aligned on the bottom border.
+        let bottom = row_text(&buf, buf.area.height - 2);
+        assert!(bottom.contains("c chat ─╯"), "inspector hints:\n{bottom}");
+
+        app.active_view = ActiveView::Party;
+        let buf = draw(&mut app, 170, 46);
+        let s = screen(&buf);
+        assert!(s.contains("2 agents ─┬"), "party count right-aligned:\n{s}");
+        assert!(!s.contains("Party ·"), "{s}");
+
+        app.active_view = ActiveView::Rooms;
+        let buf = draw(&mut app, 150, 40);
+        let s = screen(&buf);
+        assert!(s.contains(" 2 ─┬"), "rooms count right-aligned:\n{s}");
+        assert!(
+            s.contains("1 threads ─┬"),
+            "thread count right-aligned:\n{s}"
+        );
+        assert!(
+            s.contains("N new room ─┴"),
+            "rooms hint on the bottom border:\n{s}"
+        );
+    }
+
+    /// Colours of the filled cells (`█` or partial eighth blocks) of the longest bar on screen.
+    fn longest_bar_colours(buf: &Buffer) -> Vec<Color> {
+        let filled = |sym: &str| !sym.is_empty() && "█▏▎▍▌▋▊▉".contains(sym);
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .filter(|&x| filled(buf[(x, y)].symbol()))
+                    .map(|x| buf[(x, y)].fg)
+                    .collect::<Vec<_>>()
+            })
+            .max_by_key(Vec::len)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn progress_and_quota_bars_are_gradients_in_every_preset() {
+        use super::super::theme::Preset;
+        for preset in [Preset::TerminalDefault, Preset::Dracula, Preset::Light] {
+            let mut app = app();
+            app.theme = preset;
+            app.active_view = ActiveView::Overview;
+            let cells = longest_bar_colours(&draw(&mut app, 140, 40));
+            assert!(cells.len() >= 3, "{preset:?}: no progress bar");
+            assert_ne!(
+                cells.first(),
+                cells.last(),
+                "{preset:?}: progress bar is one flat colour {cells:?}"
+            );
+
+            app.active_view = ActiveView::Party;
+            let buf = draw(&mut app, 170, 46);
+            // The unselected agent's row: the focused selection bar recolours its own row.
+            let y = (0..buf.area.height)
+                .find(|&y| {
+                    let row = row_text(&buf, y);
+                    row.contains("@maya/agy-owl") && row.contains("5h")
+                })
+                .expect("agent row");
+            // Only the 5h bar (80% left), between its label and the 7d one.
+            let (from, _) = find_in_row(&buf, y, "5h");
+            let (to, _) = find_in_row(&buf, y, "7d");
+            let quota: Vec<Color> = (from..to)
+                .filter(|&x| buf[(x, y)].symbol() == "█")
+                .map(|x| buf[(x, y)].fg)
+                .collect();
+            assert!(quota.len() >= 3, "{preset:?}: quota bar cells {quota:?}");
+            assert_ne!(quota.first(), quota.last(), "{preset:?}: flat quota bar");
+        }
+    }
+
+    #[test]
+    fn party_rows_and_inspector_show_activity_sparklines() {
+        let mut app = app();
+        app.active_view = ActiveView::Party;
+        app.party_state.select(Some(0));
+        let buf = draw(&mut app, 170, 46);
+        let s = screen(&buf);
+        let braille = |c: char| ('\u{2801}'..='\u{28FF}').contains(&c);
+        let row = s
+            .lines()
+            .find(|l| l.contains("@maya/claude-owl"))
+            .expect("agent row");
+        assert!(row.chars().any(braille), "row sparkline:\n{row}");
+        // @maya/agy-owl has no events in the snapshot: a flat, empty baseline.
+        let idle = s
+            .lines()
+            .find(|l| l.contains("@maya/agy-owl ") && !l.contains("⚠"))
+            .expect("idle agent row");
+        assert!(!idle.chars().any(braille), "no invented activity:\n{idle}");
+        assert!(s.contains("ACTIVITY"), "inspector chart section:\n{s}");
     }
 
     // -- #158 real terminal cursor ----------------------------------------------------------

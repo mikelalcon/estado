@@ -9,6 +9,7 @@ pub mod actions;
 pub mod charts;
 pub mod engine;
 pub mod overlays;
+pub mod settings;
 pub mod state;
 pub mod text_input;
 pub mod theme;
@@ -107,8 +108,14 @@ fn install_panic_hook() {
     }));
 }
 
-/// Launch the interactive Mission Control TUI from any directory.
-pub fn run_tui(opts: &GlobalOpts, refresh_secs: u64, show_all: bool) -> CliResult<()> {
+/// Launch the interactive Mission Control TUI from any directory. `theme` (`--theme`) wins over
+/// the preset saved in `~/.estado/v2/tui.json` and is saved too (#165).
+pub fn run_tui(
+    opts: &GlobalOpts,
+    refresh_secs: u64,
+    show_all: bool,
+    theme: Option<theme::Preset>,
+) -> CliResult<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(CliError::msg(
             "`estado tui` requires an interactive TTY terminal",
@@ -122,8 +129,26 @@ pub fn run_tui(opts: &GlobalOpts, refresh_secs: u64, show_all: bool) -> CliResul
     terminal.clear().map_err(|e| CliError::msg(e.to_string()))?;
 
     let mut app = TuiApp::new(show_all);
+    let settings_path = settings::TuiSettings::default_path();
+    let mut tui_settings = settings_path
+        .as_deref()
+        .map(settings::TuiSettings::load)
+        .unwrap_or_default();
+    app.theme = settings::launch_theme(theme, &tui_settings);
+    // `--theme` is remembered like a `T` press; otherwise nothing is written until one.
+    let mut saved_theme = theme.is_none().then_some(app.theme);
 
     while !app.should_quit {
+        if saved_theme != Some(app.theme) {
+            saved_theme = Some(app.theme);
+            if let Some(path) = settings_path.as_deref() {
+                tui_settings.set_theme(app.theme);
+                if let Err(e) = tui_settings.save(path) {
+                    app.last_error = Some(format!("Could not save {}: {e}", path.display()));
+                }
+            }
+        }
+
         while let Ok(ev) = engine.event_rx.try_recv() {
             apply_engine_event(&mut app, ev, &engine.cmd_tx);
         }
@@ -156,10 +181,12 @@ pub fn run_tui(opts: &GlobalOpts, refresh_secs: u64, show_all: bool) -> CliResul
 /// Draw one frame: the active view, any overlay on top, then the terminal cursor at the focused
 /// text input's caret. With no input focused no cursor is set, so ratatui hides it (#158).
 pub(crate) fn draw_frame(frame: &mut ratatui::Frame<'_>, app: &mut TuiApp) {
+    theme::set_preset(app.theme);
     app.click_regions.clear();
     app.text_cursor = None;
     views::render(frame, app);
     overlays::render_overlays(frame, app);
+    theme::recolor(frame.buffer_mut());
     if let Some((x, y)) = app.text_cursor {
         frame.set_cursor_position((x, y));
     }
@@ -451,6 +478,11 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
             app.sidebar_open = !app.sidebar_open;
             app.ensure_focus_visible();
         }
+        // Cycle colour presets (#165); `run_tui` saves the choice.
+        KeyCode::Char('T') => {
+            app.theme = app.theme.next();
+            app.set_status(format!("Theme: {} (T for next)", app.theme.name()));
+        }
         KeyCode::Char('S') => {
             app.overlay = OverlayState::ServerSwitcher {
                 selected: app.active_server_idx,
@@ -471,10 +503,7 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         }
         // `A` toggles show-all everywhere; `a` still does outside Needs You (#159).
         KeyCode::Char('a') | KeyCode::Char('A') => {
-            let before = app.selected_item_key();
-            app.show_all = !app.show_all;
-            app.clamp_all_selections();
-            app.reset_scroll_if_selection_changed(before.as_deref());
+            app.toggle_show_all();
             request_active_lazy_details(app, cmd_tx);
         }
         KeyCode::Char(c @ '1'..='7') => {
@@ -3470,6 +3499,33 @@ mod mod_tests {
         assert_eq!(app.inline_composer.draft(REPLY_KEY), "as a human");
         assert!(app.inline_composer.focused);
         assert!(app.inline_composer.error_for(REPLY_KEY).is_some());
+    }
+
+    #[test]
+    fn capital_t_cycles_theme_presets_and_says_which() {
+        use theme::Preset;
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        assert_eq!(app.theme, Preset::TerminalDefault);
+        handle_key(&mut app, press(KeyCode::Char('T')), &tx);
+        assert_eq!(app.theme, Preset::Light);
+        assert!(
+            app.status_banner
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("Theme: Light")),
+            "{:?}",
+            app.status_banner
+        );
+        for _ in 1..Preset::ALL.len() {
+            handle_key(&mut app, press(KeyCode::Char('T')), &tx);
+        }
+        assert_eq!(app.theme, Preset::TerminalDefault, "wraps around");
+
+        // Typing a capital T into the reply box is text, not a theme switch.
+        app.active_view = ActiveView::Rooms;
+        app.inline_composer.focused = true;
+        handle_key(&mut app, press(KeyCode::Char('T')), &tx);
+        assert_eq!(app.theme, Preset::TerminalDefault);
     }
 
     #[test]

@@ -360,6 +360,7 @@ const HELP_LEFT: &[HelpSection] = &[
             ("Shift+Tab", "the same, backwards"),
             ("[ / ]", "focus projects / back to view"),
             ("b", "toggle sidebar"),
+            ("T", "next colour theme (remembered)"),
             ("S", "switch server"),
             ("Ctrl+K  /", "quick jump"),
             ("A", "toggle all / open items"),
