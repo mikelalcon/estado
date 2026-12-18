@@ -865,9 +865,29 @@ impl TuiApp {
                 .iter()
                 .any(|q| q.id.0 == *qid && q.state == QuestionState::Open)
         });
+        // Rooms/threads are selected by list index, but the thread list is sorted by latest
+        // message, so a new message elsewhere re-orders it. Remember the open room and thread
+        // by id and re-select them, or the pane (and the reply bar's target) silently switches
+        // to whichever thread just got a message (#168).
+        let prev_room = self.snapshot.as_ref().and_then(|_| self.active_room_id());
+        let prev_thread = self.selected_thread().map(|t| t.id.0.clone());
         self.snapshot = Some(snap);
         self.last_error = None;
+        self.reselect_room_and_thread(prev_room.as_deref(), prev_thread.as_deref());
         self.clamp_all_selections();
+    }
+
+    fn reselect_room_and_thread(&mut self, room_id: Option<&str>, thread_id: Option<&str>) {
+        if let Some(rid) = room_id
+            && let Some(idx) = self.room_entries().iter().position(|(id, _, _)| id == rid)
+        {
+            self.room_idx = idx;
+        }
+        if let Some(tid) = thread_id
+            && let Some(idx) = self.visible_threads().iter().position(|t| t.id.0 == tid)
+        {
+            self.thread_state.select(Some(idx));
+        }
     }
 
     pub fn blocking_badge_count(&self) -> usize {

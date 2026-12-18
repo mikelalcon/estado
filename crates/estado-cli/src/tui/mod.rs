@@ -179,7 +179,11 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
             app.active_thread_id = Some(thread_id.clone());
             app.active_thread_messages = messages;
             app.active_thread_subs = subscriptions;
-            if app.active_view == ActiveView::Rooms {
+            // Only the thread actually open in Rooms is "read"; a late load for a thread the
+            // user already left (or a post made from another view) must not clear its unread.
+            if app.active_view == ActiveView::Rooms
+                && app.selected_thread().map(|t| t.id.0.as_str()) == Some(thread_id.as_str())
+            {
                 mark_thread_read(app, &thread_id, cmd_tx);
             }
         }
@@ -250,11 +254,21 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
                 app.last_error = Some(error);
             }
         }
+        EngineEvent::HumanSessionExpired { server_idx } => {
+            if let Some(srv) = app.servers.get_mut(server_idx) {
+                srv.human_handle = None;
+            }
+            app.set_status(HUMAN_SESSION_EXPIRED_NOTICE.to_string());
+        }
         EngineEvent::Error(err) => {
             app.last_error = Some(err);
         }
     }
 }
+
+/// One-line notice shown instead of a raw, repeating 401 banner when step-up lapses (#169).
+const HUMAN_SESSION_EXPIRED_NOTICE: &str =
+    "Human session expired; you'll be asked to approve again for actions that need it.";
 
 fn mark_thread_read(app: &mut TuiApp, thread_id: &str, cmd_tx: &Sender<EngineCmd>) {
     if thread_id.is_empty() {
@@ -1724,5 +1738,137 @@ mod mod_tests {
         handle_key(&mut app, press(KeyCode::Char('y')), &tx);
         assert_eq!(app.overlay, OverlayState::None);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// #general with `thr_misc` (newest, listed first) and `thr_planning` (older).
+    fn two_thread_snapshot(app: &TuiApp, planning_ts: i64) -> state::TuiSnapshot {
+        use crate::tui::views::test_support::NOW;
+        let mut snap = app.snapshot.clone().expect("fixture snapshot");
+        let planning = snap
+            .threads
+            .iter_mut()
+            .find(|t| t.id.0 == "thr_planning")
+            .expect("planning thread");
+        planning.last_message_at_ms = Some(planning_ts);
+        let mut misc = planning.clone();
+        misc.id = estado_core::ids::ThreadId("thr_misc".into());
+        misc.title = "misc".into();
+        misc.last_message_at_ms = Some(NOW - 10_000);
+        snap.threads.push(misc);
+        snap
+    }
+
+    fn selected_thread_id(app: &TuiApp) -> Option<String> {
+        app.selected_thread().map(|t| t.id.0.clone())
+    }
+
+    /// #168: a new message in another thread of the same room re-sorts the thread list; the
+    /// open thread must stay open (keyed by thread id, not list index) and so must the reply
+    /// target, or the next reply is posted into the wrong thread.
+    #[test]
+    fn new_message_in_another_thread_keeps_the_open_thread_and_reply_target() {
+        use crate::tui::views::test_support::NOW;
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        let snap = two_thread_snapshot(&app, NOW - 50_000);
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap)), &tx);
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        assert_eq!(app.active_view, ActiveView::Rooms);
+        app.thread_state.select(Some(0));
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_misc"));
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ThreadLoaded {
+                thread_id: "thr_misc".into(),
+                messages: Vec::new(),
+                subscriptions: Vec::new(),
+            },
+            &tx,
+        );
+        while rx.try_recv().is_ok() {}
+
+        // Another agent posts in planning: planning now sorts above misc.
+        let snap = two_thread_snapshot(&app, NOW - 1_000);
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap)), &tx);
+
+        assert_eq!(
+            selected_thread_id(&app).as_deref(),
+            Some("thr_misc"),
+            "open thread must not silently switch to the thread that got the new message"
+        );
+        assert!(matches!(
+            app.active_inline_reply_target(),
+            Some(InlineReplyTarget::Thread { ref thread_id, .. }) if thread_id == "thr_misc"
+        ));
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, EngineCmd::LoadThread { ref thread_id } if thread_id == "thr_planning"),
+                "must not load planning into the open pane"
+            );
+        }
+    }
+
+    /// #168: a late `ThreadLoaded` for a thread the user already left must not clear (and ack)
+    /// that thread's unread items, nor change which thread the Rooms pane shows.
+    #[test]
+    fn late_thread_load_for_another_thread_does_not_mark_it_read() {
+        use crate::tui::views::test_support::NOW;
+        let (tx, rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        let snap = two_thread_snapshot(&app, NOW - 50_000);
+        apply_engine_event(&mut app, EngineEvent::Snapshot(Box::new(snap)), &tx);
+        app.active_view = ActiveView::Rooms;
+        app.thread_state.select(Some(0));
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_misc"));
+        assert_eq!(
+            app.mention_count(),
+            1,
+            "fixture: unread mention on thr_planning"
+        );
+        while rx.try_recv().is_ok() {}
+
+        apply_engine_event(
+            &mut app,
+            EngineEvent::ThreadLoaded {
+                thread_id: "thr_planning".into(),
+                messages: Vec::new(),
+                subscriptions: Vec::new(),
+            },
+            &tx,
+        );
+
+        assert_eq!(selected_thread_id(&app).as_deref(), Some("thr_misc"));
+        assert_eq!(
+            app.mention_count(),
+            1,
+            "planning is not open; keep it unread"
+        );
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, EngineCmd::AckInboxItems { .. }),
+                "must not ack items of a thread that is not open"
+            );
+        }
+    }
+
+    /// #169: an expired RAM human session clears the "human active" indicator and shows one
+    /// plain-language status line instead of a raw `HTTP 401` error banner.
+    #[test]
+    fn expired_human_session_shows_one_line_notice_not_a_401_banner() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        app.servers[0].human_handle = Some("maya".into());
+        apply_engine_event(
+            &mut app,
+            EngineEvent::HumanSessionExpired { server_idx: 0 },
+            &tx,
+        );
+        assert_eq!(app.servers[0].human_handle, None);
+        assert_eq!(app.last_error, None, "no raw 401 banner");
+        assert_eq!(
+            app.status_banner.as_ref().map(|(m, _)| m.as_str()),
+            Some(HUMAN_SESSION_EXPIRED_NOTICE)
+        );
+        assert!(!HUMAN_SESSION_EXPIRED_NOTICE.contains('\n'));
     }
 }

@@ -117,6 +117,10 @@ pub enum EngineEvent {
     HumanStepUpFailed {
         error: String,
     },
+    /// The RAM human step-up token was rejected (expired) and has been dropped (#169).
+    HumanSessionExpired {
+        server_idx: usize,
+    },
     Error(String),
 }
 
@@ -128,11 +132,28 @@ struct ServerSlot {
 }
 
 impl ServerSlot {
+    /// Reads and SSE use the long-lived machine credential. The RAM human step-up token
+    /// (`est_u_`) expires after 5 minutes; reading with it made every snapshot refresh fail
+    /// with a repeating 401 once it lapsed (#169). It is a read fallback only when no machine
+    /// credential exists.
     fn read_token(&self) -> Option<&str> {
-        self.human_token
+        self.resolved
+            .enroll_token
             .as_deref()
-            .or(self.resolved.enroll_token.as_deref())
             .or(self.resolved.container_agent_token.as_deref())
+            .or(self.human_token.as_deref())
+    }
+
+    /// If `err` is a 401 while a human token is held, the step-up has expired: forget it so
+    /// the next human-only write prompts again instead of replaying a dead token (#169).
+    /// Returns `true` when a token was dropped.
+    fn drop_expired_human_token(&mut self, err: &str) -> bool {
+        if self.human_token.is_none() || !is_unauthorized(err) {
+            return false;
+        }
+        self.human_token = None;
+        self.info.human_handle = None;
+        true
     }
 
     fn write_token(&self, requires_human: bool) -> Option<&str> {
@@ -145,6 +166,11 @@ impl ServerSlot {
                 .or(self.resolved.enroll_token.as_deref())
         }
     }
+}
+
+/// Server rejected the credential itself (`HTTP 401 …`), as opposed to a 403 permission gap.
+fn is_unauthorized(err: &str) -> bool {
+    err.starts_with("HTTP 401")
 }
 
 enum InternalMsg {
@@ -432,6 +458,7 @@ pub fn spawn_engine(opts: GlobalOpts, refresh_secs: u64) -> CliResult<TuiEngineH
                         );
                         continue;
                     };
+                    let mut expired_human: Option<String> = None;
                     match execute_action(&slot.resolved.client, pid, tok, &action) {
                         Ok(msg) => {
                             let _ = event_tx.send(EngineEvent::ActionSucceeded { message: msg });
@@ -469,6 +496,16 @@ pub fn spawn_engine(opts: GlobalOpts, refresh_secs: u64) -> CliResult<TuiEngineH
                                 );
                             }
                         }
+                        Err(err) if slot.human_token.is_some() && is_unauthorized(&err.message) => {
+                            // The 5-minute RAM human session lapsed (#169). Say so once and
+                            // replay the action: it runs on the machine credential, or asks for
+                            // a fresh step-up if it is human-only. No token left, so no loop.
+                            let _ = event_tx.send(EngineEvent::HumanSessionExpired {
+                                server_idx: active_server_idx,
+                            });
+                            let _ = int_tx.send(InternalMsg::Cmd(EngineCmd::ExecuteAction(action)));
+                            expired_human = Some(err.message);
+                        }
                         Err(err) => {
                             // If a spawner token was rejected for a write (403), offer automatic human step-up!
                             if slot.human_token.is_none()
@@ -492,6 +529,9 @@ pub fn spawn_engine(opts: GlobalOpts, refresh_secs: u64) -> CliResult<TuiEngineH
                                 });
                             }
                         }
+                    }
+                    if let Some(err) = expired_human {
+                        slots[active_server_idx].drop_expired_human_token(&err);
                     }
                 }
                 Ok(InternalMsg::Cmd(EngineCmd::StartHumanStepUp {
@@ -1058,6 +1098,78 @@ fn fetch_search(
         None,
     )?;
     Ok(serde_json::from_value(val).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::{ServerSlot, is_unauthorized};
+    use crate::session::ResolvedServer;
+    use crate::tui::state::TuiServerInfo;
+    use estado_client::v2::V2Client;
+
+    const EXPIRED_401: &str = "HTTP 401 (unauthorized): invalid, expired, or revoked credential";
+
+    /// Placeholder credentials only: these strings are never valid tokens.
+    fn slot(enroll: Option<&str>, human: Option<&str>) -> ServerSlot {
+        let url = "http://127.0.0.1:7421";
+        ServerSlot {
+            info: TuiServerInfo {
+                name: "local".into(),
+                server_url: url.into(),
+                owner_handle: "maya".into(),
+                is_default: true,
+                human_handle: human.map(|_| "maya".into()),
+            },
+            resolved: ResolvedServer {
+                server_url: url.into(),
+                enroll_token: enroll.map(String::from),
+                client: V2Client::new(url, None, true).expect("client"),
+                container_agent_token: None,
+            },
+            human_token: human.map(String::from),
+        }
+    }
+
+    /// #169: the RAM `est_u_` step-up token lives 5 minutes; reads and SSE must keep using the
+    /// long-lived machine credential so they never start failing once it expires.
+    #[test]
+    fn reads_use_machine_credential_even_with_a_human_token() {
+        let s = slot(Some("est_e_placeholder"), Some("est_u_placeholder"));
+        assert_eq!(s.read_token(), Some("est_e_placeholder"));
+        // Writes still prefer the human session while it is alive.
+        assert_eq!(s.write_token(false), Some("est_u_placeholder"));
+        assert_eq!(s.write_token(true), Some("est_u_placeholder"));
+        // With no machine credential at all, the human token is the only way to read.
+        assert_eq!(
+            slot(None, Some("est_u_placeholder")).read_token(),
+            Some("est_u_placeholder")
+        );
+    }
+
+    /// #169: a 401 while a human token is held means the step-up expired: drop it (once) so
+    /// the next write re-prompts instead of replaying the dead token forever.
+    #[test]
+    fn unauthorized_drops_expired_human_token_once() {
+        assert!(is_unauthorized(EXPIRED_401));
+        assert!(!is_unauthorized(
+            "HTTP 403 (forbidden): human step-up required"
+        ));
+
+        let mut s = slot(Some("est_e_placeholder"), Some("est_u_placeholder"));
+        assert!(!s.drop_expired_human_token("HTTP 500: boom"));
+        assert!(s.human_token.is_some());
+        assert!(s.drop_expired_human_token(EXPIRED_401));
+        assert!(s.human_token.is_none());
+        assert!(s.info.human_handle.is_none());
+        assert_eq!(s.write_token(false), Some("est_e_placeholder"));
+        assert_eq!(
+            s.write_token(true),
+            None,
+            "human write now needs a fresh step-up"
+        );
+        // Nothing left to drop: a second 401 is a real auth failure, not an expiry.
+        assert!(!s.drop_expired_human_token(EXPIRED_401));
+    }
 }
 
 #[cfg(test)]
