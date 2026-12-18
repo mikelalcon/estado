@@ -288,6 +288,11 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         return;
     }
 
+    // Pane focus & inspector scrolling (#148). Unhandled keys fall through to the actions below.
+    if handle_focus_navigation(app, key.code, cmd_tx) {
+        return;
+    }
+
     match key.code {
         KeyCode::Char('q') => {
             app.should_quit = true;
@@ -458,26 +463,8 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
                 };
             }
         }
-        KeyCode::PageDown => {
-            let bottom_anchored = app.active_view == ActiveView::Rooms
-                || (app.active_view == ActiveView::Board
-                    && app.board_inspector_tab == state::BoardInspectorTab::Chat);
-            if bottom_anchored {
-                app.inspector_scroll = app.inspector_scroll.saturating_sub(5);
-            } else {
-                app.inspector_scroll = app.inspector_scroll.saturating_add(5);
-            }
-        }
-        KeyCode::PageUp => {
-            let bottom_anchored = app.active_view == ActiveView::Rooms
-                || (app.active_view == ActiveView::Board
-                    && app.board_inspector_tab == state::BoardInspectorTab::Chat);
-            if bottom_anchored {
-                app.inspector_scroll = app.inspector_scroll.saturating_add(5);
-            } else {
-                app.inspector_scroll = app.inspector_scroll.saturating_sub(5);
-            }
-        }
+        KeyCode::PageDown => scroll_inspector(app, 5),
+        KeyCode::PageUp => scroll_inspector(app, -5),
         KeyCode::Char('y') if app.active_view == ActiveView::Inbox => {
             // Quick-accept recommended pick on selected open question!
             if let Some(q) = app.selected_question()
@@ -516,6 +503,76 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         }
         _ => {}
     }
+}
+
+/// Views whose right-hand pane (task / question / decision inspector, thread messages) can take
+/// keyboard focus.
+fn has_inspector(view: ActiveView) -> bool {
+    matches!(
+        view,
+        ActiveView::Board | ActiveView::Inbox | ActiveView::Rooms | ActiveView::Decisions
+    )
+}
+
+/// Chat panes stick to the newest message: `inspector_scroll` counts lines up from the bottom.
+fn inspector_bottom_anchored(app: &TuiApp) -> bool {
+    app.active_view == ActiveView::Rooms
+        || (app.active_view == ActiveView::Board
+            && app.board_inspector_tab == state::BoardInspectorTab::Chat)
+}
+
+/// Scroll the focused content pane by `lines` (positive = towards later content / newer
+/// messages). Views clamp `inspector_scroll` to the rendered content.
+fn scroll_inspector(app: &mut TuiApp, lines: i32) {
+    // Top-anchored panes count lines from the top; chat panes count lines up from the bottom.
+    let grow = (lines >= 0) != inspector_bottom_anchored(app);
+    let n = u16::try_from(lines.unsigned_abs()).unwrap_or(u16::MAX);
+    app.inspector_scroll = if grow {
+        app.inspector_scroll.saturating_add(n)
+    } else {
+        app.inspector_scroll.saturating_sub(n)
+    };
+}
+
+/// Arrow / vim focus model (#148): ←/h list ⇄ sidebar, →/l/Enter list → inspector, ←/h/Esc back;
+/// while the inspector is focused j/k/↑/↓ scroll it and g/G jump to its start/end.
+/// Returns `true` when the key was consumed.
+fn handle_focus_navigation(app: &mut TuiApp, code: KeyCode, cmd_tx: &Sender<EngineCmd>) -> bool {
+    match (app.focus, code) {
+        (FocusZone::SidebarProjects, KeyCode::Right | KeyCode::Char('l') | KeyCode::Esc) => {
+            app.focus = FocusZone::MainList;
+        }
+        (FocusZone::MainList, KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter)
+            if has_inspector(app.active_view) =>
+        {
+            app.focus = FocusZone::MainSecondary;
+            request_active_lazy_details(app, cmd_tx);
+        }
+        (FocusZone::MainList, KeyCode::Left | KeyCode::Char('h')) if app.sidebar_open => {
+            app.focus = FocusZone::SidebarProjects;
+        }
+        (FocusZone::MainSecondary, KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc) => {
+            app.focus = FocusZone::MainList;
+        }
+        (FocusZone::MainSecondary, KeyCode::Down | KeyCode::Char('j')) => scroll_inspector(app, 1),
+        (FocusZone::MainSecondary, KeyCode::Up | KeyCode::Char('k')) => scroll_inspector(app, -1),
+        (FocusZone::MainSecondary, KeyCode::Char('g') | KeyCode::Home) => {
+            app.inspector_scroll = if inspector_bottom_anchored(app) {
+                u16::MAX
+            } else {
+                0
+            };
+        }
+        (FocusZone::MainSecondary, KeyCode::Char('G') | KeyCode::End) => {
+            app.inspector_scroll = if inspector_bottom_anchored(app) {
+                0
+            } else {
+                u16::MAX
+            };
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn open_quick_jump(app: &mut TuiApp) {
@@ -1011,8 +1068,18 @@ fn step_list(state: &mut ratatui::widgets::ListState, len: usize, delta: isize) 
 
 pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineCmd>) {
     match mouse.kind {
-        MouseEventKind::ScrollDown => move_selection(app, 1, cmd_tx),
-        MouseEventKind::ScrollUp => move_selection(app, -1, cmd_tx),
+        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+            let down = matches!(mouse.kind, MouseEventKind::ScrollDown);
+            let over_inspector = matches!(
+                app.hit_test(mouse.column, mouse.row),
+                Some(ClickTarget::SelectSecondaryRow(_))
+            );
+            if over_inspector {
+                scroll_inspector(app, if down { 3 } else { -3 });
+            } else {
+                move_selection(app, if down { 1 } else { -1 }, cmd_tx);
+            }
+        }
         MouseEventKind::Down(MouseButton::Left) => {
             let Some(target) = app.hit_test(mouse.column, mouse.row) else {
                 return;
@@ -1034,6 +1101,7 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                 }
                 ClickTarget::SelectView(v) => switch_view(app, v, cmd_tx),
                 ClickTarget::SelectListRow(idx) => {
+                    app.focus = FocusZone::MainList;
                     match app.active_view {
                         ActiveView::Board => app.board_state.select(Some(idx)),
                         ActiveView::Inbox => app.inbox_state.select(Some(idx)),
@@ -1228,6 +1296,102 @@ mod mod_tests {
             }
         }
         assert_eq!(acked.as_deref(), Some("ibx_1"));
+    }
+
+    #[test]
+    fn keyboard_reaches_and_scrolls_the_inspector_pane() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('3')), &tx);
+        assert_eq!(app.active_view, ActiveView::Inbox);
+        assert_eq!(app.focus, FocusZone::MainList);
+
+        // Right / l / Enter move focus into the question inspector.
+        handle_key(&mut app, press(KeyCode::Right), &tx);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        // j/k now scroll the inspector instead of the (single-row) list.
+        handle_key(&mut app, press(KeyCode::Char('j')), &tx);
+        handle_key(&mut app, press(KeyCode::Down), &tx);
+        assert_eq!(app.inspector_scroll, 2);
+        handle_key(&mut app, press(KeyCode::Char('k')), &tx);
+        assert_eq!(app.inspector_scroll, 1);
+        handle_key(&mut app, press(KeyCode::Char('g')), &tx);
+        assert_eq!(app.inspector_scroll, 0);
+        // Esc / Left / h return to the list.
+        handle_key(&mut app, press(KeyCode::Esc), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        handle_key(&mut app, press(KeyCode::Enter), &tx);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        handle_key(&mut app, press(KeyCode::Char('h')), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        handle_key(&mut app, press(KeyCode::Char('l')), &tx);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        // Left from the list goes to the project sidebar, Right comes back.
+        handle_key(&mut app, press(KeyCode::Left), &tx);
+        assert_eq!(app.focus, FocusZone::SidebarProjects);
+        handle_key(&mut app, press(KeyCode::Right), &tx);
+        assert_eq!(app.focus, FocusZone::MainList);
+        // Actions still work while the inspector is focused.
+        handle_key(&mut app, press(KeyCode::Right), &tx);
+        handle_key(&mut app, press(KeyCode::Char('a')), &tx);
+        assert!(matches!(
+            app.overlay,
+            OverlayState::Composer {
+                kind: ComposerKind::AnswerQuestion { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn chat_panes_scroll_up_into_history() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        handle_key(&mut app, press(KeyCode::Char('4')), &tx);
+        assert_eq!(app.active_view, ActiveView::Rooms);
+        handle_key(&mut app, press(KeyCode::Right), &tx);
+        assert_eq!(app.focus, FocusZone::MainSecondary);
+        // Messages are bottom-anchored: k / Up / PgUp reveal older messages.
+        handle_key(&mut app, press(KeyCode::Char('k')), &tx);
+        handle_key(&mut app, press(KeyCode::Up), &tx);
+        assert_eq!(app.inspector_scroll, 2);
+        handle_key(&mut app, press(KeyCode::Char('j')), &tx);
+        assert_eq!(app.inspector_scroll, 1);
+        handle_key(&mut app, press(KeyCode::PageUp), &tx);
+        assert_eq!(app.inspector_scroll, 6);
+        handle_key(&mut app, press(KeyCode::PageDown), &tx);
+        assert_eq!(app.inspector_scroll, 1);
+        handle_key(&mut app, press(KeyCode::Char('G')), &tx);
+        assert_eq!(app.inspector_scroll, 0, "G jumps to the newest message");
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_the_pane_under_the_pointer() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::views::test_support::app();
+        app.active_view = ActiveView::Inbox;
+        app.register_click(Rect::new(80, 5, 40, 20), ClickTarget::SelectSecondaryRow(0));
+        let wheel = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown, 90), &tx);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown, 90), &tx);
+        assert_eq!(
+            app.inspector_scroll, 6,
+            "wheel over the inspector scrolls it"
+        );
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp, 90), &tx);
+        assert_eq!(app.inspector_scroll, 3);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown, 10), &tx);
+        assert_eq!(
+            app.inspector_scroll, 3,
+            "wheel over the list leaves the inspector alone"
+        );
     }
 
     #[test]

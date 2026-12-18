@@ -329,15 +329,11 @@ pub fn spawn_engine(opts: GlobalOpts, refresh_secs: u64) -> CliResult<TuiEngineH
                             task_id: task_id.clone(),
                             capsule,
                         });
-                        if let Ok((tid, msgs)) =
-                            fetch_entity_chat(client, tok, pid, EntityKind::Task, &task_id)
-                        {
-                            let _ = event_tx.send(EngineEvent::EntityChatLoaded {
-                                entity_key: format!("task:{task_id}"),
-                                thread_id: tid,
-                                messages: msgs,
-                            });
-                        }
+                        send_entity_chat(
+                            &event_tx,
+                            format!("task:{task_id}"),
+                            fetch_entity_chat(client, tok, pid, EntityKind::Task, &task_id),
+                        );
                     }
                 }
                 Ok(InternalMsg::Cmd(EngineCmd::LoadEntityChat {
@@ -348,15 +344,11 @@ pub fn spawn_engine(opts: GlobalOpts, refresh_secs: u64) -> CliResult<TuiEngineH
                         && let Some(tok) = slots[active_server_idx].read_token()
                     {
                         let client = &slots[active_server_idx].resolved.client;
-                        if let Ok((tid, msgs)) =
-                            fetch_entity_chat(client, tok, pid, entity_kind, &entity_id)
-                        {
-                            let _ = event_tx.send(EngineEvent::EntityChatLoaded {
-                                entity_key: format!("{}:{entity_id}", entity_kind.as_str()),
-                                thread_id: tid,
-                                messages: msgs,
-                            });
-                        }
+                        send_entity_chat(
+                            &event_tx,
+                            format!("{}:{entity_id}", entity_kind.as_str()),
+                            fetch_entity_chat(client, tok, pid, entity_kind, &entity_id),
+                        );
                     }
                 }
                 Ok(InternalMsg::Cmd(EngineCmd::LoadThread { thread_id })) => {
@@ -435,19 +427,18 @@ pub fn spawn_engine(opts: GlobalOpts, refresh_secs: u64) -> CliResult<TuiEngineH
                                 ref entity_id,
                                 ..
                             } = action
-                                && let Ok((tid, msgs)) = fetch_entity_chat(
-                                    &slot.resolved.client,
-                                    tok,
-                                    pid,
-                                    entity_kind,
-                                    entity_id,
-                                )
                             {
-                                let _ = event_tx.send(EngineEvent::EntityChatLoaded {
-                                    entity_key: format!("{}:{entity_id}", entity_kind.as_str()),
-                                    thread_id: tid,
-                                    messages: msgs,
-                                });
+                                send_entity_chat(
+                                    &event_tx,
+                                    format!("{}:{entity_id}", entity_kind.as_str()),
+                                    fetch_entity_chat(
+                                        &slot.resolved.client,
+                                        tok,
+                                        pid,
+                                        entity_kind,
+                                        entity_id,
+                                    ),
+                                );
                             }
                         }
                         Err(err) => {
@@ -917,6 +908,22 @@ fn fetch_thread_messages(
     Ok((messages, subs))
 }
 
+/// Most recent existing discussion thread for an entity (task / question / decision).
+fn find_entity_thread_id(threads: &[Thread], kind: EntityKind, entity_id: &str) -> Option<String> {
+    threads
+        .iter()
+        .filter(|t| t.entity_kind == Some(kind) && t.entity_id.as_deref() == Some(entity_id))
+        .max_by_key(|t| t.last_message_at_ms.unwrap_or(t.created_at_ms))
+        .map(|t| t.id.0.clone())
+}
+
+/// Read-only discussion load: find the entity's existing thread and list its messages.
+///
+/// Must NOT call `POST .../entities/{kind}/{id}/thread` (ensure_entity_thread): that needs
+/// `WriteWorkItems`, which the TUI's default read credential (`est_e_` spawner) lacks, so the
+/// load failed and the discussion sat on "Loading…" forever (#148). The thread is created on
+/// first post by `TuiAction::PostEntityMessage` (write path with human step-up).
+/// Returns an empty thread id when no discussion exists yet.
 fn fetch_entity_chat(
     client: &V2Client,
     token: &str,
@@ -925,21 +932,48 @@ fn fetch_entity_chat(
     entity_id: &str,
 ) -> CliResult<(String, Vec<Message>)> {
     let (_, tv) = client.request_json(
-        "POST",
-        &format!(
-            "/v1/projects/{pid}/entities/{}/{entity_id}/thread",
-            kind.as_str()
-        ),
+        "GET",
+        &format!("/v1/projects/{pid}/threads"),
         Some(token),
         None,
         None,
     )?;
-    let tid = tv["id"]
-        .as_str()
-        .ok_or_else(|| CliError::msg("entity thread missing id"))?
-        .to_string();
+    let threads: Vec<Thread> =
+        serde_json::from_value(tv).map_err(|e| CliError::msg(format!("parse threads: {e}")))?;
+    let Some(tid) = find_entity_thread_id(&threads, kind, entity_id) else {
+        return Ok((String::new(), Vec::new()));
+    };
     let (msgs, _) = fetch_thread_messages(client, token, pid, &tid)?;
     Ok((tid, msgs))
+}
+
+/// Deliver a discussion load result. Failures still resolve the panel (empty) and raise an
+/// error banner instead of leaving it on "Loading…".
+fn send_entity_chat(
+    event_tx: &Sender<EngineEvent>,
+    entity_key: String,
+    result: CliResult<(String, Vec<Message>)>,
+) {
+    match result {
+        Ok((thread_id, messages)) => {
+            let _ = event_tx.send(EngineEvent::EntityChatLoaded {
+                entity_key,
+                thread_id,
+                messages,
+            });
+        }
+        Err(err) => {
+            let _ = event_tx.send(EngineEvent::EntityChatLoaded {
+                entity_key,
+                thread_id: String::new(),
+                messages: Vec::new(),
+            });
+            let _ = event_tx.send(EngineEvent::Error(format!(
+                "Couldn't load discussion: {}",
+                err.message
+            )));
+        }
+    }
 }
 
 fn fetch_search(
@@ -962,4 +996,56 @@ fn fetch_search(
         None,
     )?;
     Ok(serde_json::from_value(val).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_entity_thread_id;
+    use estado_core::domain::{EntityKind, Thread, ThreadScopeKind, ThreadStatus};
+    use estado_core::ids::{ProjectId, ThreadId};
+
+    fn thread(id: &str, kind: Option<EntityKind>, entity: Option<&str>, last: i64) -> Thread {
+        Thread {
+            id: ThreadId(id.into()),
+            project_id: ProjectId("prj_1".into()),
+            scope_kind: if kind.is_some() {
+                ThreadScopeKind::Entity
+            } else {
+                ThreadScopeKind::Room
+            },
+            room_id: None,
+            entity_kind: kind,
+            entity_id: entity.map(String::from),
+            title: String::new(),
+            root_message_id: None,
+            promoted_entity_kind: None,
+            promoted_entity_id: None,
+            status: ThreadStatus::Open,
+            next_msg_seq: 1,
+            created_by: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            last_message_at_ms: Some(last),
+        }
+    }
+
+    #[test]
+    fn finds_existing_entity_thread_without_creating_one() {
+        let threads = vec![
+            thread("thr_room", None, None, 50),
+            thread("thr_task", Some(EntityKind::Task), Some("qst_74"), 60),
+            thread("thr_q_old", Some(EntityKind::Question), Some("qst_74"), 10),
+            thread("thr_q_new", Some(EntityKind::Question), Some("qst_74"), 40),
+        ];
+        assert_eq!(
+            find_entity_thread_id(&threads, EntityKind::Question, "qst_74").as_deref(),
+            Some("thr_q_new"),
+            "matches kind + id, most recent wins"
+        );
+        assert_eq!(
+            find_entity_thread_id(&threads, EntityKind::Decision, "dec_1"),
+            None,
+            "no thread yet: nothing to load (and nothing is created)"
+        );
+    }
 }

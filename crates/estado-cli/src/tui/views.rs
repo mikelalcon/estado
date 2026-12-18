@@ -336,46 +336,58 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
         return vec![
             ("j/k", "project"),
             ("Enter", "switch"),
-            ("]", "back to view"),
+            ("→/Esc", "back to view"),
             ("S", "server"),
             ("b", "hide sidebar"),
             ("?", "help"),
             ("q", "quit"),
         ];
     }
-    let mut hints: Vec<(&'static str, &'static str)> = match app.active_view {
+    let inspector = matches!(
+        app.active_view,
+        ActiveView::Board | ActiveView::Inbox | ActiveView::Rooms | ActiveView::Decisions
+    );
+    let detail_focused = inspector && app.focus == FocusZone::MainSecondary;
+    let mut hints: Vec<(&'static str, &'static str)> = if detail_focused {
+        vec![
+            ("←/Esc", "back to list"),
+            ("j/k", "scroll"),
+            ("g/G", "start/end"),
+        ]
+    } else if app.active_view == ActiveView::Overview {
+        Vec::new()
+    } else {
+        let mut nav = vec![("j/k", "select")];
+        if inspector {
+            nav.push(("→/Enter", "details"));
+        }
+        nav
+    };
+    hints.extend(match app.active_view {
         ActiveView::Overview => vec![("j/k", "scroll"), ("P", "pause"), ("r", "refresh")],
         ActiveView::Board => vec![
-            ("j/k", "select"),
-            ("Tab", "inspector"),
+            ("Tab", "inspector tab"),
             ("s", "start"),
             ("d", "done"),
             ("x", "stall"),
             ("c", "chat"),
             ("n", "new"),
             ("a", "all/open"),
-            ("PgUp/Dn", "scroll"),
         ],
         ActiveView::Inbox => vec![
-            ("j/k", "select"),
-            ("Tab", "tier"),
-            ("y", "accept/ack"),
+            ("Tab", "category"),
             ("a", "answer"),
+            ("y", "accept/ack"),
             ("c", "reply/discuss"),
         ],
-        ActiveView::Rooms => vec![
-            ("j/k", "thread"),
-            ("Tab", "next room"),
-            ("c", "reply"),
-            ("PgUp/Dn", "scroll"),
-        ],
-        ActiveView::Decisions => vec![("j/k", "select"), ("c", "discuss"), ("a", "all/active")],
-        ActiveView::Timeline => vec![("j/k", "select"), ("r", "refresh")],
-        ActiveView::Party => vec![("j/k", "select"), ("L", "human login"), ("P", "pause")],
-    };
+        ActiveView::Rooms => vec![("Tab", "next room"), ("c", "reply")],
+        ActiveView::Decisions => vec![("c", "discuss"), ("a", "all/active")],
+        ActiveView::Timeline => vec![("r", "refresh")],
+        ActiveView::Party => vec![("L", "human login"), ("P", "pause")],
+    });
     hints.extend([
         ("1-7", "views"),
-        ("[", "projects"),
+        ("←", "projects"),
         ("Ctrl+K", "jump"),
         ("?", "help"),
         ("q", "quit"),
@@ -659,9 +671,15 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let left_inner_w = left_area.width.saturating_sub(2) as usize;
     let mut progress = overview_progress_lines(snap, left_inner_w);
     let pace = overview_pace_lines(snap, app.now_ms());
-    let scroll = app.inspector_scroll;
+    let content = Rect::new(
+        left_area.x + 1,
+        left_area.y + 1,
+        left_area.width.saturating_sub(2),
+        left_area.height.saturating_sub(2),
+    );
 
     if let Some(right) = right_area {
+        let scroll = clamp_top_scroll(app, &progress, content);
         frame.render_widget(
             Paragraph::new(progress)
                 .block(panel_block(" Milestones & Epics ".into(), true))
@@ -678,6 +696,7 @@ fn render_overview(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         let mut all = pace;
         all.push(Line::from(""));
         all.append(&mut progress);
+        let scroll = clamp_top_scroll(app, &all, content);
         frame.render_widget(
             Paragraph::new(all)
                 .block(panel_block(" Overview ".into(), true))
@@ -1287,7 +1306,7 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         None => (" Inspector ".to_string(), None),
     };
     let block = panel_block(title, focused).title_bottom(Line::from(Span::styled(
-        " Tab switch · c chat · PgUp/Dn scroll ",
+        " → focus · Tab switch · c chat ",
         dim(),
     )));
     let inner = block.inner(area);
@@ -1346,10 +1365,11 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     match app.board_inspector_tab {
         BoardInspectorTab::Details => {
             let lines = task_detail_lines(snap, task, now_ms);
+            let scroll = clamp_top_scroll(app, &lines, content);
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
-                    .scroll((app.inspector_scroll, 0)),
+                    .scroll((scroll, 0)),
                 content,
             );
         }
@@ -1368,10 +1388,11 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             } else {
                 vec![Line::from(Span::styled("  Loading capsule…", dim()))]
             };
+            let scroll = clamp_top_scroll(app, &lines, content);
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
-                    .scroll((app.inspector_scroll, 0)),
+                    .scroll((scroll, 0)),
                 content,
             );
         }
@@ -1389,7 +1410,7 @@ fn render_board_inspector(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             } else {
                 vec![Line::from(Span::styled("  Loading chat…", dim()))]
             };
-            let scroll = bottom_anchored_scroll(lines.len(), content.height, app.inspector_scroll);
+            let scroll = clamp_bottom_scroll(app, lines.len(), content.height);
             frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content);
         }
     }
@@ -1805,7 +1826,7 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         app.focus == FocusZone::MainSecondary,
     )
     .title_bottom(Line::from(Span::styled(
-        " y accept pick · a answer · c discuss ",
+        " → focus · y accept pick · a answer · c discuss ",
         dim(),
     )));
     let inner = block.inner(right);
@@ -1818,10 +1839,11 @@ fn render_inbox_blocking(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         Some(q) => question_detail_lines(app, snap, q, inner.width as usize),
         None => vec![Line::from(Span::styled("  Select a question.", dim()))],
     };
+    let scroll = clamp_top_scroll(app, &lines, inner);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((app.inspector_scroll, 0)),
+            .scroll((scroll, 0)),
         inner,
     );
 }
@@ -2117,12 +2139,14 @@ fn render_inbox_items(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         )));
     let inner = block.inner(right);
     frame.render_widget(block, right);
+    app.register_click(inner, ClickTarget::SelectSecondaryRow(0));
+    let lines =
+        detail.unwrap_or_else(|| vec![Line::from(Span::styled("  Select an item.", dim()))]);
+    let scroll = clamp_top_scroll(app, &lines, inner);
     frame.render_widget(
-        Paragraph::new(
-            detail.unwrap_or_else(|| vec![Line::from(Span::styled("  Select an item.", dim()))]),
-        )
-        .wrap(Wrap { trim: false })
-        .scroll((app.inspector_scroll, 0)),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
         inner,
     );
 }
@@ -2486,7 +2510,7 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         },
     );
     let block = panel_block(title, app.focus == FocusZone::MainSecondary).title_bottom(Line::from(
-        Span::styled(" c reply · PgUp/Dn scroll ", dim()),
+        Span::styled(" → focus · k older · c reply ", dim()),
     ));
     let inner = block.inner(messages_area);
     frame.render_widget(block, messages_area);
@@ -2551,7 +2575,7 @@ fn render_rooms(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             content.width as usize,
         )
     };
-    let scroll = bottom_anchored_scroll(lines.len(), content.height, app.inspector_scroll);
+    let scroll = clamp_bottom_scroll(app, lines.len(), content.height);
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content);
 }
 
@@ -2633,7 +2657,7 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         app.focus == FocusZone::MainSecondary,
     )
     .title_bottom(Line::from(Span::styled(
-        " c discuss · PgUp/Dn scroll ",
+        " → focus · j/k scroll · c discuss ",
         dim(),
     )));
     let inner = block.inner(right);
@@ -2646,10 +2670,11 @@ fn render_decisions(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         Some(d) => decision_detail_lines(app, snap, d, inner.width as usize),
         None => vec![Line::from(Span::styled("  Select a decision.", dim()))],
     };
+    let scroll = clamp_top_scroll(app, &lines, inner);
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((app.inspector_scroll, 0)),
+            .scroll((scroll, 0)),
         inner,
     );
 }
@@ -3401,6 +3426,39 @@ fn highlight_mentions(text: &str) -> Vec<Span<'static>> {
         spans.push(Span::raw(buf));
     }
     spans
+}
+
+/// Estimated rendered rows of `lines` word-wrapped at `width`, plus one row of slack so the
+/// end of the content is always reachable.
+fn wrapped_rows(lines: &[Line<'_>], width: u16) -> usize {
+    let w = usize::from(width.max(1));
+    let rows: usize = lines
+        .iter()
+        .map(|l| {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            wrap_text(&text, w).len().max(1)
+        })
+        .sum();
+    rows + 1
+}
+
+/// Clamp the top-anchored inspector scroll to the content in `area` (#148: `G`, wheel and
+/// repeated `j` must never scroll the text away into blank space).
+fn clamp_top_scroll(app: &mut TuiApp, lines: &[Line<'_>], area: Rect) -> u16 {
+    let max = wrapped_rows(lines, area.width).saturating_sub(usize::from(area.height));
+    let max = u16::try_from(max).unwrap_or(u16::MAX);
+    app.inspector_scroll = app.inspector_scroll.min(max);
+    app.inspector_scroll
+}
+
+/// Clamp a bottom-anchored chat pane (`inspector_scroll` = lines up from the newest message)
+/// and return the paragraph's top offset.
+fn clamp_bottom_scroll(app: &mut TuiApp, total_lines: usize, height: u16) -> u16 {
+    let max_up = total_lines.saturating_sub(usize::from(height));
+    app.inspector_scroll = app
+        .inspector_scroll
+        .min(u16::try_from(max_up).unwrap_or(u16::MAX));
+    bottom_anchored_scroll(total_lines, height, app.inspector_scroll)
 }
 
 fn bottom_anchored_scroll(total_lines: usize, height: u16, up: u16) -> u16 {
@@ -4511,6 +4569,42 @@ mod tests {
         app.clamp_all_selections();
         let s = screen(&draw(&mut app, 150, 40));
         assert!(s.contains("patrol"));
+    }
+
+    #[test]
+    fn inspector_scroll_is_clamped_and_hints_follow_focus() {
+        use super::super::state::FocusZone;
+        let mut app = app();
+        app.active_view = ActiveView::Inbox;
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(s.contains("→/Enter details"), "list-focused hint:\n{s}");
+
+        app.focus = FocusZone::MainSecondary;
+        app.inspector_scroll = u16::MAX; // e.g. `G` or a long wheel spin
+        let s = screen(&draw(&mut app, 150, 24));
+        assert!(
+            app.inspector_scroll < 100,
+            "clamped to content, got {}",
+            app.inspector_scroll
+        );
+        assert!(
+            s.contains("DISCUSSION"),
+            "end of the question stays visible:\n{s}"
+        );
+        assert!(
+            s.contains("←/Esc back to list"),
+            "detail-focused hint:\n{s}"
+        );
+
+        // Chat panes: scrolling up past the oldest message is clamped too.
+        app.active_view = ActiveView::Rooms;
+        app.inspector_scroll = u16::MAX;
+        let s = screen(&draw(&mut app, 150, 40));
+        assert!(app.inspector_scroll < 100);
+        assert!(
+            s.contains("When agents reconnect"),
+            "oldest message visible:\n{s}"
+        );
     }
 
     #[test]
