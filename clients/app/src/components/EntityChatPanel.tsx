@@ -51,6 +51,7 @@ export function EntityChatPanel({
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState("");
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -142,15 +143,22 @@ export function EntityChatPanel({
     ]).slice(0, 6);
   }, [mentionQuery, agents, currentPrincipal]);
 
+  const activeMentionIndex =
+    mentionCandidates.length > 0
+      ? Math.min(mentionIndex, mentionCandidates.length - 1)
+      : 0;
+
   const handleDraftChange = (val: string) => {
     setDraft(val);
     const match = val.match(/(?:^|\s)@([a-zA-Z0-9_/-]*)$/);
     setMentionQuery(match ? match[1] : null);
+    setMentionIndex(0);
   };
 
   const insertMention = (token: string) => {
     setDraft((prev) => prev.replace(/(^|\s)@[a-zA-Z0-9_/-]*$/, `$1${token} `));
     setMentionQuery(null);
+    setMentionIndex(0);
   };
 
   const handleSend = async (e: React.FormEvent) => {
@@ -269,22 +277,35 @@ export function EntityChatPanel({
       <div className="relative border-t border-zinc-800/80 p-2.5">
         {mentionQuery !== null && mentionCandidates.length > 0 && (
           <div className="absolute bottom-14 left-2.5 z-30 w-64 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-800/80 px-2.5 py-1 text-[10px] uppercase tracking-wider text-zinc-500">
+              <span>Mention</span>
+              <span className="font-mono normal-case text-zinc-600">Tab</span>
+            </div>
             <div className="divide-y divide-zinc-900">
-              {mentionCandidates.map((cand) => (
-                <button
-                  key={cand.token}
-                  type="button"
-                  onClick={() => insertMention(cand.token)}
-                  className="flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs hover:bg-zinc-900"
-                >
-                  <span className="font-mono text-emerald-300">
-                    {cand.token}
-                  </span>
-                  <span className="truncate pl-2 text-[10px] text-zinc-500">
-                    {cand.label}
-                  </span>
-                </button>
-              ))}
+              {mentionCandidates.map((cand, idx) => {
+                const isActive = idx === activeMentionIndex;
+                return (
+                  <button
+                    key={cand.token}
+                    type="button"
+                    onMouseEnter={() => setMentionIndex(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      insertMention(cand.token);
+                    }}
+                    className={`flex w-full items-center justify-between px-2.5 py-1.5 text-left text-xs transition ${
+                      isActive ? "bg-zinc-800/90" : "hover:bg-zinc-900"
+                    }`}
+                  >
+                    <span className="font-mono text-emerald-300">
+                      {cand.token}
+                    </span>
+                    <span className="truncate pl-2 text-[10px] text-zinc-500">
+                      {cand.label}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
@@ -294,6 +315,35 @@ export function EntityChatPanel({
             value={draft}
             onChange={(e) => handleDraftChange(e.target.value)}
             onKeyDown={(e) => {
+              const menuOpen =
+                mentionQuery !== null && mentionCandidates.length > 0;
+              if (menuOpen) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setMentionIndex(
+                    (i) =>
+                      (i - 1 + mentionCandidates.length) %
+                      mentionCandidates.length,
+                  );
+                  return;
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault();
+                  insertMention(mentionCandidates[activeMentionIndex].token);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setMentionQuery(null);
+                  setMentionIndex(0);
+                  return;
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void handleSend(e);
