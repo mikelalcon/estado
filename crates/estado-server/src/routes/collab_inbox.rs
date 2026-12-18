@@ -811,8 +811,17 @@ async fn post_message(
                 }
 
                 let is_mentioned = mention_seen.contains(&rid);
+                // Calm Inbox invariant: Tier 1 Blocking for humans is strictly reserved for actual
+                // blockers (blocking Q#, approval gates, agent awaiting_approval). Regular chat
+                // @mentions of humans route to Ready & FYI; direct @mentions of agents remain
+                // Blocking so agents prioritize direct human/peer pings.
                 let (tier, event_kind) = if is_mentioned {
-                    (InboxTier::Blocking, "message.mention")
+                    let t = if kind == PrincipalKind::Human {
+                        InboxTier::ReadyFyi
+                    } else {
+                        InboxTier::Blocking
+                    };
+                    (t, "message.mention")
                 } else {
                     (InboxTier::ReadyFyi, "thread.reply")
                 };

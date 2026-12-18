@@ -594,11 +594,16 @@ export function InboxView({
   const renderQuietRow = (item: InboxItem) => {
     const busy = busyId === item.id;
     const code = payloadStr(item, "code");
-    const title =
-      payloadStr(item, "title") ??
-      payloadStr(item, "summary") ??
-      payloadStr(item, "thread_title") ??
-      item.kind;
+    const author = payloadStr(item, "author_handle");
+    const isMention = item.kind === "message.mention";
+    const title = isMention
+      ? author
+        ? `@${author} mentioned you`
+        : "Mentioned you"
+      : payloadStr(item, "title") ??
+        payloadStr(item, "summary") ??
+        payloadStr(item, "thread_title") ??
+        item.kind;
     const detail =
       payloadStr(item, "detail") ??
       payloadStr(item, "body") ??
@@ -619,9 +624,15 @@ export function InboxView({
             <span className="truncate text-xs font-medium text-zinc-200">
               {title}
             </span>
-            <span className="rounded border border-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
-              {item.kind}
-            </span>
+            {isMention ? (
+              <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                @you
+              </span>
+            ) : (
+              <span className="rounded border border-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
+                {item.kind}
+              </span>
+            )}
             {renderServerBadge(item)}
           </div>
           {detail && (
@@ -632,6 +643,15 @@ export function InboxView({
           <span className="text-[11px] text-zinc-500 tabular-nums">
             {formatRelativeTime(item.created_at_ms)}
           </span>
+          {item.thread_id && onOpenThread && (
+            <button
+              type="button"
+              onClick={() => onOpenThread(item.thread_id!)}
+              className="rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
+            >
+              Open
+            </button>
+          )}
           <button
             type="button"
             disabled={busy}

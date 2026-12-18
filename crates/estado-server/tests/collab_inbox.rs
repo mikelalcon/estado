@@ -342,11 +342,12 @@ async fn zero_agent_room_firehose_and_thread_subscription_lifecycle() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(owl_inbox["counts"]["total"], 0);
 
-    // Human @alex received the @all mention as blocking!
+    // Human @alex received the @all mention calmly in Ready & FYI (NOT Tier 1 Blocking!).
     let (st, alex_inbox) = send_json(&app, Method::GET, "/v1/inbox", &fx.member_tok, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(alex_inbox["counts"]["blocking"], 1);
-    assert_eq!(alex_inbox["blocking"][0]["kind"], "message.mention");
+    assert_eq!(alex_inbox["counts"]["blocking"], 0);
+    assert_eq!(alex_inbox["counts"]["ready_fyi"], 1);
+    assert_eq!(alex_inbox["ready_fyi"][0]["kind"], "message.mention");
 
     // 3. Post message mentioning @agy-owl via shorthand -> resolves to @maya/agy-owl, auto-subscribes & delivers!
     let (st, msg2) = send_json(
