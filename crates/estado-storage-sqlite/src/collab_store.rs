@@ -20,9 +20,10 @@ use estado_core::ids::{
     ThreadId,
 };
 use estado_core::storage::{
-    AskQuestionInput, CapsuleStore, CheckpointInput, CollabStore, CreateDecisionInput,
-    CreateEpicInput, CreateRoomInput, CreateTaskInput, EventStore, EventStream, PostMessageInput,
-    PromoteMessageResult, RecordApprovalInput, UpsertCapsuleInput, WorkStore,
+    ArtifactStore, AskQuestionInput, CapsuleStore, CheckpointInput, CollabStore,
+    CreateArtifactInput, CreateDecisionInput, CreateEpicInput, CreateRoomInput, CreateTaskInput,
+    EventStore, EventStream, PostMessageInput, PromoteMessageResult, RecordApprovalInput,
+    UpsertCapsuleInput, WorkStore,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
@@ -87,6 +88,15 @@ fn resolve_entity_thread_title(
             .ok()
             .map(|(num, title)| format_pair(format!("MS{num}"), title))
             .unwrap_or_else(|| format!("Milestone {entity_id}")),
+        EntityKind::Artifact => conn
+            .query_row(
+                "SELECT num, title FROM artifacts WHERE id = ?1",
+                [entity_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(num, title)| format_pair(format!("A{num}"), title))
+            .unwrap_or_else(|| format!("Artifact {entity_id}")),
     }
 }
 
@@ -1455,6 +1465,28 @@ impl CollabStore for SqliteStorage {
                 return Err(StorageError::Validation(
                     "promoting a message directly to Milestone is not supported".into(),
                 ));
+            }
+            EntityKind::Artifact => {
+                self.create_artifact(
+                    actor,
+                    CreateArtifactInput {
+                        project_id: msg.project_id.clone(),
+                        kind: estado_core::domain::ArtifactKind::Report,
+                        status: estado_core::domain::ArtifactStatus::Draft,
+                        title,
+                        summary: String::new(),
+                        content_md: msg.body.clone(),
+                        mime_type: "text/markdown".into(),
+                        repo_path: None,
+                        external_url: None,
+                        entity_kind: None,
+                        entity_id: None,
+                        commit_sha: None,
+                        supersedes_artifact_id: None,
+                    },
+                )?
+                .id
+                .0
             }
         };
 

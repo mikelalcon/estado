@@ -1104,6 +1104,74 @@ fn v1_parity_cli_verbs_work_end_to_end_over_http() {
         )
         .unwrap();
     assert_eq!(proj_val["description"], "Updated v2 project description");
+
+    // First-class Artifacts (`estado artifact add|list|show|update|delete`, #154):
+    let report_path = repo.path().join("plan.md");
+    std::fs::write(
+        &report_path,
+        "# Phase 1 Plan\n\nShip A# artifacts cleanly.\n",
+    )
+    .unwrap();
+    run(&[
+        "artifact",
+        "add",
+        "Artifacts Phase 1 Plan",
+        "--kind",
+        "plan",
+        "--status",
+        "draft",
+        "--file",
+        report_path.to_str().unwrap(),
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains(
+        "A1 [plan · draft] Artifacts Phase 1 Plan",
+    ));
+
+    run(&["artifact", "list", "--kind", "plan"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("A1"))
+        .stdout(predicate::str::contains("Artifacts Phase 1 Plan"));
+
+    run(&[
+        "artifact",
+        "update",
+        "A1",
+        "--status",
+        "in_review",
+        "--body",
+        "# Phase 1 Plan v2\n\nReady for sign-off.",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("A1 UPDATED [v2 · in_review]"));
+
+    run(&["artifact", "show", "a1", "--revisions"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "ARTIFACT A1 [PLAN · IN_REVIEW · v2]",
+        ))
+        .stdout(predicate::str::contains("REVISIONS:"))
+        .stdout(predicate::str::contains("Ready for sign-off."));
+
+    run(&["artifact", "show", "A1", "--raw"])
+        .assert()
+        .success()
+        .stdout("# Phase 1 Plan v2\n\nReady for sign-off.\n");
+
+    // Non-interactive `artifact approve` must require a TTY (human step-up guard).
+    run(&["artifact", "approve", "A1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("interactive terminal (TTY)"));
+
+    run(&["artifact", "delete", "A1"])
+        .assert()
+        .success()
+        .stdout("A1 DELETED\n");
 }
 
 fn walk_json_files(root: &Path) -> Vec<std::path::PathBuf> {

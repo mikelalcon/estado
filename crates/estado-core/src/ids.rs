@@ -59,6 +59,7 @@ ulid_id!(TaskId, "tsk");
 ulid_id!(CapsuleId, "cap");
 ulid_id!(QuestionId, "qst");
 ulid_id!(DecisionId, "dec");
+ulid_id!(ArtifactId, "art");
 ulid_id!(ApprovalId, "apr");
 ulid_id!(RoomId, "rm");
 ulid_id!(ThreadId, "thr");
@@ -220,6 +221,30 @@ impl FromStr for DecisionCode {
     }
 }
 
+/// Artifact code (`A1`, `A2`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ArtifactCode(pub u32);
+
+impl fmt::Display for ArtifactCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "A{}", self.0)
+    }
+}
+
+impl FromStr for ArtifactCode {
+    type Err = ParseIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let rest = s
+            .strip_prefix('A')
+            .or_else(|| s.strip_prefix('a'))
+            .ok_or_else(|| ParseIdError(s.to_string()))?;
+        Ok(Self(
+            parse_pos_u32(rest).ok_or_else(|| ParseIdError(s.to_string()))?,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +271,10 @@ mod tests {
         assert_eq!("q58".parse::<QuestionCode>().unwrap(), QuestionCode(58));
         assert_eq!("D4".parse::<DecisionCode>().unwrap(), DecisionCode(4));
         assert_eq!("d4".parse::<DecisionCode>().unwrap(), DecisionCode(4));
+        assert_eq!("A12".parse::<ArtifactCode>().unwrap(), ArtifactCode(12));
+        assert_eq!("a12".parse::<ArtifactCode>().unwrap(), ArtifactCode(12));
+        assert_eq!(ArtifactCode(12).to_string(), "A12");
+        assert!("A0".parse::<ArtifactCode>().is_err());
         assert!("MS0".parse::<MilestoneCode>().is_err());
         assert!("E0".parse::<EpicCode>().is_err());
     }

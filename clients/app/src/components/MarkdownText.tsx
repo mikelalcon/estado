@@ -19,6 +19,10 @@ export const QuestionLinkContext = createContext<
   ((questionNum: number) => void) | null
 >(null);
 
+export const ArtifactLinkContext = createContext<
+  ((artifactNum: number) => void) | null
+>(null);
+
 export interface MarkdownTextProps {
   text: string;
   className?: string;
@@ -115,6 +119,7 @@ function renderInlineNodes(
   nodes: InlineNode[],
   keyPrefix: string,
   onOpenQuestion: ((questionNum: number) => void) | null,
+  onOpenArtifact: ((artifactNum: number) => void) | null,
 ) {
   return nodes.map((node, idx) => {
     const key = `${keyPrefix}-${idx}`;
@@ -135,19 +140,19 @@ function renderInlineNodes(
       case "bold":
         return (
           <strong key={key} className="font-semibold">
-            {renderInlineNodes(node.children, key, onOpenQuestion)}
+            {renderInlineNodes(node.children, key, onOpenQuestion, onOpenArtifact)}
           </strong>
         );
       case "italic":
         return (
           <em key={key} className="italic">
-            {renderInlineNodes(node.children, key, onOpenQuestion)}
+            {renderInlineNodes(node.children, key, onOpenQuestion, onOpenArtifact)}
           </em>
         );
       case "strike":
         return (
           <del key={key} className="line-through opacity-75">
-            {renderInlineNodes(node.children, key, onOpenQuestion)}
+            {renderInlineNodes(node.children, key, onOpenQuestion, onOpenArtifact)}
           </del>
         );
       case "link": {
@@ -155,7 +160,7 @@ function renderInlineNodes(
         if (!safeHref) {
           return (
             <Fragment key={key}>
-              {renderInlineNodes(node.children, key, onOpenQuestion)}
+              {renderInlineNodes(node.children, key, onOpenQuestion, onOpenArtifact)}
             </Fragment>
           );
         }
@@ -167,7 +172,7 @@ function renderInlineNodes(
             rel="noopener noreferrer"
             className="break-all text-indigo-300 underline decoration-indigo-400/60 underline-offset-2 transition hover:text-indigo-200 hover:decoration-indigo-300"
           >
-            {renderInlineNodes(node.children, key, onOpenQuestion)}
+            {renderInlineNodes(node.children, key, onOpenQuestion, onOpenArtifact)}
           </a>
         );
       }
@@ -205,6 +210,31 @@ function renderInlineNodes(
             {node.raw}
           </span>
         );
+      case "artifact_ref":
+        if (onOpenArtifact) {
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenArtifact(node.num);
+              }}
+              title={`Open ${node.raw}`}
+              className="mx-0.5 inline-flex items-center rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[11px] font-medium text-emerald-300 underline decoration-emerald-400/50 underline-offset-2 transition hover:border-emerald-400 hover:bg-emerald-500/25 hover:text-emerald-200"
+            >
+              {node.raw}
+            </button>
+          );
+        }
+        return (
+          <span
+            key={key}
+            className="mx-0.5 inline-flex items-center rounded border border-emerald-500/30 bg-emerald-500/10 px-1 font-mono text-[11px] font-medium text-emerald-300"
+          >
+            {node.raw}
+          </span>
+        );
     }
   });
 }
@@ -213,12 +243,18 @@ function renderBlockNodes(
   blocks: BlockNode[],
   keyPrefix: string,
   onOpenQuestion: ((questionNum: number) => void) | null,
+  onOpenArtifact: ((artifactNum: number) => void) | null,
 ) {
   return blocks.map((block, idx) => {
     const key = `${keyPrefix}-b${idx}`;
     switch (block.type) {
       case "heading": {
-        const content = renderInlineNodes(block.children, key, onOpenQuestion);
+        const content = renderInlineNodes(
+          block.children,
+          key,
+          onOpenQuestion,
+          onOpenArtifact,
+        );
         if (block.level === 1) {
           return (
             <h1
@@ -253,7 +289,7 @@ function renderBlockNodes(
             key={key}
             className="space-y-1 border-l-2 border-zinc-600/80 pl-2.5 text-zinc-300/90"
           >
-            {renderBlockNodes(block.children, key, onOpenQuestion)}
+            {renderBlockNodes(block.children, key, onOpenQuestion, onOpenArtifact)}
           </blockquote>
         );
       case "list":
@@ -266,7 +302,12 @@ function renderBlockNodes(
             >
               {block.items.map((item, itemIdx) => (
                 <li key={`${key}-li${itemIdx}`} className="break-words pl-0.5">
-                  {renderInlineNodes(item, `${key}-li${itemIdx}`, onOpenQuestion)}
+                  {renderInlineNodes(
+                    item,
+                    `${key}-li${itemIdx}`,
+                    onOpenQuestion,
+                    onOpenArtifact,
+                  )}
                 </li>
               ))}
             </ol>
@@ -279,7 +320,12 @@ function renderBlockNodes(
           >
             {block.items.map((item, itemIdx) => (
               <li key={`${key}-li${itemIdx}`} className="break-words pl-0.5">
-                {renderInlineNodes(item, `${key}-li${itemIdx}`, onOpenQuestion)}
+                {renderInlineNodes(
+                  item,
+                  `${key}-li${itemIdx}`,
+                  onOpenQuestion,
+                  onOpenArtifact,
+                )}
               </li>
             ))}
           </ul>
@@ -289,7 +335,7 @@ function renderBlockNodes(
       case "paragraph":
         return (
           <p key={key} className="break-words">
-            {renderInlineNodes(block.children, key, onOpenQuestion)}
+            {renderInlineNodes(block.children, key, onOpenQuestion, onOpenArtifact)}
           </p>
         );
     }
@@ -302,6 +348,7 @@ export function MarkdownText({
   compact = false,
 }: MarkdownTextProps) {
   const onOpenQuestion = useContext(QuestionLinkContext);
+  const onOpenArtifact = useContext(ArtifactLinkContext);
   const blocks = useMemo(() => parseMarkdown(text), [text]);
   if (blocks.length === 0) return null;
 
@@ -313,7 +360,7 @@ export function MarkdownText({
           : "space-y-1.5 text-xs leading-relaxed"
       } ${className}`.trim()}
     >
-      {renderBlockNodes(blocks, "md", onOpenQuestion)}
+      {renderBlockNodes(blocks, "md", onOpenQuestion, onOpenArtifact)}
     </div>
   );
 }

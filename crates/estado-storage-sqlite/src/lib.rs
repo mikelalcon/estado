@@ -1,5 +1,6 @@
 //! SQLite WAL + FTS5 implementation of `estado_core::storage::Storage`.
 
+mod artifact_store;
 mod collab_store;
 pub mod event_hub;
 mod helpers;

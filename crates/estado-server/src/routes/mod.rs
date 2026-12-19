@@ -3,6 +3,7 @@
 //! `/v1/credentials/agent-token`, `/v1/credentials/{id}`, and project membership RBAC routes.
 
 pub mod analyst;
+pub mod artifacts;
 pub mod auth_onboarding;
 pub mod collab_inbox;
 pub mod harness;
@@ -45,6 +46,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth_onboarding::router())
         .merge(party::router())
         .merge(collab_inbox::router())
+        .merge(artifacts::router())
         .merge(work::router())
         .merge(harness::router())
         .merge(analyst::router())

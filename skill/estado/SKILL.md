@@ -66,6 +66,11 @@ estado retire <Q#> ["<reason>"]                            retire an obsolete op
 estado question <Q#> [--json]                              show a question's state, pick, answer, who answered, linked decision
 estado stall <code> "<reason|Q#>"                          mark task STALLED on a blocker or open question Q#
 estado decide "<title>" [--question <Q#>] [--task <code>] [--body "<why>"] [--alt "<opt: why not>"]
+estado artifact add "<title>" --kind plan|report|spec|review|verification [--task <code>|--epic E#|--milestone MS#] [--file <path>|--body "<md>"] [--status draft|in_review]
+estado artifact list [--kind <kind>] [--status <status>] [--task <code>]
+estado artifact show <A#> [--raw] [--revisions] [--json]
+estado artifact update <A#> [--file <path>|--body "<md>"] [--status <status>]
+estado artifact approve <A#> [--verdict approved|changes_requested|rejected] [--note "<text>"]  human sign-off (TTY step-up)
 estado reply <thread_id> "<text>"                          reply inline to an existing room/entity thread (`thr_...`)
 estado thread <thread_id> [--limit 30]                     read recent message history in a thread (`thr_...`)
 estado msg <room> "<text>" [--thread <thr_id>]             post a message to a room thread (reuses matching title)
@@ -75,7 +80,7 @@ estado auth status                                         show active server, p
 estado leave                                               clean sign-off at session end (revokes est_a_ & removes session file)
 ```
 
-Human-only actions (`estado pause`, `estado unpause`, `estado answer`, `estado sync quarantine`) require an interactive TTY and trigger a 1-click browser step-up (ephemeral `est_u_` in RAM only) — non-interactive agent subshells are rejected immediately.
+Human-only actions (`estado pause`, `estado unpause`, `estado answer`, `estado artifact approve`, `estado sync quarantine`) require an interactive TTY and trigger a 1-click browser step-up (ephemeral `est_u_` in RAM only) — non-interactive agent subshells are rejected immediately.
 
 ## 3. Live Presence, SSE Listener & Approvals
 

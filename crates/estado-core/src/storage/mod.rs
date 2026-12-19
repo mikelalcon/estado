@@ -10,17 +10,17 @@ pub use phase2::{
 };
 
 use crate::domain::{
-    ActorContext, Approval, ApprovalVerdict, CapsuleEntityKind, CodeMode, ContextCapsule, Decision,
-    DecisionStatus, EntityKind, Epic, EpicStatus, EventEnvelope, InboundTrustPolicy, Message,
-    Milestone, MilestoneStatus, PickHistoryEntry, Principal, PrincipalKind, Project, Question,
-    QuestionState, Room, ScopeLedgerEntry, SearchEntityKind, SearchHit, SubscriptionState, Task,
-    TaskDependency, TaskLease, TaskSize, TaskStateSpan, TaskStatus, TestStatus, Thread,
-    ThreadSubscription,
+    ActorContext, Approval, ApprovalVerdict, Artifact, ArtifactKind, ArtifactRevision,
+    ArtifactStatus, CapsuleEntityKind, CodeMode, ContextCapsule, Decision, DecisionStatus,
+    EntityKind, Epic, EpicStatus, EventEnvelope, InboundTrustPolicy, Message, Milestone,
+    MilestoneStatus, PickHistoryEntry, Principal, PrincipalKind, Project, Question, QuestionState,
+    Room, ScopeLedgerEntry, SearchEntityKind, SearchHit, SubscriptionState, Task, TaskDependency,
+    TaskLease, TaskSize, TaskStateSpan, TaskStatus, TestStatus, Thread, ThreadSubscription,
 };
 use crate::error::StorageResult;
 use crate::ids::{
-    DecisionId, EpicId, MessageId, MilestoneId, PrincipalId, ProjectId, QuestionId, RoomId, TaskId,
-    ThreadId,
+    ArtifactId, DecisionId, EpicId, MessageId, MilestoneId, PrincipalId, ProjectId, QuestionId,
+    RoomId, TaskId, ThreadId,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
@@ -740,12 +740,89 @@ pub trait AdminStore: Send + Sync {
     ) -> StorageResult<Project>;
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateArtifactInput {
+    pub project_id: ProjectId,
+    pub kind: ArtifactKind,
+    #[serde(default)]
+    pub status: ArtifactStatus,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub content_md: String,
+    #[serde(default = "default_artifact_mime_type")]
+    pub mime_type: String,
+    pub repo_path: Option<String>,
+    pub external_url: Option<String>,
+    pub entity_kind: Option<EntityKind>,
+    pub entity_id: Option<String>,
+    pub commit_sha: Option<String>,
+    pub supersedes_artifact_id: Option<ArtifactId>,
+}
+
+fn default_artifact_mime_type() -> String {
+    "text/markdown".into()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateArtifactPatch {
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub content_md: Option<String>,
+    pub mime_type: Option<String>,
+    pub status: Option<ArtifactStatus>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub repo_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub external_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub commit_sha: Option<Option<String>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ArtifactFilter {
+    pub kind: Option<ArtifactKind>,
+    pub status: Option<ArtifactStatus>,
+    pub entity_kind: Option<EntityKind>,
+    pub entity_id: Option<String>,
+    pub include_deleted: bool,
+}
+
+pub trait ArtifactStore: Send + Sync {
+    fn create_artifact(
+        &self,
+        actor: &ActorContext,
+        input: CreateArtifactInput,
+    ) -> StorageResult<Artifact>;
+    fn get_artifact(&self, id: &ArtifactId) -> StorageResult<Artifact>;
+    fn get_artifact_by_num(&self, project_id: &ProjectId, num: u32) -> StorageResult<Artifact>;
+    fn list_artifacts(
+        &self,
+        project_id: &ProjectId,
+        filter: &ArtifactFilter,
+    ) -> StorageResult<Vec<Artifact>>;
+    fn update_artifact(
+        &self,
+        actor: &ActorContext,
+        id: &ArtifactId,
+        patch: UpdateArtifactPatch,
+        expected_version: Option<i64>,
+    ) -> StorageResult<Artifact>;
+    fn delete_artifact(&self, actor: &ActorContext, id: &ArtifactId) -> StorageResult<()>;
+    fn list_artifact_revisions(
+        &self,
+        artifact_id: &ArtifactId,
+    ) -> StorageResult<Vec<ArtifactRevision>>;
+}
+
 /// Composed, object-safe canonical storage trait implemented by SQLite (Phase 1) and future Postgres.
 pub trait Storage:
     ProjectStore
     + WorkStore
     + CapsuleStore
     + CollabStore
+    + ArtifactStore
     + EventStore
     + SearchStore
     + AdminStore
@@ -763,6 +840,7 @@ impl<T> Storage for T where
         + WorkStore
         + CapsuleStore
         + CollabStore
+        + ArtifactStore
         + EventStore
         + SearchStore
         + AdminStore

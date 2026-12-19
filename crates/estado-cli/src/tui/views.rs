@@ -2955,6 +2955,7 @@ fn thread_display_title(snap: &TuiSnapshot, th: &Thread) -> String {
                     .iter()
                     .find(|m| m.id.0 == eid)
                     .map(|m| format!("{} {}", m.code(), m.title)),
+                estado_core::domain::EntityKind::Artifact => Some(format!("Artifact {eid}")),
             };
             code.unwrap_or_else(|| format!("{} {eid}", kind.as_str()))
         }

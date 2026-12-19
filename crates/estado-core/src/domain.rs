@@ -1,8 +1,8 @@
 //! Core domain entities, enums, and invariants for Estado v2.
 
 use crate::ids::{
-    ApprovalId, CapsuleId, DecisionId, EpicId, EventId, MessageId, MilestoneId, PrincipalId,
-    ProjectId, QuestionId, RoomId, TaskId, ThreadId,
+    ApprovalId, ArtifactId, CapsuleId, DecisionId, EpicId, EventId, MessageId, MilestoneId,
+    PrincipalId, ProjectId, QuestionId, RoomId, TaskId, ThreadId,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -543,6 +543,7 @@ pub enum EntityKind {
     Task,
     Question,
     Decision,
+    Artifact,
 }
 
 impl EntityKind {
@@ -553,6 +554,7 @@ impl EntityKind {
             Self::Task => "task",
             Self::Question => "question",
             Self::Decision => "decision",
+            Self::Artifact => "artifact",
         }
     }
 }
@@ -566,6 +568,7 @@ impl FromStr for EntityKind {
             "task" => Ok(Self::Task),
             "question" => Ok(Self::Question),
             "decision" => Ok(Self::Decision),
+            "artifact" => Ok(Self::Artifact),
             _ => Err(format!("invalid entity kind: {s:?}")),
         }
     }
@@ -805,6 +808,138 @@ impl Decision {
     }
 }
 
+/// Maximum inline Markdown payload size for a single Artifact (256 KiB).
+pub const MAX_ARTIFACT_CONTENT_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Plan,
+    Report,
+    Spec,
+    Review,
+    Verification,
+    DiffSummary,
+    Attachment,
+}
+
+impl ArtifactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Report => "report",
+            Self::Spec => "spec",
+            Self::Review => "review",
+            Self::Verification => "verification",
+            Self::DiffSummary => "diff_summary",
+            Self::Attachment => "attachment",
+        }
+    }
+}
+
+impl FromStr for ArtifactKind {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plan" => Ok(Self::Plan),
+            "report" => Ok(Self::Report),
+            "spec" => Ok(Self::Spec),
+            "review" => Ok(Self::Review),
+            "verification" => Ok(Self::Verification),
+            "diff_summary" | "diff-summary" => Ok(Self::DiffSummary),
+            "attachment" => Ok(Self::Attachment),
+            _ => Err(format!(
+                "invalid artifact kind: {s:?} (expected plan|report|spec|review|verification|diff_summary|attachment)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactStatus {
+    #[default]
+    Draft,
+    InReview,
+    Approved,
+    Superseded,
+    Archived,
+}
+
+impl ArtifactStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::InReview => "in_review",
+            Self::Approved => "approved",
+            Self::Superseded => "superseded",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+impl FromStr for ArtifactStatus {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "draft" => Ok(Self::Draft),
+            "in_review" | "in-review" => Ok(Self::InReview),
+            "approved" => Ok(Self::Approved),
+            "superseded" => Ok(Self::Superseded),
+            "archived" => Ok(Self::Archived),
+            _ => Err(format!(
+                "invalid artifact status: {s:?} (expected draft|in_review|approved|superseded|archived)"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artifact {
+    pub id: ArtifactId,
+    pub project_id: ProjectId,
+    pub num: u32,
+    pub kind: ArtifactKind,
+    pub status: ArtifactStatus,
+    pub title: String,
+    pub summary: String,
+    pub content_md: String,
+    pub mime_type: String,
+    pub repo_path: Option<String>,
+    pub external_url: Option<String>,
+    pub entity_kind: Option<EntityKind>,
+    pub entity_id: Option<String>,
+    pub commit_sha: Option<String>,
+    pub version: i64,
+    pub supersedes_artifact_id: Option<ArtifactId>,
+    pub created_by: Option<PrincipalId>,
+    pub updated_by: Option<PrincipalId>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub deleted_at_ms: Option<i64>,
+}
+
+impl Artifact {
+    pub fn code(&self) -> String {
+        format!("A{}", self.num)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRevision {
+    pub id: String,
+    pub artifact_id: ArtifactId,
+    pub project_id: ProjectId,
+    pub version: i64,
+    pub status: ArtifactStatus,
+    pub title: String,
+    pub summary: String,
+    pub content_md: String,
+    pub commit_sha: Option<String>,
+    pub edited_by: Option<PrincipalId>,
+    pub created_at_ms: i64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalVerdict {
@@ -1024,6 +1159,7 @@ pub enum SearchEntityKind {
     Decision,
     Capsule,
     Message,
+    Artifact,
 }
 
 impl SearchEntityKind {
@@ -1035,6 +1171,7 @@ impl SearchEntityKind {
             Self::Decision => "decision",
             Self::Capsule => "capsule",
             Self::Message => "message",
+            Self::Artifact => "artifact",
         }
     }
 }
@@ -1049,6 +1186,7 @@ impl FromStr for SearchEntityKind {
             "decision" => Ok(Self::Decision),
             "capsule" => Ok(Self::Capsule),
             "message" => Ok(Self::Message),
+            "artifact" => Ok(Self::Artifact),
             _ => Err(format!("invalid search entity kind: {s:?}")),
         }
     }

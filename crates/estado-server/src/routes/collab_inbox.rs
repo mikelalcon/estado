@@ -409,6 +409,19 @@ fn build_entity_context_json(
                     "status": d.status.as_str(),
                 })
             }),
+        EntityKind::Artifact => store
+            .get_artifact(&estado_core::ids::ArtifactId(id.to_string()))
+            .ok()
+            .map(|a| {
+                json!({
+                    "kind": "artifact",
+                    "artifact_kind": a.kind.as_str(),
+                    "code": a.code(),
+                    "title": a.title,
+                    "status": a.status.as_str(),
+                    "summary": truncate_chars(&a.summary, 240),
+                })
+            }),
         _ => None,
     }
 }
@@ -476,6 +489,21 @@ async fn ensure_entity_thread(
                             &assignee,
                             SubscriptionState::Subscribed,
                             "task_assignee".into(),
+                        );
+                    }
+                }
+                EntityKind::Artifact => {
+                    if let Ok(art) =
+                        store.get_artifact(&estado_core::ids::ArtifactId(entity_id.clone()))
+                        && let Some(author) = art.created_by
+                        && author != actor.actor_principal_id
+                        && !existing_subs.contains_key(&author)
+                    {
+                        let _ = store.set_thread_subscription(
+                            &thread.id,
+                            &author,
+                            SubscriptionState::Subscribed,
+                            "authored".into(),
                         );
                     }
                 }

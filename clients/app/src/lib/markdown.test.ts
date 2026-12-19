@@ -156,6 +156,27 @@ describe("parseInline", () => {
     );
   });
 
+  it("parses standalone A# artifact refs without matching A0, identifiers, code, or URLs", () => {
+    assert.deepEqual(
+      parseInline("See A12 (and A3), not A0, `A9`, fooA5, or https://example.com/A7."),
+      [
+        { type: "text", text: "See " },
+        { type: "artifact_ref", num: 12, raw: "A12" },
+        { type: "text", text: " (and " },
+        { type: "artifact_ref", num: 3, raw: "A3" },
+        { type: "text", text: "), not A0, " },
+        { type: "code", text: "A9" },
+        { type: "text", text: ", fooA5, or " },
+        {
+          type: "link",
+          href: "https://example.com/A7",
+          children: [{ type: "text", text: "https://example.com/A7" }],
+        },
+        { type: "text", text: "." },
+      ],
+    );
+  });
+
   it("keeps raw HTML payloads as plain text nodes and handles backslash escapes", () => {
     assert.deepEqual(parseInline('<script>alert("xss")</script>'), [
       { type: "text", text: '<script>alert("xss")</script>' },

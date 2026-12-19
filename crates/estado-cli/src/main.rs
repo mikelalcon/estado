@@ -5,6 +5,7 @@
 //! (`est_e_` machine spawner + scoped `est_a_` agent sessions + ephemeral TTY `est_u_` step-up).
 
 mod agent_cmd;
+mod artifact_cmd;
 mod assets;
 mod hook;
 mod install;
@@ -307,6 +308,11 @@ enum Cmd {
         task: Option<String>,
         #[arg(long)]
         alt: Vec<String>,
+    },
+    /// Publish, inspect, update, and approve first-class Artifacts (`A#`).
+    Artifact {
+        #[command(subcommand)]
+        cmd: artifact_cmd::ArtifactCmd,
     },
     /// Manage project chat Rooms.
     Room {
@@ -2168,6 +2174,8 @@ fn run(cli: Cli) -> CliResult<()> {
             code,
             json: json_out,
         } => question_cmd::cmd_question(&opts, &code, json_out),
+
+        Cmd::Artifact { cmd } => artifact_cmd::cmd_artifact(&opts, cmd),
 
         Cmd::Decide {
             title,
