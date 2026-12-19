@@ -342,6 +342,41 @@ pub struct HarnessRule {
     pub locked: bool,
 }
 
+/// Hard pre-tool execution boundaries compiled into Claude, Codex, and Antigravity (#156).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyRulesSpec {
+    /// Blocked shell command prefixes/patterns (e.g. `"rm -rf"`, `"git push --force"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// Sensitive file/path globs blocked from reads/edits (e.g. `".env*"`, `"**/.ssh/**"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_globs: Vec<String>,
+}
+
+impl DenyRulesSpec {
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.file_globs.is_empty()
+    }
+}
+
+/// Optional execution sandbox policy for isolated coding sessions (#156).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPolicySpec {
+    #[serde(default)]
+    pub worktree_only: bool,
+    #[serde(default)]
+    pub strip_host_env: bool,
+    /// Optional network posture: `"disabled"`, `"allowlist"`, or `"full"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+}
+
+impl SandboxPolicySpec {
+    pub fn is_default(&self) -> bool {
+        !self.worktree_only && !self.strip_host_env && self.network.is_none()
+    }
+}
+
 /// Declarative harness policy specification parsed from YAML or built from a preset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessPolicySpec {
@@ -357,6 +392,12 @@ pub struct HarnessPolicySpec {
     /// Attempting to disable a rule locked by a higher layer fails compilation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_rules: Vec<String>,
+    /// Deterministic pre-tool deny rules compiled by `estado install` (#156).
+    #[serde(default, skip_serializing_if = "DenyRulesSpec::is_empty")]
+    pub deny_rules: DenyRulesSpec,
+    /// Optional sandbox isolation posture (#156).
+    #[serde(default, skip_serializing_if = "SandboxPolicySpec::is_default")]
+    pub sandbox: SandboxPolicySpec,
 }
 
 impl Default for HarnessPolicySpec {
@@ -367,6 +408,8 @@ impl Default for HarnessPolicySpec {
             max_gate_retries: 3,
             rules: Vec::new(),
             disabled_rules: Vec::new(),
+            deny_rules: DenyRulesSpec::default(),
+            sandbox: SandboxPolicySpec::default(),
         }
     }
 }
@@ -381,6 +424,10 @@ pub struct CompiledHarness {
     pub locked_rule_ids: Vec<String>,
     pub locked_max_gate_retries: Option<u32>,
     pub applied_layers: Vec<PolicyLayer>,
+    #[serde(default, skip_serializing_if = "DenyRulesSpec::is_empty")]
+    pub deny_rules: DenyRulesSpec,
+    #[serde(default, skip_serializing_if = "SandboxPolicySpec::is_default")]
+    pub sandbox: SandboxPolicySpec,
 }
 
 impl Default for CompiledHarness {
@@ -393,6 +440,8 @@ impl Default for CompiledHarness {
             locked_rule_ids: Vec::new(),
             locked_max_gate_retries: None,
             applied_layers: Vec::new(),
+            deny_rules: DenyRulesSpec::default(),
+            sandbox: SandboxPolicySpec::default(),
         }
     }
 }
@@ -454,6 +503,7 @@ pub fn preset_policy_for_root(
                 locked: false,
             }],
             disabled_rules: Vec::new(),
+            ..HarnessPolicySpec::default()
         },
         HarnessPreset::SoloSubagentReview => HarnessPolicySpec {
             version: 1,
@@ -484,6 +534,7 @@ pub fn preset_policy_for_root(
                 },
             ],
             disabled_rules: Vec::new(),
+            ..HarnessPolicySpec::default()
         },
         HarnessPreset::CrossToolAdversarial => HarnessPolicySpec {
             version: 1,
@@ -514,6 +565,7 @@ pub fn preset_policy_for_root(
                 },
             ],
             disabled_rules: Vec::new(),
+            ..HarnessPolicySpec::default()
         },
         HarnessPreset::AutonomousSpecialists => HarnessPolicySpec {
             version: 1,
@@ -548,6 +600,7 @@ pub fn preset_policy_for_root(
                 },
             ],
             disabled_rules: Vec::new(),
+            ..HarnessPolicySpec::default()
         },
         HarnessPreset::RiskTiered => HarnessPolicySpec {
             version: 1,
@@ -603,6 +656,7 @@ pub fn preset_policy_for_root(
                 },
             ],
             disabled_rules: Vec::new(),
+            ..HarnessPolicySpec::default()
         },
         HarnessPreset::TeamPeerReview => HarnessPolicySpec {
             version: 1,
@@ -644,6 +698,7 @@ pub fn preset_policy_for_root(
                 },
             ],
             disabled_rules: Vec::new(),
+            ..HarnessPolicySpec::default()
         },
     }
 }
@@ -753,6 +808,28 @@ pub fn validate_policy(spec: &HarnessPolicySpec) -> Result<(), String> {
                 }
             }
             GateKind::PrMerge { .. } => {}
+        }
+    }
+
+    for cmd in &spec.deny_rules.commands {
+        if cmd.trim().is_empty() {
+            return Err("deny_rules.commands contains an empty command pattern".into());
+        }
+    }
+    for pat in &spec.deny_rules.file_globs {
+        if pat.trim().is_empty() {
+            return Err("deny_rules.file_globs contains an empty glob pattern".into());
+        }
+        Glob::new(pat).map_err(|e| format!("deny_rules.file_globs invalid glob {pat:?}: {e}"))?;
+    }
+    if let Some(ref net) = spec.sandbox.network {
+        match net.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "allowlist" | "full" => {}
+            other => {
+                return Err(format!(
+                    "invalid sandbox.network {other:?} (expected disabled, allowlist, or full)"
+                ));
+            }
         }
     }
 
@@ -1058,10 +1135,45 @@ pub fn compile_layered_policy(
     let mut rule_order: Vec<String> = Vec::new();
     let mut rule_map: HashMap<String, HarnessRule> = HashMap::new();
     let mut locked_rules: HashMap<String, HarnessRule> = HashMap::new();
+    let mut deny_commands: Vec<String> = Vec::new();
+    let mut deny_globs: Vec<String> = Vec::new();
+    let mut sandbox = SandboxPolicySpec::default();
+
+    let net_rank = |mode: Option<&str>| -> u8 {
+        match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("disabled") => 3,
+            Some("allowlist") => 2,
+            Some("full") => 1,
+            _ => 0,
+        }
+    };
 
     for (layer, layer_locked, spec) in ordered {
         applied_layers.push(layer);
         version = version.max(spec.version);
+
+        // Monotonically union deny_rules across layers (lower layers may only tighten).
+        for cmd in &spec.deny_rules.commands {
+            let trimmed = cmd.trim().to_string();
+            if !trimmed.is_empty() && !deny_commands.contains(&trimmed) {
+                deny_commands.push(trimmed);
+            }
+        }
+        for pat in &spec.deny_rules.file_globs {
+            let trimmed = pat.trim().to_string();
+            if !trimmed.is_empty() && !deny_globs.contains(&trimmed) {
+                deny_globs.push(trimmed);
+            }
+        }
+        sandbox.worktree_only |= spec.sandbox.worktree_only;
+        sandbox.strip_host_env |= spec.sandbox.strip_host_env;
+        if net_rank(spec.sandbox.network.as_deref()) > net_rank(sandbox.network.as_deref()) {
+            sandbox.network = spec
+                .sandbox
+                .network
+                .as_ref()
+                .map(|s| s.trim().to_ascii_lowercase());
+        }
 
         // Enforce locked retry cap (lower layers may tighten by lowering, never raise).
         if let Some(cap) = locked_max_gate_retries {
@@ -1149,6 +1261,11 @@ pub fn compile_layered_policy(
         locked_rule_ids,
         locked_max_gate_retries,
         applied_layers,
+        deny_rules: DenyRulesSpec {
+            commands: deny_commands,
+            file_globs: deny_globs,
+        },
+        sandbox,
     })
 }
 
@@ -1590,5 +1707,52 @@ rules:
         );
         assert_eq!(sub_matched.len(), 1);
         assert_eq!(sub_matched[0].id, "subtask-tests");
+    }
+
+    #[test]
+    fn deny_rules_and_sandbox_parse_validate_and_tighten_monotonically() {
+        let org_yaml = r#"
+version: 1
+deny_rules:
+  commands:
+    - "rm -rf"
+  file_globs:
+    - ".env*"
+sandbox:
+  worktree_only: true
+  network: allowlist
+rules: []
+"#;
+        let repo_yaml = r#"
+version: 1
+deny_rules:
+  commands:
+    - "git push --force"
+    - "rm -rf"
+  file_globs:
+    - "**/.ssh/**"
+sandbox:
+  strip_host_env: true
+  network: full
+rules: []
+"#;
+        let org = parse_harness_yaml(org_yaml).expect("org yaml");
+        let repo = parse_harness_yaml(repo_yaml).expect("repo yaml");
+        let compiled = compile_layered_policy(&[
+            (PolicyLayer::OrgBaseline, true, org),
+            (PolicyLayer::RepoYaml, false, repo),
+        ])
+        .expect("compile");
+        assert_eq!(
+            compiled.deny_rules.commands,
+            vec!["rm -rf", "git push --force"]
+        );
+        assert_eq!(compiled.deny_rules.file_globs, vec![".env*", "**/.ssh/**"]);
+        assert!(compiled.sandbox.worktree_only);
+        assert!(compiled.sandbox.strip_host_env);
+        // `full` must NOT weaken `allowlist`!
+        assert_eq!(compiled.sandbox.network.as_deref(), Some("allowlist"));
+
+        assert!(parse_harness_yaml("version: 1\nsandbox:\n  network: bogus\nrules: []\n").is_err());
     }
 }

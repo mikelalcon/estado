@@ -71,6 +71,8 @@ estado artifact list [--kind <kind>] [--status <status>] [--task <code>]
 estado artifact show <A#> [--raw] [--revisions] [--json]
 estado artifact update <A#> [--file <path>|--body "<md>"] [--status <status>]
 estado artifact approve <A#> [--verdict approved|changes_requested|rejected] [--note "<text>"]  human sign-off (TTY step-up)
+estado check <code> [--cmd "<command>"] [--no-upload]      run deterministic checks & publish verification Artifact (A#)
+estado doctor [--prompt-audit]                             check workspace harness & audit CLAUDE.md/AGENTS.md bloat
 estado reply <thread_id> "<text>"                          reply inline to an existing room/entity thread (`thr_...`)
 estado thread <thread_id> [--limit 30]                     read recent message history in a thread (`thr_...`)
 estado msg <room> "<text>" [--thread <thr_id>]             post a message to a room thread (reuses matching title)

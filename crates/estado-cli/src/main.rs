@@ -7,8 +7,10 @@
 mod agent_cmd;
 mod artifact_cmd;
 mod assets;
+mod check_cmd;
 mod hook;
 mod install;
+mod prompt_audit;
 mod question_cmd;
 mod session;
 mod tui;
@@ -313,6 +315,30 @@ enum Cmd {
     Artifact {
         #[command(subcommand)]
         cmd: artifact_cmd::ArtifactCmd,
+    },
+    /// Run deterministic verification checks and record an immutable `verification` Artifact (`A#`).
+    Check {
+        /// Task code (e.g. `156` or `156.1`) to attach the verification artifact to.
+        code: String,
+        /// Optional path to a harness YAML file (defaults to `.estado/harness.yaml`).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Override commands to execute (repeatable).
+        #[arg(long = "cmd")]
+        commands: Vec<String>,
+        /// Run checks locally without uploading an Artifact to the server.
+        #[arg(long)]
+        no_upload: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect project health, harness guardrails, and audit AI instruction files (`--prompt-audit`).
+    Doctor {
+        /// Audit CLAUDE.md / AGENTS.md / GEMINI.md / rules for bloat, prose bans, and directory trees.
+        #[arg(long)]
+        prompt_audit: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Manage project chat Rooms.
     Room {
@@ -2176,6 +2202,19 @@ fn run(cli: Cli) -> CliResult<()> {
         } => question_cmd::cmd_question(&opts, &code, json_out),
 
         Cmd::Artifact { cmd } => artifact_cmd::cmd_artifact(&opts, cmd),
+
+        Cmd::Check {
+            code,
+            file,
+            commands,
+            no_upload,
+            json: json_out,
+        } => check_cmd::cmd_check(&opts, &code, file, commands, no_upload, json_out),
+
+        Cmd::Doctor {
+            prompt_audit,
+            json: json_out,
+        } => prompt_audit::cmd_doctor(&opts, prompt_audit, json_out),
 
         Cmd::Decide {
             title,

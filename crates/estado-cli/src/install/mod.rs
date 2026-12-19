@@ -4,6 +4,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod guardrails;
 pub mod ops;
 pub mod server;
 
@@ -58,6 +59,7 @@ pub enum JsonEdit {
     AntigravityHooksUninstall,
     AntigravityCliAllow,
     AntigravityCliUnallow,
+    ClaudeProjectGuardrails { deny_entries: Vec<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +117,9 @@ impl JsonEdit {
             JsonEdit::AntigravityHooksUninstall => antigravity::hooks_uninstall(v),
             JsonEdit::AntigravityCliAllow => antigravity::cli_allow(v),
             JsonEdit::AntigravityCliUnallow => antigravity::cli_unallow(v),
+            JsonEdit::ClaudeProjectGuardrails { deny_entries } => {
+                guardrails::apply_claude_deny_rules(v, deny_entries)
+            }
         }
     }
 }
@@ -508,7 +513,8 @@ pub fn run_install(
     let stamp = format!("v2-{}", estado_core::clock::now_ms());
     let mut any_failed = false;
 
-    for target in targets {
+    for target in &targets {
+        let target = *target;
         println!("[{}]", target.name());
         let ops = if installing {
             install_ops(target, &home, &exe)
@@ -527,6 +533,27 @@ pub fn run_install(
         } else if !dry_run {
             for note in notes(target, installing, &home) {
                 println!("  note: {note}");
+            }
+        }
+    }
+
+    // If installing inside a repo with `.estado/harness.yaml`, compile `deny_rules` & `sandbox` (#156).
+    if installing
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some((repo_root, spec)) = guardrails::find_and_load_harness(&cwd)?
+    {
+        let g_ops = guardrails::guardrail_ops(&repo_root, &home, &targets, &spec);
+        if !g_ops.is_empty() {
+            println!("[harness guardrails]");
+            let report = apply(&g_ops, &home, &stamp, dry_run)?;
+            for msg in &report.messages {
+                println!("  {msg}");
+            }
+            for err in &report.errors {
+                eprintln!("  error: {err}");
+            }
+            if report.failed {
+                any_failed = true;
             }
         }
     }
