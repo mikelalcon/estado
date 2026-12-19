@@ -20,6 +20,12 @@ import {
 import { useBackHandler } from "../lib/backStack";
 import { buildParticipantThemeMap, participantTheme } from "../lib/chatColors";
 import {
+  ENTITY_THREADS_ROOM_ID,
+  ENTITY_THREADS_ROOM_SLUG,
+  isThreadNotFoundError,
+  resolveTargetThreadInProject,
+} from "../lib/inboxNav";
+import {
   buildMentionCandidates,
   formatRelativeTime,
   type MentionCandidate,
@@ -38,8 +44,7 @@ import type {
   ThreadSubscription,
 } from "../types/estado";
 
-export const ENTITY_THREADS_ROOM_ID = "__entities__";
-export const ENTITY_THREADS_ROOM_SLUG = "_tasks";
+export { ENTITY_THREADS_ROOM_ID, ENTITY_THREADS_ROOM_SLUG };
 
 interface RoomsViewProps {
   transport: EstadoTransport;
@@ -87,6 +92,7 @@ export function RoomsView({
   const [roomsLoaded, setRoomsLoaded] = useState(false);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [threads, setThreads] = useState<Thread[]>([]);
+  const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
     initialThreadId ?? null,
   );
@@ -94,6 +100,7 @@ export function RoomsView({
   const [subscriptions, setSubscriptions] = useState<ThreadSubscription[]>([]);
   const threadLoadSeqRef = useRef(0);
   const detailLoadSeqRef = useRef(0);
+  const resolvedInitialThreadRef = useRef<string | null>(null);
 
   // Composer + @mention autocomplete
   const [draft, setDraft] = useState("");
@@ -155,11 +162,18 @@ export function RoomsView({
     }
   };
 
-  const loadThreads = async (roomId: string | null) => {
+  const loadThreads = async (
+    roomId: string | null,
+    opts?: { preferredThreadId?: string; isBackgroundRefresh?: boolean },
+  ) => {
     if (!roomId) {
       setThreads([]);
       setSelectedThreadId(null);
+      setThreadsLoaded(true);
       return;
+    }
+    if (!opts?.isBackgroundRefresh) {
+      setThreadsLoaded(false);
     }
     const seq = ++threadLoadSeqRef.current;
     try {
@@ -172,18 +186,75 @@ export function RoomsView({
       const list = isEntityBucket
         ? rawList.filter((t) => t.scope_kind === "entity" || t.room_id === null)
         : rawList.filter((t) => t.room_id === roomId);
+
+      const pendingInitial =
+        initialThreadId && resolvedInitialThreadRef.current !== initialThreadId
+          ? initialThreadId
+          : null;
+
+      if (pendingInitial && !list.some((t) => t.id === pendingInitial)) {
+        const allThreads = isEntityBucket
+          ? rawList
+          : await transport.listThreads(projectId).catch(() => rawList);
+        if (seq !== threadLoadSeqRef.current) return;
+        const lookup = resolveTargetThreadInProject({
+          initialThreadId: pendingInitial,
+          currentRoomThreads: list,
+          allProjectThreads: allThreads,
+        });
+        if (lookup.status === "switch_room" && lookup.roomId !== roomId) {
+          setSelectedRoomId(lookup.roomId);
+          setSelectedThreadId(lookup.threadId);
+          return;
+        }
+        if (lookup.status === "missing") {
+          resolvedInitialThreadRef.current = pendingInitial;
+          setThreads(list);
+          setSelectedThreadId(lookup.fallbackThreadId);
+          setMobileShowThread(false);
+          setMessages([]);
+          setSubscriptions([]);
+          setError(null);
+          setThreadsLoaded(true);
+          return;
+        }
+      }
+
       setThreads(list);
-      if (initialThreadId && list.some((t) => t.id === initialThreadId)) {
-        setSelectedThreadId(initialThreadId);
+      if (opts?.preferredThreadId && list.some((t) => t.id === opts.preferredThreadId)) {
+        setSelectedThreadId(opts.preferredThreadId);
+      } else if (pendingInitial && list.some((t) => t.id === pendingInitial)) {
+        resolvedInitialThreadRef.current = pendingInitial;
+        setSelectedThreadId(pendingInitial);
       } else if (
         !selectedThreadId ||
         !list.some((t) => t.id === selectedThreadId)
       ) {
-        setSelectedThreadId(list[0]?.id ?? null);
+        const nextId = list[0]?.id ?? null;
+        setSelectedThreadId(nextId);
+        if (!nextId) {
+          setMobileShowThread(false);
+        }
       }
+      setThreadsLoaded(true);
     } catch (err) {
       if (seq !== threadLoadSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load threads");
+      setThreadsLoaded(true);
+    }
+  };
+
+  const recoverMissingThread = (threadId: string) => {
+    const fallback = threads.find((t) => t.id !== threadId)?.id ?? null;
+    setSelectedThreadId((cur) => (cur === threadId ? fallback : cur));
+    if (!fallback) {
+      setMobileShowThread(false);
+    }
+    setMessages([]);
+    setSubscriptions([]);
+    setError(null);
+    if (selectedRoomId) {
+      void loadThreads(selectedRoomId, { isBackgroundRefresh: true });
     }
   };
 
@@ -202,16 +273,9 @@ export function RoomsView({
       if (seq !== detailLoadSeqRef.current) return;
       const msg =
         err instanceof Error ? err.message : "Failed to load thread messages";
-      if (/not found:\s*thread\b/i.test(msg)) {
+      if (isThreadNotFoundError(msg)) {
         // Stale or deleted thread ID (e.g. from another project or deleted tab) — recover cleanly.
-        setSelectedThreadId((cur) => {
-          if (cur !== threadId) return cur;
-          const fallback = threads.find((t) => t.id !== threadId)?.id ?? null;
-          return fallback;
-        });
-        setMessages([]);
-        setSubscriptions([]);
-        setError(null);
+        recoverMissingThread(threadId);
         return;
       }
       setError(msg);
@@ -221,7 +285,9 @@ export function RoomsView({
   useEffect(() => {
     threadLoadSeqRef.current += 1;
     detailLoadSeqRef.current += 1;
+    resolvedInitialThreadRef.current = null;
     setRoomsLoaded(false);
+    setThreadsLoaded(false);
     setSelectedRoomId(null);
     setSelectedThreadId(null);
     setThreads([]);
@@ -258,15 +324,18 @@ export function RoomsView({
   }, [initialRoomSlug, rooms]);
 
   useEffect(() => {
-    if (initialThreadId) {
+    if (initialThreadId && resolvedInitialThreadRef.current !== initialThreadId) {
       setSelectedThreadId(initialThreadId);
       setMobileShowThread(true);
+      if (roomsLoaded && selectedRoomId) {
+        void loadThreads(selectedRoomId);
+      }
     }
   }, [initialThreadId]);
 
   // Keep parent URL synced with active room slug & thread ID
   useEffect(() => {
-    if (!onLocationChange || !roomsLoaded) return;
+    if (!onLocationChange || !roomsLoaded || !threadsLoaded) return;
     if (selectedRoomId === ENTITY_THREADS_ROOM_ID) {
       onLocationChange(ENTITY_THREADS_ROOM_SLUG, selectedThreadId);
       return;
@@ -274,14 +343,19 @@ export function RoomsView({
     const activeRoom = rooms.find((r) => r.id === selectedRoomId) ?? null;
     if (!activeRoom && selectedRoomId !== null) return;
     onLocationChange(activeRoom?.slug ?? null, selectedThreadId);
-  }, [rooms, roomsLoaded, selectedRoomId, selectedThreadId]);
+  }, [rooms, roomsLoaded, threadsLoaded, selectedRoomId, selectedThreadId]);
 
   const activeThreadUnread = selectedThreadId
     ? (unreadByThreadId[selectedThreadId] ?? 0)
     : 0;
 
   useEffect(() => {
-    if (!roomsLoaded || !selectedThreadId) {
+    if (
+      !roomsLoaded ||
+      !threadsLoaded ||
+      !selectedThreadId ||
+      !threads.some((t) => t.id === selectedThreadId)
+    ) {
       if (!selectedThreadId) {
         setMessages([]);
         setSubscriptions([]);
@@ -289,7 +363,7 @@ export function RoomsView({
       return;
     }
     void loadThreadDetails(selectedThreadId);
-  }, [projectId, roomsLoaded, selectedThreadId, transport, liveTick]);
+  }, [projectId, roomsLoaded, threadsLoaded, threads, selectedThreadId, transport, liveTick]);
 
   // Clear unread count immediately whenever the active thread has unread items (including live SSE arrivals)
   useEffect(() => {
@@ -301,7 +375,7 @@ export function RoomsView({
   // Also refresh thread list live when new room messages arrive over SSE
   useEffect(() => {
     if (liveTick > 0 && roomsLoaded && selectedRoomId) {
-      void loadThreads(selectedRoomId);
+      void loadThreads(selectedRoomId, { isBackgroundRefresh: true });
     }
   }, [liveTick]);
 
@@ -430,7 +504,12 @@ export function RoomsView({
       setMentionQuery(null);
       await loadThreadDetails(selectedThreadId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to send message");
+      const msg = err instanceof Error ? err.message : "Failed to send message";
+      if (isThreadNotFoundError(msg)) {
+        recoverMissingThread(selectedThreadId);
+        return;
+      }
+      setError(msg);
     } finally {
       setSending(false);
     }
@@ -482,8 +561,10 @@ export function RoomsView({
         newThreadTitle.trim(),
       );
       setNewThreadTitle("");
-      await loadThreads(selectedRoomId);
-      setSelectedThreadId(created.id);
+      await loadThreads(selectedRoomId, {
+        preferredThreadId: created.id,
+        isBackgroundRefresh: true,
+      });
       setMobileShowThread(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create thread");
@@ -503,9 +584,13 @@ export function RoomsView({
       );
       await loadThreadDetails(selectedThreadId);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to update subscription",
-      );
+      const msg =
+        err instanceof Error ? err.message : "Failed to update subscription";
+      if (isThreadNotFoundError(msg)) {
+        recoverMissingThread(selectedThreadId);
+        return;
+      }
+      setError(msg);
     }
   };
 

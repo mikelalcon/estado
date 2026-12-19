@@ -1537,7 +1537,7 @@ export class MobileTransport implements EstadoTransport {
       "GET",
       `/v1/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/messages`,
       undefined,
-      { cacheKey: `messages:${threadId}` },
+      { cacheKey: `messages:${projectId}:${threadId}` },
     );
   }
 

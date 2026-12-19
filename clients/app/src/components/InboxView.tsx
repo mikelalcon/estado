@@ -26,6 +26,7 @@ import {
   requestBrowserNotificationPermission,
 } from "../lib/notify";
 import { categorizeInbox } from "../lib/inboxCategories";
+import { resolveInboxThreadRoomHint } from "../lib/inboxNav";
 import {
   DEFAULT_QUESTION_PRIORITY,
   QUESTION_PRIORITY_OPTIONS,
@@ -57,9 +58,18 @@ interface InboxViewProps {
   agents: AgentRosterEntry[];
   liveTick?: number;
   onRefresh: () => Promise<void>;
-  onOpenThread?: (threadId: string) => void;
-  onOpenTask?: (taskId: string) => void;
-  onOpenArtifact?: (artifactRef: string) => void;
+  onOpenThread?: (
+    threadId: string,
+    projectId?: string,
+    roomSlugOrId?: string | null,
+    serverId?: string,
+  ) => void;
+  onOpenTask?: (taskId: string, projectId?: string, serverId?: string) => void;
+  onOpenArtifact?: (
+    artifactRef: string,
+    projectId?: string,
+    serverId?: string,
+  ) => void;
   focusQuestionNum?: number | null;
   onFocusQuestionHandled?: () => void;
 }
@@ -327,7 +337,9 @@ export function InboxView({
               {taskId && onOpenTask && (
                 <button
                   type="button"
-                  onClick={() => onOpenTask(taskId)}
+                  onClick={() =>
+                    onOpenTask(taskId, item.project_id || undefined, item.server_id)
+                  }
                   className="rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-900"
                 >
                   Inspect Task
@@ -576,7 +588,14 @@ export function InboxView({
           {item.thread_id && onOpenThread && (
             <button
               type="button"
-              onClick={() => onOpenThread(item.thread_id!)}
+              onClick={() =>
+                onOpenThread(
+                  item.thread_id!,
+                  item.project_id || undefined,
+                  resolveInboxThreadRoomHint(item),
+                  item.server_id,
+                )
+              }
               className="rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-900"
             >
               Open Thread
@@ -641,7 +660,12 @@ export function InboxView({
 
     const openArtifact =
       artifactRef && onOpenArtifact
-        ? () => onOpenArtifact(artifactRef)
+        ? () =>
+            onOpenArtifact(
+              artifactRef,
+              item.project_id || undefined,
+              item.server_id,
+            )
         : undefined;
 
     return (
@@ -717,7 +741,14 @@ export function InboxView({
           {item.thread_id && onOpenThread && (
             <button
               type="button"
-              onClick={() => onOpenThread(item.thread_id!)}
+              onClick={() =>
+                onOpenThread(
+                  item.thread_id!,
+                  item.project_id || undefined,
+                  resolveInboxThreadRoomHint(item),
+                  item.server_id,
+                )
+              }
               className="rounded-md border border-zinc-800 px-2 py-1 text-[11px] text-zinc-300 hover:border-zinc-700 hover:bg-zinc-900"
             >
               Open

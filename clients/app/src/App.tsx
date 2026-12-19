@@ -166,11 +166,34 @@ export function App() {
     setInstanceSettingsOpen(false);
     setActiveTab("artifacts");
   }, []);
-  const handleOpenArtifactRef = useCallback((ref: string) => {
-    setFocusArtifactRef(ref);
-    setInstanceSettingsOpen(false);
-    setActiveTab("artifacts");
-  }, []);
+  const switchNavigationContext = useCallback(
+    (itemProjectId?: string, serverId?: string) => {
+      if (
+        serverId &&
+        transport.setActiveServer &&
+        transport.getActiveServerId?.() !== serverId
+      ) {
+        transport.setActiveServer(serverId);
+      }
+      if (itemProjectId && itemProjectId !== activeProjectIdRef.current) {
+        setActiveProjectId(itemProjectId);
+        setSelectedTaskId(null);
+        setFocusRoomSlug(null);
+        setFocusThreadId(null);
+        setFocusArtifactRef(null);
+      }
+    },
+    [setActiveProjectId, transport],
+  );
+  const handleOpenArtifactRef = useCallback(
+    (ref: string, itemProjectId?: string, serverId?: string) => {
+      switchNavigationContext(itemProjectId, serverId);
+      setFocusArtifactRef(ref);
+      setInstanceSettingsOpen(false);
+      setActiveTab("artifacts");
+    },
+    [switchNavigationContext],
+  );
   const [focusRoomSlug, setFocusRoomSlug] = useState<string | null>(
     initialRouteRef.current?.roomSlug ?? null,
   );
@@ -1659,12 +1682,17 @@ export function App() {
                 agents={agents}
                 liveTick={liveInboxTick}
                 onRefresh={() => refreshWorkspace()}
-                onOpenThread={(tid) => {
+                onOpenThread={(tid, itemProjectId, roomSlugOrId, serverId) => {
+                  switchNavigationContext(itemProjectId, serverId);
+                  setFocusRoomSlug(roomSlugOrId ?? null);
                   setFocusThreadId(tid);
+                  setInstanceSettingsOpen(false);
                   setActiveTab("rooms");
                 }}
-                onOpenTask={(tid) => {
+                onOpenTask={(tid, itemProjectId, serverId) => {
+                  switchNavigationContext(itemProjectId, serverId);
                   setSelectedTaskId(tid);
+                  setInstanceSettingsOpen(false);
                   setActiveTab("board");
                 }}
                 onOpenArtifact={handleOpenArtifactRef}
