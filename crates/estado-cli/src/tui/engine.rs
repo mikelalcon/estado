@@ -22,8 +22,8 @@ use super::actions::{
     ActionId, TuiAction, begin_human_step_up, execute_action, poll_human_step_up_cancellable,
 };
 use super::state::{
-    AgentRosterWire, CalmInboxWire, CreatedEntity, ProjectMemberWire, SseStatus, TuiOverviewWire,
-    TuiProjectSummary, TuiServerInfo, TuiSnapshot,
+    AgentRosterWire, CalmInboxWire, CreatedEntity, ProjectMemberWire, SseStatus, TuiArtifactWire,
+    TuiOverviewWire, TuiProjectSummary, TuiServerInfo, TuiSnapshot,
 };
 use crate::session::{
     CliError, CliResult, GlobalOpts, ResolvedServer, detect_local_project_binding,
@@ -1416,6 +1416,7 @@ fn fetch_snapshot(client: &V2Client, token: &str, pid: &str) -> CliResult<TuiSna
         ov,
         questions,
         decisions,
+        artifacts,
         agents,
         events,
         inbox,
@@ -1430,6 +1431,7 @@ fn fetch_snapshot(client: &V2Client, token: &str, pid: &str) -> CliResult<TuiSna
             format!("/v1/projects/{pid}/overview"),
             format!("/v1/projects/{pid}/questions"),
             format!("/v1/projects/{pid}/decisions"),
+            format!("/v1/projects/{pid}/artifacts"),
             format!("/v1/projects/{pid}/agents"),
             format!("/v1/projects/{pid}/events?limit={EVENTS_LIMIT}&order=desc"),
             format!("/v1/inbox?project_id={}", url_encode_query(pid)),
@@ -1443,6 +1445,7 @@ fn fetch_snapshot(client: &V2Client, token: &str, pid: &str) -> CliResult<TuiSna
         serde_json::from_value(ov?).map_err(|e| CliError::msg(format!("parse overview: {e}")))?;
     let questions: Vec<Question> = parse_or_default(questions);
     let decisions: Vec<Decision> = parse_or_default(decisions);
+    let artifacts: Vec<TuiArtifactWire> = parse_or_default(artifacts);
     let agents: Vec<AgentRosterWire> = parse_or_default(agents);
     let events: Vec<EventEnvelope> = parse_or_default(events);
     let inbox: CalmInboxWire = parse_or_default(inbox);
@@ -1508,6 +1511,7 @@ fn fetch_snapshot(client: &V2Client, token: &str, pid: &str) -> CliResult<TuiSna
         metrics: overview.metrics,
         questions,
         decisions,
+        artifacts,
         agents,
         events,
         inbox,

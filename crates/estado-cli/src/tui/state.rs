@@ -14,9 +14,9 @@ use super::actions::{ActionId, TuiAction};
 use super::text_input::TextInput;
 use estado_core::clock;
 use estado_core::domain::{
-    ContextCapsule, Decision, DecisionStatus, EntityKind, Epic, EventEnvelope, Message, Milestone,
-    PickHistoryEntry, Project, Question, QuestionState, Room, SearchHit, SubscriptionState, Task,
-    TaskStatus, Thread, ThreadSubscription,
+    Artifact, ArtifactKind, ArtifactStatus, ContextCapsule, Decision, DecisionStatus, EntityKind,
+    Epic, EventEnvelope, Message, Milestone, PickHistoryEntry, Project, Question, QuestionState,
+    Room, SearchHit, SubscriptionState, Task, TaskStatus, Thread, ThreadSubscription,
 };
 use estado_core::identity::{AgentTelemetry, InboxItem, PresenceState, ProjectAgent};
 use estado_core::metrics::{
@@ -126,6 +126,28 @@ pub struct ProjectMemberWire {
     pub handle: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct TuiArtifactWire {
+    #[serde(flatten)]
+    pub artifact: Artifact,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub created_by_handle: Option<String>,
+    #[serde(default)]
+    pub updated_by_handle: Option<String>,
+}
+
+impl TuiArtifactWire {
+    pub fn code(&self) -> String {
+        if self.code.is_empty() {
+            self.artifact.code()
+        } else {
+            self.code.clone()
+        }
+    }
+}
+
 /// Complete point-in-time snapshot of the active project fetched over HTTP.
 #[derive(Clone, Debug)]
 pub struct TuiSnapshot {
@@ -136,6 +158,7 @@ pub struct TuiSnapshot {
     pub metrics: TuiOverviewMetrics,
     pub questions: Vec<Question>,
     pub decisions: Vec<Decision>,
+    pub artifacts: Vec<TuiArtifactWire>,
     pub agents: Vec<AgentRosterWire>,
     pub events: Vec<EventEnvelope>,
     pub inbox: CalmInboxWire,
@@ -318,10 +341,11 @@ pub enum ActiveView {
     Decisions,
     Timeline,
     Party,
+    Artifacts,
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Overview,
         Self::Board,
         Self::Inbox,
@@ -329,6 +353,7 @@ impl ActiveView {
         Self::Decisions,
         Self::Timeline,
         Self::Party,
+        Self::Artifacts,
     ];
 
     pub fn label(self) -> &'static str {
@@ -340,6 +365,7 @@ impl ActiveView {
             Self::Decisions => "Decisions",
             Self::Timeline => "Timeline",
             Self::Party => "Party",
+            Self::Artifacts => "Artifacts",
         }
     }
 
@@ -352,6 +378,7 @@ impl ActiveView {
             Self::Decisions => '5',
             Self::Timeline => '6',
             Self::Party => '7',
+            Self::Artifacts => '8',
         }
     }
 
@@ -371,13 +398,67 @@ impl ActiveView {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
-    /// Views whose right-hand pane (task / question / decision inspector, thread messages) can
+    /// Views whose right-hand pane (task / question / decision / artifact inspector, thread messages) can
     /// take keyboard focus.
     pub fn has_inspector(self) -> bool {
         matches!(
             self,
-            Self::Board | Self::Inbox | Self::Rooms | Self::Decisions
+            Self::Board | Self::Inbox | Self::Rooms | Self::Decisions | Self::Artifacts
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtifactKindFilter {
+    #[default]
+    All,
+    Plan,
+    Report,
+    Spec,
+    Review,
+    Verification,
+    DiffSummary,
+    Attachment,
+}
+
+impl ArtifactKindFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Plan,
+            Self::Plan => Self::Report,
+            Self::Report => Self::Spec,
+            Self::Spec => Self::Review,
+            Self::Review => Self::Verification,
+            Self::Verification => Self::DiffSummary,
+            Self::DiffSummary => Self::Attachment,
+            Self::Attachment => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "all kinds",
+            Self::Plan => "plan",
+            Self::Report => "report",
+            Self::Spec => "spec",
+            Self::Review => "review",
+            Self::Verification => "verification",
+            Self::DiffSummary => "diff_summary",
+            Self::Attachment => "attachment",
+        }
+    }
+
+    pub fn matches(self, kind: ArtifactKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Plan => kind == ArtifactKind::Plan,
+            Self::Report => kind == ArtifactKind::Report,
+            Self::Spec => kind == ArtifactKind::Spec,
+            Self::Review => kind == ArtifactKind::Review,
+            Self::Verification => kind == ArtifactKind::Verification,
+            Self::DiffSummary => kind == ArtifactKind::DiffSummary,
+            Self::Attachment => kind == ArtifactKind::Attachment,
+        }
     }
 }
 
@@ -475,6 +556,7 @@ pub enum JumpTarget {
     Task(String),
     Question(String),
     Decision(String),
+    Artifact(String),
     Thread(String),
 }
 
@@ -1108,11 +1190,12 @@ enum SelectableList {
     Decisions,
     Timeline,
     Party,
+    Artifacts,
 }
 
 impl SelectableList {
     /// In re-selection order: a room before its threads.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Board,
         Self::Inbox,
         Self::Rooms,
@@ -1120,6 +1203,7 @@ impl SelectableList {
         Self::Decisions,
         Self::Timeline,
         Self::Party,
+        Self::Artifacts,
     ];
 }
 
@@ -1150,6 +1234,8 @@ pub struct TuiApp {
     pub room_idx: usize,
     pub thread_state: ListState,
     pub decision_state: ListState,
+    pub artifact_state: ListState,
+    pub artifact_kind_filter: ArtifactKindFilter,
     pub timeline_state: ListState,
     pub party_state: ListState,
     pub inspector_scroll: u16,
@@ -1230,6 +1316,8 @@ impl TuiApp {
             room_idx: 0,
             thread_state: ListState::default(),
             decision_state: ListState::default(),
+            artifact_state: ListState::default(),
+            artifact_kind_filter: ArtifactKindFilter::All,
             timeline_state: ListState::default(),
             party_state: ListState::default(),
             inspector_scroll: 0,
@@ -1436,6 +1524,7 @@ impl TuiApp {
             }),
             ActiveView::Rooms => self.selected_thread().map(|t| t.id.0.clone()),
             ActiveView::Decisions => self.selected_decision().map(|d| d.id.0.clone()),
+            ActiveView::Artifacts => self.selected_artifact().map(|a| a.artifact.id.0.clone()),
             ActiveView::Timeline => self.timeline_state.selected().and_then(|i| {
                 self.snapshot
                     .as_ref()
@@ -1562,6 +1651,11 @@ impl TuiApp {
                 .iter()
                 .map(|d| Some(d.id.0.clone()))
                 .collect(),
+            SelectableList::Artifacts => self
+                .visible_artifacts()
+                .iter()
+                .map(|a| Some(a.artifact.id.0.clone()))
+                .collect(),
             SelectableList::Timeline => snap.events.iter().map(|e| Some(e.id.0.clone())).collect(),
             SelectableList::Party => snap
                 .agents
@@ -1578,6 +1672,7 @@ impl TuiApp {
             SelectableList::Rooms => Some(self.room_idx),
             SelectableList::Threads => self.thread_state.selected(),
             SelectableList::Decisions => self.decision_state.selected(),
+            SelectableList::Artifacts => self.artifact_state.selected(),
             SelectableList::Timeline => self.timeline_state.selected(),
             SelectableList::Party => self.party_state.selected(),
         }
@@ -1590,6 +1685,7 @@ impl TuiApp {
             SelectableList::Rooms => self.room_idx = idx,
             SelectableList::Threads => self.thread_state.select(Some(idx)),
             SelectableList::Decisions => self.decision_state.select(Some(idx)),
+            SelectableList::Artifacts => self.artifact_state.select(Some(idx)),
             SelectableList::Timeline => self.timeline_state.select(Some(idx)),
             SelectableList::Party => self.party_state.select(Some(idx)),
         }
@@ -2096,6 +2192,57 @@ impl TuiApp {
         list.get(idx).copied()
     }
 
+    pub fn visible_artifacts(&self) -> Vec<&TuiArtifactWire> {
+        let Some(ref snap) = self.snapshot else {
+            return Vec::new();
+        };
+        let mut out: Vec<&TuiArtifactWire> = snap
+            .artifacts
+            .iter()
+            .filter(|a| {
+                self.artifact_kind_filter.matches(a.artifact.kind)
+                    && (self.show_all
+                        || !matches!(
+                            a.artifact.status,
+                            ArtifactStatus::Superseded | ArtifactStatus::Archived
+                        ))
+            })
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.artifact.num));
+        out
+    }
+
+    pub fn selected_artifact(&self) -> Option<&TuiArtifactWire> {
+        let list = self.visible_artifacts();
+        let idx = self.artifact_state.selected()?;
+        list.get(idx).copied()
+    }
+
+    pub fn in_review_artifact_count(&self) -> usize {
+        self.snapshot
+            .as_ref()
+            .map(|s| {
+                s.artifacts
+                    .iter()
+                    .filter(|a| a.artifact.status == ArtifactStatus::InReview)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn artifacts_for_task<'a>(&'a self, task_id: &str) -> Vec<&'a TuiArtifactWire> {
+        let Some(ref snap) = self.snapshot else {
+            return Vec::new();
+        };
+        snap.artifacts
+            .iter()
+            .filter(|a| {
+                a.artifact.entity_kind == Some(EntityKind::Task)
+                    && a.artifact.entity_id.as_deref() == Some(task_id)
+            })
+            .collect()
+    }
+
     /// Room entries including the virtual "Tasks & Items" bucket at the end.
     pub fn room_entries(&self) -> Vec<(String, String, bool)> {
         let mut out: Vec<(String, String, bool)> = self
@@ -2199,6 +2346,11 @@ impl TuiApp {
                 entity_id: d.id.0.clone(),
                 label: format!("D{}", d.num),
             }),
+            ActiveView::Artifacts => self.selected_artifact().map(|a| InlineReplyTarget::Entity {
+                entity_kind: EntityKind::Artifact,
+                entity_id: a.artifact.id.0.clone(),
+                label: a.code(),
+            }),
             _ => None,
         }
     }
@@ -2276,6 +2428,9 @@ impl TuiApp {
         let dec_len = self.visible_decisions().len();
         clamp_list_state(&mut self.decision_state, dec_len);
 
+        let art_len = self.visible_artifacts().len();
+        clamp_list_state(&mut self.artifact_state, art_len);
+
         let ev_len = self.snapshot.as_ref().map(|s| s.events.len()).unwrap_or(0);
         clamp_list_state(&mut self.timeline_state, ev_len);
 
@@ -2352,6 +2507,22 @@ impl TuiApp {
                     });
                 }
             }
+            for a in &snap.artifacts {
+                let code = a.code();
+                if matches(&code) || matches(&a.artifact.title) || matches(a.artifact.kind.as_str())
+                {
+                    results.push(QuickJumpEntry {
+                        kind: "artifact".into(),
+                        label: format!("{code} {}", a.artifact.title),
+                        detail: format!(
+                            "{} · {}",
+                            a.artifact.kind.as_str(),
+                            a.artifact.status.as_str()
+                        ),
+                        target: JumpTarget::Artifact(a.artifact.id.0.clone()),
+                    });
+                }
+            }
         }
         // Merge FTS5 server hits (avoiding duplicates by target).
         for hit in &self.last_search_hits {
@@ -2359,6 +2530,7 @@ impl TuiApp {
                 "task" => JumpTarget::Task(hit.entity_id.clone()),
                 "question" => JumpTarget::Question(hit.entity_id.clone()),
                 "decision" => JumpTarget::Decision(hit.entity_id.clone()),
+                "artifact" => JumpTarget::Artifact(hit.entity_id.clone()),
                 "message" => {
                     if hit.code.starts_with("thr_") {
                         JumpTarget::Thread(hit.code.clone())
@@ -2551,8 +2723,9 @@ mod tests {
             v = v.next();
         }
         assert_eq!(v, ActiveView::Overview);
-        assert_eq!(ActiveView::Overview.prev(), ActiveView::Party);
+        assert_eq!(ActiveView::Overview.prev(), ActiveView::Artifacts);
         assert_eq!(ActiveView::from_key_num('4'), Some(ActiveView::Rooms));
+        assert_eq!(ActiveView::from_key_num('8'), Some(ActiveView::Artifacts));
     }
 
     #[test]

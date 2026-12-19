@@ -16,10 +16,15 @@ import type {
   AgentTelemetry,
   Approval,
   ApprovalVerdict,
+  ApproveArtifactInput,
+  ApproveArtifactResponse,
+  Artifact,
+  ArtifactDetail,
   AuthMeResponse,
   AuthProvidersResponse,
   CalmInboxResponse,
   CodeMode,
+  CreateArtifactInput,
   CreateInviteResponse,
   CreatePairResponse,
   CredentialRecord,
@@ -41,6 +46,7 @@ import type {
   InsightReport,
   InvitePreviewResponse,
   JoinAgentResponse,
+  ListArtifactsOpts,
   Message,
   Milestone,
   MintAgentTokenResponse,
@@ -70,6 +76,7 @@ import type {
   TaskStatus,
   Thread,
   ThreadSubscription,
+  UpdateArtifactInput,
   V1ImportSummary,
 } from "../types/estado";
 import {
@@ -673,6 +680,79 @@ export class WebTransport implements EstadoTransport {
       "POST",
       `/v1/projects/${encodeURIComponent(projectId)}/decisions/${encodeURIComponent(decisionId)}/supersede`,
       { new_decision_id: newDecisionId },
+    );
+  }
+
+  // --- Artifacts (A#) ---
+
+  listArtifacts(
+    projectId: string,
+    opts?: ListArtifactsOpts,
+  ): Promise<Artifact[]> {
+    const qs = new URLSearchParams();
+    if (opts?.kind) qs.set("kind", opts.kind);
+    if (opts?.status) qs.set("status", opts.status);
+    if (opts?.entity_kind) qs.set("entity_kind", opts.entity_kind);
+    if (opts?.entity_id) qs.set("entity_id", opts.entity_id);
+    if (opts?.task) qs.set("task", opts.task);
+    if (opts?.include_deleted) qs.set("include_deleted", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts${suffix}`,
+      undefined,
+      { cacheKey: `artifacts:${projectId}${suffix}` },
+    );
+  }
+
+  getArtifact(projectId: string, artifactRef: string): Promise<ArtifactDetail> {
+    return this.request(
+      "GET",
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactRef)}`,
+      undefined,
+      { cacheKey: `artifact:${projectId}:${artifactRef}` },
+    );
+  }
+
+  createArtifact(
+    projectId: string,
+    input: CreateArtifactInput,
+  ): Promise<Artifact> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts`,
+      input,
+    );
+  }
+
+  updateArtifact(
+    projectId: string,
+    artifactRef: string,
+    patch: UpdateArtifactInput,
+  ): Promise<Artifact> {
+    return this.request(
+      "PATCH",
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactRef)}`,
+      patch,
+    );
+  }
+
+  approveArtifact(
+    projectId: string,
+    artifactRef: string,
+    input: ApproveArtifactInput,
+  ): Promise<ApproveArtifactResponse> {
+    return this.request(
+      "POST",
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactRef)}/approve`,
+      input,
+    );
+  }
+
+  async deleteArtifact(projectId: string, artifactRef: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `/v1/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactRef)}`,
     );
   }
 

@@ -388,7 +388,7 @@ const HELP_LEFT: &[HelpSection] = &[
     (
         "NAVIGATION",
         &[
-            ("1-7", "switch view"),
+            ("1-8", "switch view"),
             ("← → h l", "move one column (pane)"),
             ("Enter", "open: details / room / thread"),
             ("Esc", "back one column"),
@@ -412,7 +412,7 @@ const HELP_LEFT: &[HelpSection] = &[
         "VIEWS",
         &[
             ("1 2 3 4", "Overview · Board · Needs You · Rooms"),
-            ("5 6 7", "Decisions · Timeline · Party"),
+            ("5 6 7 8", "Decisions · Timeline · Party · Artifacts"),
         ],
     ),
     (
@@ -447,9 +447,9 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("c", "focus docked reply bar (Enter sends)"),
             ("n", "new task (Tab cycles P0..P3)"),
             ("V", "approvals: sign off gates, waiting agents"),
-            ("P", "pause / unpause project"),
-            ("L", "human login (RAM-only)"),
+            ("P / L", "pause / unpause · human login (RAM)"),
             ("Y / M", "copy selection (OSC 52) / mouse on-off"),
+            ("y/R/f", "artifacts: approve / changes / kind"),
         ],
     ),
     (

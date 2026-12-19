@@ -137,6 +137,13 @@ pub enum TuiAction {
         principal_id: String,
         handle: String,
     },
+    /// `POST /artifacts/{id}/approve` (`#155`). Human-only sign-off (`est_u_` required).
+    ApproveArtifact {
+        artifact_id: String,
+        code: String,
+        verdict: ApprovalVerdict,
+        note: Option<String>,
+    },
 }
 
 /// What a successful action reports back: a status line, plus the id of anything it created
@@ -184,6 +191,7 @@ impl TuiAction {
                 | Self::SetProjectPaused { .. }
                 | Self::RecordApproval { .. }
                 | Self::RemoveAgent { .. }
+                | Self::ApproveArtifact { .. }
         )
     }
 
@@ -214,6 +222,9 @@ impl TuiAction {
             }
             Self::CreateDecision { .. } => "record decision".into(),
             Self::RemoveAgent { handle, .. } => format!("remove @{handle}"),
+            Self::ApproveArtifact { code, verdict, .. } => {
+                format!("{} {code}", verdict_verb(*verdict))
+            }
         }
     }
 }
@@ -609,6 +620,30 @@ pub fn execute_action(
                 Some(&idem),
             )?;
             Ok(format!("Removed @{handle} from the project").into())
+        }
+        TuiAction::ApproveArtifact {
+            artifact_id,
+            code,
+            verdict,
+            note,
+        } => {
+            client.request_json(
+                "POST",
+                &format!("/v1/projects/{project_id}/artifacts/{artifact_id}/approve"),
+                Some(token),
+                Some(&json!({
+                    "verdict": verdict.as_str(),
+                    "note": note,
+                })),
+                Some(&idem),
+            )?;
+            let done = match verdict {
+                ApprovalVerdict::Approved => "Approved",
+                ApprovalVerdict::ChangesRequested => "Requested changes on",
+                ApprovalVerdict::Rejected => "Rejected",
+                ApprovalVerdict::Pending => "Marked pending",
+            };
+            Ok(format!("{done} {code}").into())
         }
     }
 }

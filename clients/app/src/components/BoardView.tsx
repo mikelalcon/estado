@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useState } from "react";
 import {
   AlertOctagon,
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Circle,
   Columns3,
+  FileText,
   GitBranch,
   List,
   MessageSquare,
@@ -26,10 +27,12 @@ import {
   type TaskSortMode,
 } from "../lib/workflow";
 import { ApiHttpError, type EstadoTransport } from "../transport/types";
+import { ARTIFACT_KIND_META } from "./ArtifactsView";
 import { EntityChatPanel } from "./EntityChatPanel";
-import { MarkdownText } from "./MarkdownText";
+import { ArtifactLinkContext, MarkdownText } from "./MarkdownText";
 import type {
   AgentRosterEntry,
+  Artifact,
   Epic,
   Principal,
   Question,
@@ -44,6 +47,7 @@ interface BoardViewProps {
   tasks: Task[];
   epics: Epic[];
   questions: Question[];
+  artifacts?: Artifact[];
   agents: AgentRosterEntry[];
   currentPrincipal: Principal;
   liveTick?: number;
@@ -95,6 +99,7 @@ export function BoardView({
   tasks,
   epics,
   questions,
+  artifacts = [],
   agents,
   currentPrincipal,
   liveTick = 0,
@@ -104,6 +109,7 @@ export function BoardView({
   onOpenSearch,
   onOpenEntityThread,
 }: BoardViewProps) {
+  const onOpenArtifact = useContext(ArtifactLinkContext);
   const [layout, setLayout] = useState<"list" | "columns">("list");
   const [isWideDesktop, setIsWideDesktop] = useState(
     typeof window !== "undefined" ? window.innerWidth >= 1280 : false,
@@ -1067,6 +1073,59 @@ export function BoardView({
                 )}
               </div>
             )}
+
+            {/* Linked Artifacts Evidence Strip */}
+            {(() => {
+              const linkedArtifacts = artifacts
+                .filter(
+                  (a) =>
+                    a.deleted_at_ms === null &&
+                    a.entity_kind === "task" &&
+                    a.entity_id === activeDetailTask.id,
+                )
+                .sort((a, b) => a.num - b.num);
+              if (linkedArtifacts.length === 0) return null;
+              return (
+                <div className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-300">
+                      <FileText className="h-3.5 w-3.5 text-emerald-400" />
+                      Artifacts ({linkedArtifacts.length})
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {linkedArtifacts.map((art) => {
+                      const kindMeta =
+                        ARTIFACT_KIND_META[art.kind] ??
+                        ARTIFACT_KIND_META.attachment;
+                      return (
+                        <button
+                          key={art.id}
+                          type="button"
+                          onClick={() => onOpenArtifact?.(art.num)}
+                          title={`${art.code}: ${art.title} (${art.status.replace(/_/g, " ")})`}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950/90 px-2 py-1 text-[11px] text-zinc-200 transition hover:border-emerald-500/45 hover:bg-emerald-500/10"
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                              art.status === "in_review"
+                                ? "bg-amber-400"
+                                : art.status === "approved"
+                                  ? "bg-emerald-400"
+                                  : "bg-zinc-500"
+                            }`}
+                          />
+                          <span className="text-zinc-300">{kindMeta.label}</span>
+                          <span className="font-mono font-semibold text-emerald-300">
+                            {art.code}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Subtasks (only for top-level tasks) */}
             {!activeDetailTask.parent_task_id && (

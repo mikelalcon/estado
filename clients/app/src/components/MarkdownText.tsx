@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, GitFork } from "lucide-react";
 import {
   parseMarkdown,
   sanitizeHttpUrl,
@@ -83,17 +83,38 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     }, 1800);
   };
 
+  const isMermaid = lang.trim().toLowerCase() === "mermaid";
+
   return (
-    <div className="my-1.5 overflow-hidden rounded-md border border-zinc-800/90 bg-zinc-950/90">
-      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/75 px-2.5 py-1">
-        <span className="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
-          {lang || "code"}
-        </span>
+    <div
+      className={`my-1.5 overflow-hidden rounded-md border ${
+        isMermaid
+          ? "border-indigo-500/35 bg-indigo-950/20"
+          : "border-zinc-800/90 bg-zinc-950/90"
+      }`}
+    >
+      <div
+        className={`flex items-center justify-between border-b px-2.5 py-1 ${
+          isMermaid
+            ? "border-indigo-500/25 bg-indigo-950/40"
+            : "border-zinc-800/80 bg-zinc-900/75"
+        }`}
+      >
+        {isMermaid ? (
+          <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-wider text-indigo-300">
+            <GitFork className="h-3 w-3 text-indigo-400" />
+            Mermaid Diagram
+          </span>
+        ) : (
+          <span className="font-mono text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+            {lang || "code"}
+          </span>
+        )}
         <button
           type="button"
           onClick={() => void handleCopy()}
           className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-950/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
-          title="Copy code"
+          title={isMermaid ? "Copy Mermaid diagram source" : "Copy code"}
         >
           {copied ? (
             <>

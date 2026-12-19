@@ -20,11 +20,17 @@ import type {
   AgentTelemetry,
   Approval,
   ApprovalVerdict,
+  ApproveArtifactInput,
+  ApproveArtifactResponse,
+  Artifact,
+  ArtifactDetail,
+  ArtifactRevision,
   AuthMeResponse,
   AuthProvidersResponse,
   CalmInboxResponse,
   CodeMode,
   CompiledHarness,
+  CreateArtifactInput,
   CreateInviteResponse,
   CreatePairResponse,
   CredentialRecord,
@@ -46,6 +52,7 @@ import type {
   InsightReport,
   InvitePreviewResponse,
   JoinAgentResponse,
+  ListArtifactsOpts,
   Message,
   Milestone,
   MintAgentTokenResponse,
@@ -76,6 +83,7 @@ import type {
   TaskStatus,
   Thread,
   ThreadSubscription,
+  UpdateArtifactInput,
   V1ImportSummary,
 } from "../types/estado";
 import {
@@ -314,6 +322,168 @@ export class DemoTransport implements EstadoTransport {
   readonly isDemo = true;
 
   private state: DemoState = createInitialDemoState();
+  private demoArtifacts: Artifact[] = [
+    {
+      id: "art_demo_1",
+      project_id: "prj_estado_v2",
+      num: 1,
+      code: "A1",
+      kind: "plan",
+      status: "in_review",
+      title: "Worktree Manager Crash-Recovery Implementation Plan",
+      summary: "Design for isolated git worktree creation, dirty-state snapshots, and safe cleanup on SIGTERM.",
+      content_md: `# Worktree Manager Crash-Recovery Plan\n\nLinked to task **#102** and review **A2**.\n\n## Architecture\n\n\`\`\`mermaid\nflowchart LR\n  Claim[Claim Task #102] --> Create[Create Worktree]\n  Create --> Work[Agent Run]\n  Work -->|Clean exit| Verify[Run Harness Gates]\n  Work -->|Crash / SIGTERM| Snapshot[Stash Dirty Snapshot]\n  Snapshot --> Resume[Next Lease Resumes]\n\`\`\`\n\n## Key Steps\n\n1. Allocate \`~/.estado/worktrees/<project>/<slug>\` deterministically.\n2. Record active worktree path in \`task_leases\` before spawning the runner.\n3. Trap \`SIGTERM\` / \`SIGINT\` and persist uncommitted diffs to an artifact snapshot.\n4. See open billing question Q12 for shared-pool guardrails.\n`,
+      mime_type: "text/markdown",
+      repo_path: "crates/estado-runner/src/worktree.rs",
+      external_url: null,
+      entity_kind: "task",
+      entity_id: "t_102",
+      commit_sha: "c88b21e",
+      version: 2,
+      supersedes_artifact_id: null,
+      created_by: "pr_agy_owl",
+      updated_by: "pr_agy_owl",
+      created_by_handle: "maya/agy-owl",
+      updated_by_handle: "maya/agy-owl",
+      created_at_ms: Date.now() - 4 * 3_600_000,
+      updated_at_ms: Date.now() - 20 * 60_000,
+      deleted_at_ms: null,
+    },
+    {
+      id: "art_demo_2",
+      project_id: "prj_estado_v2",
+      num: 2,
+      code: "A2",
+      kind: "review",
+      status: "approved",
+      title: "Independent Code Review: Worktree Dirty-State Guard",
+      summary: "Verified atomic rename lockfile, path traversal protection, and zero orphaned worktrees under stress tests.",
+      content_md: `# Independent Review — Task #102\n\nReviewed plan A1 against commit \`c88b21e\`.\n\n## Findings\n\n- **Pass**: Slug sanitization rejects \`..\` and symlink escapes.\n- **Pass**: Dirty-state recovery preserves untracked files via \`git stash create --include-untracked\`.\n- **Note**: Added regression test for concurrent cleanup races.\n\n> Verdict: Ready for human sign-off once verification A3 is checked.\n`,
+      mime_type: "text/markdown",
+      repo_path: "crates/estado-runner/src/worktree.rs",
+      external_url: "https://github.com/example/demo-app/pull/44",
+      entity_kind: "task",
+      entity_id: "t_102",
+      commit_sha: "c88b21e",
+      version: 1,
+      supersedes_artifact_id: null,
+      created_by: "pr_codex_fox",
+      updated_by: "pr_codex_fox",
+      created_by_handle: "maya/codex-fox",
+      updated_by_handle: "maya/codex-fox",
+      created_at_ms: Date.now() - 2 * 3_600_000,
+      updated_at_ms: Date.now() - 90 * 60_000,
+      deleted_at_ms: null,
+    },
+    {
+      id: "art_demo_3",
+      project_id: "prj_estado_v2",
+      num: 3,
+      code: "A3",
+      kind: "verification",
+      status: "approved",
+      title: "Deterministic Harness Verification: Worktree Suite",
+      summary: "All 42 cargo unit & integration tests passed with zero warnings on clean and dirty crash paths.",
+      content_md: `# Verification Evidence — Task #102\n\n\`\`\`bash\ncargo test -p estado-runner worktree\n# test result: ok. 42 passed; 0 failed; 0 ignored\n\`\`\`\n\n- Clean worktree creation & teardown: **PASS**\n- SIGTERM dirty-tree preservation: **PASS**\n- Re-attach after crash: **PASS**\n`,
+      mime_type: "text/markdown",
+      repo_path: null,
+      external_url: null,
+      entity_kind: "task",
+      entity_id: "t_102",
+      commit_sha: "c88b21e",
+      version: 1,
+      supersedes_artifact_id: null,
+      created_by: "pr_agy_owl",
+      updated_by: "pr_agy_owl",
+      created_by_handle: "maya/agy-owl",
+      updated_by_handle: "maya/agy-owl",
+      created_at_ms: Date.now() - 55 * 60_000,
+      updated_at_ms: Date.now() - 55 * 60_000,
+      deleted_at_ms: null,
+    },
+    {
+      id: "art_demo_4",
+      project_id: "prj_estado_v2",
+      num: 4,
+      code: "A4",
+      kind: "spec",
+      status: "in_review",
+      title: "Shared-Pool API Billing Guardrail Spec",
+      summary: "Requires explicit --ack-api-billing opt-in and hard per-session token ceilings before shared_pool dispatch.",
+      content_md: `# Shared-Pool Billing Guardrail Specification\n\nAddresses task **#101** and tracks decision dependency on Q12.\n\n## Requirements\n\n- Refuse \`shared_pool\` launch unless \`ANTHROPIC_API_KEY\` is explicitly paired with \`--ack-api-billing\`.\n- Emit structured telemetry warning when session quota drops below 15%.\n- Flush Context Capsule before terminating on timeout.\n`,
+      mime_type: "text/markdown",
+      repo_path: "docs/specs/billing-guardrail.md",
+      external_url: null,
+      entity_kind: "task",
+      entity_id: "t_101",
+      commit_sha: "a4f91c2",
+      version: 1,
+      supersedes_artifact_id: null,
+      created_by: "pr_codex_fox",
+      updated_by: "pr_codex_fox",
+      created_by_handle: "maya/codex-fox",
+      updated_by_handle: "maya/codex-fox",
+      created_at_ms: Date.now() - 35 * 60_000,
+      updated_at_ms: Date.now() - 12 * 60_000,
+      deleted_at_ms: null,
+    },
+    {
+      id: "art_demo_5",
+      project_id: "prj_estado_v2",
+      num: 5,
+      code: "A5",
+      kind: "report",
+      status: "draft",
+      title: "Nightly SQLite WAL Snapshot Benchmark Report",
+      summary: "VACUUM INTO completes in 18ms at 250k events without blocking concurrent SSE readers.",
+      content_md: `# SQLite WAL Snapshot Benchmark\n\nPreliminary findings for Epic E1.\n\n- **Dataset**: 250,000 events, 4,200 tasks\n- **p50 snapshot time**: 18ms\n- **Reader stall**: 0ms (WAL mode)\n`,
+      mime_type: "text/markdown",
+      repo_path: null,
+      external_url: null,
+      entity_kind: "epic",
+      entity_id: "ep_1",
+      commit_sha: null,
+      version: 1,
+      supersedes_artifact_id: null,
+      created_by: DEMO_AUTH.principal.id,
+      updated_by: DEMO_AUTH.principal.id,
+      created_by_handle: DEMO_AUTH.principal.handle,
+      updated_by_handle: DEMO_AUTH.principal.handle,
+      created_at_ms: Date.now() - 6 * 3_600_000,
+      updated_at_ms: Date.now() - 6 * 3_600_000,
+      deleted_at_ms: null,
+    },
+  ];
+  private demoArtifactRevisions: Record<string, ArtifactRevision[]> = {
+    art_demo_1: [
+      {
+        id: "arev_demo_1_v1",
+        artifact_id: "art_demo_1",
+        project_id: "prj_estado_v2",
+        version: 1,
+        status: "draft",
+        title: "Worktree Manager Crash-Recovery Implementation Plan",
+        summary: "Initial draft for worktree allocation and cleanup.",
+        content_md: `# Worktree Manager Crash-Recovery Plan (v1)\n\nInitial draft covering worktree creation under \`~/.estado/worktrees/\`.\n\n- Allocate isolated directory per task lease.\n- Clean up on normal exit.\n`,
+        commit_sha: "b21a09f",
+        edited_by: "pr_agy_owl",
+        created_at_ms: Date.now() - 4 * 3_600_000,
+      },
+      {
+        id: "arev_demo_1_v2",
+        artifact_id: "art_demo_1",
+        project_id: "prj_estado_v2",
+        version: 2,
+        status: "in_review",
+        title: "Worktree Manager Crash-Recovery Implementation Plan",
+        summary: "Design for isolated git worktree creation, dirty-state snapshots, and safe cleanup on SIGTERM.",
+        content_md: `# Worktree Manager Crash-Recovery Plan\n\nLinked to task **#102** and review **A2**.\n\n## Architecture\n\n\`\`\`mermaid\nflowchart LR\n  Claim[Claim Task #102] --> Create[Create Worktree]\n  Create --> Work[Agent Run]\n  Work -->|Clean exit| Verify[Run Harness Gates]\n  Work -->|Crash / SIGTERM| Snapshot[Stash Dirty Snapshot]\n  Snapshot --> Resume[Next Lease Resumes]\n\`\`\`\n\n## Key Steps\n\n1. Allocate \`~/.estado/worktrees/<project>/<slug>\` deterministically.\n2. Record active worktree path in \`task_leases\` before spawning the runner.\n3. Trap \`SIGTERM\` / \`SIGINT\` and persist uncommitted diffs to an artifact snapshot.\n4. See open billing question Q12 for shared-pool guardrails.\n`,
+        commit_sha: "c88b21e",
+        edited_by: "pr_agy_owl",
+        created_at_ms: Date.now() - 20 * 60_000,
+      },
+    ],
+  };
   private demoDecisions: Decision[] = [
     {
       id: "dec_demo_1",
@@ -977,6 +1147,24 @@ export class DemoTransport implements EstadoTransport {
         });
       }
     }
+    for (const art of this.demoArtifacts) {
+      if (art.deleted_at_ms !== null) continue;
+      if (
+        art.code.toLowerCase().includes(q) ||
+        art.title.toLowerCase().includes(q) ||
+        art.summary.toLowerCase().includes(q) ||
+        art.content_md.toLowerCase().includes(q)
+      ) {
+        hits.push({
+          entity_kind: "artifact",
+          entity_id: art.id,
+          code: art.code,
+          title: art.title,
+          snippet: art.summary || art.kind,
+          rank: 2.5,
+        });
+      }
+    }
     return hits;
   }
 
@@ -1361,6 +1549,247 @@ export class DemoTransport implements EstadoTransport {
     target.version += 1;
     target.updated_at_ms = Date.now();
     return { ...target, alternatives: [...target.alternatives] };
+  }
+
+  // --- Artifacts (A#) ---
+
+  private resolveDemoArtifact(projectId: string, artifactRef: string): Artifact {
+    const trimmed = artifactRef.trim();
+    const upper = trimmed.toUpperCase();
+    const numMatch = upper.match(/^A?(\d+)$/);
+    const found = this.demoArtifacts.find(
+      (a) =>
+        a.project_id === projectId &&
+        a.deleted_at_ms === null &&
+        (a.id === trimmed ||
+          a.code.toUpperCase() === upper ||
+          (numMatch !== null && a.num === Number.parseInt(numMatch[1], 10))),
+    );
+    if (!found) {
+      throw new ApiHttpError(404, `Artifact ${artifactRef} not found`);
+    }
+    return found;
+  }
+
+  async listArtifacts(
+    projectId: string,
+    opts?: ListArtifactsOpts,
+  ): Promise<Artifact[]> {
+    let taskIdFilter: string | null = null;
+    if (opts?.task) {
+      const clean = opts.task.trim().replace(/^#/, "");
+      const task = this.state.tasks.find(
+        (t) =>
+          t.project_id === projectId &&
+          (t.id === clean || t.code === clean),
+      );
+      taskIdFilter = task?.id ?? clean;
+    }
+    return this.demoArtifacts
+      .filter((a) => {
+        if (a.project_id !== projectId) return false;
+        if (!opts?.include_deleted && a.deleted_at_ms !== null) return false;
+        if (opts?.kind && a.kind !== opts.kind) return false;
+        if (opts?.status && a.status !== opts.status) return false;
+        if (taskIdFilter) {
+          return a.entity_kind === "task" && a.entity_id === taskIdFilter;
+        }
+        if (opts?.entity_kind && a.entity_kind !== opts.entity_kind) return false;
+        if (opts?.entity_id && a.entity_id !== opts.entity_id) return false;
+        return true;
+      })
+      .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+      .map((a) => ({ ...a }));
+  }
+
+  async getArtifact(
+    projectId: string,
+    artifactRef: string,
+  ): Promise<ArtifactDetail> {
+    const art = this.resolveDemoArtifact(projectId, artifactRef);
+    const approvals = this.state.approvals
+      .filter((ap) => ap.entity_kind === "artifact" && ap.entity_id === art.id)
+      .map((ap) => ({ ...ap }));
+    const revisions = (
+      this.demoArtifactRevisions[art.id] ?? [
+        {
+          id: `arev_${art.id}_v${art.version}`,
+          artifact_id: art.id,
+          project_id: art.project_id,
+          version: art.version,
+          status: art.status,
+          title: art.title,
+          summary: art.summary,
+          content_md: art.content_md,
+          commit_sha: art.commit_sha,
+          edited_by: art.updated_by,
+          created_at_ms: art.updated_at_ms,
+        },
+      ]
+    ).map((r) => ({ ...r }));
+    return {
+      ...art,
+      approvals,
+      revisions,
+    };
+  }
+
+  async createArtifact(
+    projectId: string,
+    input: CreateArtifactInput,
+  ): Promise<Artifact> {
+    const nextNum =
+      this.demoArtifacts
+        .filter((a) => a.project_id === projectId)
+        .reduce((acc, a) => Math.max(acc, a.num), 0) + 1;
+    const now = Date.now();
+    let entityKind = input.entity_kind ?? null;
+    let entityId = input.entity_id ?? null;
+    if (input.task_code) {
+      const clean = input.task_code.trim().replace(/^#/, "");
+      const t = this.state.tasks.find(
+        (x) => x.project_id === projectId && (x.id === clean || x.code === clean),
+      );
+      entityKind = "task";
+      entityId = t?.id ?? clean;
+    } else if (input.epic_code) {
+      const clean = input.epic_code.trim().replace(/^E/i, "");
+      const e = this.state.epics.find(
+        (x) =>
+          x.project_id === projectId &&
+          (x.id === input.epic_code || String(x.num) === clean),
+      );
+      entityKind = "epic";
+      entityId = e?.id ?? input.epic_code;
+    }
+    const autoSummary =
+      input.summary?.trim() ||
+      input.content_md
+        .split("\n")
+        .map((l) => l.trim().replace(/^#+\s*/, ""))
+        .find((l) => l.length > 0 && !l.startsWith("```") && !l.startsWith("---"))
+        ?.slice(0, 160) ||
+      "";
+    const art: Artifact = {
+      id: `art_${nextNum}_${now}`,
+      project_id: projectId,
+      num: nextNum,
+      code: `A${nextNum}`,
+      kind: input.kind,
+      status: input.status ?? "draft",
+      title: input.title,
+      summary: autoSummary,
+      content_md: input.content_md,
+      mime_type: input.mime_type ?? "text/markdown",
+      repo_path: input.repo_path ?? null,
+      external_url: input.external_url ?? null,
+      entity_kind: entityKind,
+      entity_id: entityId,
+      commit_sha: input.commit_sha ?? null,
+      version: 1,
+      supersedes_artifact_id: input.supersedes_artifact_id ?? null,
+      created_by: DEMO_AUTH.principal.id,
+      updated_by: DEMO_AUTH.principal.id,
+      created_by_handle: DEMO_AUTH.principal.handle,
+      updated_by_handle: DEMO_AUTH.principal.handle,
+      created_at_ms: now,
+      updated_at_ms: now,
+      deleted_at_ms: null,
+    };
+    this.demoArtifacts.unshift(art);
+    this.demoArtifactRevisions[art.id] = [
+      {
+        id: `arev_${art.id}_v1`,
+        artifact_id: art.id,
+        project_id: projectId,
+        version: 1,
+        status: art.status,
+        title: art.title,
+        summary: art.summary,
+        content_md: art.content_md,
+        commit_sha: art.commit_sha,
+        edited_by: DEMO_AUTH.principal.id,
+        created_at_ms: now,
+      },
+    ];
+    return { ...art };
+  }
+
+  async updateArtifact(
+    projectId: string,
+    artifactRef: string,
+    patch: UpdateArtifactInput,
+  ): Promise<Artifact> {
+    const art = this.resolveDemoArtifact(projectId, artifactRef);
+    const now = Date.now();
+    if (patch.title !== undefined) art.title = patch.title;
+    if (patch.summary !== undefined) art.summary = patch.summary;
+    if (patch.content_md !== undefined) art.content_md = patch.content_md;
+    if (patch.mime_type !== undefined) art.mime_type = patch.mime_type;
+    if (patch.status !== undefined) art.status = patch.status;
+    if (patch.repo_path !== undefined) art.repo_path = patch.repo_path;
+    if (patch.external_url !== undefined) art.external_url = patch.external_url;
+    if (patch.commit_sha !== undefined) art.commit_sha = patch.commit_sha;
+    art.version += 1;
+    art.updated_by = DEMO_AUTH.principal.id;
+    art.updated_by_handle = DEMO_AUTH.principal.handle;
+    art.updated_at_ms = now;
+    const revs = this.demoArtifactRevisions[art.id] ?? [];
+    revs.push({
+      id: `arev_${art.id}_v${art.version}`,
+      artifact_id: art.id,
+      project_id: projectId,
+      version: art.version,
+      status: art.status,
+      title: art.title,
+      summary: art.summary,
+      content_md: art.content_md,
+      commit_sha: art.commit_sha,
+      edited_by: DEMO_AUTH.principal.id,
+      created_at_ms: now,
+    });
+    this.demoArtifactRevisions[art.id] = revs;
+    return { ...art };
+  }
+
+  async approveArtifact(
+    projectId: string,
+    artifactRef: string,
+    input: ApproveArtifactInput,
+  ): Promise<ApproveArtifactResponse> {
+    const art = this.resolveDemoArtifact(projectId, artifactRef);
+    const now = Date.now();
+    const approval: Approval = {
+      id: `apr_art_${now}`,
+      project_id: projectId,
+      entity_kind: "artifact",
+      entity_id: art.id,
+      principal_id: DEMO_AUTH.principal.id,
+      verdict: input.verdict,
+      note: input.note ?? null,
+      commit_sha: input.commit_sha ?? art.commit_sha,
+      created_at_ms: now,
+      updated_at_ms: now,
+    };
+    this.state.approvals.push(approval);
+    art.status =
+      input.verdict === "approved"
+        ? "approved"
+        : input.verdict === "changes_requested"
+          ? "draft"
+          : "archived";
+    art.updated_by = DEMO_AUTH.principal.id;
+    art.updated_by_handle = DEMO_AUTH.principal.handle;
+    art.updated_at_ms = now;
+    return {
+      artifact: { ...art },
+      approval: { ...approval },
+    };
+  }
+
+  async deleteArtifact(projectId: string, artifactRef: string): Promise<void> {
+    const art = this.resolveDemoArtifact(projectId, artifactRef);
+    art.deleted_at_ms = Date.now();
   }
 
   async listQuestions(projectId: string): Promise<Question[]> {

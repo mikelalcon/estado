@@ -88,6 +88,19 @@ describe("SPA URL router (parseAppRoute / buildAppRoute)", () => {
       roomSlug: null,
       threadId: null,
     });
+
+    const artifactsUrl = buildAppRoute({
+      projectSlug: "estado",
+      tab: "artifacts",
+    });
+    assert.equal(artifactsUrl, "/projects/estado/artifacts");
+    assert.deepEqual(parseAppRoute(artifactsUrl), {
+      projectSlug: "estado",
+      tab: "artifacts",
+      roomSlug: null,
+      threadId: null,
+    });
+    assert.equal(parseAppRoute("/projects/estado/artifact")?.tab, "artifacts");
   });
 
   it("preserves URL project slug across overlapping boot refreshes on F5 (#171)", () => {

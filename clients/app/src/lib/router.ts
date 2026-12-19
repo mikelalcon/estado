@@ -4,6 +4,7 @@ export type AppTabKey =
   | "board"
   | "rooms"
   | "decisions"
+  | "artifacts"
   | "timeline"
   | "insights"
   | "settings";
@@ -23,6 +24,8 @@ const SEGMENT_TO_TAB: Record<string, AppTabKey> = {
   overview: "overview",
   rooms: "rooms",
   decisions: "decisions",
+  artifacts: "artifacts",
+  artifact: "artifacts",
   timeline: "timeline",
   activity: "timeline",
   insights: "insights",
@@ -35,6 +38,7 @@ const TAB_TO_SEGMENT: Record<AppTabKey, string> = {
   overview: "overview",
   rooms: "rooms",
   decisions: "decisions",
+  artifacts: "artifacts",
   timeline: "timeline",
   insights: "insights",
   settings: "settings",

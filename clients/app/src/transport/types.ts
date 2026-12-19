@@ -4,10 +4,15 @@ import type {
   AgentTelemetry,
   Approval,
   ApprovalVerdict,
+  ApproveArtifactInput,
+  ApproveArtifactResponse,
+  Artifact,
+  ArtifactDetail,
   AuthMeResponse,
   AuthProvidersResponse,
   CalmInboxResponse,
   CodeMode,
+  CreateArtifactInput,
   CreateInviteResponse,
   CreatePairResponse,
   CredentialRecord,
@@ -29,6 +34,7 @@ import type {
   InsightReport,
   InvitePreviewResponse,
   JoinAgentResponse,
+  ListArtifactsOpts,
   Message,
   Milestone,
   MintAgentTokenResponse,
@@ -58,6 +64,7 @@ import type {
   TaskStatus,
   Thread,
   ThreadSubscription,
+  UpdateArtifactInput,
   V1ImportSummary,
 } from "../types/estado";
 
@@ -287,6 +294,28 @@ export interface EstadoTransport {
     decisionId: string,
     newDecisionId: string,
   ): Promise<Decision>;
+
+  // Artifacts (A#)
+  listArtifacts(
+    projectId: string,
+    opts?: ListArtifactsOpts,
+  ): Promise<Artifact[]>;
+  getArtifact(projectId: string, artifactRef: string): Promise<ArtifactDetail>;
+  createArtifact(
+    projectId: string,
+    input: CreateArtifactInput,
+  ): Promise<Artifact>;
+  updateArtifact(
+    projectId: string,
+    artifactRef: string,
+    patch: UpdateArtifactInput,
+  ): Promise<Artifact>;
+  approveArtifact(
+    projectId: string,
+    artifactRef: string,
+    input: ApproveArtifactInput,
+  ): Promise<ApproveArtifactResponse>;
+  deleteArtifact(projectId: string, artifactRef: string): Promise<void>;
   listQuestions(projectId: string): Promise<Question[]>;
   askQuestion(
     projectId: string,

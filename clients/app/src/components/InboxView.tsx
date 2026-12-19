@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  FileText,
   HelpCircle,
   MessageSquare,
   Plus,
@@ -58,6 +59,7 @@ interface InboxViewProps {
   onRefresh: () => Promise<void>;
   onOpenThread?: (threadId: string) => void;
   onOpenTask?: (taskId: string) => void;
+  onOpenArtifact?: (artifactRef: string) => void;
   focusQuestionNum?: number | null;
   onFocusQuestionHandled?: () => void;
 }
@@ -114,6 +116,7 @@ export function InboxView({
   onRefresh,
   onOpenThread,
   onOpenTask,
+  onOpenArtifact,
   focusQuestionNum = null,
   onFocusQuestionHandled,
 }: InboxViewProps) {
@@ -600,7 +603,16 @@ export function InboxView({
     const busy = busyId === item.id;
     const code = payloadStr(item, "code");
     const author = payloadStr(item, "author_handle");
+    const reviewer = payloadStr(item, "reviewer_handle");
+    const verdict = payloadStr(item, "verdict");
     const isMention = item.kind === "message.mention";
+    const isArtifactItem =
+      item.entity_kind === "artifact" ||
+      item.kind === "artifact.in_review" ||
+      item.kind === "artifact.reviewed";
+    const artifactRef = isArtifactItem
+      ? code ?? payloadStr(item, "artifact_id") ?? item.entity_id
+      : null;
     const mentionWhere = [
       payloadStr(item, "room_slug") ? `#${payloadStr(item, "room_slug")}` : null,
       payloadStr(item, "thread_title"),
@@ -615,21 +627,49 @@ export function InboxView({
         payloadStr(item, "summary") ??
         payloadStr(item, "thread_title") ??
         item.kind;
-    const detail =
-      payloadStr(item, "detail") ??
-      payloadStr(item, "body") ??
-      payloadStr(item, "handoff_note");
+    const detail = isArtifactItem
+      ? payloadStr(item, "note") ??
+        payloadStr(item, "summary") ??
+        (reviewer && verdict
+          ? `@${reviewer} marked ${verdict.replace(/_/g, " ")}`
+          : author
+            ? `Published by @${author}`
+            : null)
+      : payloadStr(item, "detail") ??
+        payloadStr(item, "body") ??
+        payloadStr(item, "handoff_note");
+
+    const openArtifact =
+      artifactRef && onOpenArtifact
+        ? () => onOpenArtifact(artifactRef)
+        : undefined;
 
     return (
       <div
         key={item.id}
-        className="flex items-start justify-between gap-3 px-4 py-2.5 transition hover:bg-zinc-900/40"
+        onClick={openArtifact}
+        className={`flex items-start justify-between gap-3 px-4 py-2.5 transition hover:bg-zinc-900/40 ${
+          openArtifact ? "cursor-pointer" : ""
+        }`}
       >
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             {code && (
-              <span className="font-mono text-[11px] text-zinc-400">
-                #{code}
+              <span
+                className={
+                  isArtifactItem
+                    ? "inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-emerald-300"
+                    : "font-mono text-[11px] text-zinc-400"
+                }
+              >
+                {isArtifactItem ? (
+                  <>
+                    <FileText className="h-2.5 w-2.5" />
+                    {code}
+                  </>
+                ) : (
+                  `#${code}`
+                )}
               </span>
             )}
             <span className="truncate text-xs font-medium text-zinc-200">
@@ -638,6 +678,14 @@ export function InboxView({
             {isMention ? (
               <span className="rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
                 @you
+              </span>
+            ) : item.kind === "artifact.in_review" ? (
+              <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                in review
+              </span>
+            ) : item.kind === "artifact.reviewed" ? (
+              <span className="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                {verdict ? verdict.replace(/_/g, " ") : "reviewed"}
               </span>
             ) : (
               <span className="rounded border border-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
@@ -650,10 +698,22 @@ export function InboxView({
             <MarkdownText text={detail} compact className="mt-0.5 text-zinc-400" />
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div
+          className="flex shrink-0 items-center gap-2"
+          onClick={(e) => e.stopPropagation()}
+        >
           <span className="text-[11px] text-zinc-500 tabular-nums">
             {formatRelativeTime(item.created_at_ms)}
           </span>
+          {openArtifact && (
+            <button
+              type="button"
+              onClick={openArtifact}
+              className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:border-emerald-400/60 hover:bg-emerald-500/20"
+            >
+              Open
+            </button>
+          )}
           {item.thread_id && onOpenThread && (
             <button
               type="button"

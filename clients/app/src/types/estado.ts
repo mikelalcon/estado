@@ -35,7 +35,8 @@ export type EntityKind =
   | "epic"
   | "task"
   | "question"
-  | "decision";
+  | "decision"
+  | "artifact";
 
 export type QuestionState = "open" | "answered" | "retired";
 export type DecisionStatus = "proposed" | "accepted" | "superseded" | "rejected";
@@ -74,7 +75,8 @@ export type SearchEntityKind =
   | "question"
   | "decision"
   | "capsule"
-  | "message";
+  | "message"
+  | "artifact";
 
 export interface Principal {
   id: string;
@@ -338,6 +340,121 @@ export interface Decision {
   version: number;
   created_at_ms: number;
   updated_at_ms: number;
+}
+
+export type ArtifactKind =
+  | "plan"
+  | "report"
+  | "spec"
+  | "review"
+  | "verification"
+  | "diff_summary"
+  | "attachment";
+
+export type ArtifactStatus =
+  | "draft"
+  | "in_review"
+  | "approved"
+  | "superseded"
+  | "archived";
+
+export interface Artifact {
+  id: string;
+  project_id: string;
+  num: number;
+  code: string;
+  kind: ArtifactKind;
+  status: ArtifactStatus;
+  title: string;
+  summary: string;
+  content_md: string;
+  mime_type: string;
+  repo_path: string | null;
+  external_url: string | null;
+  entity_kind: EntityKind | null;
+  entity_id: string | null;
+  commit_sha: string | null;
+  version: number;
+  supersedes_artifact_id: string | null;
+  created_by: string | null;
+  updated_by: string | null;
+  created_by_handle: string | null;
+  updated_by_handle: string | null;
+  redacted_count?: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  deleted_at_ms: number | null;
+}
+
+export interface ArtifactRevision {
+  id: string;
+  artifact_id: string;
+  project_id: string;
+  version: number;
+  status: ArtifactStatus;
+  title: string;
+  summary: string;
+  content_md: string;
+  commit_sha: string | null;
+  edited_by: string | null;
+  created_at_ms: number;
+}
+
+export interface ArtifactDetail extends Artifact {
+  approvals: Approval[];
+  revisions: ArtifactRevision[];
+}
+
+export interface ListArtifactsOpts {
+  kind?: ArtifactKind;
+  status?: ArtifactStatus;
+  entity_kind?: EntityKind;
+  entity_id?: string;
+  task?: string;
+  include_deleted?: boolean;
+}
+
+export interface CreateArtifactInput {
+  kind: ArtifactKind;
+  status?: ArtifactStatus;
+  title: string;
+  summary?: string;
+  content_md: string;
+  mime_type?: string;
+  repo_path?: string | null;
+  external_url?: string | null;
+  entity_kind?: EntityKind | null;
+  entity_id?: string | null;
+  task_code?: string | null;
+  epic_code?: string | null;
+  milestone_code?: string | null;
+  decision_code?: string | null;
+  question_code?: string | null;
+  commit_sha?: string | null;
+  supersedes_artifact_id?: string | null;
+}
+
+export interface UpdateArtifactInput {
+  title?: string;
+  summary?: string;
+  content_md?: string;
+  mime_type?: string;
+  status?: ArtifactStatus;
+  repo_path?: string | null;
+  external_url?: string | null;
+  commit_sha?: string | null;
+  expected_version?: number;
+}
+
+export interface ApproveArtifactInput {
+  verdict: "approved" | "changes_requested" | "rejected";
+  note?: string;
+  commit_sha?: string;
+}
+
+export interface ApproveArtifactResponse {
+  artifact: Artifact;
+  approval: Approval;
 }
 
 export interface EventEnvelope {

@@ -395,9 +395,11 @@ fn apply_engine_event(app: &mut TuiApp, ev: EngineEvent, cmd_tx: &Sender<EngineC
             app.active_entity_key = Some(entity_key);
             app.active_entity_thread_id = Some(thread_id.clone());
             app.active_entity_messages = messages;
-            if matches!(app.active_view, ActiveView::Inbox | ActiveView::Decisions)
-                || (app.active_view == ActiveView::Board
-                    && app.board_inspector_tab == BoardInspectorTab::Chat)
+            if matches!(
+                app.active_view,
+                ActiveView::Inbox | ActiveView::Decisions | ActiveView::Artifacts
+            ) || (app.active_view == ActiveView::Board
+                && app.board_inspector_tab == BoardInspectorTab::Chat)
             {
                 mark_thread_read(app, &thread_id, cmd_tx);
             }
@@ -553,6 +555,20 @@ fn request_active_lazy_details(app: &mut TuiApp, cmd_tx: &Sender<EngineCmd>) {
                     let _ = cmd_tx.send(EngineCmd::LoadEntityChat {
                         entity_kind: EntityKind::Decision,
                         entity_id: did,
+                    });
+                } else if let Some(eth) = app.active_entity_thread_id.clone() {
+                    mark_thread_read(app, &eth, cmd_tx);
+                }
+            }
+        }
+        ActiveView::Artifacts => {
+            if let Some(a) = app.selected_artifact() {
+                let aid = a.artifact.id.0.clone();
+                let key = format!("artifact:{aid}");
+                if app.active_entity_key.as_deref() != Some(key.as_str()) {
+                    let _ = cmd_tx.send(EngineCmd::LoadEntityChat {
+                        entity_kind: EntityKind::Artifact,
+                        entity_id: aid,
                     });
                 } else if let Some(eth) = app.active_entity_thread_id.clone() {
                     mark_thread_read(app, &eth, cmd_tx);
@@ -764,6 +780,19 @@ pub fn handle_key(app: &mut TuiApp, key: KeyEvent, cmd_tx: &Sender<EngineCmd>) {
         KeyCode::Char('s') if app.active_view == ActiveView::Decisions => {
             open_supersede_composer(app);
         }
+        // Artifacts: f filters kind, y approves, R requests changes (#155).
+        KeyCode::Char('f') if app.active_view == ActiveView::Artifacts => {
+            app.change_lists(|a| a.artifact_kind_filter = a.artifact_kind_filter.next());
+            request_active_lazy_details(app, cmd_tx);
+            let label = app.artifact_kind_filter.label();
+            app.set_status(format!("Artifacts filter: {label} (f for next)"));
+        }
+        KeyCode::Char('y') if app.active_view == ActiveView::Artifacts => {
+            confirm_artifact_verdict(app, estado_core::domain::ApprovalVerdict::Approved);
+        }
+        KeyCode::Char('R') if app.active_view == ActiveView::Artifacts => {
+            confirm_artifact_verdict(app, estado_core::domain::ApprovalVerdict::ChangesRequested);
+        }
         // Party: o opens the agent's task, c messages it there, X removes it (#162).
         KeyCode::Char('o') if app.active_view == ActiveView::Party => open_agent_task(app, cmd_tx),
         KeyCode::Char('c') if app.active_view == ActiveView::Party => message_agent(app),
@@ -940,6 +969,9 @@ fn selection_text(app: &TuiApp) -> Option<String> {
         ActiveView::Decisions => app
             .selected_decision()
             .map(|d| format!("D{} {}", d.num, d.title)),
+        ActiveView::Artifacts => app
+            .selected_artifact()
+            .map(|a| format!("{} {}", a.code(), a.artifact.title)),
         ActiveView::Timeline => {
             let snap = app.snapshot.as_ref()?;
             let ev = snap.events.get(app.timeline_state.selected()?)?;
@@ -1566,6 +1598,43 @@ fn confirm_remove_agent(app: &mut TuiApp) {
         TuiAction::RemoveAgent {
             principal_id: agent.agent.principal_id.0.clone(),
             handle,
+        },
+        None,
+    );
+}
+
+fn confirm_artifact_verdict(app: &mut TuiApp, verdict: estado_core::domain::ApprovalVerdict) {
+    let Some(wire) = app.selected_artifact() else {
+        return;
+    };
+    let code = wire.code();
+    let title = wire.artifact.title.clone();
+    let artifact_id = wire.artifact.id.0.clone();
+    let (heading, action_lbl, note) = match verdict {
+        estado_core::domain::ApprovalVerdict::Approved => (
+            format!(" Approve {code}? "),
+            "approve",
+            "Marks this artifact approved and notifies its author.",
+        ),
+        _ => (
+            format!(" Request changes on {code}? "),
+            "request changes",
+            "Returns this artifact to draft and notifies its author.",
+        ),
+    };
+    app.overlay = OverlayState::confirm(
+        heading,
+        vec![
+            format!("{code}: {title}"),
+            note.into(),
+            "🔒 Needs a human session (approve once in the browser).".into(),
+        ],
+        action_lbl,
+        TuiAction::ApproveArtifact {
+            artifact_id,
+            code,
+            verdict,
+            note: None,
         },
         None,
     );
@@ -2712,6 +2781,17 @@ fn jump_to(app: &mut TuiApp, target: JumpTarget, cmd_tx: &Sender<EngineCmd>) {
             }
             request_active_lazy_details(app, cmd_tx);
         }
+        JumpTarget::Artifact(aid) => {
+            app.active_view = ActiveView::Artifacts;
+            if let Some(pos) = app
+                .visible_artifacts()
+                .iter()
+                .position(|a| a.artifact.id.0 == aid)
+            {
+                app.artifact_state.select(Some(pos));
+            }
+            request_active_lazy_details(app, cmd_tx);
+        }
         JumpTarget::Thread(tid) => {
             // Select the thread's room and row, then open its messages (#159).
             app.active_view = ActiveView::Rooms;
@@ -2804,6 +2884,11 @@ fn step_selection(app: &mut TuiApp, delta: isize, cmd_tx: &Sender<EngineCmd>) {
             step_list(&mut app.decision_state, len, delta);
             request_active_lazy_details(app, cmd_tx);
         }
+        ActiveView::Artifacts => {
+            let len = app.visible_artifacts().len();
+            step_list(&mut app.artifact_state, len, delta);
+            request_active_lazy_details(app, cmd_tx);
+        }
         ActiveView::Timeline => {
             let len = app.snapshot.as_ref().map(|s| s.events.len()).unwrap_or(0);
             step_list(&mut app.timeline_state, len, delta);
@@ -2865,6 +2950,14 @@ fn select_extreme(app: &mut TuiApp, to_end: bool, cmd_tx: &Sender<EngineCmd>) {
             let len = app.visible_decisions().len();
             if len > 0 {
                 app.decision_state
+                    .select(Some(if to_end { len - 1 } else { 0 }));
+            }
+            request_active_lazy_details(app, cmd_tx);
+        }
+        ActiveView::Artifacts => {
+            let len = app.visible_artifacts().len();
+            if len > 0 {
+                app.artifact_state
                     .select(Some(if to_end { len - 1 } else { 0 }));
             }
             request_active_lazy_details(app, cmd_tx);
@@ -3030,6 +3123,7 @@ pub fn handle_mouse(app: &mut TuiApp, mouse: MouseEvent, cmd_tx: &Sender<EngineC
                         ActiveView::Inbox => app.inbox_state.select(Some(idx)),
                         ActiveView::Rooms => app.thread_state.select(Some(idx)),
                         ActiveView::Decisions => app.decision_state.select(Some(idx)),
+                        ActiveView::Artifacts => app.artifact_state.select(Some(idx)),
                         ActiveView::Timeline => app.timeline_state.select(Some(idx)),
                         ActiveView::Party => app.party_state.select(Some(idx)),
                         ActiveView::Overview => {}

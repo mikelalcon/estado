@@ -136,6 +136,7 @@ fn render_frame(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             ActiveView::Decisions => render_decisions(frame, app, main),
             ActiveView::Timeline => render_timeline(frame, app, main),
             ActiveView::Party => render_party(frame, app, main),
+            ActiveView::Artifacts => render_artifacts(frame, app, main),
         }
     }
     if let Some(wall) = sidebar_wall {
@@ -579,6 +580,7 @@ fn view_bar_badge(app: &TuiApp, v: ActiveView) -> Option<(String, Style)> {
             Color::LightBlue,
         ),
         ActiveView::Party => badge(app.awaiting_approval_count(), "!", Color::Yellow),
+        ActiveView::Artifacts => badge(app.in_review_artifact_count(), "•", Color::Yellow),
         _ => None,
     }
 }
@@ -622,6 +624,9 @@ fn render_view_bar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         segs
     };
     let mut segs = tabs(|_| true, "  ");
+    if segs_width(&segs) > area.width {
+        segs = tabs(|_| true, " ");
+    }
     if segs_width(&segs) > area.width {
         segs = tabs(|_| false, " ");
     }
@@ -733,7 +738,7 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("m", "mute"),
             archive,
             ("Tab", "column"),
-            ("1-7", "views"),
+            ("1-8", "views"),
             ("Ctrl+K", "jump"),
             ("?", "help"),
             ("q", "quit"),
@@ -803,8 +808,15 @@ fn footer_hints(app: &TuiApp) -> Vec<(&'static str, &'static str)> {
             ("L", "human login"),
             ("P", "pause"),
         ],
+        ActiveView::Artifacts => vec![
+            ("y", "approve"),
+            ("R", "changes"),
+            ("f", "kind"),
+            ("c", "discuss"),
+            ("A", "all/active"),
+        ],
     });
-    hints.push(("1-7", "views"));
+    hints.push(("1-8", "views"));
     if app.sidebar_visible() {
         hints.push(("←", "projects"));
     }
@@ -1008,6 +1020,7 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let mentions = app.mention_count();
     let unread = app.snapshot.as_ref().map_or(0, total_unread);
     let awaiting = app.awaiting_approval_count();
+    let art_in_review = app.in_review_artifact_count();
     for v in ActiveView::ALL {
         if y >= inner.height.saturating_sub(1) {
             break;
@@ -1028,6 +1041,9 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
             }
             ActiveView::Party if awaiting > 0 => {
                 (format!(" ! {awaiting} "), theme::badge(Color::Yellow))
+            }
+            ActiveView::Artifacts if art_in_review > 0 => {
+                (format!(" {art_in_review} "), theme::badge(Color::Yellow))
             }
             _ => (String::new(), Style::default()),
         };
@@ -2053,6 +2069,37 @@ fn task_detail_lines(
         lines.push(section_line("LATEST UPDATE"));
         push_md(&mut lines, msg, width, Style::default());
     }
+    let linked_arts: Vec<&super::state::TuiArtifactWire> = snap
+        .artifacts
+        .iter()
+        .filter(|a| {
+            a.artifact.entity_kind == Some(estado_core::domain::EntityKind::Task)
+                && a.artifact.entity_id.as_deref() == Some(t.id.0.as_str())
+        })
+        .collect();
+    if !linked_arts.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(section_line("ARTIFACTS"));
+        for a in linked_arts {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} ", a.code()),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "[{} · {}] ",
+                        a.artifact.kind.as_str(),
+                        a.artifact.status.as_str()
+                    ),
+                    artifact_status_color(a.artifact.status),
+                ),
+                Span::styled(a.artifact.title.clone(), theme::text()),
+            ]));
+        }
+    }
     let mut subtasks: Vec<&Task> = snap
         .tasks
         .iter()
@@ -2955,7 +3002,11 @@ fn thread_display_title(snap: &TuiSnapshot, th: &Thread) -> String {
                     .iter()
                     .find(|m| m.id.0 == eid)
                     .map(|m| format!("{} {}", m.code(), m.title)),
-                estado_core::domain::EntityKind::Artifact => Some(format!("Artifact {eid}")),
+                estado_core::domain::EntityKind::Artifact => snap
+                    .artifacts
+                    .iter()
+                    .find(|a| a.artifact.id.0 == eid)
+                    .map(|a| format!("{} {}", a.code(), a.artifact.title)),
             };
             code.unwrap_or_else(|| format!("{} {eid}", kind.as_str()))
         }
@@ -3750,6 +3801,253 @@ fn decision_detail_lines(
         app,
         snap,
         &format!("decision:{}", d.id.0),
+        width,
+    );
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// View 8: Artifacts (#155)
+// ---------------------------------------------------------------------------
+
+fn artifact_status_color(status: estado_core::domain::ArtifactStatus) -> Style {
+    use estado_core::domain::ArtifactStatus;
+    match status {
+        ArtifactStatus::Approved => theme::fg(theme::palette().success),
+        ArtifactStatus::InReview => theme::fg(theme::palette().warning),
+        ArtifactStatus::Draft => theme::fg(theme::palette().accent),
+        ArtifactStatus::Superseded | ArtifactStatus::Archived => theme::muted(),
+    }
+}
+
+fn render_artifacts(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+    let (left, right, side_by_side) = split_main(area, 42);
+    let focused = app.focus == FocusZone::MainList;
+    let items: Vec<ListItem<'static>> = app
+        .visible_artifacts()
+        .iter()
+        .map(|a| ListItem::new(artifact_row(a)))
+        .collect();
+    let scope = if app.show_all { "all" } else { "active" };
+    let kind_lbl = app.artifact_kind_filter.label();
+    let block = list_block(
+        " Artifacts ".into(),
+        format!(" {} [{kind_lbl} · {scope}] ", items.len()),
+        list_pos(app.artifact_state.selected(), items.len()),
+        focused,
+        left.width,
+        side_by_side,
+    );
+    let inner = block.inner(left);
+    frame.render_widget(block, left);
+    app.register_click(left, ClickTarget::Pane(FocusZone::MainList));
+    if items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "  No artifacts yet (`estado artifact add ...`).",
+                theme::muted(),
+            )),
+            inner,
+        );
+    } else {
+        let len = items.len();
+        frame.render_stateful_widget(
+            List::new(items)
+                .highlight_style(theme::selection(focused))
+                .highlight_symbol("▸ "),
+            inner,
+            &mut app.artifact_state,
+        );
+        let offset = app.artifact_state.offset();
+        defer_scrollbar(app, left.right() - 1, inner, len, offset, focused);
+        register_list_rows(
+            app,
+            inner,
+            offset,
+            len,
+            |_| true,
+            ClickTarget::SelectListRow,
+        );
+    }
+
+    let detail_focused = app.focus == FocusZone::MainSecondary;
+    let block =
+        theme::panel(" Artifact ".to_string(), detail_focused).title_bottom(theme::hints_line(
+            &[
+                ("→", "focus"),
+                ("j/k", "scroll"),
+                ("y", "approve"),
+                ("c", "discuss"),
+            ],
+            detail_focused,
+        ));
+    let inner = block.inner(right);
+    let wall = capture_wall(frame, right, side_by_side);
+    frame.render_widget(block, right);
+    join_wall(frame, wall, focused || detail_focused);
+    app.register_click(right, ClickTarget::SelectSecondaryRow(0));
+    let Some(snap) = app.snapshot.as_ref() else {
+        return;
+    };
+    let target = app.selected_artifact().map(|a| InlineReplyTarget::Entity {
+        entity_kind: estado_core::domain::EntityKind::Artifact,
+        entity_id: a.artifact.id.0.clone(),
+        label: a.code(),
+    });
+    let (body_area, dock_area) = split_with_inline_composer(inner, app, target.as_ref());
+    let lines = match app.selected_artifact() {
+        Some(a) => artifact_detail_lines(app, snap, a, body_area.width as usize),
+        None => vec![Line::from(Span::styled(
+            "  Select an artifact.",
+            theme::muted(),
+        ))],
+    };
+    render_detail_body(frame, app, right, body_area, lines, detail_focused);
+    if let (Some(dock), Some(t)) = (dock_area, target.as_ref()) {
+        render_inline_composer(frame, app, dock, t);
+    }
+}
+
+fn artifact_row(a: &super::state::TuiArtifactWire) -> Line<'static> {
+    use estado_core::domain::ArtifactStatus;
+    let status_style = artifact_status_color(a.artifact.status);
+    let faded = matches!(
+        a.artifact.status,
+        ArtifactStatus::Superseded | ArtifactStatus::Archived
+    );
+    let icon = match a.artifact.status {
+        ArtifactStatus::Approved => "✓",
+        ArtifactStatus::InReview => "◉",
+        ArtifactStatus::Draft => "○",
+        ArtifactStatus::Superseded => "↪",
+        ArtifactStatus::Archived => "×",
+    };
+    Line::from(vec![
+        Span::styled(
+            format!("{:<4} ", a.code()),
+            if faded {
+                theme::muted()
+            } else {
+                theme::fg(theme::palette().success)
+            }
+            .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("{icon} "), status_style),
+        Span::styled(
+            format!("[{}] ", a.artifact.kind.as_str()),
+            if faded {
+                theme::muted()
+            } else {
+                theme::secondary()
+            },
+        ),
+        Span::styled(
+            a.artifact.title.clone(),
+            if faded { theme::muted() } else { theme::text() },
+        ),
+    ])
+}
+
+fn artifact_detail_lines(
+    app: &TuiApp,
+    snap: &TuiSnapshot,
+    wire: &super::state::TuiArtifactWire,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let a = &wire.artifact;
+    let now_ms = app.now_ms();
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!("{} ", wire.code()),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(a.title.clone(), theme::text().add_modifier(Modifier::BOLD)),
+    ])];
+    let mut meta = vec![
+        Span::styled(
+            a.kind.as_str().to_uppercase(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", theme::muted()),
+        Span::styled(
+            a.status.as_str().to_uppercase(),
+            artifact_status_color(a.status).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" · v{}", a.version), theme::muted()),
+    ];
+    if let Some(ref handle) = wire.created_by_handle {
+        meta.push(Span::styled(format!(" · by @{handle}"), theme::muted()));
+    } else if let Some(ref by) = a.created_by {
+        meta.push(Span::styled(
+            format!(" · by {}", snap.resolve_handle(&by.0)),
+            theme::muted(),
+        ));
+    }
+    meta.push(Span::styled(
+        format!(" · {} ago", format_relative_time(now_ms, a.updated_at_ms)),
+        theme::muted(),
+    ));
+    lines.push(Line::from(meta));
+
+    if let (Some(ek), Some(eid)) = (a.entity_kind, a.entity_id.as_deref()) {
+        let linked_label = match ek {
+            estado_core::domain::EntityKind::Task => snap
+                .tasks
+                .iter()
+                .find(|t| t.id.0 == eid)
+                .map_or_else(|| eid.to_string(), |t| format!("#{} {}", t.code, t.title)),
+            estado_core::domain::EntityKind::Epic => snap
+                .epics
+                .iter()
+                .find(|e| e.id.0 == eid)
+                .map_or_else(|| eid.to_string(), |e| format!("{} {}", e.code(), e.title)),
+            estado_core::domain::EntityKind::Milestone => snap
+                .milestones
+                .iter()
+                .find(|m| m.id.0 == eid)
+                .map_or_else(|| eid.to_string(), |m| format!("{} {}", m.code(), m.title)),
+            estado_core::domain::EntityKind::Decision => snap
+                .decisions
+                .iter()
+                .find(|d| d.id.0 == eid)
+                .map_or_else(|| eid.to_string(), |d| format!("{} {}", d.code(), d.title)),
+            estado_core::domain::EntityKind::Question => snap
+                .questions
+                .iter()
+                .find(|q| q.id.0 == eid)
+                .map_or_else(|| eid.to_string(), |q| format!("{} {}", q.code(), q.title)),
+            estado_core::domain::EntityKind::Artifact => eid.to_string(),
+        };
+        lines.push(kv_line("Linked", linked_label, Color::Cyan));
+    }
+    if let Some(ref rp) = a.repo_path {
+        lines.push(kv_line("Path", rp.clone(), Color::LightBlue));
+    }
+    if let Some(ref url) = a.external_url {
+        lines.push(kv_line("URL", url.clone(), Color::LightBlue));
+    }
+    if let Some(ref sha) = a.commit_sha {
+        lines.push(kv_line("Commit", truncate(sha, 12), Color::Green));
+    }
+    if !a.summary.trim().is_empty() {
+        lines.push(Line::from(""));
+        lines.push(section_line("SUMMARY"));
+        push_md(&mut lines, &a.summary, width, Style::default());
+    }
+    if !a.content_md.trim().is_empty() {
+        lines.push(Line::from(""));
+        lines.push(section_line("CONTENT"));
+        push_md(&mut lines, &a.content_md, width, Style::default());
+    }
+    append_entity_discussion(
+        &mut lines,
+        app,
+        snap,
+        &format!("artifact:{}", a.id.0),
         width,
     );
     lines
@@ -5128,6 +5426,35 @@ pub(crate) mod test_support {
                     updated_at_ms: NOW - 900_000,
                 },
             ],
+            artifacts: vec![crate::tui::state::TuiArtifactWire {
+                artifact: estado_core::domain::Artifact {
+                    id: estado_core::ids::ArtifactId("art_1".into()),
+                    project_id: pid(),
+                    num: 1,
+                    kind: estado_core::domain::ArtifactKind::Plan,
+                    status: estado_core::domain::ArtifactStatus::InReview,
+                    title: "Artifacts Rollout Plan".into(),
+                    summary: "First-class A# artifacts across server, CLI, Web & TUI".into(),
+                    content_md: "# Rollout Plan\n\n- Phase 1: Core & CLI\n- Phase 2: Web & TUI"
+                        .into(),
+                    mime_type: "text/markdown".into(),
+                    repo_path: Some("docs/artifacts.md".into()),
+                    external_url: None,
+                    entity_kind: Some(estado_core::domain::EntityKind::Task),
+                    entity_id: Some("tsk_138".into()),
+                    commit_sha: Some("abc1234".into()),
+                    version: 1,
+                    supersedes_artifact_id: None,
+                    created_by: Some(PrincipalId(AGENT_B.into())),
+                    updated_by: Some(PrincipalId(AGENT_B.into())),
+                    created_at_ms: NOW - 120_000,
+                    updated_at_ms: NOW - 60_000,
+                    deleted_at_ms: None,
+                },
+                code: "A1".into(),
+                created_by_handle: Some("maya/agy-owl".into()),
+                updated_by_handle: Some("maya/agy-owl".into()),
+            }],
             agents: vec![
                 agent(AGENT_A, "maya/claude-owl", PresenceState::Listening, false),
                 agent(
@@ -6774,5 +7101,26 @@ mod tests {
         let (y, buf) = top(&mut app);
         assert_eq!(y, quiet_y, "nor does the pause notice");
         assert!(row_text(&buf, footer).contains("Project paused"));
+    }
+
+    #[test]
+    fn artifacts_view_renders_markdown_sidebar_badge_and_board_strip() {
+        let mut app = app();
+        // Board inspector shows linked artifact chips on task #138.
+        app.active_view = ActiveView::Board;
+        let board_s = screen(&draw(&mut app, 150, 42));
+        assert!(board_s.contains("ARTIFACTS"), "{board_s}");
+        assert!(board_s.contains("A1 [plan · in_review]"), "{board_s}");
+        assert!(board_s.contains("8 Artifacts"), "{board_s}");
+
+        // View 8 renders the Artifacts list, Markdown reader, and footer actions.
+        app.active_view = ActiveView::Artifacts;
+        let art_s = screen(&draw(&mut app, 150, 42));
+        assert!(art_s.contains("Artifacts"), "{art_s}");
+        assert!(art_s.contains("A1"), "{art_s}");
+        assert!(art_s.contains("Artifacts Rollout Plan"), "{art_s}");
+        assert!(art_s.contains("Phase 1: Core & CLI"), "{art_s}");
+        assert!(art_s.contains("y approve"), "{art_s}");
+        assert!(art_s.contains("f kind"), "{art_s}");
     }
 }

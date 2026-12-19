@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   CornerDownLeft,
+  FileText,
   FolderGit2,
   Inbox,
   Kanban,
@@ -75,6 +76,7 @@ const VIEW_DEFINITIONS: Array<{
   { tab: "overview", label: "Overview", keywords: "milestones epics burnup roadmap", icon: LayoutDashboard },
   { tab: "rooms", label: "Rooms", keywords: "chat threads messages general", icon: MessageSquare },
   { tab: "decisions", label: "Decisions", keywords: "d# adr choices architecture", icon: Scale },
+  { tab: "artifacts", label: "Artifacts", keywords: "a# plans reports specs reviews verification diffs markdown docs", icon: FileText },
   { tab: "timeline", label: "Activity", keywords: "timeline events log history", icon: Activity },
   { tab: "insights", label: "Insights", keywords: "analyst performance review", icon: BarChart3 },
   { tab: "settings", label: "Project Settings", keywords: "project harness gates members sync danger delete", icon: Settings },
@@ -282,7 +284,7 @@ export function QuickJumpModal({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Jump to project, view, task, Q#, D#, or message..."
+            placeholder="Jump to project, view, task, Q#, D#, A#, or message..."
             className="w-full bg-transparent text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none sm:text-xs"
           />
           <button
@@ -347,7 +349,13 @@ export function QuickJumpModal({
                         />
                       )}
                       {item.group === "search" && (
-                        <span className="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                        <span
+                          className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                            item.hit.entity_kind === "artifact"
+                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                              : "border-zinc-700 bg-zinc-900 text-zinc-300"
+                          }`}
+                        >
                           {item.hit.code || item.hit.entity_kind}
                         </span>
                       )}

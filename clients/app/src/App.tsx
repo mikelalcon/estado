@@ -9,6 +9,7 @@ import {
   ChevronDown,
   CloudOff,
   Crown,
+  FileText,
   FolderGit2,
   FolderSearch,
   GitBranch,
@@ -45,6 +46,7 @@ import {
   resolveTargetProjectId,
   type AppTabKey,
 } from "./lib/router";
+import { ArtifactsView } from "./components/ArtifactsView";
 import { BoardView } from "./components/BoardView";
 import { DecisionsView } from "./components/DecisionsView";
 import { DeviceApproveView } from "./components/DeviceApproveView";
@@ -55,7 +57,10 @@ import {
   InstanceSettingsView,
   type InstanceSettingsSection,
 } from "./components/InstanceSettingsView";
-import { QuestionLinkContext } from "./components/MarkdownText";
+import {
+  ArtifactLinkContext,
+  QuestionLinkContext,
+} from "./components/MarkdownText";
 import { OverviewView } from "./components/OverviewView";
 import { PairDeviceModal } from "./components/PairDeviceModal";
 import { PartyDrawer } from "./components/PartyDrawer";
@@ -72,6 +77,7 @@ import { createDemoTransport, createTransport } from "./transport";
 import type { ConnectionState, EstadoTransport } from "./transport/types";
 import type {
   AgentRosterEntry,
+  Artifact,
   AuthMeResponse,
   CalmInboxResponse,
   CodeMode,
@@ -134,6 +140,7 @@ export function App() {
   const [overview, setOverview] = useState<ProjectOverviewResponse | null>(null);
   const [inbox, setInbox] = useState<CalmInboxResponse>(EMPTY_INBOX);
   const [questions, setQuestions] = useState<Question[]>([]);
+  const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [agents, setAgents] = useState<AgentRosterEntry[]>([]);
 
   const initialRouteRef = useRef(
@@ -150,7 +157,19 @@ export function App() {
   const [focusQuestionNum, setFocusQuestionNum] = useState<number | null>(null);
   const handleOpenQuestionNum = useCallback((num: number) => {
     setFocusQuestionNum(num);
+    setInstanceSettingsOpen(false);
     setActiveTab("inbox");
+  }, []);
+  const [focusArtifactRef, setFocusArtifactRef] = useState<string | null>(null);
+  const handleOpenArtifactNum = useCallback((num: number) => {
+    setFocusArtifactRef(`A${num}`);
+    setInstanceSettingsOpen(false);
+    setActiveTab("artifacts");
+  }, []);
+  const handleOpenArtifactRef = useCallback((ref: string) => {
+    setFocusArtifactRef(ref);
+    setInstanceSettingsOpen(false);
+    setActiveTab("artifacts");
   }, []);
   const [focusRoomSlug, setFocusRoomSlug] = useState<string | null>(
     initialRouteRef.current?.roomSlug ?? null,
@@ -390,6 +409,7 @@ export function App() {
         if (!targetId) {
           setOverview(null);
           setQuestions([]);
+          setArtifacts([]);
           setAgents([]);
           const inbOnly = await inboxPromise;
           if (seq !== refreshSeqRef.current) return;
@@ -398,10 +418,11 @@ export function App() {
           return;
         }
 
-        const [ov, inb, qs, ags] = await Promise.all([
+        const [ov, inb, qs, arts, ags] = await Promise.all([
           transport.getProjectOverview(targetId),
           inboxPromise,
           transport.listQuestions(targetId).catch(() => [] as Question[]),
+          transport.listArtifacts(targetId).catch(() => [] as Artifact[]),
           transport.listAgents(targetId).catch(() => [] as AgentRosterEntry[]),
         ]);
         if (seq !== refreshSeqRef.current) return;
@@ -409,6 +430,7 @@ export function App() {
         setInbox(inb);
         markInboxHydrated(inb.blocking.map((b) => b.id));
         setQuestions(qs);
+        setArtifacts(arts);
         setAgents(ags);
       } catch {
         // Keep last cached state on transient failure
@@ -683,6 +705,9 @@ export function App() {
       setActiveTab("inbox");
     } else if (hit.entity_kind === "decision") {
       setActiveTab("decisions");
+    } else if (hit.entity_kind === "artifact") {
+      setFocusArtifactRef(hit.code || hit.entity_id);
+      setActiveTab("artifacts");
     } else if (hit.entity_kind === "message") {
       setActiveTab("rooms");
     }
@@ -694,6 +719,7 @@ export function App() {
     setSelectedTaskId(null);
     setFocusRoomSlug(null);
     setFocusThreadId(null);
+    setFocusArtifactRef(null);
     setActiveProjectId(nextProject?.id ?? null);
     setActiveTab(nextProject ? "board" : "inbox");
     await refreshWorkspace(nextProject?.id);
@@ -767,10 +793,15 @@ export function App() {
     setSelectedTaskId(null);
     setFocusRoomSlug(null);
     setFocusThreadId(null);
+    setFocusArtifactRef(null);
     if (activeTab === "inbox" || activeTab === "settings") {
       setActiveTab("board");
     }
   };
+
+  const inReviewArtifactsCount = artifacts.filter(
+    (a) => a.deleted_at_ms === null && a.status === "in_review",
+  ).length;
 
   const navItems: Array<{
     key: TabKey;
@@ -802,6 +833,13 @@ export function App() {
       badgeTone: "amber",
     },
     { key: "decisions", label: "Decisions", icon: Scale },
+    {
+      key: "artifacts",
+      label: "Artifacts",
+      icon: FileText,
+      badge: inReviewArtifactsCount > 0 ? inReviewArtifactsCount : undefined,
+      badgeTone: "amber",
+    },
     { key: "timeline", label: "Activity", icon: Activity },
     ...(insightsCount > 0
       ? [
@@ -861,6 +899,7 @@ export function App() {
 
   return (
     <QuestionLinkContext.Provider value={handleOpenQuestionNum}>
+    <ArtifactLinkContext.Provider value={handleOpenArtifactNum}>
     <ThreadReadContext.Provider value={handleMarkThreadRead}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100 md:flex-row">
       {/* DESKTOP PERSISTENT APP SIDEBAR (Left Rail) */}
@@ -1628,6 +1667,7 @@ export function App() {
                   setSelectedTaskId(tid);
                   setActiveTab("board");
                 }}
+                onOpenArtifact={handleOpenArtifactRef}
                 focusQuestionNum={focusQuestionNum}
                 onFocusQuestionHandled={() => setFocusQuestionNum(null)}
               />
@@ -1655,6 +1695,7 @@ export function App() {
                 tasks={overview.tasks}
                 epics={overview.epics}
                 questions={questions}
+                artifacts={artifacts}
                 agents={agents}
                 currentPrincipal={auth.principal}
                 liveTick={liveInboxTick}
@@ -1703,6 +1744,30 @@ export function App() {
                   setSelectedTaskId(tid);
                   setActiveTab("board");
                 }}
+              />
+            )}
+
+            {activeTab === "artifacts" && activeProjectId && overview && (
+              <ArtifactsView
+                key={activeProjectId}
+                transport={transport}
+                projectId={activeProjectId}
+                currentPrincipal={auth.principal}
+                agents={agents}
+                tasks={overview.tasks}
+                epics={overview.epics}
+                questions={questions}
+                liveTick={liveInboxTick}
+                focusArtifactRef={focusArtifactRef}
+                onFocusArtifactHandled={() => setFocusArtifactRef(null)}
+                onRefreshProject={() => refreshWorkspace()}
+                onOpenTask={(tid) => {
+                  setSelectedTaskId(tid);
+                  setActiveTab("board");
+                }}
+                onOpenEpic={() => setActiveTab("overview")}
+                onOpenQuestionNum={handleOpenQuestionNum}
+                onOpenDecisions={() => setActiveTab("decisions")}
               />
             )}
 
@@ -2102,6 +2167,7 @@ export function App() {
       )}
     </div>
     </ThreadReadContext.Provider>
+    </ArtifactLinkContext.Provider>
     </QuestionLinkContext.Provider>
   );
 }
