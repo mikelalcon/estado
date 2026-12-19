@@ -48,6 +48,8 @@ const USER_DEVICE_IDLE_SECS: i64 = 30 * 86_400;
 const USER_DEVICE_ABS_SECS: i64 = 90 * 86_400;
 const AGENT_SPAWNER_TTL_SECS: i64 = 90 * 86_400;
 const HUMAN_STEP_UP_TTL_SECS: i64 = 300;
+const HUMAN_TUI_SESSION_IDLE_SECS: i64 = 8 * 3600;
+const HUMAN_TUI_SESSION_ABS_SECS: i64 = 24 * 3600;
 const DEFAULT_INVITE_TTL_SECS: i64 = 7 * 86_400;
 
 pub fn router() -> Router<AppState> {
@@ -136,6 +138,11 @@ const USER_DEVICE_TTL: CredentialTtl = CredentialTtl {
 const HUMAN_STEP_UP_TTL: CredentialTtl = CredentialTtl {
     idle_secs: HUMAN_STEP_UP_TTL_SECS,
     abs_secs: HUMAN_STEP_UP_TTL_SECS,
+};
+
+const HUMAN_TUI_SESSION_TTL: CredentialTtl = CredentialTtl {
+    idle_secs: HUMAN_TUI_SESSION_IDLE_SECS,
+    abs_secs: HUMAN_TUI_SESSION_ABS_SECS,
 };
 
 fn mint_human_credential(
@@ -1044,6 +1051,7 @@ async fn device_start(
         None | Some("user_device") => "user_device".to_string(),
         Some("agent_spawner") => "agent_spawner".to_string(),
         Some("human_step_up") => "human_step_up".to_string(),
+        Some("human_tui_session") => "human_tui_session".to_string(),
         Some(other) => {
             tracing::warn!(
                 grant_kind = %other,
@@ -1051,7 +1059,7 @@ async fn device_start(
                 "device authorization start rejected"
             );
             return Err(ApiError::BadRequest(format!(
-                "invalid grant_kind {other:?}; expected agent_spawner, human_step_up, or user_device"
+                "invalid grant_kind {other:?}; expected agent_spawner, human_step_up, human_tui_session, or user_device"
             )));
         }
     };
@@ -1413,6 +1421,22 @@ async fn device_poll(
                                 consumed.client_name,
                                 scopes,
                                 HUMAN_STEP_UP_TTL,
+                                now_ms,
+                            )?
+                        }
+                        "human_tui_session" => {
+                            let scopes = if consumed.scopes.is_empty() {
+                                default_human_scopes()
+                            } else {
+                                consumed.scopes
+                            };
+                            mint_human_credential(
+                                store.as_ref(),
+                                &principal.id,
+                                CredentialKind::UserDevice,
+                                consumed.client_name,
+                                scopes,
+                                HUMAN_TUI_SESSION_TTL,
                                 now_ms,
                             )?
                         }

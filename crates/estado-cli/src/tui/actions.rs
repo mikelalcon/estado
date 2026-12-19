@@ -647,19 +647,51 @@ pub struct StartedHumanStepUp {
     pub expires_in_secs: u64,
 }
 
-/// Start RFC 8628 `human_step_up` device authorization and open the browser (non-blocking).
+/// Start RFC 8628 `human_tui_session` (8h sliding / 24h max, RAM-only) device authorization
+/// and open the browser (non-blocking). Falls back to legacy `human_step_up` (5m) on older servers.
 pub fn begin_human_step_up(client: &V2Client, action_hint: &str) -> CliResult<StartedHumanStepUp> {
-    let (_, start) = client.request_json(
+    let started = start_human_step_up_request(client, action_hint)?;
+    try_open_browser(&started.verification_uri);
+    Ok(started)
+}
+
+fn start_human_step_up_request(
+    client: &V2Client,
+    action_hint: &str,
+) -> CliResult<StartedHumanStepUp> {
+    let client_name = format!("estado-tui@{}", hostname_hint());
+    let start = match client.request_json(
         "POST",
         "/v1/auth/device/start",
         None,
         Some(&json!({
-            "grant_kind": "human_step_up",
-            "client_name": format!("estado-tui@{}", hostname_hint()),
+            "grant_kind": "human_tui_session",
+            "client_name": client_name,
             "action_hint": action_hint,
         })),
         None,
-    )?;
+    ) {
+        Ok((_, start)) => start,
+        Err(estado_client::v2::V2ClientError::HttpStatus {
+            status: 400,
+            message,
+            ..
+        }) if message.contains("grant_kind") => {
+            let (_, start) = client.request_json(
+                "POST",
+                "/v1/auth/device/start",
+                None,
+                Some(&json!({
+                    "grant_kind": "human_step_up",
+                    "client_name": client_name,
+                    "action_hint": action_hint,
+                })),
+                None,
+            )?;
+            start
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     let device_code = start["device_code"]
         .as_str()
@@ -676,8 +708,6 @@ pub fn begin_human_step_up(client: &V2Client, action_hint: &str) -> CliResult<St
     let verification_uri = format!("{base_uri}?code={}", url_encode_query(&user_code));
     let interval_secs = start["interval"].as_u64().unwrap_or(2).clamp(1, 15);
     let expires_in_secs = start["expires_in"].as_u64().unwrap_or(600);
-
-    try_open_browser(&verification_uri);
 
     Ok(StartedHumanStepUp {
         device_code,
@@ -1270,5 +1300,50 @@ mod tests {
             }
             .requires_human_step_up()
         );
+    }
+
+    #[test]
+    fn tui_step_up_requests_human_tui_session_grant() {
+        let (url, server) = serve_once(
+            "200 OK",
+            r#"{"device_code":"dc_1","user_code":"ABCD-1234","verification_uri":"http://127.0.0.1:7421/device","interval":2,"expires_in":600,"grant_kind":"human_tui_session"}"#,
+        );
+        let client = V2Client::new(&url, None, true).expect("client");
+        let started =
+            super::start_human_step_up_request(&client, "Reply in room").expect("started");
+        let req = server.join().expect("server");
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap_or_default()).expect("json");
+        assert_eq!(body["grant_kind"], "human_tui_session");
+        assert_eq!(body["action_hint"], "Reply in room");
+        assert_eq!(started.device_code, "dc_1");
+        assert_eq!(started.user_code, "ABCD-1234");
+    }
+
+    #[test]
+    fn tui_step_up_falls_back_to_human_step_up_on_older_server() {
+        let (url, server) = serve_seq(vec![
+            (
+                "400 Bad Request",
+                r#"{"error":{"code":"bad_request","message":"invalid grant_kind \"human_tui_session\"; expected agent_spawner, human_step_up, or user_device"}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"device_code":"dc_2","user_code":"WXYZ-5678","verification_uri":"http://127.0.0.1:7421/device","interval":2,"expires_in":600,"grant_kind":"human_step_up"}"#,
+            ),
+        ]);
+        let client = V2Client::new(&url, None, true).expect("client");
+        let started = super::start_human_step_up_request(&client, "Answer Q77").expect("fallback");
+        let reqs = server.join().expect("server");
+        assert_eq!(reqs.len(), 2);
+        let first: serde_json::Value =
+            serde_json::from_str(reqs[0].split("\r\n\r\n").nth(1).unwrap_or_default())
+                .expect("json 1");
+        let second: serde_json::Value =
+            serde_json::from_str(reqs[1].split("\r\n\r\n").nth(1).unwrap_or_default())
+                .expect("json 2");
+        assert_eq!(first["grant_kind"], "human_tui_session");
+        assert_eq!(second["grant_kind"], "human_step_up");
+        assert_eq!(started.device_code, "dc_2");
     }
 }

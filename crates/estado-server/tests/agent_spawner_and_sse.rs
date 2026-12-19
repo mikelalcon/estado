@@ -348,6 +348,57 @@ async fn agent_spawner_device_flow_policy_caps_and_hard_rbac_ceiling() {
     assert_eq!(su_polled["credential"]["sliding_ttl_secs"], 300);
     assert!(su_polled["token"].as_str().unwrap().starts_with("est_u_"));
 
+    // 5b. Verify `human_tui_session` device flow mints an 8h sliding / 24h absolute `est_u_` token (#173)
+    let (st, tui_start) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/device/start",
+        None,
+        Some(json!({
+            "client_name": "estado-tui@workstation",
+            "grant_kind": "human_tui_session",
+            "action_hint": "Reply in room"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tui_start["grant_kind"], "human_tui_session");
+    let tui_dc = tui_start["device_code"].as_str().unwrap().to_string();
+    let tui_uc = tui_start["user_code"].as_str().unwrap().to_string();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/device/approve",
+        Some(&admin_tok),
+        Some(json!({ "user_code": tui_uc, "approve": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, tui_polled) = send_json(
+        &app,
+        Method::POST,
+        "/v1/auth/device/poll",
+        None,
+        Some(json!({ "device_code": tui_dc })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tui_polled["grant_kind"], "human_tui_session");
+    assert_eq!(tui_polled["credential"]["kind"], "user_device");
+    assert_eq!(tui_polled["credential"]["sliding_ttl_secs"], 8 * 3600);
+    let tui_idle_ms = tui_polled["credential"]["idle_expires_at_ms"]
+        .as_i64()
+        .unwrap();
+    let tui_abs_ms = tui_polled["credential"]["absolute_expires_at_ms"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        tui_abs_ms - tui_idle_ms,
+        16 * 3600 * 1000,
+        "24h absolute - 8h sliding idle should equal 16h"
+    );
+    assert!(tui_polled["token"].as_str().unwrap().starts_with("est_u_"));
+
     // 6. `est_e_` CAN read project & enroll agents (with auto-slug, TTL clamping, parent_credential_id, initial telemetry)
     let (st, _) = send_json(
         &app,

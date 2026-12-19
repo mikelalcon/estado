@@ -658,6 +658,7 @@ export interface SpawnerPolicy {
 export type DeviceGrantKind =
   | "agent_spawner"
   | "human_step_up"
+  | "human_tui_session"
   | "user_device";
 
 export interface DeviceCodeInfo {

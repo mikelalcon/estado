@@ -169,8 +169,9 @@ struct ServerSlot {
 }
 
 impl ServerSlot {
-    /// Reads and SSE use the long-lived machine credential. The RAM human step-up token
-    /// (`est_u_`) expires after 5 minutes; reading with it made every snapshot refresh fail
+    /// Reads and SSE use the long-lived machine credential. The RAM human session token
+    /// (`est_u_`) expires after 8h idle / 24h max (or 5m on older servers); reading with it made
+    /// every snapshot refresh fail after expiry.
     /// with a repeating 401 once it lapsed (#169). It is a read fallback only when no machine
     /// credential exists.
     fn read_token(&self) -> Option<&str> {
